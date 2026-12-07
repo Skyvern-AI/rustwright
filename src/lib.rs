@@ -25357,6 +25357,25 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
+    async fn action_dispatch_binding_registration_timeout_keeps_its_type() {
+        // The harness answers no command by itself. It must live until the end of the test:
+        // without it the send fails with `Disconnected`, not with a timeout.
+        let harness = navigation_test_harness(8);
+        let client = Arc::clone(&harness.page.browser.client);
+        let result = enable_action_dispatch_binding_for_session(
+            &client,
+            "page-session",
+            Duration::from_millis(1),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(RwError::Timeout(_))),
+            "a registration with no answer must be a timeout: {result:?}"
+        );
+        drop(harness);
+    }
+
+    #[tokio::test]
     async fn navigate_answer_tells_a_download_from_an_aborted_navigation() {
         fn names_download(client: &CdpClient) -> bool {
             client
@@ -51116,9 +51135,16 @@ async fn enable_action_dispatch_binding_for_session(
     {
         Ok(_) => Ok(()),
         Err(RwError::Cdp { message, .. }) if message.contains("already exists") => Ok(()),
-        Err(error) => Err(RwError::Message(format!(
+        // The browser rejected the registration. The action must not run without its binding.
+        Err(error @ RwError::Cdp { .. }) => Err(RwError::Message(format!(
             "Rustwright action dispatch binding registration failed: {error}"
         ))),
+        // Each other error keeps its type, as for each other command of the action. So a
+        // deadline that ends in this command is a timeout of the action, and a connection to
+        // the browser that drops is a closed browser. A page whose session is gone is not in
+        // this group: the browser answers the command with a protocol error, which is the
+        // rejection above.
+        Err(error) => Err(error),
     }
 }
 
