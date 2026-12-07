@@ -4,6 +4,25 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `click()`, `dblclick()`, `hover()` and the other pointer actions of the sync
+  Python API need fewer round trips to the browser. For example, a `click()`
+  needs 5 round trips, not 9, after the first action in a document, and a
+  `hover()` needs 6, not 8. The bindings that use the shared page API, for
+  example the Node package, use the same code. Over a remote connection, for
+  example `connect_over_cdp()` to a cloud browser, each saved round trip saves
+  one round-trip time of the connection.
+- A click with no `delay` now sends its last mouse move, each press and each
+  release together. The async Python API already sent these events together.
+  Before, the sync Python API and the shared page API sent the press only
+  after the answer to the mouse move, and Chrome gives that answer at the next
+  frame. So a sync `click()` on a local browser no longer waits for the next
+  frame. The page gets the same events in the same order. If the browser does
+  not answer the mouse move before the timeout, the press and the release can
+  still reach the page later. A click with a `delay` sends its press and
+  release one at a time, as before.
+
 ## [0.3.1] - 2026-11-24
 
 ### Added
