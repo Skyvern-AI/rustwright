@@ -19581,8 +19581,17 @@ return this.dataset.mainWorldOverride === "observed";
                                     // and file-chooser setup replies are still withheld. Let setup
                                     // advance only now, then keep its stealth reply withheld too.
                                     harness.reply(&file_chooser, json!({}));
-                                    let command = harness.next_command("Browser.getVersion").await;
-                                    writes.push(command.clone());
+                                    // The engine writes the press and the release with
+                                    // the move, so they can come before the setup command.
+                                    let command = loop {
+                                        let command = harness.next_command_any().await;
+                                        writes.push(command.clone());
+                                        if command["method"] != "Input.dispatchMouseEvent" {
+                                            break command;
+                                        }
+                                        harness.reply(&command, json!({}));
+                                    };
+                                    assert_eq!(command["method"], "Browser.getVersion");
                                     stealth = Some(command);
                                 }
                                 harness.reply(&command, json!({}));
@@ -23050,12 +23059,8 @@ return this.dataset.mainWorldOverride === "observed";
                         json!({ "frameTree": { "frame": { "id": "frame-main", "url": "https://example.test/dialog" } } }),
                     )
                     .await;
-                let utility_world = harness.next_command("Page.createIsolatedWorld").await;
-                assert_eq!(
-                    utility_world.pointer("/params/frameId").and_then(Value::as_str),
-                    Some("frame-main")
-                );
-                harness.reply(&utility_world, json!({ "executionContextId": 2 }));
+                // The element lookup uses the cached utility world of the frame, so no
+                // second `Page.createIsolatedWorld` comes before it.
                 harness
                     .reply_next_runtime_evaluation(
                         json!({ "result": { "type": "object", "objectId": "node-dialog" } }),
@@ -23261,12 +23266,8 @@ return this.dataset.mainWorldOverride === "observed";
                     json!({ "frameTree": { "frame": { "id": "frame-main", "url": "https://example.test/action" } } }),
                 )
                 .await;
-            let utility_world = harness.next_command("Page.createIsolatedWorld").await;
-            assert_eq!(
-                utility_world.pointer("/params/frameId").and_then(Value::as_str),
-                Some("frame-main")
-            );
-            harness.reply(&utility_world, json!({ "executionContextId": 2 }));
+            // The element lookup uses the cached utility world of the frame, so no
+            // second `Page.createIsolatedWorld` comes before it.
             harness
                 .reply_next_runtime_evaluation(
                     json!({ "result": { "type": "object", "objectId": "node-1" } }),
@@ -34961,33 +34962,65 @@ async fn dispatch_mouse_click_sequence_in_session(
     deadline: OperationDeadline,
 ) -> RwResult<()> {
     let steps = step_count.max(1);
-    for index in 1..=steps {
+    let move_payload = |index: u32| {
         let fraction = index as f64 / steps as f64;
         let x = start_x + (target_x - start_x) * fraction;
         let y = start_y + (target_y - start_y) * fraction;
+        mouse_event_payload("mouseMoved", x, y, "none", initial_buttons, 0, modifiers)
+    };
+    let press_payload = |count: i64| {
+        mouse_event_payload(
+            "mousePressed",
+            target_x,
+            target_y,
+            button,
+            initial_buttons | button_mask,
+            count,
+            modifiers,
+        )
+    };
+    let release_payload = |count: i64| {
+        mouse_event_payload(
+            "mouseReleased",
+            target_x,
+            target_y,
+            button,
+            initial_buttons & !button_mask,
+            count,
+            modifiers,
+        )
+    };
+    // A click with no delay sends its last move with the presses and releases as
+    // one batch. Each earlier move keeps its own round trip: the renderer can
+    // merge moves that arrive together, and then the page gets fewer move events.
+    let has_delay = delay_ms > 0.0;
+    for index in 1..=steps - u32::from(!has_delay) {
         client
             .send(
                 "Input.dispatchMouseEvent",
-                mouse_event_payload("mouseMoved", x, y, "none", initial_buttons, 0, modifiers),
+                move_payload(index),
                 Some(session_id),
                 deadline.remaining()?,
             )
             .await?;
     }
+    if !has_delay {
+        return dispatch_mouse_click_batch_in_session(
+            client,
+            session_id,
+            move_payload(steps),
+            (1..=click_count.max(0)).map(|count| (press_payload(count), release_payload(count))),
+            deadline,
+        )
+        .await;
+    }
 
+    let delay = Duration::from_secs_f64(delay_ms / 1000.0);
     for count in 1..=click_count.max(0) {
         let press_result = client
             .send(
                 "Input.dispatchMouseEvent",
-                mouse_event_payload(
-                    "mousePressed",
-                    target_x,
-                    target_y,
-                    button,
-                    initial_buttons | button_mask,
-                    count,
-                    modifiers,
-                ),
+                press_payload(count),
                 Some(session_id),
                 deadline.remaining()?,
             )
@@ -34996,14 +35029,11 @@ async fn dispatch_mouse_click_sequence_in_session(
         // A timed-out or failed response is ambiguous: Chromium may already
         // have accepted the press. Always send a release with an independent
         // cleanup budget before returning from this owned physical phase.
-        let delay_result = if press_result.is_ok() && delay_ms > 0.0 {
+        let delay_result = if press_result.is_ok() {
             match deadline.remaining() {
-                Ok(remaining) => tokio::time::timeout(
-                    remaining,
-                    tokio::time::sleep(Duration::from_secs_f64(delay_ms / 1000.0)),
-                )
-                .await
-                .map_err(|_| RwError::Timeout(duration_millis_u64(deadline.timeout))),
+                Ok(remaining) => tokio::time::timeout(remaining, tokio::time::sleep(delay))
+                    .await
+                    .map_err(|_| RwError::Timeout(duration_millis_u64(deadline.timeout))),
                 Err(error) => Err(error),
             }
         } else {
@@ -35012,31 +35042,77 @@ async fn dispatch_mouse_click_sequence_in_session(
         let release_result = client
             .send(
                 "Input.dispatchMouseEvent",
-                mouse_event_payload(
-                    "mouseReleased",
-                    target_x,
-                    target_y,
-                    button,
-                    initial_buttons & !button_mask,
-                    count,
-                    modifiers,
-                ),
+                release_payload(count),
                 Some(session_id),
                 RELEASE_CLEANUP_TIMEOUT,
             )
             .await
             .map(|_| ());
         committed_click_dispatch_result(press_result, delay_result, release_result)?;
-        if count < click_count && delay_ms > 0.0 {
-            tokio::time::timeout(
-                deadline.remaining()?,
-                tokio::time::sleep(Duration::from_secs_f64(delay_ms / 1000.0)),
-            )
-            .await
-            .map_err(|_| {
-                RwError::Timeout(deadline.timeout.as_millis().min(u128::from(u64::MAX)) as u64)
-            })?;
+        if count < click_count {
+            tokio::time::timeout(deadline.remaining()?, tokio::time::sleep(delay))
+                .await
+                .map_err(|_| {
+                    RwError::Timeout(deadline.timeout.as_millis().min(u128::from(u64::MAX)) as u64)
+                })?;
         }
+    }
+    Ok(())
+}
+
+/// Sends the last move of a click and each press and release as one batch.
+///
+/// The engine writes the events in order and then waits for the answers. The
+/// browser dispatches the input of one session in the order of arrival. So the
+/// page gets the same events in the same order as from one command at a time,
+/// and the batch needs one round trip. Chrome answers a move at the next frame,
+/// and the press no longer waits for that answer.
+///
+/// The browser has each press and release before the engine has an answer. So
+/// when the move or a press gets no answer before the deadline, the click can
+/// still reach the page later, as it can after a press with no answer in a
+/// click that sends one command at a time. Each press has its release. The
+/// engine waits for the answer to a release only when its press succeeded, and
+/// that wait has its own time budget.
+async fn dispatch_mouse_click_batch_in_session(
+    client: &CdpClient,
+    session_id: &str,
+    last_move: Value,
+    clicks: impl Iterator<Item = (Value, Value)>,
+    deadline: OperationDeadline,
+) -> RwResult<()> {
+    let remaining = deadline.remaining()?;
+    let enqueue = |payload: Value, timeout: Duration| {
+        client.enqueue(
+            "Input.dispatchMouseEvent",
+            payload,
+            Some(session_id),
+            timeout,
+        )
+    };
+    let last_move = enqueue(last_move, remaining)?;
+    let mut answers = Vec::new();
+    for (press, release) in clicks {
+        let press = enqueue(press, remaining)?;
+        let release = enqueue(release, RELEASE_CLEANUP_TIMEOUT)?;
+        answers.push(async move {
+            let press_result = press.wait().await;
+            let release_result = if press_result.is_ok() {
+                release.wait().await.map(|_| ())
+            } else {
+                Ok(())
+            };
+            (press_result, release_result)
+        });
+    }
+    // The time limit of a written command starts with the wait for its answer. The
+    // waits for the move and for each press start here. The wait for a release
+    // starts when its press has a result.
+    let (move_result, click_results) =
+        tokio::join!(last_move.wait(), futures_util::future::join_all(answers));
+    move_result?;
+    for (press_result, release_result) in click_results {
+        committed_click_dispatch_result(press_result, Ok(()), release_result)?;
     }
     Ok(())
 }
@@ -35077,65 +35153,62 @@ async fn resolve_locator_point(
     strict: bool,
     deadline: OperationDeadline,
 ) -> RwResult<ResolvedLocatorPoint> {
-    let resolution =
-        resolve_locator_action_session(Arc::clone(&page), locator_json, deadline).await?;
     let strict_guard = if strict {
         "if (matches.length > 1) throw new Error(`strict mode violation: locator resolved to ${matches.length} elements while trying to click`);"
     } else {
         ""
     };
-    let expression = locator_script(
-        &resolution.locator_json,
-        index,
-        &format!(
-            "{strict_guard} if (!el) throw new Error('No element matches locator'); return el;"
-        ),
+    let body = format!(
+        "{strict_guard} if (!el) throw new Error('No element matches locator'); return el;"
     );
-    let remote = if let Some(frame_id) = resolution.frame_id.as_deref() {
-        evaluate_handle_expression_in_frame_context(
-            &page.browser.client,
-            &resolution.session_id,
-            frame_id,
-            expression,
-            deadline,
-        )
-        .await?
-    } else {
-        evaluate_handle_expression_in_session(
-            &page.browser.client,
-            &resolution.session_id,
-            expression,
-            deadline,
-        )
-        .await?
+    let mut first_attempt = true;
+    let (resolution, remote) = loop {
+        let resolution =
+            resolve_locator_action_session(Arc::clone(&page), locator_json, deadline).await?;
+        let expression = locator_script(&resolution.locator_json, index, &body);
+        // The world of the frame comes from the context cache of the page. So after an
+        // earlier action in the same document, this lookup needs no setup command.
+        match evaluate_handle_locator_resolution(&page, &resolution, expression, deadline).await {
+            // The browser can replace the document before the engine gets the event, and
+            // then the cache still has the world of the old document. A lookup that fails
+            // with a context loss removes that entry. The lookup changes nothing in the
+            // page, so it runs one more time, with a new resolution and a new world.
+            Err(error) if first_attempt && is_protocol_context_loss(&error) => {
+                first_attempt = false;
+            }
+            result => break (resolution, result?),
+        }
     };
     let object_id = remote
         .get("objectId")
         .and_then(Value::as_str)
         .ok_or_else(|| RwError::Message("locator did not resolve to an element".to_string()))?
         .to_string();
-    let box_model = page
-        .browser
-        .client
-        .send(
-            "DOM.getBoxModel",
+    // The release goes out directly after the measurement, without a wait for the
+    // answer. The renderer runs the commands of one session in order. So the
+    // measurement still finds the object, and the release adds no round trip.
+    let client = &page.browser.client;
+    let remaining = deadline.remaining()?;
+    let box_model = client.enqueue(
+        "DOM.getBoxModel",
+        json!({ "objectId": object_id }),
+        Some(&resolution.session_id),
+        remaining,
+    )?;
+    let release = client
+        .enqueue(
+            "Runtime.releaseObject",
             json!({ "objectId": object_id }),
             Some(&resolution.session_id),
-            deadline.remaining()?,
+            remaining.min(Duration::from_secs(1)),
         )
-        .await;
-    if let Ok(remaining) = deadline.remaining_capped(Duration::from_secs(1)) {
-        let _ = page
-            .browser
-            .client
-            .send(
-                "Runtime.releaseObject",
-                json!({ "objectId": object_id }),
-                Some(&resolution.session_id),
-                remaining,
-            )
-            .await;
-    }
+        .ok();
+    // Both waits start now, so the cleanup cannot add time after a late measurement.
+    let (box_model, _) = tokio::join!(box_model.wait(), async {
+        if let Some(release) = release {
+            let _ = release.wait().await;
+        }
+    });
     let box_model = box_model?;
     // DOM.getBoxModel coordinates are relative to the CDP target that owns the
     // execution context. A same-process child frame shares the page target, so
