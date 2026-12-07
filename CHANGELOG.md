@@ -28,6 +28,7 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Fixed a delay of 1 s before `page.goto()` raised `net::ERR_ABORTED` for a response with no content (status 204 or 205). Rustwright waited for a download event to tell such a response from a download. The browser gives that fact in its answer to the navigation, and Rustwright now reads it there.
 - Fixed `frame.goto()` in a child frame (an iframe) for a URL that starts a download. It raised `net::ERR_ABORTED`. It now raises `Download is starting`, as in Playwright.
 - The `goto` of the Node package, of the Rust crate and of the C API now raises `Page.goto: Download is starting` for a URL that starts a download, as the Python API does. Before, it raised `Page.goto: net::ERR_ABORTED at <url>`. Code that looks for `ERR_ABORTED` to find a download must look for the new message.
+- Fixed the error of an action whose timeout ends while the engine registers its action binding, for example `page.fill()` on an input that stays read-only. In a few of 1,000 runs with a short timeout, the call failed with `Rustwright action dispatch binding registration failed: timed out after 0 ms`. It now fails with its normal timeout error, which names the last state of the element. If the connection to the browser drops at that moment, the call now fails with the error of a closed browser.
 
 ## [0.3.1] - 2026-11-24
 
