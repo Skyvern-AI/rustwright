@@ -17637,9 +17637,13 @@ class Page:
                 )
             except Error as exc:
                 message = str(exc).splitlines()[0]
+                # A browser that names downloads in its navigate answer already made the
+                # core raise "Download is starting". Only for an older browser, the
+                # download event tells a download from a response with no content.
                 if (
                     download_waiter is not None
                     and message.startswith("Page.goto: net::ERR_ABORTED")
+                    and not self._core.navigate_answer_names_download()
                     and self._download_started_for_url(download_waiter, target_url, timeout=1_000.0)
                 ):
                     raise Error("Page.goto: Download is starting") from None
