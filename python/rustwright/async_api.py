@@ -3073,9 +3073,11 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         except Error as exc:
             await _run_sync_call(self._sync._clear_context_pageload_pending)
             message = str(exc).splitlines()[0]
+            # See the same check in the sync `Page.goto`.
             if (
                 download_waiter is not None
                 and message.startswith("Page.goto: net::ERR_ABORTED")
+                and not self._sync._core.navigate_answer_names_download()
                 and await _run_sync_call(
                     self._sync._download_started_for_url,
                     download_waiter,

@@ -25356,6 +25356,53 @@ return this.dataset.mainWorldOverride === "observed";
         );
     }
 
+    #[tokio::test]
+    async fn navigate_answer_tells_a_download_from_an_aborted_navigation() {
+        fn names_download(client: &CdpClient) -> bool {
+            client
+                .runtime_state
+                .lock()
+                .unwrap()
+                .navigate_answer_names_download
+        }
+        let url = "http://example.test/file";
+        let harness = navigation_test_harness(4);
+        let client = Arc::clone(&harness.page.browser.client);
+
+        // No `errorText`: the navigation started.
+        let started = json!({ "frameId": "frame", "loaderId": "loader" });
+        assert!(check_navigate_answer(&client, "Page.goto", &started, url).is_ok());
+        assert!(!names_download(&client));
+
+        // A browser without the `isDownload` field: the error of an aborted navigation, and
+        // the engine does not know yet that the answer can name a download.
+        let aborted = json!({ "errorText": "net::ERR_ABORTED" });
+        let error = check_navigate_answer(&client, "Page.goto", &aborted, url).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Page.goto: net::ERR_ABORTED at http://example.test/file"
+        );
+        assert!(!names_download(&client));
+
+        // `isDownload: false`: an aborted navigation that is not a download, for example a
+        // response with status 204.
+        let no_content = json!({ "errorText": "net::ERR_ABORTED", "isDownload": false });
+        let error = check_navigate_answer(&client, "Frame.goto", &no_content, url).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Frame.goto: net::ERR_ABORTED at http://example.test/file"
+        );
+        assert!(names_download(&client));
+
+        // `isDownload: true`, with a client that has seen no answer before.
+        let harness = navigation_test_harness(4);
+        let client = Arc::clone(&harness.page.browser.client);
+        let download = json!({ "errorText": "net::ERR_ABORTED", "isDownload": true });
+        let error = check_navigate_answer(&client, "Page.goto", &download, url).unwrap_err();
+        assert_eq!(error.to_string(), "Page.goto: Download is starting");
+        assert!(names_download(&client));
+    }
+
     #[test]
     fn goto_timeout_reports_configured_budget_after_suboperation_timeout() {
         let deadline = OperationDeadline::new(Duration::from_millis(50));
@@ -26970,6 +27017,10 @@ struct CdpRuntimeState {
     /// Receives every attached target. The reader fills it while it reads the
     /// event, so a slow consumer cannot miss a target that waits for a resume.
     attached_target_tx: Option<mpsc::UnboundedSender<AttachedTarget>>,
+    /// True after a failed `Page.navigate` answer had the `isDownload` field. Such a browser
+    /// says in each answer if the navigation became a download, so no caller has to wait for
+    /// a download event to know it.
+    navigate_answer_names_download: bool,
     release_tx: Option<mpsc::UnboundedSender<SerializerRelease>>,
     #[cfg(any(test, feature = "test-support"))]
     serializer_release_count: usize,
@@ -26988,6 +27039,7 @@ impl CdpRuntimeState {
             pending_popup_openers: PendingPopupOpeners::default(),
             target_tracking_session: None,
             attached_target_tx: None,
+            navigate_answer_names_download: false,
             #[cfg(any(test, feature = "test-support"))]
             serializer_release_count: 0,
             release_tx,
@@ -39166,6 +39218,40 @@ fn parse_navigation_request_ids(request_ids_json: Option<&str>) -> RwResult<Vec<
     }
 }
 
+/// The error of a `Page.navigate` answer, or `Ok` when the navigation started. The browser
+/// aborts a navigation that becomes a download, and also one that gets a response with no
+/// content (status 204). The `isDownload` field of the answer tells the two apart. A browser
+/// without that field gives `net::ERR_ABORTED` for both.
+fn check_navigate_answer(
+    client: &CdpClient,
+    method_label: &str,
+    answer: &Value,
+    target_url: &str,
+) -> RwResult<()> {
+    let Some(error_text) = answer.get("errorText").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if let Some(is_download) = answer.get("isDownload").and_then(Value::as_bool) {
+        client
+            .runtime_state
+            .lock()
+            .unwrap()
+            .navigate_answer_names_download = true;
+        if is_download {
+            return Err(RwError::Message(format!(
+                "{method_label}: Download is starting"
+            )));
+        }
+    }
+    let failed_url = answer
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or(target_url);
+    Err(RwError::Message(format!(
+        "{method_label}: {error_text} at {failed_url}"
+    )))
+}
+
 async fn page_goto_async(
     page: Arc<PageInner>,
     url: String,
@@ -39206,15 +39292,7 @@ async fn page_goto_async(
         }
         Err(error) => return Err(error),
     };
-    if let Some(error_text) = result.get("errorText").and_then(Value::as_str) {
-        let failed_url = result
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or(target_url.as_str());
-        return Err(RwError::Message(format!(
-            "Page.goto: {error_text} at {failed_url}"
-        )));
-    }
+    check_navigate_answer(&client, "Page.goto", &result, &target_url)?;
     let loader_id = result
         .get("loaderId")
         .and_then(Value::as_str)
@@ -39363,15 +39441,7 @@ async fn page_goto_observed_impl(
         }
         Err(error) => return Err(error),
     };
-    if let Some(error_text) = result.get("errorText").and_then(Value::as_str) {
-        let failed_url = result
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or(target_url.as_str());
-        return Err(RwError::Message(format!(
-            "Page.goto: {error_text} at {failed_url}"
-        )));
-    }
+    check_navigate_answer(&client, "Page.goto", &result, &target_url)?;
     let loader_id = result
         .get("loaderId")
         .and_then(Value::as_str)
@@ -41263,6 +41333,19 @@ impl PyPage {
         .to_string()
     }
 
+    /// True when the browser says in a failed navigate answer if the navigation became a
+    /// download. The engine then raises "Download is starting" itself, and
+    /// `net::ERR_ABORTED` means that no download started.
+    fn navigate_answer_names_download(&self) -> bool {
+        self.inner
+            .browser
+            .client
+            .runtime_state
+            .lock()
+            .unwrap()
+            .navigate_answer_names_download
+    }
+
     fn goto_async(
         &self,
         py: Python<'_>,
@@ -42167,15 +42250,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         deadline.remaining()?,
                     )
                     .await?;
-                if let Some(error_text) = result.get("errorText").and_then(Value::as_str) {
-                    let failed_url = result
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or(target_url.as_str());
-                    return Err(RwError::Message(format!(
-                        "Frame.goto: {error_text} at {failed_url}"
-                    )));
-                }
+                check_navigate_answer(&client, "Frame.goto", &result, &target_url)?;
                 let loader_id = result
                     .get("loaderId")
                     .and_then(Value::as_str)
