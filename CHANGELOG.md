@@ -23,6 +23,12 @@ All notable user-facing changes to Rustwright are documented in this file.
   still reach the page later. A click with a `delay` sends its press and
   release one at a time, as before.
 
+### Fixed
+
+- Fixed a delay of 1 s before `page.goto()` raised `net::ERR_ABORTED` for a response with no content (status 204 or 205). Rustwright waited for a download event to tell such a response from a download. The browser gives that fact in its answer to the navigation, and Rustwright now reads it there.
+- Fixed `frame.goto()` in a child frame (an iframe) for a URL that starts a download. It raised `net::ERR_ABORTED`. It now raises `Download is starting`, as in Playwright.
+- The `goto` of the Node package, of the Rust crate and of the C API now raises `Page.goto: Download is starting` for a URL that starts a download, as the Python API does. Before, it raised `Page.goto: net::ERR_ABORTED at <url>`. Code that looks for `ERR_ABORTED` to find a download must look for the new message.
+
 ## [0.3.1] - 2026-11-24
 
 ### Added
