@@ -786,7 +786,19 @@ This table is parsed from `node/README.md`; it does not infer capabilities from 
 | Surface | Status |
 | --- | --- |
 | `chromium.launch()` | ✅ bridged |
+| `chromium.connectOverCDP()` | ✅ bridged |
+| `browser.newContext()` | ✅ bridged |
 | `browser.newPage()` | ✅ bridged |
+| `browser.contexts()` | ✅ bridged |
+| `browser.isConnected()` | ✅ bridged |
+| `browser.close()` | ✅ bridged |
+| `context.newPage()` | ✅ bridged |
+| `context.pages()` | ✅ bridged |
+| `context.cookies()` | ✅ bridged |
+| `context.addCookies()` | ✅ bridged |
+| `context.clearCookies()` | ✅ bridged |
+| `context.setOffline()` | ✅ bridged |
+| `context.close()` | ✅ bridged |
 | `page.goto()` | ✅ bridged |
 | `page.click()` | ✅ bridged |
 | `page.fill()` | ✅ bridged |
@@ -794,9 +806,9 @@ This table is parsed from `node/README.md`; it does not infer capabilities from 
 | `page.textContent()` | ✅ bridged |
 | `page.evaluate()` | ✅ bridged |
 | `page.screenshot()` | ✅ bridged |
+| `page.context()` | ✅ bridged |
 | `page.close()` | ✅ bridged |
-| `browser.close()` | ✅ bridged |
-| browser contexts | ❌ not yet bridged |
+| most context options | ❌ not yet bridged |
 | routes | ❌ not yet bridged |
 | downloads | ❌ not yet bridged |
 | tracing | ❌ not yet bridged |

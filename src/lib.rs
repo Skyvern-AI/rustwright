@@ -9802,7 +9802,7 @@ multiline-compatible = """4.5.6"""
                 attached_pages: AttachedPageRegistry::default(),
                 next_native_network_index: AtomicU64::new(1),
             });
-            (RustwrightBrowser { inner }, write_rx)
+            (RustwrightBrowser::from_inner(inner), write_rx)
         };
 
         let (closed_browser, mut closed_writes) = make_browser();
@@ -12959,6 +12959,231 @@ multiline-compatible = """4.5.6"""
 
         fn listen_for_oopif_events(&self) {
             spawn_page_oopif_event_listener(Arc::downgrade(&self.page));
+        }
+    }
+
+    /// A page whose target the browser already closed still closes with no error. The reply
+    /// of a target that is gone counts as a close, another error stays an error, and a close
+    /// that the engine already knows sends no command.
+    #[tokio::test]
+    async fn page_close_counts_a_target_that_is_gone_as_closed() {
+        for (run_before_unload, method, reply, closes) in [
+            (
+                false,
+                "Target.closeTarget",
+                "No target with given id found",
+                true,
+            ),
+            (true, "Page.close", "Session with given id not found.", true),
+            (false, "Target.closeTarget", "Internal error", false),
+        ] {
+            let mut harness = navigation_test_harness(8);
+            let page = Arc::clone(&harness.page);
+            page.close_target_on_drop.store(true, Ordering::SeqCst);
+            let close =
+                page_close_cleanup(Arc::clone(&page), Duration::from_secs(1), run_before_unload);
+            let responder = async {
+                let command = harness.next_command(method).await;
+                harness.reply_error(&command, reply);
+            };
+            let (result, ()) = tokio::join!(close, responder);
+            assert_eq!(result.is_ok(), closes, "{method}, {reply}: {result:?}");
+            // A page that did not close keeps its target for the drop of its handle.
+            assert_eq!(
+                page.close_target_on_drop.swap(false, Ordering::SeqCst),
+                !closes,
+                "{method}, {reply}"
+            );
+        }
+
+        let mut harness = navigation_test_harness(8);
+        let page = Arc::clone(&harness.page);
+        page.target_closed.store(true, Ordering::SeqCst);
+        page_close_cleanup(Arc::clone(&page), Duration::from_secs(1), false)
+            .await
+            .unwrap();
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    /// The record of a page in its context keeps the close state of the page. So a page that
+    /// the caller closed and then dropped counts as closed, and the context removes its
+    /// record. A page that the caller only dropped stays open in the browser, and its record
+    /// stays.
+    #[tokio::test]
+    async fn context_page_record_keeps_the_close_state_after_the_drop_of_the_handle() {
+        let mut harness = navigation_test_harness(8);
+        let page = Arc::clone(&harness.page);
+        let mut state = NativeContextState::default();
+        state.track(&page);
+        let close = page_close_async(Arc::clone(&page), Duration::from_secs(1), false);
+        let responder = async {
+            let command = harness.next_command("Target.closeTarget").await;
+            harness.reply(&command, json!({ "success": true }));
+        };
+        let (result, ()) = tokio::join!(close, responder);
+        result.unwrap();
+        drop(page);
+        drop(harness);
+        assert!(state.pages[0].page.upgrade().is_none());
+        assert!(state.pages[0].is_closed());
+
+        let harness = navigation_test_harness(8);
+        let mut state = NativeContextState::default();
+        state.track(&harness.page);
+        drop(harness);
+        assert!(state.pages[0].page.upgrade().is_none());
+        assert!(!state.pages[0].is_closed());
+    }
+
+    /// The URL filter of `cookies(urls)` has the rules of `filterCookies` of Playwright 1.65.
+    #[test]
+    fn cookie_url_filter_has_the_rules_of_playwright() {
+        let cookie = |domain: &str, path: &str, secure: bool| json!({ "domain": domain, "path": path, "secure": secure });
+        // With no URL, each cookie matches.
+        assert!(cookie_matches_urls(
+            &cookie("example.test", "/app", true),
+            &[]
+        ));
+        for (domain, path, secure, url, expected) in [
+            // A domain with no leading dot is a host-only cookie.
+            ("example.test", "/", false, "http://example.test/", true),
+            (
+                "example.test",
+                "/",
+                false,
+                "http://sub.example.test/",
+                false,
+            ),
+            (
+                ".example.test",
+                "/",
+                false,
+                "http://sub.example.test/",
+                true,
+            ),
+            (".example.test", "/", false, "http://example.test/", true),
+            (
+                ".example.test",
+                "/",
+                false,
+                "http://badexample.test/",
+                false,
+            ),
+            // A cookie path matches whole path segments.
+            (
+                "example.test",
+                "/app",
+                false,
+                "http://example.test/app",
+                true,
+            ),
+            (
+                "example.test",
+                "/app",
+                false,
+                "http://example.test/app/page",
+                true,
+            ),
+            (
+                "example.test",
+                "/app",
+                false,
+                "http://example.test/apple",
+                false,
+            ),
+            (
+                "example.test",
+                "/app/",
+                false,
+                "http://example.test/app/page",
+                true,
+            ),
+            (
+                "example.test",
+                "/app/",
+                false,
+                "http://example.test/app",
+                false,
+            ),
+            // A secure cookie needs HTTPS, except on a local host.
+            ("example.test", "/", true, "http://example.test/", false),
+            ("example.test", "/", true, "https://example.test/", true),
+            ("localhost", "/", true, "http://localhost:8080/", true),
+            ("127.0.0.1", "/", true, "http://127.0.0.1:8080/", true),
+            ("[::1]", "/", true, "http://[::1]:8080/", true),
+        ] {
+            let urls = [reqwest::Url::parse(url).unwrap()];
+            assert_eq!(
+                cookie_matches_urls(&cookie(domain, path, secure), &urls),
+                expected,
+                "cookie {domain} {path} secure={secure} for {url}"
+            );
+        }
+        // One matching URL of the list is enough.
+        let urls = ["http://other.test/", "http://example.test/"]
+            .map(|url| reqwest::Url::parse(url).unwrap());
+        assert!(cookie_matches_urls(
+            &cookie("example.test", "/", false),
+            &urls
+        ));
+    }
+
+    /// `add_cookies` converts a cookie as `rewriteCookies` of Playwright 1.65 does, with the
+    /// same messages.
+    #[test]
+    fn add_cookies_converts_a_cookie_as_playwright_does() {
+        let from_url = cdp_cookie_param(
+            0,
+            &json!({ "name": "session", "value": "one", "url": "https://example.test/app/index.html" }),
+        )
+        .unwrap();
+        assert_eq!(from_url["domain"], "example.test");
+        assert_eq!(from_url["path"], "/app/");
+        assert_eq!(from_url["secure"], true);
+        let top = cdp_cookie_param(
+            0,
+            &json!({ "name": "a", "value": "b", "url": "http://example.test" }),
+        )
+        .unwrap();
+        assert_eq!(top["path"], "/");
+        assert_eq!(top["secure"], false);
+        let pair = cdp_cookie_param(
+            0,
+            &json!({ "name": "a", "value": "b", "domain": ".example.test", "path": "/app", "expires": -1 }),
+        )
+        .unwrap();
+        assert_eq!(pair["domain"], ".example.test");
+        assert_eq!(pair["path"], "/app");
+        assert!(pair.get("secure").is_none() && pair.get("url").is_none());
+
+        for (cookie, message) in [
+            (
+                json!({ "name": "a", "value": "b" }),
+                "Cookie should have a url or a domain/path pair",
+            ),
+            (
+                json!({ "name": "a", "value": "b", "url": "http://example.test", "domain": "example.test" }),
+                "Cookie should have either url or domain",
+            ),
+            (
+                json!({ "name": "a", "value": "b", "url": "http://example.test", "path": "/" }),
+                "Cookie should have either url or path",
+            ),
+            (
+                json!({ "name": "a", "value": "b", "domain": "example.test", "path": "/", "expires": -2 }),
+                "Cookie should have a valid expires",
+            ),
+            (
+                json!({ "name": "a", "value": "b", "url": "about:blank" }),
+                "Blank page can not have cookie \"a\"",
+            ),
+            (
+                json!({ "name": "a", "value": 1, "url": "http://example.test" }),
+                "cookies[0].value: expected string, got number",
+            ),
+        ] {
+            let error = cdp_cookie_param(0, &cookie).unwrap_err();
+            assert!(error.to_string().contains(message), "{cookie}: {error}");
         }
     }
 
@@ -27384,6 +27609,9 @@ struct ProxyOptions {
 struct BrowserContextOptions {
     #[serde(default)]
     proxy: Option<ProxyOptions>,
+    /// Only the binding-neutral API reads it. The Python binding keeps this mode in Python.
+    #[serde(default)]
+    offline: bool,
 }
 
 fn proxy_server(proxy: &ProxyOptions) -> RwResult<&str> {
@@ -31300,15 +31528,25 @@ struct ContextInner {
     browser: Arc<BrowserInner>,
     context_id: Option<String>,
     lifecycle: Arc<CloseLifecycle>,
+    /// If the drop of the last handle disposes the context. It is false for a context of the
+    /// binding-neutral API: the caller closes that context with `close()`, as for a page that
+    /// the caller got.
+    dispose_on_drop: AtomicBool,
 }
 
+fn parse_browser_context_options(options_json: Option<&str>) -> RwResult<BrowserContextOptions> {
+    match options_json {
+        Some(value) if !value.trim().is_empty() => Ok(serde_json::from_str(value)?),
+        _ => Ok(BrowserContextOptions::default()),
+    }
+}
+
+#[cfg(any(feature = "python", test))]
 fn browser_context_create_params(options_json: Option<&str>) -> RwResult<Value> {
-    let options = match options_json {
-        Some(value) if !value.trim().is_empty() => {
-            serde_json::from_str::<BrowserContextOptions>(value)?
-        }
-        _ => BrowserContextOptions::default(),
-    };
+    browser_context_params(&parse_browser_context_options(options_json)?)
+}
+
+fn browser_context_params(options: &BrowserContextOptions) -> RwResult<Value> {
     let mut params = json!({ "disposeOnDetach": true });
     if let Some(proxy) = &options.proxy {
         params["proxyServer"] = Value::String(proxy_server(proxy)?.to_string());
@@ -31354,13 +31592,17 @@ async fn create_browser_context_inner(
                 browser,
                 context_id: Some(context_id),
                 lifecycle: Arc::new(CloseLifecycle::new()),
+                dispose_on_drop: AtomicBool::new(true),
             }))
         },
     )
     .await
 }
 
-async fn close_context_cleanup(context: Arc<ContextInner>) -> RwResult<()> {
+/// The time limit of a context disposal when the caller gives none.
+const CONTEXT_DISPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn close_context_cleanup(context: Arc<ContextInner>, timeout: Duration) -> RwResult<()> {
     if let Some(context_id) = context.context_id.clone() {
         context
             .browser
@@ -31369,21 +31611,28 @@ async fn close_context_cleanup(context: Arc<ContextInner>) -> RwResult<()> {
                 "Target.disposeBrowserContext",
                 json!({ "browserContextId": context_id }),
                 None,
-                Duration::from_secs(5),
+                timeout,
             )
             .await?;
     }
     Ok(())
 }
 
-async fn close_context_async(context: Arc<ContextInner>) -> RwResult<()> {
+async fn close_context_async(context: Arc<ContextInner>, timeout: Duration) -> RwResult<()> {
     let lifecycle = Arc::clone(&context.lifecycle);
-    single_flight_close(lifecycle, false, move || close_context_cleanup(context)).await
+    single_flight_close(lifecycle, false, move || {
+        close_context_cleanup(context, timeout)
+    })
+    .await
 }
 
 impl ContextInner {
+    fn mark_delivered(&self) {
+        self.dispose_on_drop.store(false, Ordering::SeqCst);
+    }
+
     fn close_in_background(&self) {
-        if self.lifecycle.is_closing_or_closed() {
+        if !self.dispose_on_drop.load(Ordering::SeqCst) || self.lifecycle.is_closing_or_closed() {
             return;
         }
         let Some(context_id) = self.context_id.clone() else {
@@ -31400,7 +31649,7 @@ impl ContextInner {
                         "Target.disposeBrowserContext",
                         json!({ "browserContextId": context_id }),
                         None,
-                        Duration::from_secs(5),
+                        CONTEXT_DISPOSAL_TIMEOUT,
                     )
                     .await
                     .map(|_| ())
@@ -35258,14 +35507,14 @@ impl PyBrowserContext {
         let context = Arc::clone(&self.inner);
         let browser = Arc::clone(&context.browser);
         browser
-            .block_on(close_context_async(context))
+            .block_on(close_context_async(context, CONTEXT_DISPOSAL_TIMEOUT))
             .map_err(py_err)
     }
 
     fn close_async(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let context = Arc::clone(&self.inner);
         let runtime = context.browser.runtime.handle().clone();
-        let cleanup = runtime.spawn(close_context_async(context));
+        let cleanup = runtime.spawn(close_context_async(context, CONTEXT_DISPOSAL_TIMEOUT));
         python_future_on(
             py,
             runtime,
@@ -42064,31 +42313,43 @@ async fn page_screenshot_async(
     Ok(bytes)
 }
 
+/// Reports if the reply to a command says that its target or its session is gone.
+fn reply_says_target_is_gone(error: &RwError) -> bool {
+    matches!(
+        error,
+        RwError::Cdp { message, .. }
+            if message.contains("No target with given id")
+                || message.contains("Session with given id not found")
+    )
+}
+
 async fn page_close_cleanup(
     page: Arc<PageInner>,
     timeout: Duration,
     run_before_unload: bool,
 ) -> RwResult<()> {
-    if run_before_unload {
-        page.browser
-            .client
-            .send(
-                "Page.close",
-                json!({ "runBeforeUnload": true }),
-                Some(&page.session_id),
-                timeout,
-            )
-            .await?;
-    } else {
-        page.browser
-            .client
-            .send(
-                "Target.closeTarget",
-                json!({ "targetId": page.target_id }),
-                None,
-                timeout,
-            )
-            .await?;
+    // The browser can close a target before this call: with the disposal of its context, on
+    // `window.close()`, or when a person closes the tab. The close command would then get an
+    // error for a target that is gone, so such a page counts as closed.
+    let mut target_gone = page.target_closed.load(Ordering::SeqCst);
+    if !target_gone {
+        let client = &page.browser.client;
+        let sent = if run_before_unload {
+            let params = json!({ "runBeforeUnload": true });
+            client
+                .send("Page.close", params, Some(&page.session_id), timeout)
+                .await
+        } else {
+            let params = json!({ "targetId": page.target_id });
+            client
+                .send("Target.closeTarget", params, None, timeout)
+                .await
+        };
+        match sent {
+            Ok(_) => {}
+            Err(error) if reply_says_target_is_gone(&error) => target_gone = true,
+            Err(error) => return Err(error),
+        }
     }
     page.browser.attached_pages.remove_page(
         &page.target_id,
@@ -42096,7 +42357,7 @@ async fn page_close_cleanup(
         Arc::as_ptr(&page),
     );
     page.close_target_on_drop.store(false, Ordering::SeqCst);
-    if !run_before_unload {
+    if target_gone || !run_before_unload {
         page.release_memory_buffers();
     }
     Ok(())
@@ -43804,23 +44065,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let client = Arc::clone(&browser.client);
         let session_id = page.session_id.clone();
         browser
-            .block_on(async move {
-                let throughput = if offline { 0 } else { 10_000_000 };
-                client
-                    .send(
-                        "Network.emulateNetworkConditions",
-                        json!({
-                            "offline": offline,
-                            "latency": 0,
-                            "downloadThroughput": throughput,
-                            "uploadThroughput": throughput,
-                        }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                Ok(())
-            })
+            .block_on(
+                async move { session_set_offline(&client, &session_id, offline, timeout).await },
+            )
             .map_err(py_err)
     }
 
@@ -47803,6 +48050,8 @@ fn chromium_executable_path() -> PyResult<Option<String>> {
 #[derive(Clone)]
 pub struct RustwrightBrowser {
     inner: Arc<BrowserInner>,
+    /// The offline mode and the pages of the default context, for each handle of this browser.
+    default_context: Arc<Mutex<NativeContextState>>,
 }
 
 #[derive(Clone)]
@@ -48452,7 +48701,7 @@ pub fn rustwright_launch_chromium_with_cancel(
         None => launch_chromium_with_options(options),
     };
     match result {
-        Ok(inner) => Ok(RustwrightBrowser { inner }),
+        Ok(inner) => Ok(RustwrightBrowser::from_inner(inner)),
         Err(_) if cancel.is_some_and(CancelToken::is_cancelled) => Err(RwError::Cancelled),
         Err(error) => Err(error),
     }
@@ -48539,7 +48788,22 @@ pub fn rustwright_connect_over_cdp_with_cancel(
         timeout,
         cancel.cloned(),
     )
-    .map(|inner| RustwrightBrowser { inner })
+    .map(RustwrightBrowser::from_inner)
+}
+
+/// Attach to a CDP endpoint with the option encoding of the language bindings: a timeout in
+/// milliseconds (nothing for 30 s, 0 for no limit) and the headers as a JSON object.
+pub fn rustwright_connect_over_cdp_json(
+    endpoint: &str,
+    timeout_ms: Option<f64>,
+    headers_json: Option<&str>,
+) -> RwResult<RustwrightBrowser> {
+    let headers = parse_header_pairs(headers_json)?;
+    rustwright_connect_over_cdp(
+        endpoint,
+        &headers,
+        BrowserInner::command_timeout(timeout_ms),
+    )
 }
 
 pub fn rustwright_chromium_executable_path() -> Option<String> {
@@ -48553,9 +48817,9 @@ impl RustwrightBrowser {
 
     pub fn new_page_with_cancel(&self, cancel: Option<&CancelToken>) -> RwResult<RustwrightPage> {
         self.inner.ensure_open()?;
-        let inner = create_page_raw_cancelable(Arc::clone(&self.inner), None, cancel)?;
-        inner.mark_delivered();
-        Ok(RustwrightPage { inner })
+        let page = create_page_raw_cancelable(Arc::clone(&self.inner), None, cancel)?;
+        // The page is in the default context and gets its offline mode.
+        deliver_context_page(&self.default_context, page)
     }
 
     pub fn close(&self) -> RwResult<()> {
@@ -48661,6 +48925,591 @@ impl RustwrightBrowser {
     pub fn ws_endpoint(&self) -> String {
         self.inner.ws_endpoint.clone()
     }
+}
+
+/// A browser context of the binding-neutral API.
+///
+/// A context has its own cookies, storage and cache. The pages of two contexts of one browser
+/// do not share them. `close()` closes the pages of the context and removes its data. The drop
+/// of a handle closes nothing, as for a page: a context stays until `close()` or until the
+/// browser closes.
+#[derive(Clone)]
+pub struct RustwrightBrowserContext {
+    inner: Arc<ContextInner>,
+    state: Arc<Mutex<NativeContextState>>,
+}
+
+/// The offline mode and the pages of one context. `set_offline`, `close` and the last step of
+/// a page creation hold the lock for their whole change, so they cannot interleave.
+#[derive(Default)]
+struct NativeContextState {
+    offline: bool,
+    closed: bool,
+    pages: Vec<NativeContextPage>,
+}
+
+/// One page of a context. The session stays valid after the drop of the page handle, because
+/// a page that the caller got stays open then.
+struct NativeContextPage {
+    target_id: String,
+    session_id: String,
+    page: Weak<PageInner>,
+    /// The close state of the page. The record keeps it, so a page that the caller closed
+    /// and then dropped still counts as closed.
+    lifecycle: Arc<CloseLifecycle>,
+}
+
+impl NativeContextPage {
+    /// Reports if the page is closed: the caller closed it, or the browser closed the target
+    /// of a page that still has a handle. A close that is in progress can still fail, so it
+    /// does not count. When the browser closes the target of a page with no handle, only a
+    /// rejected command tells it.
+    fn is_closed(&self) -> bool {
+        self.lifecycle.is_closed()
+            || self
+                .page
+                .upgrade()
+                .is_some_and(|page| page.target_closed.load(Ordering::SeqCst))
+    }
+}
+
+impl NativeContextState {
+    /// Records a page. A page that the caller attached again replaces its earlier record.
+    fn track(&mut self, page: &Arc<PageInner>) {
+        self.pages
+            .retain(|known| known.target_id != page.target_id && !known.is_closed());
+        self.pages.push(NativeContextPage {
+            target_id: page.target_id.clone(),
+            session_id: page.session_id.clone(),
+            page: Arc::downgrade(page),
+            lifecycle: Arc::clone(&page.lifecycle),
+        });
+    }
+}
+
+/// Records a new page in its context, applies the offline mode of the context to it, and gives
+/// it to the caller. On an error the caller does not get the page, and its drop closes it.
+fn deliver_context_page(
+    state: &Mutex<NativeContextState>,
+    page: Arc<PageInner>,
+) -> RwResult<RustwrightPage> {
+    {
+        let mut state = state.lock().unwrap();
+        if state.closed {
+            return Err(RwError::Closed);
+        }
+        if state.offline {
+            set_page_offline(&page, true)?;
+        }
+        state.track(&page);
+    }
+    page.mark_delivered();
+    Ok(RustwrightPage { inner: page })
+}
+
+impl RustwrightBrowser {
+    fn from_inner(inner: Arc<BrowserInner>) -> Self {
+        Self {
+            inner,
+            default_context: Arc::default(),
+        }
+    }
+
+    /// Creates a browser context with its own cookies and storage.
+    ///
+    /// `options_json` is a JSON object, or nothing for the defaults. `offline: true` starts the
+    /// context with the network off. The engine applies `proxy` (`server`, `bypass`) when it
+    /// creates the context.
+    pub fn new_context(&self, options_json: Option<&str>) -> RwResult<RustwrightBrowserContext> {
+        self.inner.ensure_open()?;
+        let options = parse_browser_context_options(options_json)?;
+        if options
+            .proxy
+            .as_ref()
+            .is_some_and(|proxy| proxy.username.is_some() || proxy.password.is_some())
+        {
+            // The browser has no place for them in the command that creates a context. Without
+            // this error, each request through the proxy fails with a status of 407.
+            return Err(RwError::InvalidInput(
+                "proxy: a username or a password is not supported for the proxy of a context"
+                    .to_string(),
+            ));
+        }
+        let params = browser_context_params(&options)?;
+        let browser = Arc::clone(&self.inner);
+        let inner = self
+            .inner
+            .block_on(create_browser_context_inner(browser, params))?;
+        inner.mark_delivered();
+        Ok(RustwrightBrowserContext {
+            inner,
+            state: Arc::new(Mutex::new(NativeContextState {
+                offline: options.offline,
+                ..NativeContextState::default()
+            })),
+        })
+    }
+
+    /// Returns the default context of the browser: the context of the pages that the browser
+    /// had before a `connect_over_cdp`, and of the pages of `new_page`. All handles of one
+    /// browser share its offline mode and its pages. The browser owns this context, so its
+    /// `close()` closes the browser, as in Playwright.
+    pub fn default_context(&self) -> RustwrightBrowserContext {
+        RustwrightBrowserContext {
+            inner: Arc::new(ContextInner {
+                browser: Arc::clone(&self.inner),
+                context_id: None,
+                // Not used: the close of the default context is the close of the browser,
+                // and the lifecycle of the browser records it.
+                lifecycle: Arc::new(CloseLifecycle::new()),
+                dispose_on_drop: AtomicBool::new(false),
+            }),
+            state: Arc::clone(&self.default_context),
+        }
+    }
+}
+
+impl RustwrightBrowserContext {
+    fn ensure_open(&self) -> RwResult<()> {
+        self.inner.browser.ensure_open()?;
+        if self.inner.lifecycle.is_closing_or_closed() {
+            return Err(RwError::Closed);
+        }
+        Ok(())
+    }
+
+    /// Opens a page in this context. The page starts offline if the context is offline.
+    pub fn new_page(&self) -> RwResult<RustwrightPage> {
+        self.ensure_open()?;
+        let page = create_page_raw_cancelable(
+            Arc::clone(&self.inner.browser),
+            self.inner.context_id.clone(),
+            None,
+        )?;
+        deliver_context_page(&self.state, page)
+    }
+
+    /// Returns the open pages of this context. `timeout_ms` is the limit of the listing in
+    /// milliseconds: nothing for 30 s, 0 for no limit.
+    pub fn pages(&self, timeout_ms: Option<f64>) -> RwResult<Vec<RustwrightPage>> {
+        self.ensure_open()?;
+        let listed = list_pages_raw(
+            Arc::clone(&self.inner.browser),
+            self.inner.context_id.clone(),
+            BrowserInner::command_timeout(timeout_ms),
+        )?;
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err(RwError::Closed);
+        }
+        for page in &listed {
+            let known = state.pages.iter().any(|known| {
+                known
+                    .page
+                    .upgrade()
+                    .is_some_and(|known| Arc::ptr_eq(&known, page))
+            });
+            if !known {
+                // A page that this context did not open, or one that it attached again.
+                if state.offline {
+                    set_page_offline(page, true)?;
+                }
+                state.track(page);
+            }
+        }
+        Ok(listed
+            .into_iter()
+            .map(|inner| RustwrightPage { inner })
+            .collect())
+    }
+
+    /// Returns the cookies of this context as a JSON array in the cookie shape of the
+    /// Playwright API. With `urls`, returns only the cookies that a request to one of the URLs
+    /// sends.
+    pub fn cookies(&self, urls: &[String]) -> RwResult<String> {
+        self.ensure_open()?;
+        let urls = urls
+            .iter()
+            .map(|url| {
+                reqwest::Url::parse(url)
+                    .map_err(|_| RwError::InvalidInput(format!("urls: invalid URL \"{url}\"")))
+            })
+            .collect::<RwResult<Vec<_>>>()?;
+        let result = self.send_storage_command("Storage.getCookies", json!({}))?;
+        let cookies = result
+            .get("cookies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|cookie| cookie_matches_urls(cookie, &urls))
+            .map(playwright_cookie_from_cdp)
+            .collect();
+        Ok(Value::Array(cookies).to_string())
+    }
+
+    /// Adds cookies to this context. `cookies_json` is a JSON array of cookies in the shape
+    /// that `BrowserContext.addCookies` of the Playwright API takes. The checks and their
+    /// messages are those of Playwright.
+    pub fn add_cookies(&self, cookies_json: &str) -> RwResult<()> {
+        self.ensure_open()?;
+        let cookies: Value = serde_json::from_str(cookies_json)?;
+        let cookies = cdp_cookie_params(&cookies)?;
+        self.send_storage_command("Storage.setCookies", json!({ "cookies": cookies }))?;
+        Ok(())
+    }
+
+    /// Removes all cookies of this context.
+    pub fn clear_cookies(&self) -> RwResult<()> {
+        self.ensure_open()?;
+        self.send_storage_command("Storage.clearCookies", json!({}))?;
+        Ok(())
+    }
+
+    /// Turns the network of this context off or on. The mode applies to the open pages of the
+    /// context and to each page that it opens later.
+    pub fn set_offline(&self, offline: bool) -> RwResult<()> {
+        self.ensure_open()?;
+        // The lock stays held until each page has its reply. A page creation that ends
+        // during this call waits here and then reads the new mode, and a `close()` cannot
+        // run between the commands. Do not release the lock before the replies.
+        let mut state = self.state.lock().unwrap();
+        state.offline = offline;
+        let mut pages = std::mem::take(&mut state.pages);
+        pages.retain(|known| !known.is_closed());
+        let client = &self.inner.browser.client;
+        let timeout = BrowserInner::command_timeout(None);
+        let results = self
+            .inner
+            .browser
+            .block_on_raw(futures_util::future::join_all(pages.iter().map(|known| {
+                session_set_offline(client, &known.session_id, offline, timeout)
+            })));
+        let mut failure = None;
+        for (known, result) in pages.into_iter().zip(results) {
+            match result {
+                Ok(()) => state.pages.push(known),
+                // The page closed since the last change.
+                Err(error) if reply_says_target_is_gone(&error) || known.is_closed() => {}
+                Err(error) => {
+                    state.pages.push(known);
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Closes this context: closes its pages and removes its cookies and storage. A second
+    /// call does nothing. `timeout_ms` limits the disposal in the browser; without it, the
+    /// limit is 5 seconds. The default context belongs to the browser, so its `close()` closes
+    /// the browser, as in Playwright.
+    pub fn close(&self, timeout_ms: Option<f64>) -> RwResult<()> {
+        if self.inner.context_id.is_none() {
+            return close_browser_blocking(Arc::clone(&self.inner.browser));
+        }
+        // From here, a page creation that is in progress fails and gives its page back.
+        self.state.lock().unwrap().closed = true;
+        let disposal = if self.inner.browser.lifecycle.is_closing_or_closed() {
+            Ok(())
+        } else {
+            let context = Arc::clone(&self.inner);
+            let disposal_timeout = timeout_ms.map_or(CONTEXT_DISPOSAL_TIMEOUT, |timeout_ms| {
+                BrowserInner::command_timeout(Some(timeout_ms))
+            });
+            self.inner
+                .browser
+                .block_on(close_context_async(context, disposal_timeout))
+        };
+        match disposal {
+            // A browser that is gone took its contexts with it.
+            Ok(()) | Err(RwError::Closed | RwError::Disconnected) => {}
+            Err(error) => {
+                self.state.lock().unwrap().closed = false;
+                return Err(error);
+            }
+        }
+        // The disposal closed the targets of the pages. Finish the handles of those pages, so
+        // a later `close()` of one of them sends no command for a target that is gone.
+        let pages = std::mem::take(&mut self.state.lock().unwrap().pages);
+        let timeout = BrowserInner::command_timeout(None);
+        self.inner.browser.block_on_raw(async move {
+            for page in pages.iter().filter_map(|known| known.page.upgrade()) {
+                page.target_closed.store(true, Ordering::SeqCst);
+                let finished = page_close_async(Arc::clone(&page), timeout, false).await;
+                if finished.is_err() {
+                    // A close of this page was in progress, and it failed. This call leads
+                    // the next one, which sends no command.
+                    let _ = page_close_async(page, timeout, false).await;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn send_storage_command(&self, method: &'static str, mut params: Value) -> RwResult<Value> {
+        let client = Arc::clone(&self.inner.browser.client);
+        if let Some(context_id) = &self.inner.context_id {
+            params["browserContextId"] = Value::String(context_id.clone());
+        }
+        let timeout = BrowserInner::command_timeout(None);
+        self.inner
+            .browser
+            .block_on(async move { client.send(method, params, None, timeout).await })
+    }
+}
+
+/// Turns the network of one session off or on, with the same command as Playwright. The
+/// throughput of -1 removes each limit.
+async fn session_set_offline(
+    client: &CdpClient,
+    session_id: &str,
+    offline: bool,
+    timeout: Duration,
+) -> RwResult<()> {
+    client
+        .send(
+            "Network.emulateNetworkConditions",
+            json!({
+                "offline": offline,
+                "latency": 0,
+                "downloadThroughput": -1,
+                "uploadThroughput": -1,
+            }),
+            Some(session_id),
+            timeout,
+        )
+        .await
+        .map(|_| ())
+}
+
+fn set_page_offline(page: &PageInner, offline: bool) -> RwResult<()> {
+    page.browser.block_on_raw(session_set_offline(
+        &page.browser.client,
+        &page.session_id,
+        offline,
+        BrowserInner::command_timeout(None),
+    ))
+}
+
+/// The largest `expires` value that Playwright accepts: the last second of the year 9999.
+const MAX_COOKIE_EXPIRES_SECONDS: f64 = 253_402_300_799.0;
+
+/// The local hosts of Playwright 1.65 (`isLocalHostname`): `localhost`, a name below it, an
+/// address in 127.0.0.0/8, and `[::1]`. A secure cookie also goes to them over plain HTTP.
+/// Playwright 1.59 knew only `localhost` and the names below it.
+fn is_local_hostname(hostname: &str) -> bool {
+    hostname == "localhost"
+        || hostname.ends_with(".localhost")
+        || hostname == "[::1]"
+        || hostname
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// The domain match of RFC 6265, which is `domainMatches` of Playwright 1.65. A cookie domain
+/// with no leading dot is a host-only cookie. Playwright 1.59 also matched such a cookie for
+/// the hosts below its domain.
+fn cookie_domain_matches(hostname: &str, cookie_domain: &str) -> bool {
+    hostname == cookie_domain
+        || cookie_domain.strip_prefix('.').is_some_and(|domain| {
+            hostname
+                .strip_suffix(domain)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        })
+}
+
+/// The path match of RFC 6265, which is `pathMatches` of Playwright 1.65: the cookie path is
+/// the request path or a directory above it. Playwright 1.59 matched each path that starts
+/// with the cookie path.
+fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
+    request_path
+        .strip_prefix(cookie_path)
+        .is_some_and(|rest| rest.is_empty() || cookie_path.ends_with('/') || rest.starts_with('/'))
+}
+
+/// Converts one cookie of `Storage.getCookies` to the cookie shape of the Playwright API.
+fn playwright_cookie_from_cdp(cookie: &Value) -> Value {
+    let mut copy = json!({
+        "name": cookie["name"],
+        "value": cookie["value"],
+        "domain": cookie["domain"],
+        "path": cookie["path"],
+        "expires": cookie["expires"],
+        "httpOnly": cookie["httpOnly"],
+        "secure": cookie["secure"],
+        // Chromium leaves `sameSite` out for a cookie that has no such attribute.
+        "sameSite": cookie["sameSite"].as_str().unwrap_or("Lax"),
+    });
+    if let Some(partition_key) = cookie.get("partitionKey").filter(|value| value.is_object()) {
+        copy["partitionKey"] = partition_key["topLevelSite"].clone();
+        copy["_crHasCrossSiteAncestor"] = partition_key["hasCrossSiteAncestor"].clone();
+    }
+    copy
+}
+
+/// Reports if a request to one of `urls` sends the cookie. With no URL, each cookie matches.
+/// The rule is `filterCookies` of Playwright 1.65. The Python package has its own filter
+/// with older rules.
+fn cookie_matches_urls(cookie: &Value, urls: &[reqwest::Url]) -> bool {
+    if urls.is_empty() {
+        return true;
+    }
+    let domain = cookie["domain"].as_str().unwrap_or_default();
+    let path = cookie["path"].as_str().unwrap_or_default();
+    let secure = cookie["secure"].as_bool().unwrap_or(false);
+    urls.iter().any(|url| {
+        let hostname = url.host_str().unwrap_or_default();
+        cookie_domain_matches(hostname, domain)
+            && cookie_path_matches(url.path(), path)
+            && !(secure && url.scheme() != "https" && !is_local_hostname(hostname))
+    })
+}
+
+/// The name that the JavaScript `typeof` operator gives a JSON value. The messages of the
+/// Playwright option checks use it.
+fn json_typeof(value: Option<&Value>) -> &'static str {
+    match value {
+        None => "undefined",
+        Some(Value::Bool(_)) => "boolean",
+        Some(Value::Number(_)) => "number",
+        Some(Value::String(_)) => "string",
+        Some(Value::Null | Value::Array(_) | Value::Object(_)) => "object",
+    }
+}
+
+/// Checks the cookies of `add_cookies` and converts them to the parameters of
+/// `Storage.setCookies`.
+fn cdp_cookie_params(cookies: &Value) -> RwResult<Vec<Value>> {
+    let cookies = cookies.as_array().ok_or_else(|| {
+        RwError::InvalidInput(format!(
+            "cookies: expected array, got {}",
+            json_typeof(Some(cookies))
+        ))
+    })?;
+    cookies
+        .iter()
+        .enumerate()
+        .map(|(index, cookie)| cdp_cookie_param(index, cookie))
+        .collect()
+}
+
+fn cdp_cookie_param(index: usize, cookie: &Value) -> RwResult<Value> {
+    let invalid = |message: &str| RwError::InvalidInput(message.to_string());
+    let wrong_type = |name: &str, expected: &str, got: Option<&Value>| {
+        RwError::InvalidInput(format!(
+            "cookies[{index}].{name}: expected {expected}, got {}",
+            json_typeof(got)
+        ))
+    };
+    let Some(object) = cookie.as_object() else {
+        return Err(RwError::InvalidInput(format!(
+            "cookies[{index}]: expected object, got {}",
+            json_typeof(Some(cookie))
+        )));
+    };
+    // An absent field and a `null` field are the same, as `undefined` and `null` in JavaScript.
+    let field = |name: &str| object.get(name).filter(|value| !value.is_null());
+    let string_field = |name: &str| match field(name) {
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        None => Ok(None),
+        other => Err(wrong_type(name, "string", other)),
+    };
+    let bool_field = |name: &str| match field(name) {
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        None => Ok(None),
+        other => Err(wrong_type(name, "boolean", other)),
+    };
+
+    let name = string_field("name")?.ok_or_else(|| wrong_type("name", "string", None))?;
+    let value = string_field("value")?.ok_or_else(|| wrong_type("value", "string", None))?;
+    let url = string_field("url")?.filter(|url| !url.is_empty());
+    let domain = string_field("domain")?.filter(|domain| !domain.is_empty());
+    let path = string_field("path")?.filter(|path| !path.is_empty());
+    let expires = match field("expires") {
+        Some(Value::Number(number)) => number.as_f64(),
+        None => None,
+        other => return Err(wrong_type("expires", "number", other)),
+    };
+    let http_only = bool_field("httpOnly")?;
+    let secure = bool_field("secure")?;
+    let same_site = match string_field("sameSite")? {
+        Some(same_site @ ("Strict" | "Lax" | "None")) => Some(same_site),
+        None => None,
+        Some(_) => {
+            return Err(RwError::InvalidInput(format!(
+                "cookies[{index}].sameSite: expected one of (Strict|Lax|None)"
+            )))
+        }
+    };
+    let partition_key = string_field("partitionKey")?.filter(|key| !key.is_empty());
+
+    // The rules of `rewriteCookies` of Playwright 1.65, in its order.
+    if url.is_none() && !(domain.is_some() && path.is_some()) {
+        return Err(invalid("Cookie should have a url or a domain/path pair"));
+    }
+    if url.is_some() && domain.is_some() {
+        return Err(invalid("Cookie should have either url or domain"));
+    }
+    if url.is_some() && path.is_some() {
+        return Err(invalid("Cookie should have either url or path"));
+    }
+    if expires.is_some_and(|expires| {
+        (expires < 0.0 && expires != -1.0) || expires > MAX_COOKIE_EXPIRES_SECONDS
+    }) {
+        return Err(invalid(
+            "Cookie should have a valid expires, only -1 or a positive number for the unix timestamp in seconds is allowed",
+        ));
+    }
+
+    let mut param = json!({ "name": name, "value": value });
+    if let Some(url) = url {
+        if url == "about:blank" {
+            return Err(RwError::InvalidInput(format!(
+                "Blank page can not have cookie \"{name}\""
+            )));
+        }
+        if url.starts_with("data:") {
+            return Err(RwError::InvalidInput(format!(
+                "Data URL page can not have cookie \"{name}\""
+            )));
+        }
+        let parsed = reqwest::Url::parse(url).map_err(|_| {
+            RwError::InvalidInput(format!("cookies[{index}].url: invalid URL \"{url}\""))
+        })?;
+        // As `rewriteCookies`: the directory of the URL path, with its last `/`.
+        let url_path = parsed.path();
+        let directory = url_path.rfind('/').map_or("", |end| &url_path[..=end]);
+        param["url"] = json!(url);
+        param["domain"] = json!(parsed.host_str().unwrap_or_default());
+        param["path"] = json!(directory);
+        param["secure"] = json!(parsed.scheme() == "https");
+    } else {
+        param["domain"] = json!(domain);
+        param["path"] = json!(path);
+        if let Some(secure) = secure {
+            param["secure"] = json!(secure);
+        }
+    }
+    if let Some(expires) = expires {
+        param["expires"] = json!(expires);
+    }
+    if let Some(http_only) = http_only {
+        param["httpOnly"] = json!(http_only);
+    }
+    if let Some(same_site) = same_site {
+        param["sameSite"] = json!(same_site);
+    }
+    if let Some(partition_key) = partition_key {
+        let has_cross_site_ancestor = match field("_crHasCrossSiteAncestor") {
+            Some(Value::Bool(value)) => *value,
+            _ => true,
+        };
+        param["partitionKey"] = json!({
+            "topLevelSite": partition_key,
+            "hasCrossSiteAncestor": has_cross_site_ancestor,
+        });
+    }
+    Ok(param)
 }
 
 impl RustwrightPage {
@@ -60301,7 +61150,10 @@ fn list_pages_raw(
     let browser_for_task = Arc::clone(&browser);
     let client = Arc::clone(&browser.client);
     browser.block_on_raw(async move {
+        // One limit for the whole listing, not one for each command.
+        let deadline = OperationDeadline::new(timeout);
         let non_default_contexts = if context_id.is_none() {
+            let timeout = deadline.remaining()?;
             client
                 .send("Target.getBrowserContexts", json!({}), None, timeout)
                 .await?
@@ -60316,7 +61168,7 @@ fn list_pages_raw(
             HashSet::new()
         };
         let result = client
-            .send("Target.getTargets", json!({}), None, timeout)
+            .send("Target.getTargets", json!({}), None, deadline.remaining()?)
             .await?;
         let mut pages = Vec::new();
         for info in result
@@ -60345,15 +61197,19 @@ fn list_pages_raw(
                 .get("browserContextId")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            pages.push(
-                attach_existing_page(
-                    Arc::clone(&browser_for_task),
-                    target_id.to_string(),
-                    page_context_id,
-                    timeout,
-                )
-                .await?,
-            );
+            match attach_existing_page(
+                Arc::clone(&browser_for_task),
+                target_id.to_string(),
+                page_context_id,
+                deadline.remaining()?,
+            )
+            .await
+            {
+                Ok(page) => pages.push(page),
+                // The tab closed after the browser listed it. The other pages are valid.
+                Err(error) if reply_says_target_is_gone(&error) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(pages)
     })

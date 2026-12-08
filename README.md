@@ -285,7 +285,7 @@ async def main():
 asyncio.run(main())
 ```
 
-> Remote sessions are Python-only for now — Rustwright's Node binding doesn't support `connect_over_cdp` yet (it's on the [Roadmap](#roadmap)).
+> The Node binding has the same call: `await chromium.connectOverCDP(endpointURL)`.
 
 ## Automation detection
 
@@ -341,7 +341,7 @@ See [`LIMITATIONS.md`](LIMITATIONS.md) for detail.
 - **Alpha** — API shape covered; full **behavioral** parity not yet proven.
 - **API coverage** — ~96% of Playwright's Python sync API (**515 of 536** methods; **411** exercised by the shared parity registry); the async API provides **488 of 536**. Full report: [`docs/PARITY.md`](docs/PARITY.md).
 - **Chromium only** — Firefox and WebKit error explicitly.
-- **Node bindings are early** — a subset of the surface is bridged (`launch`, `newPage`, `goto`, `click`, `fill`, `title`, `textContent`, `evaluate`, `screenshot`, `close`); contexts, routing, tracing, and locators are Python-only for now.
+- **Node bindings are early** — a subset of the surface is bridged (`launch`, `connectOverCDP`, browser contexts with cookies and offline mode, `newPage`, `goto`, `click`, `fill`, `title`, `textContent`, `evaluate`, `screenshot`, `close`); routing, tracing, and locators are Python-only for now.
 - **Async concurrency (Python)** — the async API wraps the sync engine via threads; recommended for **≈≤25 concurrent workflows/process**, not high fan-out.
 - **OOPIF** — residual gaps in non-main-frame `JSHandle` follow-ups and drag/screenshot/bounding-box.
 - **Automation detection is partial** — 3 of 4 public fingerprint targets clean in local runs (CreepJS still detects headless). **No undetectability promise.**
@@ -352,7 +352,7 @@ See [`LIMITATIONS.md`](LIMITATIONS.md) for detail.
 - [ ] Grow the new language bindings beyond the alpha subset (contexts, routing, locators)
 - [x] **Rustwright MCP server** — expose browser automation as tools for MCP-compatible AI agents ([mcp/](mcp/))
 - [ ] CI / Testbox-backed benchmark evidence
-- [ ] Broaden the Node.js surface (contexts, routing, locators)
+- [ ] Broaden the Node.js surface (routing, locators, more context options)
 - [ ] Close remaining OOPIF gaps
 
 Recently shipped:
