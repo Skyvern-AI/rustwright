@@ -25,6 +25,23 @@ All notable user-facing changes to Rustwright are documented in this file.
   `RustwrightBrowser::new_page()` is in the default context and gets its
   offline mode. `rustwright_connect_over_cdp_json()` attaches with a timeout in
   milliseconds and the headers as JSON.
+- Node: `page.reload()`, `page.goBack()`, `page.goForward()`, `page.url()`,
+  `page.waitForLoadState()`, `page.waitForURL()` and `page.waitForTimeout()`.
+  `waitForURL()` takes a Playwright glob, a regular expression, or a function,
+  and it also sees a navigation in the same document. These calls use the
+  navigation timeout of the page and of its context. `waitForURL()` stops with
+  an error when the page closes or crashes before a URL matches.
+  `waitForTimeout()` stops with an error when this package closes the page.
+  `waitForLoadState('networkidle')` waits for the load and then 500 ms; it does
+  not look at the requests that are open.
+- Node: `errors.TimeoutError`. Each call that runs out of time now fails with
+  it, with the message form of Playwright, for example
+  `page.goto: Timeout 30000ms exceeded.`.
+- Rust core: `RustwrightPage::navigation_timeout()` and `action_timeout()`
+  give the time limit of a call from its option and the defaults of the page
+  and of its context.
+- Rust core and Rust facade: `is_closed()` on the receiver of
+  `navigation_details()`.
 
 ### Changed
 
@@ -56,6 +73,13 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Node: `browser.newPage()` now opens the page in a new context of its own, and `page.close()` closes that context, as in Playwright. Before this change, the pages of `browser.newPage()` shared the cookies and the storage of the default context. A browser from `chromium.launch({ userDataDir })` is the exception: `browser.contexts()[0]` is its default context with the profile of that folder, `browser.newPage()` opens the page there, and `page.close()` closes only the page. For such a browser, `browser.newPage()` rejects the `offline` and `proxy` options.
 - Rust core and Node: `page.close()` now succeeds for a page that the browser already closed, for example with its context or on `window.close()`. Before this change, it returned the error of the close command. The Python package already ignored that error.
 - `set_offline()` now sends the same network command as Playwright, with no throughput limit. Before this change, the command of `set_offline(False)` had a download limit and an upload limit of 10,000,000 bytes per second.
+- Node: a call that runs out of time now fails with `errors.TimeoutError` and a message such as `page.goto: Timeout 30000ms exceeded.`. Before this change, it failed with an `Error` and the message `timed out after 30000 ms`. The message names the limit of the call, also when a step of the engine ran out of its own time first. A click or a fill that runs out of time also gives the state that still blocked its element, in a `Call log:` part of the message.
+- Rust core: `RustwrightPage::wait_for_load_state()` now returns at once for the state `commit`, and its timeout limits the whole wait. Before this change, `commit` was an invalid input, the check of the ready state and the wait for the event each had the full time, and the 500 ms of `networkidle` had no limit. The limit now also applies to the 500 ms of `networkidle` in `reload()`. A `reload()` of the Rust core with `networkidle` now waits for the idle network one time. Before this change, it then waited 500 ms more.
+- Rust core: the receiver of `RustwrightPage::navigation_details()` now closes when the page closes or crashes, and when the connection to the browser ends. Before this change, `recv_timeout()` waited for its whole time in these cases.
+
+### Fixed
+
+- Fixed `click`, `dblclick`, `hover`, `check`, `uncheck`, `scroll_into_view` and `drag_and_drop` of the shared Rust page API to use the default timeout of the page and of its context. Before this change, a call without a timeout waited 30 seconds, also after `setDefaultTimeout()`. This affects the Node package and the bindings that use the C API.
 
 ### Fixed
 
