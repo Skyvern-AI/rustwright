@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { chromium } from './index.mjs';
+import { chromium, errors } from './index.mjs';
 
 const screenshotPath = join(tmpdir(), `rustwright-node-smoke-${process.pid}.png`);
 const html = `<!doctype html>
@@ -20,20 +20,143 @@ function check(condition, message) {
 }
 
 // A server that answers each request with a page whose title is the prefix and the request URL.
+// It never answers a URL that starts with /hang, and the page /stuck has an image from there,
+// so its load event does not come.
 async function listen(prefix) {
   const server = createServer((request, response) => {
+    if (request.url.startsWith('/hang')) return;
     response.setHeader('content-type', 'text/html');
-    response.end(`<title>${prefix} ${request.url}</title>`);
+    const image = request.url === '/stuck' ? '<img src="/hang.png">' : '';
+    response.end(`<title>${prefix} ${request.url}</title>${image}`);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   return { server, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
-function messageOfFailure(promise) {
+function failureOf(promise) {
   return promise.then(
-    () => '',
-    (error) => error.message
+    () => null,
+    (error) => error
   );
+}
+
+function messageOfFailure(promise) {
+  return failureOf(promise).then((error) => (error ? error.message : ''));
+}
+
+function isTimeout(error, message) {
+  return error instanceof errors.TimeoutError && error.name === 'TimeoutError' && error.message === message;
+}
+
+// Navigation calls, waiters, and the TimeoutError of each call that runs out of time.
+async function checkNavigation(browser) {
+  const site = await listen('site');
+  const page = await browser.newPage();
+  try {
+    check(page.url() === 'about:blank', `a new page must be at about:blank, got ${page.url()}`);
+    check((await page.goBack()) === null, 'goBack() with no history entry must give null');
+
+    await page.goto(`${site.origin}/one`);
+    await page.goto(`${site.origin}/two`);
+    check(page.url() === `${site.origin}/two`, 'url() must give the URL of the last navigation');
+    const reloaded = await page.reload();
+    check(reloaded && reloaded.status === 200 && reloaded.url === `${site.origin}/two`, 'reload() must give the response of the document');
+    const back = await page.goBack();
+    check(back && back.url === `${site.origin}/one` && page.url() === `${site.origin}/one`, 'goBack() must go to the entry before');
+    check((await page.title()) === 'site /one', 'goBack() must show the document of the entry before');
+    await page.goForward({ waitUntil: 'domcontentloaded' });
+    check(page.url() === `${site.origin}/two`, 'goForward() must go to the next entry');
+
+    await page.waitForLoadState();
+    await page.waitForLoadState('domcontentloaded');
+    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('commit');
+    // The quiet time of `networkidle` is part of the wait, so the limit applies to it.
+    const noQuiet = await failureOf(page.waitForLoadState('networkidle', { timeout: 100 }));
+    check(isTimeout(noQuiet, 'page.waitForLoadState: Timeout 100ms exceeded.'), `the timeout must limit the quiet time of networkidle, got ${noQuiet && noQuiet.message}`);
+    const badState = await failureOf(page.waitForLoadState('later'));
+    check(badState && !(badState instanceof errors.TimeoutError) && badState.message.includes('load state must be'), 'an unknown load state must fail with a clear message');
+
+    // A URL that matches now, and the three forms of the URL argument.
+    await page.waitForURL('**/two');
+    await page.waitForURL(`${site.origin}/two`);
+    await page.evaluate(() => { setTimeout(() => { location.href = '/three?x=1'; }, 100); });
+    await page.waitForURL('**/three?x=1');
+    check(page.url() === `${site.origin}/three?x=1` && (await page.title()) === 'site /three?x=1', 'waitForURL() must wait for the navigation and for its load');
+    await page.evaluate(() => { setTimeout(() => history.pushState({}, '', '/pushed'), 50); });
+    await page.waitForURL(/\/pushed$/);
+    check(page.url() === `${site.origin}/pushed`, 'waitForURL() must see a navigation in the same document');
+    await page.evaluate(() => { setTimeout(() => { location.hash = 'part'; }, 50); });
+    await page.waitForURL((url) => url.hash === '#part', { waitUntil: 'commit' });
+    await page.waitForURL('**/pushed#part');
+    const oneStar = await failureOf(page.waitForURL('*/pushed#part', { timeout: 200 }));
+    check(oneStar instanceof errors.TimeoutError, 'one star must not match across a slash');
+    const thrown = await failureOf(page.waitForURL(() => { throw new Error('from the function'); }));
+    check(thrown && thrown.message === 'from the function', `an error of the URL function must go to the caller, got ${thrown && thrown.message}`);
+    const badMatch = await failureOf(page.waitForURL(42));
+    check(badMatch && badMatch.message === 'url parameter should be string, RegExp, URLPattern or function', 'a wrong URL argument must fail with the Playwright message');
+    // A glob that does not start with a star gets the form that the browser reports for a URL.
+    await page.evaluate(() => history.pushState({}, '', '/with space'));
+    await page.waitForURL(`${site.origin}/with space`, { waitUntil: 'commit' });
+    await page.evaluate(() => history.pushState({}, '', '/#top'));
+    await page.waitForURL(`${site.origin}#top`, { waitUntil: 'commit' });
+    const badGlob = await failureOf(page.waitForURL('**/{a,{b}}'));
+    check(badGlob && badGlob.message.includes("nested '{' is not supported"), `a glob with a group in a group must fail with a clear message, got ${badGlob && badGlob.message}`);
+
+    // Each call that runs out of time fails with TimeoutError and the Playwright message.
+    const noUrl = await failureOf(page.waitForURL('**/never', { timeout: 300 }));
+    check(isTimeout(noUrl, 'page.waitForURL: Timeout 300ms exceeded.'), `waitForURL() must fail with TimeoutError, got ${noUrl && noUrl.message}`);
+    const hung = await failureOf(page.goto(`${site.origin}/hang`, { timeout: 300 }));
+    check(isTimeout(hung, 'page.goto: Timeout 300ms exceeded.'), `goto() must fail with TimeoutError, got ${hung && hung.message}`);
+    await page.goto(`${site.origin}/stuck`, { waitUntil: 'domcontentloaded' });
+    page.setDefaultNavigationTimeout(250);
+    const noLoad = await failureOf(page.waitForLoadState('load'));
+    check(isTimeout(noLoad, 'page.waitForLoadState: Timeout 250ms exceeded.'), `waitForLoadState() must use the default navigation timeout, got ${noLoad && noLoad.message}`);
+    const noReload = await failureOf(page.reload());
+    check(isTimeout(noReload, 'page.reload: Timeout 250ms exceeded.'), `reload() must use the default navigation timeout, got ${noReload && noReload.message}`);
+    const stuckUrl = await failureOf(page.waitForURL('**/stuck'));
+    check(isTimeout(stuckUrl, 'page.waitForURL: Timeout 250ms exceeded.'), `waitForURL() must name its whole limit when the load does not come, got ${stuckUrl && stuckUrl.message}`);
+    page.setDefaultNavigationTimeout(30_000);
+    // An action that waits for its element reports the timeout and, in the call log, the
+    // state that still blocked the element. The default timeout of the page applies.
+    const noElement = await failureOf(page.click('#missing', { timeout: 300 }));
+    check(noElement instanceof errors.TimeoutError && noElement.message.startsWith('page.click: Timeout 300ms exceeded.\nCall log:\n  - '), `a click with no element must fail with TimeoutError, got ${noElement && noElement.message}`);
+    page.setDefaultTimeout(250);
+    const noElementByDefault = await failureOf(page.click('#missing'));
+    check(noElementByDefault instanceof errors.TimeoutError && noElementByDefault.message.startsWith('page.click: Timeout 250ms exceeded.'), `click() must use the default timeout, got ${noElementByDefault && noElementByDefault.message}`);
+    const noField = await failureOf(page.fill('#missing', 'text'));
+    check(noField instanceof errors.TimeoutError && noField.message.startsWith('page.fill: Timeout 250ms exceeded.\nCall log:\n  - '), `fill() must fail with TimeoutError, got ${noField && noField.message}`);
+    page.setDefaultTimeout(30_000);
+
+    // Another failure is a plain Error with the message of the engine.
+    const gone = await listen('gone');
+    await new Promise((resolve) => gone.server.close(resolve));
+    const refused = await failureOf(page.goto(`${gone.origin}/`));
+    check(refused && !(refused instanceof errors.TimeoutError) && refused.message.includes('ERR_CONNECTION_REFUSED') && !refused.message.includes('\u0001'), `a refused connection must fail with a plain error, got ${refused && refused.message}`);
+
+    const started = Date.now();
+    await page.waitForTimeout(60);
+    check(Date.now() - started >= 50, 'waitForTimeout() must wait');
+
+    // A close of the page ends its waits at once, with the error of a closed page.
+    const leaving = await browser.newPage();
+    await leaving.goto(`${site.origin}/one`);
+    const closeStarted = Date.now();
+    const urlWait = failureOf(leaving.waitForURL('**/never'));
+    const timeWait = failureOf(leaving.waitForTimeout(60_000));
+    await leaving.close();
+    const [urlEnded, timeEnded] = await Promise.all([urlWait, timeWait]);
+    for (const [name, ended] of [['waitForURL()', urlEnded], ['waitForTimeout()', timeEnded]]) {
+      check(ended && !(ended instanceof errors.TimeoutError) && ended.message.includes('has been closed'), `${name} must fail when the page closes, got ${ended && ended.message}`);
+    }
+    check(Date.now() - closeStarted < 5_000, 'a close of the page must end its waits at once');
+    const afterClose = await failureOf(leaving.waitForURL('**/never'));
+    check(afterClose && afterClose.message.includes('has been closed'), `waitForURL() on a closed page must fail at once, got ${afterClose && afterClose.message}`);
+  } finally {
+    await page.close();
+    if (site.server.closeAllConnections) site.server.closeAllConnections();
+    site.server.close();
+  }
 }
 
 function cookieNames(cookies) {
@@ -231,6 +354,7 @@ try {
   const contextPages = context.pages().length;
   await context.close();
   await checkContexts(browser);
+  await checkNavigation(browser);
   await checkProfile();
   console.log(JSON.stringify({
     title,
@@ -239,6 +363,7 @@ try {
     value,
     contextPages,
     contexts: 'ok',
+    navigation: 'ok',
     screenshotBytes: screenshot.length,
     screenshotPath
   }, null, 2));

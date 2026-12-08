@@ -33,14 +33,38 @@ export interface ConnectOverCDPOptions {
   slowMo?: number;
 }
 
-export interface GotoOptions {
+/** The options of `reload()`, `goBack()`, `goForward()` and `waitForURL()`. */
+export interface NavigationOptions {
+  /** The default is 'load'. */
   waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+  /** Milliseconds. The default is the navigation timeout of the page. 0 means no limit. */
   timeout?: number;
+}
+
+export interface GotoOptions extends NavigationOptions {
   referer?: string;
 }
 
+/** The `URLPattern` of the runtime, when the types of the runtime have one. */
+type RuntimeURLPattern = typeof globalThis extends {
+  URLPattern: new (...args: any[]) => infer Pattern;
+}
+  ? Pattern
+  : never;
+
+/**
+ * A URL to wait for. A string is a glob: `*` matches inside one path segment, `**` matches
+ * across segments, and `{a,b}` matches one of its parts.
+ */
+export type URLMatch = string | RegExp | RuntimeURLPattern | ((url: URL) => boolean);
+
 export interface ActionOptions {
   timeout?: number;
+}
+
+export namespace errors {
+  /** The error of each call that runs out of time. Its `name` is 'TimeoutError'. */
+  class TimeoutError extends Error {}
 }
 
 export interface ScreenshotOptions {
@@ -133,7 +157,22 @@ export class BrowserContext {
 
 export class Page {
   context(): BrowserContext;
+  /** The URL of the main frame. */
+  url(): string;
   goto(url: string, options?: GotoOptions): Promise<unknown | null>;
+  reload(options?: NavigationOptions): Promise<unknown | null>;
+  /** Resolves to null when the history has no entry in that direction. */
+  goBack(options?: NavigationOptions): Promise<unknown | null>;
+  goForward(options?: NavigationOptions): Promise<unknown | null>;
+  /**
+   * The default state is 'load'. 'commit' resolves at once. 'networkidle' is the load and then
+   * 500 ms; this call does not look at the requests that are open.
+   */
+  waitForLoadState(state?: NavigationOptions['waitUntil'], options?: ActionOptions): Promise<void>;
+  /** Waits until the main frame has a URL that matches, and then for the load state. */
+  waitForURL(url: URLMatch, options?: NavigationOptions): Promise<void>;
+  /** Waits for a number of milliseconds. A close of the page ends the wait with an error. */
+  waitForTimeout(timeout: number): Promise<void>;
   click(selector: string, options?: ActionOptions): Promise<void>;
   fill(selector: string, value: string, options?: ActionOptions): Promise<void>;
   title(options?: ActionOptions): Promise<string>;
@@ -163,6 +202,7 @@ export const chromium: {
 
 declare const rustwright: {
   chromium: typeof chromium;
+  errors: typeof errors;
   Browser: typeof Browser;
   BrowserContext: typeof BrowserContext;
   Page: typeof Page;

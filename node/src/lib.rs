@@ -6,9 +6,62 @@ use napi_derive::napi;
 use rustwright_core as rw;
 use serde::Deserialize;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+/// The separator between the kind of an error and its message.
+///
+/// A napi error has a status and a message, and the promise of an async function keeps only
+/// the default statuses. So each error of this addon has its kind in front of its message:
+/// the kind, U+0001, the message. `index.cjs` reads the kind and removes it. The addon adds
+/// the kind to every error that it makes, so text from a page cannot set the kind.
+const ERROR_KIND_SEPARATOR: char = '\u{1}';
+
+fn tagged_error(kind: &str, message: impl ToString) -> Error {
+    Error::new(
+        Status::GenericFailure,
+        format!("{kind}{ERROR_KIND_SEPARATOR}{}", message.to_string()),
+    )
+}
+
+/// An error that is not a failure of the engine, for example options that do not parse.
 fn napi_error(error: impl ToString) -> Error {
-    Error::new(Status::GenericFailure, error.to_string())
+    tagged_error("error", error)
+}
+
+/// An error of the engine. A timeout has the kind `timeout:<milliseconds>`, and the message
+/// after that kind is the detail of the timeout. A timeout without a detail has an empty
+/// message. Each other error has the kind `error`.
+fn engine_error(error: rw::RwError) -> Error {
+    match error {
+        rw::RwError::Timeout(milliseconds) => tagged_error(&format!("timeout:{milliseconds}"), ""),
+        other => tagged_error("error", other),
+    }
+}
+
+/// An error of a call that has a time limit of its own, for example a click. The engine gives
+/// a timeout in more than one form: with the time of one of its steps, or as a report of the
+/// state that still blocked an element. Playwright reports the limit of the call. This
+/// package does the same, and a report of the engine becomes the detail of the timeout.
+fn limited_call_error(error: rw::RwError, limit: Duration) -> Error {
+    let kind = format!("timeout:{}", limit.as_millis());
+    match error {
+        rw::RwError::Timeout(_) => tagged_error(&kind, ""),
+        rw::RwError::Actionability(_) | rw::RwError::ActionTimeout(_) => {
+            tagged_error(&kind, &error)
+        }
+        other => engine_error(other),
+    }
+}
+
+async fn run_blocking<T, F>(operation: F) -> Result<rw::RwResult<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> rw::RwResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| napi_error(format!("Rustwright worker task failed: {error}")))
 }
 
 async fn blocking<T, F>(operation: F) -> Result<T>
@@ -16,16 +69,29 @@ where
     T: Send + 'static,
     F: FnOnce() -> rw::RwResult<T> + Send + 'static,
 {
-    tokio::task::spawn_blocking(operation)
-        .await
-        .map_err(|error| {
-            Error::new(
-                Status::GenericFailure,
-                format!("Rustwright worker task failed: {error}"),
-            )
-        })?
-        .map_err(napi_error)
+    run_blocking(operation).await?.map_err(engine_error)
 }
+
+/// Runs a call that has the action timeout of its page: the `timeout` option, or the default
+/// of the page or of its context. The limit is resolved one time here. The engine gets it as
+/// the timeout of the call, and a timeout error names it.
+async fn with_action_limit<T, F>(
+    page: &rw::RustwrightPage,
+    timeout: Option<f64>,
+    operation: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(rw::RustwrightPage, Option<f64>) -> rw::RwResult<T> + Send + 'static,
+{
+    let page = page.clone();
+    let limit = page.action_timeout(timeout);
+    let limit_ms = limit.as_millis() as f64;
+    run_blocking(move || operation(page, Some(limit_ms)))
+        .await?
+        .map_err(|error| limited_call_error(error, limit))
+}
+
 fn to_unknown<'env, T: ToNapiValue>(env: &'env Env, value: T) -> Result<Unknown<'env>> {
     value.into_unknown(env)
 }
@@ -368,22 +434,93 @@ impl Page {
         blocking(move || page.goto(&url, wait_until.as_deref(), timeout, referer.as_deref())).await
     }
 
+    /// The URL of the main frame, from the navigation events that the engine received.
+    #[napi]
+    pub fn url(&self) -> String {
+        self.inner.url()
+    }
+
+    /// The time limit of a navigation call in milliseconds: the given value, or the default
+    /// of the page or of its context. A call with no limit gives 24 hours.
+    #[napi(js_name = "navigationTimeout")]
+    pub fn navigation_timeout(&self, timeout: Option<f64>) -> f64 {
+        self.inner.navigation_timeout(timeout).as_millis() as f64
+    }
+
+    #[napi]
+    pub async fn reload(&self, wait_until: Option<String>, timeout: Option<f64>) -> Result<String> {
+        let page = self.inner.clone();
+        blocking(move || {
+            let limit = page.navigation_timeout(timeout);
+            page.reload_observed(wait_until.as_deref(), limit)
+                .map(|navigation| navigation.response_json)
+        })
+        .await
+    }
+
+    #[napi(js_name = "goBack")]
+    pub async fn go_back(
+        &self,
+        wait_until: Option<String>,
+        timeout: Option<f64>,
+    ) -> Result<String> {
+        let page = self.inner.clone();
+        blocking(move || page.go_back(wait_until.as_deref(), page.navigation_timeout(timeout)))
+            .await
+    }
+
+    #[napi(js_name = "goForward")]
+    pub async fn go_forward(
+        &self,
+        wait_until: Option<String>,
+        timeout: Option<f64>,
+    ) -> Result<String> {
+        let page = self.inner.clone();
+        blocking(move || page.go_forward(wait_until.as_deref(), page.navigation_timeout(timeout)))
+            .await
+    }
+
+    #[napi(js_name = "waitForLoadState")]
+    pub async fn wait_for_load_state(
+        &self,
+        state: Option<String>,
+        timeout: Option<f64>,
+    ) -> Result<()> {
+        let page = self.inner.clone();
+        blocking(move || {
+            let limit = page.navigation_timeout(timeout);
+            page.wait_for_load_state(state.as_deref().unwrap_or("load"), limit)
+        })
+        .await
+    }
+
+    /// Starts to record the navigations of the main frame. `waitForURL()` reads them.
+    #[napi(js_name = "watchNavigations")]
+    pub fn watch_navigations(&self) -> NavigationWatcher {
+        NavigationWatcher {
+            inner: Mutex::new(Some(Arc::new(self.inner.navigation_details()))),
+        }
+    }
+
     #[napi]
     pub async fn click(&self, selector: String, timeout: Option<f64>) -> Result<()> {
-        let page = self.inner.clone();
-        blocking(move || page.click(&selector, timeout)).await
+        with_action_limit(&self.inner, timeout, move |page, timeout| {
+            page.click(&selector, timeout)
+        })
+        .await
     }
 
     #[napi]
     pub async fn fill(&self, selector: String, value: String, timeout: Option<f64>) -> Result<()> {
-        let page = self.inner.clone();
-        blocking(move || page.fill(&selector, &value, timeout)).await
+        with_action_limit(&self.inner, timeout, move |page, timeout| {
+            page.fill(&selector, &value, timeout)
+        })
+        .await
     }
 
     #[napi]
     pub async fn title(&self, timeout: Option<f64>) -> Result<String> {
-        let page = self.inner.clone();
-        blocking(move || page.title(timeout)).await
+        with_action_limit(&self.inner, timeout, |page, timeout| page.title(timeout)).await
     }
 
     #[napi(js_name = "textContent")]
@@ -392,8 +529,10 @@ impl Page {
         selector: String,
         timeout: Option<f64>,
     ) -> Result<Option<String>> {
-        let page = self.inner.clone();
-        blocking(move || page.text_content(&selector, timeout)).await
+        with_action_limit(&self.inner, timeout, move |page, timeout| {
+            page.text_content(&selector, timeout)
+        })
+        .await
     }
 
     #[napi]
@@ -403,8 +542,10 @@ impl Page {
         arg_json: Option<String>,
         timeout: Option<f64>,
     ) -> Result<String> {
-        let page = self.inner.clone();
-        blocking(move || page.evaluate(&expression, arg_json.as_deref(), timeout)).await
+        with_action_limit(&self.inner, timeout, move |page, timeout| {
+            page.evaluate(&expression, arg_json.as_deref(), timeout)
+        })
+        .await
     }
 
     #[napi]
@@ -436,5 +577,42 @@ impl Page {
     pub async fn close(&self, timeout: Option<f64>, run_before_unload: Option<bool>) -> Result<()> {
         let page = self.inner.clone();
         blocking(move || page.close(timeout, run_before_unload.unwrap_or(false))).await
+    }
+}
+
+/// The navigations of the main frame of one page, from the call of `watchNavigations()` to
+/// the call of `close()`.
+#[napi]
+pub struct NavigationWatcher {
+    inner: Mutex<Option<Arc<rw::RustwrightNavigationDetailReceiver>>>,
+}
+
+#[napi]
+impl NavigationWatcher {
+    /// The URL of the next navigation, also of one in the same document. `null` after
+    /// `timeout` milliseconds with no navigation, and after `close()`. Fails when no further
+    /// navigation can come, for example after the browser disconnected.
+    #[napi]
+    pub async fn next(&self, timeout: f64) -> Result<Option<String>> {
+        let Some(receiver) = self.inner.lock().unwrap().clone() else {
+            return Ok(None);
+        };
+        // 24 hours is the longest limit of the engine, and it means "no limit". `max` and
+        // `min` also turn a value that is not a number into 0; `Duration` panics on it.
+        let limit = Duration::from_secs_f64(timeout.max(0.0).min(86_400_000.0) / 1000.0);
+        blocking(move || match receiver.recv_timeout(limit) {
+            Some(detail) => Ok(Some(detail.url)),
+            None if receiver.is_closed() => {
+                Err(rw::RwError::TargetClosed(rw::TargetClosedKind::Page))
+            }
+            None => Ok(None),
+        })
+        .await
+    }
+
+    /// Stops the recording. The engine then drops the navigations that nobody read.
+    #[napi]
+    pub fn close(&self) {
+        self.inner.lock().unwrap().take();
     }
 }
