@@ -26071,6 +26071,244 @@ return this.dataset.mainWorldOverride === "observed";
         );
     }
 
+    const GOTO_TEST_URL: &str = "https://example.test/next";
+
+    /// The events that the browser sends for the document of a `Page.navigate` in the main
+    /// frame of the test page: the request, the response, and the commit.
+    fn goto_document_request(loader_id: &str) -> Value {
+        json!({
+            "sessionId": "page-session",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": loader_id,
+                "loaderId": loader_id,
+                "frameId": "main",
+                "type": "Document",
+                "documentURL": GOTO_TEST_URL,
+                "request": { "url": GOTO_TEST_URL, "method": "GET", "headers": {} },
+            },
+        })
+    }
+
+    fn goto_document_response(loader_id: &str) -> Value {
+        json!({
+            "sessionId": "page-session",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": loader_id,
+                "loaderId": loader_id,
+                "frameId": "main",
+                "type": "Document",
+                "response": {
+                    "url": GOTO_TEST_URL,
+                    "status": 200,
+                    "statusText": "OK",
+                    "headers": {},
+                },
+            },
+        })
+    }
+
+    fn goto_frame_navigated(loader_id: &str, url: &str) -> Value {
+        json!({
+            "sessionId": "page-session",
+            "method": "Page.frameNavigated",
+            "params": { "frame": { "id": "main", "loaderId": loader_id, "url": url } },
+        })
+    }
+
+    fn goto_load_event() -> Value {
+        json!({ "sessionId": "page-session", "method": "Page.loadEventFired", "params": {} })
+    }
+
+    #[tokio::test]
+    async fn goto_commit_wait_ends_at_the_commit_of_its_document() {
+        let harness = navigation_test_harness(16);
+        let client = Arc::clone(&harness.page.browser.client);
+        let (mut receiver, event_cursor) = client.subscribe_with_cursor();
+        let navigation = wait_for_navigation(
+            &client,
+            &mut receiver,
+            event_cursor,
+            None,
+            "page-session",
+            "commit",
+            Some("main"),
+            Some("loader-new"),
+            None,
+            Some(GOTO_TEST_URL),
+            false,
+            "Page.goto",
+            OperationDeadline::new(Duration::from_secs(2)),
+        );
+        tokio::pin!(navigation);
+
+        // The response arrives before the commit. The document that the navigation replaces
+        // can still fire its load event, and a different document can commit.
+        harness.emit(goto_document_request("loader-new"));
+        harness.emit(goto_document_response("loader-new"));
+        harness.emit(goto_load_event());
+        harness.emit(goto_frame_navigated(
+            "loader-other",
+            "https://example.test/other",
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), &mut navigation)
+                .await
+                .is_err(),
+            "a commit wait must not end before the commit of its document"
+        );
+
+        harness.emit(goto_frame_navigated("loader-new", GOTO_TEST_URL));
+        let result = tokio::time::timeout(Duration::from_millis(100), &mut navigation)
+            .await
+            .expect("the commit of the document must end the wait")
+            .expect("commit wait");
+        assert!(!result.same_document);
+        assert_eq!(result.response.expect("the response")["status"], 200);
+    }
+
+    #[tokio::test]
+    async fn goto_of_a_document_without_a_request_ends_at_its_load_state() {
+        let harness = navigation_test_harness(16);
+        let client = Arc::clone(&harness.page.browser.client);
+        let (mut receiver, event_cursor) = client.subscribe_with_cursor();
+        let navigation = wait_for_navigation(
+            &client,
+            &mut receiver,
+            event_cursor,
+            None,
+            "page-session",
+            "load",
+            Some("main"),
+            Some("loader-blank"),
+            None,
+            Some("about:blank"),
+            false,
+            "Page.goto",
+            OperationDeadline::new(Duration::from_secs(2)),
+        );
+        tokio::pin!(navigation);
+
+        // `about:blank` commits with no request, so no response can follow.
+        harness.emit(goto_frame_navigated("loader-blank", "about:blank"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut navigation)
+                .await
+                .is_err(),
+            "a load wait must not end at the commit"
+        );
+        harness.emit(goto_load_event());
+        let result = tokio::time::timeout(Duration::from_millis(100), &mut navigation)
+            .await
+            .expect("the wait must not add the 250 ms that it gives a late response")
+            .expect("load wait");
+        assert!(result.response.is_none());
+        assert!(!result.same_document);
+    }
+
+    /// Runs a commit wait whose browser sends no commit event. Near the deadline the engine
+    /// reads the frame tree, and the test answers with a main frame that has `loader_id`.
+    async fn goto_commit_wait_with_frame_tree(loader_id: &str) -> RwResult<NavigationWaitResult> {
+        let mut harness = navigation_test_harness(4);
+        let client = Arc::clone(&harness.page.browser.client);
+        let (mut receiver, event_cursor) = client.subscribe_with_cursor();
+        let navigation = wait_for_navigation(
+            &client,
+            &mut receiver,
+            event_cursor,
+            None,
+            "page-session",
+            "commit",
+            Some("main"),
+            Some("loader-new"),
+            None,
+            Some(GOTO_TEST_URL),
+            false,
+            "Page.goto",
+            OperationDeadline::new(Duration::from_millis(200)),
+        );
+        let responder = async {
+            harness
+                .reply_next(
+                    "Page.getFrameTree",
+                    json!({
+                        "frameTree": {
+                            "frame": { "id": "main", "loaderId": loader_id, "url": GOTO_TEST_URL }
+                        }
+                    }),
+                )
+                .await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_millis(600), async {
+            tokio::join!(navigation, responder)
+        })
+        .await
+        .expect("the commit wait must end at its deadline");
+        assert!(
+            harness.try_next_command_any().is_none(),
+            "the commit wait must read the frame tree one time"
+        );
+        result
+    }
+
+    #[tokio::test]
+    async fn goto_commit_wait_without_a_commit_event_reads_the_frame_tree() {
+        let result = goto_commit_wait_with_frame_tree("loader-new")
+            .await
+            .expect("the frame tree has the document of the navigation");
+        assert!(result.response.is_none());
+
+        let result = goto_commit_wait_with_frame_tree("loader-old").await;
+        assert!(
+            matches!(result, Err(RwError::Timeout(200))),
+            "a frame tree with a different document must not end the wait: {:?}",
+            result.map(|result| result.response)
+        );
+    }
+
+    #[tokio::test]
+    async fn observed_goto_with_commit_ends_at_the_commit_and_sends_no_other_command() {
+        let mut harness = navigation_test_harness(16);
+        let navigation = page_goto_observed_impl(
+            Arc::clone(&harness.page),
+            GOTO_TEST_URL.to_string(),
+            "commit".to_string(),
+            Duration::from_secs(2),
+            None,
+        );
+        tokio::pin!(navigation);
+        let navigate = tokio::select! {
+            command = harness.next_command("Page.navigate") => command,
+            _ = &mut navigation => panic!("the goto ended before Page.navigate"),
+        };
+        harness.reply(
+            &navigate,
+            json!({ "frameId": "main", "loaderId": "loader-new" }),
+        );
+        harness.emit(goto_document_request("loader-new"));
+        harness.emit(goto_document_response("loader-new"));
+        harness.emit(goto_load_event());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), &mut navigation)
+                .await
+                .is_err(),
+            "the observed goto must not end before the commit"
+        );
+
+        harness.emit(goto_frame_navigated("loader-new", GOTO_TEST_URL));
+        let observation = tokio::time::timeout(Duration::from_millis(100), &mut navigation)
+            .await
+            .expect("the commit must end the observed goto, with no wait for a load state")
+            .expect("observed goto");
+        assert_eq!(observation.main_status, Some(200));
+        assert!(!observation.same_document);
+        assert!(
+            harness.try_next_command_any().is_none(),
+            "a commit wait sends no command after Page.navigate"
+        );
+    }
+
     #[tokio::test]
     async fn navigation_uses_one_deadline_when_page_never_loads() {
         let mut harness = navigation_test_harness(4);
@@ -39933,7 +40171,8 @@ async fn page_goto_observed_impl(
         }
         Err(error) => return Err(error),
     };
-    if !response.same_document {
+    // A commit wait ended at the commit of the document, so it has no later completion point.
+    if !response.same_document && wait_until != "commit" {
         wait_for_navigation(
             &client,
             &mut completion_events,
@@ -60919,6 +61158,37 @@ fn frame_tree_matches_navigation(
         .unwrap_or(false)
 }
 
+/// Asks the browser if the main frame has the document that `loader_id` names. A commit wait
+/// calls this near its deadline, for a browser endpoint that did not send the commit event.
+async fn reconcile_navigation_commit(
+    client: &CdpClient,
+    session_id: &str,
+    expected_frame_id: Option<&str>,
+    loader_id: &str,
+    deadline: OperationDeadline,
+) -> RwResult<bool> {
+    let probe_budget = deadline
+        .remaining()?
+        .min(NAVIGATION_RECONCILIATION_MAX_BUDGET);
+    let frame_tree = match client
+        .send(
+            "Page.getFrameTree",
+            json!({}),
+            Some(session_id),
+            probe_budget,
+        )
+        .await
+    {
+        Ok(frame_tree) => frame_tree,
+        Err(RwError::Timeout(_)) => return Err(navigation_timeout(deadline)),
+        Err(error) if is_page_not_attached_error(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(frame_tree.pointer("/frameTree/frame").is_some_and(|frame| {
+        frame["loaderId"] == loader_id && expected_frame_id.is_none_or(|id| frame["id"] == id)
+    }))
+}
+
 async fn reconcile_navigation_state(
     client: &CdpClient,
     session_id: &str,
@@ -61087,6 +61357,54 @@ struct NavigationEventState {
     load_reached: bool,
     network_idle_deadline: Option<tokio::time::Instant>,
     state_reached_deadline: Option<tokio::time::Instant>,
+    /// True when the document of the navigation committed: the browser sent
+    /// `Page.frameNavigated` with the loader that `Page.navigate` returned. It stays false
+    /// for a wait that does not know its loader.
+    document_committed: bool,
+}
+
+impl NavigationEventState {
+    /// True when the browser reported a document request of this navigation: a request of
+    /// type Document for the frame and the loader of the navigation, when they are known.
+    fn saw_document_request(
+        &self,
+        expected_frame_id: Option<&str>,
+        loader_id: Option<&str>,
+    ) -> bool {
+        self.requests.values().any(|request| {
+            request["resource_type"] == "Document"
+                && expected_frame_id.is_none_or(|id| request["frame_id"] == id)
+                && loader_id.is_none_or(|id| request["loader_id"] == id)
+        })
+    }
+}
+
+/// The loader of the document whose commit ends the wait, or `None` when another event ends
+/// it. Only a commit wait of `Page.goto` with a known loader ends at the commit: the session
+/// of a page keeps its main frame, so it gets the `Page.frameNavigated` of the new document.
+/// An iframe can move to another session when it navigates, and a wait without a loader
+/// cannot tell its commit from another one.
+fn commit_wait_loader<'a>(
+    wait_until: &str,
+    method_label: &str,
+    loader_id: Option<&'a str>,
+) -> Option<&'a str> {
+    loader_id.filter(|_| wait_until == "commit" && method_label == "Page.goto")
+}
+
+/// True when `event` is the `Page.frameNavigated` of the document that `loader_id` names, in
+/// the frame of the navigation.
+fn is_commit_of_navigation(
+    event: &Value,
+    expected_frame_id: Option<&str>,
+    loader_id: Option<&str>,
+) -> bool {
+    let (Some(loader_id), Some(frame)) = (loader_id, event.pointer("/params/frame")) else {
+        return false;
+    };
+    event["method"] == "Page.frameNavigated"
+        && frame["loaderId"] == loader_id
+        && expected_frame_id.is_none_or(|id| frame["id"] == id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -61168,6 +61486,14 @@ fn process_navigation_event(
                 matcher.response_extra_deadline = None;
             }
             if wait_until == "commit" {
+                if commit_wait_loader(wait_until, method_label, loader_id).is_some()
+                    && !matcher.document_committed
+                {
+                    // The response arrives before the document commits. Until the commit,
+                    // the page still has the old document and the old URL. The
+                    // `Page.frameNavigated` of this loader ends the wait.
+                    return Ok(None);
+                }
                 if matcher.response_extra_deadline.is_some() {
                     matcher.state_ready_to_return = true;
                     return Ok(None);
@@ -61230,14 +61556,23 @@ fn process_navigation_event(
         return Ok(None);
     }
 
-    if let Some(terminal_event) = navigation_terminal_event(
+    let commit_of_navigation = is_commit_of_navigation(event, expected_frame_id, loader_id);
+    if commit_of_navigation {
+        matcher.document_committed = true;
+    }
+    let terminal_event = navigation_terminal_event(
         event,
         session_id,
         wait_until,
         expected_frame_id,
         expected_url,
         same_document_url,
-    ) {
+    )
+    .or_else(|| {
+        (commit_of_navigation && wait_until == "commit")
+            .then_some(NavigationTerminalEvent::Lifecycle)
+    });
+    if let Some(terminal_event) = terminal_event {
         if terminal_event == NavigationTerminalEvent::BackForwardCacheRestore
             && expected_frame_id.is_some()
             && matches!(method_label, "Page.go_back" | "Page.go_forward")
@@ -61246,6 +61581,14 @@ fn process_navigation_event(
                 .is_some_and(|(cursor, position)| position >= cursor)
         {
             return Ok(Some(completed_navigation(matcher.response.take(), false)));
+        }
+        if terminal_event == NavigationTerminalEvent::Lifecycle
+            && commit_wait_loader(wait_until, method_label, loader_id).is_some()
+            && !matcher.document_committed
+        {
+            // Only the commit ends this wait. A lifecycle event has no loader, and before
+            // the commit it is from the document that this navigation replaces.
+            return Ok(None);
         }
         if navigation_terminal_lacks_owned_response(
             terminal_event,
@@ -61272,6 +61615,13 @@ fn process_navigation_event(
                 return Ok(None);
             }
             return Ok(Some(completed_navigation(matcher.response.take(), false)));
+        }
+        if matcher.document_committed && !matcher.saw_document_request(expected_frame_id, loader_id)
+        {
+            // The browser reports the request of a document before the document commits.
+            // This document committed without one, for example `about:blank`, so it has
+            // no response.
+            return Ok(Some(completed_navigation(None, false)));
         }
         matcher.state_reached_deadline =
             Some(tokio::time::Instant::now() + Duration::from_millis(250));
@@ -61310,16 +61660,30 @@ async fn wait_for_navigation(
         }
         if !deadline_reconciliation_attempted && now >= reconciliation_at {
             deadline_reconciliation_attempted = true;
-            if reconcile_navigation_state(
-                client,
-                session_id,
-                state,
-                expected_frame_id,
-                expected_url,
-                deadline,
-            )
-            .await?
-            {
+            let reconciled = match commit_wait_loader(state, method_label, loader_id) {
+                Some(loader_id) => {
+                    reconcile_navigation_commit(
+                        client,
+                        session_id,
+                        expected_frame_id,
+                        loader_id,
+                        deadline,
+                    )
+                    .await?
+                }
+                None => {
+                    reconcile_navigation_state(
+                        client,
+                        session_id,
+                        state,
+                        expected_frame_id,
+                        expected_url,
+                        deadline,
+                    )
+                    .await?
+                }
+            };
+            if reconciled {
                 return Ok(completed_navigation(matcher.response.take(), false));
             }
             continue;

@@ -6485,6 +6485,8 @@ def test_goto_timeout_zero_disables_navigation_timeout(page, http_server):
 def test_goto_wait_until_commit_returns_real_response(page, http_server):
     response = page.goto(f"{http_server}/json", wait_until="commit")
 
+    # The wait ends at the commit, so the page has the new URL at once.
+    assert page.url == f"{http_server}/json"
     assert response is not None
     assert response.status == 201
     assert response.status_text == "Created"
