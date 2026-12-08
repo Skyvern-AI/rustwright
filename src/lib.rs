@@ -22410,6 +22410,76 @@ return this.dataset.mainWorldOverride === "observed";
         }
     }
 
+    /// The receiver of navigation details gives the navigations from before the end of the
+    /// page, and then it is closed. The end is a close of the target, a detach of the
+    /// session, or a crash. A receiver that starts after the end is closed from its start.
+    #[test]
+    fn navigation_details_end_when_the_page_ends() {
+        for end in [
+            json!({ "method": "Target.targetDestroyed", "params": { "targetId": "test-target" } }),
+            json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": "page-session" } }),
+            json!({ "sessionId": "page-session", "method": "Inspector.targetCrashed", "params": {} }),
+        ] {
+            let harness = navigation_test_harness(16);
+            *harness.page.main_frame_id.lock().unwrap() = Some("frame-main".to_owned());
+            let page = RustwrightPage {
+                inner: Arc::clone(&harness.page),
+            };
+            let receiver = page.navigation_details();
+            assert!(!receiver.is_closed(), "{end}");
+            harness.emit(json!({
+                "sessionId": "page-session",
+                "method": "Page.frameNavigated",
+                "params": { "frame": { "id": "frame-main", "url": "https://example.test/last" } }
+            }));
+            harness.emit(end.clone());
+            assert_eq!(
+                receiver
+                    .recv_timeout(Duration::from_secs(1))
+                    .map(|detail| detail.url),
+                Some("https://example.test/last".to_owned()),
+                "{end}"
+            );
+            // The receiver is closed, so this call does not wait for its time.
+            let started = Instant::now();
+            assert!(
+                receiver.recv_timeout(Duration::from_secs(5)).is_none(),
+                "{end}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(2), "{end}");
+            assert!(receiver.is_closed(), "{end}");
+        }
+
+        let harness = navigation_test_harness(16);
+        harness.page.target_closed.store(true, Ordering::SeqCst);
+        let page = RustwrightPage {
+            inner: Arc::clone(&harness.page),
+        };
+        let receiver = page.navigation_details();
+        let started = Instant::now();
+        assert!(receiver.recv_timeout(Duration::from_secs(5)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(receiver.is_closed());
+    }
+
+    /// `commit` returns at once and sends no command, because a page always has a committed
+    /// document. A state that is not known is an error.
+    #[test]
+    fn wait_for_load_state_commit_returns_at_once() {
+        let mut harness = navigation_test_harness(16);
+        let page = RustwrightPage {
+            inner: Arc::clone(&harness.page),
+        };
+        page.wait_for_load_state("commit", Duration::from_secs(1))
+            .unwrap();
+        assert!(harness.try_next_command_any().is_none());
+        assert!(matches!(
+            page.wait_for_load_state("loaded", Duration::from_secs(1)),
+            Err(RwError::InvalidInput(_))
+        ));
+        assert!(harness.try_next_command_any().is_none());
+    }
+
     #[test]
     fn navigation_detail_queue_drops_oldest_at_capacity() {
         let harness = navigation_test_harness(256);
@@ -26685,6 +26755,38 @@ return this.dataset.mainWorldOverride === "observed";
         assert!(
             elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(1_000),
             "the wait must end after the 500 ms idle time: {elapsed:?}"
+        );
+    }
+
+    /// A reload with `networkidle` has one quiet time of 500 ms, in its navigation wait. The
+    /// wait for the load event after it adds no second quiet time.
+    #[tokio::test]
+    async fn reload_with_networkidle_has_one_quiet_time() {
+        let mut harness = navigation_test_harness(16);
+        *harness.page.main_frame_id.lock().unwrap() = Some("main".to_owned());
+        let page = Arc::clone(&harness.page);
+        let client = Arc::clone(&page.browser.client);
+        let reload = page_reload_observed_impl(
+            page,
+            client,
+            "page-session".to_string(),
+            "networkidle".to_string(),
+            Duration::from_secs(5),
+        );
+        tokio::pin!(reload);
+        let command = command_during_wait(&mut harness, &mut reload, "Page.reload").await;
+        harness.reply(&command, json!({}));
+        harness.emit(goto_frame_navigated("loader-reload", GOTO_TEST_URL));
+        harness.emit(goto_load_event());
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_millis(2_000), &mut reload)
+            .await
+            .expect("the idle time must end the reload")
+            .expect("reload");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(900),
+            "the reload must end after one quiet time of 500 ms: {elapsed:?}"
         );
     }
 
@@ -32034,6 +32136,12 @@ impl Drop for CreatedTargetGuard {
 }
 
 impl PageInner {
+    /// True when the listener of the page saw the end of the page: its target closed or
+    /// crashed.
+    fn has_ended(&self) -> bool {
+        self.target_closed.load(Ordering::SeqCst) || self.crashed.load(Ordering::SeqCst)
+    }
+
     /// Locks the navigation transition state of the page.
     ///
     /// Lock order: the retention gate of the client, then this lock, then the
@@ -40744,11 +40852,19 @@ async fn page_reload_observed_impl(
     )
     .await?;
     if wait_until != "commit" {
+        // The navigation wait above ended at the requested state. For `networkidle`, that
+        // is the idle network with its quiet time. So this wait needs only the load event,
+        // and it adds no second quiet time.
+        let completion_state = if wait_until == "networkidle" {
+            "load"
+        } else {
+            wait_until.as_str()
+        };
         wait_for_load_state(
             &client,
             &mut completion_events,
             &session_id,
-            &wait_until,
+            completion_state,
             deadline.remaining()?,
         )
         .await?;
@@ -48625,6 +48741,13 @@ impl RustwrightNavigationDetailReceiver {
         self.queue.state.lock().unwrap().dropped
     }
 
+    /// True when no further navigation can come: the page closed or crashed, or the
+    /// connection to the browser ended. A `recv_timeout()` that returns `None` then did not
+    /// run out of time.
+    pub fn is_closed(&self) -> bool {
+        self.queue.state.lock().unwrap().closed
+    }
+
     #[doc(hidden)]
     pub fn latest_sequence(&self) -> u64 {
         // The event-log cursor is advanced synchronously at CDP ingress, before
@@ -49589,6 +49712,20 @@ impl RustwrightPage {
             .resolve(explicit, navigation)
     }
 
+    /// The time limit of a navigation call (`reload`, a history move, a wait for a load state):
+    /// the given value, else the default navigation timeout of the page or of its context,
+    /// else their default timeout, else 30 seconds. A value of 0 or less means no limit.
+    pub fn navigation_timeout(&self, timeout_ms: Option<f64>) -> Duration {
+        BrowserInner::command_timeout(self.resolve_timeout(timeout_ms, true))
+    }
+
+    /// The time limit of a call that is not a navigation: the given value, else the default
+    /// timeout of the page or of its context, else 30 seconds. A value of 0 or less means no
+    /// limit.
+    pub fn action_timeout(&self, timeout_ms: Option<f64>) -> Duration {
+        BrowserInner::command_timeout(self.resolve_timeout(timeout_ms, false))
+    }
+
     /// Subscribe to typed page events through a bounded, drop-oldest queue.
     pub fn events(&self) -> RustwrightPageEventReceiver {
         let queue = Arc::new(NativePageEventQueue::new());
@@ -49635,6 +49772,9 @@ impl RustwrightPage {
     }
 
     /// Subscribe to additive main-frame navigation details.
+    ///
+    /// The receiver closes when no further navigation can come: the page closed or crashed,
+    /// or the connection to the browser ended.
     pub fn navigation_details(&self) -> RustwrightNavigationDetailReceiver {
         let queue = Arc::new(NativeNavigationDetailQueue::new());
         let page = Arc::downgrade(&self.inner);
@@ -49643,29 +49783,41 @@ impl RustwrightPage {
         let event_log = Arc::clone(&client.event_log);
         let task_queue = Arc::clone(&queue);
         let (close_tx, mut close_rx) = watch::channel(false);
+        let mut alive_rx = client.alive_tx.subscribe();
+        // A page that already ended sends no event that can end this receiver.
+        let ended_before = !*alive_rx.borrow() || self.inner.has_ended();
         self.inner.browser.runtime.handle().spawn(async move {
-            loop {
+            // Each exit of this loop ends the receiver.
+            while !ended_before {
                 let received = tokio::select! {
                     event = events.recv() => event,
                     changed = close_rx.changed() => {
                         if changed.is_err() || *close_rx.borrow() {
-                            task_queue.close();
+                            break;
+                        }
+                        continue;
+                    }
+                    changed = alive_rx.changed() => {
+                        if changed.is_err() || !*alive_rx.borrow() {
                             break;
                         }
                         continue;
                     }
                 };
-                match received {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => {
-                        task_queue.close();
-                        break;
-                    }
-                }
+                let received = match received {
+                    Ok(event) => Some(event),
+                    Err(broadcast::error::RecvError::Lagged(_)) => None,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
                 let Some(page) = page.upgrade() else {
-                    task_queue.close();
                     break;
                 };
+                // The event itself tells that the page ended. After a lag the event can be
+                // missing, and then the flags that the listener of the page sets tell it.
+                let page_ended = received
+                    .as_ref()
+                    .is_some_and(|event| page_end_from_cdp(&page, event).is_some())
+                    || page.has_ended();
                 let (oldest_seq, entries) = {
                     let log = event_log.lock().unwrap();
                     (log.oldest_seq(), log.entries_since(cursor))
@@ -49688,7 +49840,12 @@ impl RustwrightPage {
                         task_queue.push_sequenced(sequence.saturating_add(1), detail);
                     }
                 }
+                // The navigations before the end of the page are in the queue now.
+                if page_ended {
+                    break;
+                }
             }
+            task_queue.close();
         });
         RustwrightNavigationDetailReceiver {
             queue,
@@ -50094,48 +50251,70 @@ impl RustwrightPage {
         self.wait_for_load_state_with_cancel(state, timeout, None)
     }
 
+    /// Waits until the document of the page has the load state. `commit` returns at once: a
+    /// page always has a committed document. `timeout` limits the whole wait.
     pub fn wait_for_load_state_with_cancel(
         &self,
         state: &str,
         timeout: Duration,
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
-        validate_load_state(state)?;
+        if validate_navigation_wait_state(state).is_err() {
+            return Err(RwError::InvalidInput(
+                "load state must be load, domcontentloaded, networkidle, or commit".to_string(),
+            ));
+        }
+        if state == "commit" {
+            return Ok(());
+        }
         let page = Arc::clone(&self.inner);
         let state = state.to_string();
         let browser = Arc::clone(&page.browser);
         let client = Arc::clone(&browser.client);
         let session_id = page.session_id.clone();
-        browser.block_on_raw(cancelable(cancel.cloned(), async move {
-            let mut events = client.subscribe();
-            let ready_state = client
-                .send(
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": "document.readyState",
-                        "returnByValue": true,
-                    }),
-                    Some(&session_id),
-                    timeout,
-                )
-                .await?
-                .pointer("/result/value")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let already_reached = match state.as_str() {
-                "load" | "networkidle" => ready_state == "complete",
-                "domcontentloaded" => matches!(ready_state.as_str(), "interactive" | "complete"),
-                _ => false,
-            };
-            if already_reached {
-                if state == "networkidle" {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+        let deadline = OperationDeadline::new(timeout);
+        browser
+            .block_on_raw(cancelable(cancel.cloned(), async move {
+                let mut events = client.subscribe();
+                let ready_state = client
+                    .send(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": "document.readyState",
+                            "returnByValue": true,
+                        }),
+                        Some(&session_id),
+                        deadline.remaining()?,
+                    )
+                    .await?
+                    .pointer("/result/value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let already_reached = match state.as_str() {
+                    "load" | "networkidle" => ready_state == "complete",
+                    "domcontentloaded" => {
+                        matches!(ready_state.as_str(), "interactive" | "complete")
+                    }
+                    _ => false,
+                };
+                if !already_reached {
+                    return wait_for_load_state(
+                        &client,
+                        &mut events,
+                        &session_id,
+                        &state,
+                        deadline.remaining()?,
+                    )
+                    .await;
                 }
-                return Ok(());
-            }
-            wait_for_load_state(&client, &mut events, &session_id, &state, timeout).await
-        }))
+                if state == "networkidle" {
+                    wait_for_quiet_time_after_load(deadline).await?;
+                }
+                Ok(())
+            }))
+            // Each part has the time that is left. The error names the whole limit.
+            .map_err(|error| normalize_navigation_timeout(error, deadline))
     }
 
     pub fn title(&self, timeout_ms: Option<f64>) -> RwResult<String> {
@@ -50200,7 +50379,7 @@ impl RustwrightPage {
     ) -> RwResult<()> {
         let page = Arc::clone(&self.inner);
         let locator_json = locator_json.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
         browser.block_on_raw(page_pointer_actionable_async(
             page,
@@ -50226,7 +50405,7 @@ impl RustwrightPage {
     ) -> RwResult<()> {
         let locator_json = selector_to_locator_json(selector)?;
         let page = Arc::clone(&self.inner);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
         browser.block_on_raw(page_pointer_actionable_async(
             page,
@@ -50259,7 +50438,7 @@ impl RustwrightPage {
         let start_locator_json = selector_to_locator_json(start_selector)?;
         let end_locator_json = selector_to_locator_json(end_selector)?;
         let page = Arc::clone(&self.inner);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
         browser.block_on_raw(page_drag_and_drop_actionable_async(
             page,
@@ -50585,7 +50764,7 @@ return JSON.stringify(Array.from(el.selectedOptions).map(option => option.value)
     ) -> RwResult<()> {
         let locator_json = selector_to_locator_json(selector)?;
         let page = Arc::clone(&self.inner);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
         browser.block_on_raw(page_pointer_actionable_async(
             page,
@@ -50707,7 +50886,7 @@ return JSON.stringify(Array.from(el.selectedOptions).map(option => option.value)
     ) -> RwResult<()> {
         let locator_json = selector_to_locator_json(selector)?;
         let page = Arc::clone(&self.inner);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
         browser.block_on_raw(cancelable(cancel.cloned(), async move {
             scroll_locator_into_view(&page, &locator_json, OperationDeadline::new(timeout)).await
@@ -50847,7 +51026,7 @@ return waitForScrollSettle();
     ) -> RwResult<()> {
         let locator_json = selector_to_locator_json(selector)?;
         let page = Arc::clone(&self.inner);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
         browser.block_on_raw(page_set_checked_actionable_async(
             page,
@@ -51192,31 +51371,14 @@ fn native_page_event_from_cdp(
                 false,
             ))
         }
-        "Target.targetCrashed"
-            if event.pointer("/params/targetId").and_then(Value::as_str)
-                == Some(page.target_id.as_str()) =>
-        {
-            Some((RustwrightPageEvent::PageCrashed, true))
-        }
-        "Inspector.targetCrashed" if event_session_id == Some(page.session_id.as_str()) => {
-            Some((RustwrightPageEvent::PageCrashed, true))
-        }
-        "Target.targetDestroyed"
-            if event.pointer("/params/targetId").and_then(Value::as_str)
-                == Some(page.target_id.as_str()) =>
-        {
-            Some((RustwrightPageEvent::Closed, true))
-        }
-        "Inspector.detached" if event_session_id == Some(page.session_id.as_str()) => {
-            Some((RustwrightPageEvent::Closed, true))
-        }
-        "Target.detachedFromTarget"
-            if event.pointer("/params/sessionId").and_then(Value::as_str)
-                == Some(page.session_id.as_str()) =>
-        {
-            Some((RustwrightPageEvent::Closed, true))
-        }
-        _ => None,
+        // The end of the page is the last event of the stream.
+        _ => page_end_from_cdp(page, event).map(|end| {
+            let event = match end {
+                PageEnd::Closed => RustwrightPageEvent::Closed,
+                PageEnd::Crashed => RustwrightPageEvent::PageCrashed,
+            };
+            (event, true)
+        }),
     }
 }
 
@@ -52501,16 +52663,6 @@ fn validate_navigation_wait_state(state: &str) -> RwResult<()> {
     } else {
         Err(RwError::InvalidInput(
             "wait_until must be load, domcontentloaded, networkidle, or commit".to_string(),
-        ))
-    }
-}
-
-fn validate_load_state(state: &str) -> RwResult<()> {
-    if matches!(state, "load" | "domcontentloaded" | "networkidle") {
-        Ok(())
-    } else {
-        Err(RwError::InvalidInput(
-            "load state must be load, domcontentloaded, or networkidle".to_string(),
         ))
     }
 }
@@ -54907,21 +55059,38 @@ fn reset_page_history_after_unreplayable_locked(page: &PageInner, sequence: u64)
         .unwrap()
         .mark_all_frame_caches_dirty();
 }
-fn is_page_target_close_event(page: &PageInner, event: &Value) -> bool {
-    match event.get("method").and_then(Value::as_str) {
-        Some("Target.targetDestroyed") => {
-            event.pointer("/params/targetId").and_then(Value::as_str)
-                == Some(page.target_id.as_str())
+/// How an event ends a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageEnd {
+    Closed,
+    Crashed,
+}
+
+/// The end of the page that an event reports, if it reports one: the target of the page
+/// closed or crashed, or its session detached.
+fn page_end_from_cdp(page: &PageInner, event: &Value) -> Option<PageEnd> {
+    let targets_page = || {
+        event.pointer("/params/targetId").and_then(Value::as_str) == Some(page.target_id.as_str())
+    };
+    let from_page_session =
+        || event.get("sessionId").and_then(Value::as_str) == Some(page.session_id.as_str());
+    match event.get("method").and_then(Value::as_str)? {
+        "Target.targetDestroyed" if targets_page() => Some(PageEnd::Closed),
+        "Inspector.detached" if from_page_session() => Some(PageEnd::Closed),
+        "Target.detachedFromTarget"
+            if event.pointer("/params/sessionId").and_then(Value::as_str)
+                == Some(page.session_id.as_str()) =>
+        {
+            Some(PageEnd::Closed)
         }
-        Some("Inspector.detached") => {
-            event.get("sessionId").and_then(Value::as_str) == Some(page.session_id.as_str())
-        }
-        Some("Target.detachedFromTarget") => {
-            event.pointer("/params/sessionId").and_then(Value::as_str)
-                == Some(page.session_id.as_str())
-        }
-        _ => false,
+        "Target.targetCrashed" if targets_page() => Some(PageEnd::Crashed),
+        "Inspector.targetCrashed" if from_page_session() => Some(PageEnd::Crashed),
+        _ => None,
     }
+}
+
+fn is_page_target_close_event(page: &PageInner, event: &Value) -> bool {
+    page_end_from_cdp(page, event) == Some(PageEnd::Closed)
 }
 
 async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
@@ -58971,18 +59140,30 @@ async fn wait_for_load_state(
     state: &str,
     timeout: Duration,
 ) -> RwResult<()> {
-    match state {
-        "domcontentloaded" => {
-            wait_for_event(events, session_id, &["Page.domContentEventFired"], timeout).await
-        }
-        "networkidle" => {
-            wait_for_event(events, session_id, &["Page.loadEventFired"], timeout).await?;
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let _ = client;
-            Ok(())
-        }
-        _ => wait_for_event(events, session_id, &["Page.loadEventFired"], timeout).await,
+    let _ = client;
+    let deadline = OperationDeadline::new(timeout);
+    let event = if state == "domcontentloaded" {
+        "Page.domContentEventFired"
+    } else {
+        "Page.loadEventFired"
+    };
+    wait_for_event(events, session_id, &[event], timeout).await?;
+    if state == "networkidle" {
+        wait_for_quiet_time_after_load(deadline).await?;
     }
+    Ok(())
+}
+
+/// The quiet time of `networkidle` after the load: 500 ms. This wait does not look at the
+/// requests that are open. The quiet time is part of the wait, so the limit applies to it.
+async fn wait_for_quiet_time_after_load(deadline: OperationDeadline) -> RwResult<()> {
+    let quiet = Duration::from_millis(500);
+    let remaining = deadline.remaining()?;
+    tokio::time::sleep(remaining.min(quiet)).await;
+    if remaining < quiet {
+        return Err(navigation_timeout(deadline));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
