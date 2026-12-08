@@ -4,6 +4,28 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Node: `browser.newContext()` now returns a real browser context with its own
+  cookies and storage. The context has `cookies()`, `addCookies()`,
+  `clearCookies()`, and `setOffline()`, and `newContext()` takes the `offline`
+  and `proxy` options. A proxy with a username or a password is not supported
+  for a context yet, and `newContext()` rejects it. `page.context()` returns
+  the context of a page. Before this change, the contexts of one browser
+  shared their cookies and storage.
+- Node: `chromium.connectOverCDP(endpointURL)` attaches to a Chromium that runs
+  with a debugging port. It takes the `headers`, `timeout`, and `slowMo`
+  options. `browser.contexts()[0]` is the default context of that browser with
+  its open pages, and `browser.close()` closes only the connection.
+- Node: `chromium.launch()` takes the `slowMo` option, and
+  `browser.isConnected()` reports if the connection to the browser is open.
+- Rust core: `RustwrightBrowser::new_context()` and `default_context()` return
+  a `RustwrightBrowserContext` with `new_page()`, `pages()`, `cookies()`,
+  `add_cookies()`, `clear_cookies()`, `set_offline()`, and `close()`. A page of
+  `RustwrightBrowser::new_page()` is in the default context and gets its
+  offline mode. `rustwright_connect_over_cdp_json()` attaches with a timeout in
+  milliseconds and the headers as JSON.
+
 ### Changed
 
 - `click()`, `dblclick()`, `hover()` and the other pointer actions of the sync
@@ -31,6 +53,9 @@ All notable user-facing changes to Rustwright are documented in this file.
   to a cloud browser, each saved round trip saves one round-trip time of the
   connection.
 - `page.goto()` to a URL that makes no request for a document, for example `about:blank`, now returns when the document commits and the requested load state arrives, for the load states `commit`, `domcontentloaded` and `load`. Before, Rustwright waited 250 ms more for a response that such a navigation never has.
+- Node: `browser.newPage()` now opens the page in a new context of its own, and `page.close()` closes that context, as in Playwright. Before this change, the pages of `browser.newPage()` shared the cookies and the storage of the default context. A browser from `chromium.launch({ userDataDir })` is the exception: `browser.contexts()[0]` is its default context with the profile of that folder, `browser.newPage()` opens the page there, and `page.close()` closes only the page. For such a browser, `browser.newPage()` rejects the `offline` and `proxy` options.
+- Rust core and Node: `page.close()` now succeeds for a page that the browser already closed, for example with its context or on `window.close()`. Before this change, it returned the error of the close command. The Python package already ignored that error.
+- `set_offline()` now sends the same network command as Playwright, with no throughput limit. Before this change, the command of `set_offline(False)` had a download limit and an upload limit of 10,000,000 bytes per second.
 
 ### Fixed
 
