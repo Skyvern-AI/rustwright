@@ -1423,6 +1423,11 @@ if ('value' in el) {
     el.scrollIntoView({ block: 'center', inline: 'center' });
     if (typeof el.focus === 'function') el.focus({ preventScroll: true });
     value = value.trim();
+    // The receipt needs the binding. Without the binding, the value stays as it is.
+    const binding = globalThis['__rustwright_dispatch__'];
+    if (typeof binding !== 'function') {
+      throw new Error('__rustwright_action_dispatch_binding_unavailable__');
+    }
     const valueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
     valueSetter.call(el, value);
     if (el.value !== value) {
@@ -1434,10 +1439,6 @@ if ('value' in el) {
       };
     }
     const result = { ok: true, info };
-    const binding = globalThis['__rustwright_dispatch__'];
-    if (typeof binding !== 'function') {
-      throw new Error('__rustwright_action_dispatch_binding_unavailable__');
-    }
     binding(JSON.stringify({
       dispatchId: __RUSTWRIGHT_FILL_DISPATCH_ID__,
       token: __RUSTWRIGHT_FILL_DISPATCH_TOKEN__,
@@ -3290,6 +3291,11 @@ mod tests {
         fill_guard_lost: bool,
         delay_resolution_after_guard_loss: bool,
         drop_insert_text_after_guard_loss: bool,
+        /// The browser rejects each `Runtime.addBinding`.
+        reject_add_binding: bool,
+        /// The next evaluation that sends the commencing receipt gets "Execution context was
+        /// destroyed" as its answer, after the receipt.
+        lose_context_after_commencing_receipt: bool,
         allow_close: bool,
     }
 
@@ -3480,6 +3486,8 @@ mod tests {
             if let Some(delay) = response_delay {
                 tokio::time::sleep(delay).await;
             }
+            let lose_context = evaluation_source.contains("commitment: 'commencing'")
+                && std::mem::take(&mut self.lose_context_after_commencing_receipt);
             let response = if evaluation_source.contains("fallback.focus();") {
                 self.focus_response_error_after_execution
                     .take()
@@ -3487,6 +3495,16 @@ mod tests {
                         || json!({ "id": command["id"], "result": result }),
                         |message| json!({ "id": command["id"], "error": { "message": message } }),
                     )
+            } else if self.reject_add_binding && command["method"] == "Runtime.addBinding" {
+                json!({
+                    "id": command["id"],
+                    "error": { "message": "binding registration rejected" },
+                })
+            } else if lose_context {
+                json!({
+                    "id": command["id"],
+                    "error": { "message": "Execution context was destroyed." },
+                })
             } else {
                 json!({ "id": command["id"], "result": result })
             };
@@ -3592,6 +3610,8 @@ mod tests {
                 fill_guard_lost: false,
                 delay_resolution_after_guard_loss: false,
                 drop_insert_text_after_guard_loss: false,
+                reject_add_binding: false,
+                lose_context_after_commencing_receipt: false,
                 allow_close: false,
             },
         )
@@ -5453,43 +5473,247 @@ multiline-compatible = """4.5.6"""
         assert_eq!(input[3]["params"]["modifiers"], 0);
     }
 
-    async fn assert_public_fill_input_protocol(value: &str, expected_input: Vec<Value>) {
-        let (page, mut peer) = input_protocol_page(Some(value));
+    /// The JavaScript source of an evaluation command.
+    fn fill_command_source(command: &Value) -> &str {
+        command["params"]["expression"]
+            .as_str()
+            .or_else(|| command["params"]["functionDeclaration"].as_str())
+            .unwrap_or("")
+    }
+
+    fn fill_command_position(
+        commands: &[Value],
+        what: &str,
+        matches: impl Fn(&Value) -> bool,
+    ) -> usize {
+        let positions = commands
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| matches(command))
+            .map(|(position, _)| position)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            positions.len(),
+            1,
+            "expected one {what} in {:?}",
+            fill_command_methods(commands)
+        );
+        positions[0]
+    }
+
+    fn fill_command_methods(commands: &[Value]) -> Vec<&str> {
+        commands
+            .iter()
+            .map(|command| command["method"].as_str().unwrap_or(""))
+            .collect()
+    }
+
+    /// Calls `page.fill("#target", value)` `fills` times, one call after the other, and
+    /// returns the commands and the result of each call. The commands of a call include the
+    /// commands that the engine sends in the 60 ms after the call returns.
+    async fn public_fill_commands(
+        page: RustwrightPage,
+        mut peer: InputCdpPeer,
+        value: &str,
+        fills: usize,
+    ) -> Vec<(Vec<Value>, RwResult<()>)> {
         peer.allow_close = true;
         let value = value.to_string();
+        let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = result_tx.send(page.fill("#target", &value, Some(1_000.0)));
-        });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let mut commands = Vec::new();
-        let result = loop {
-            if let Ok(result) = result_rx.try_recv() {
-                break result;
+            while start_rx.recv().is_ok() {
+                let _ = result_tx.send(page.fill("#target", &value, Some(1_000.0)));
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "public fill input protocol did not finish"
-            );
-            if let Ok(command) =
-                tokio::time::timeout(Duration::from_millis(25), peer.next_command()).await
-            {
-                if command["method"] != "__closed__" {
-                    commands.push(command);
+            // The page ends here, on a thread that can block.
+        });
+        let mut calls = Vec::with_capacity(fills);
+        for _ in 0..fills {
+            start_tx.send(()).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut commands = Vec::new();
+            let mut result = None;
+            let mut quiet_since = tokio::time::Instant::now();
+            loop {
+                if result.is_none() {
+                    result = result_rx.try_recv().ok();
+                    quiet_since = tokio::time::Instant::now();
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "public fill input protocol did not finish"
+                );
+                match tokio::time::timeout(Duration::from_millis(20), peer.next_command()).await {
+                    Ok(command) if command["method"] == "__closed__" => break,
+                    Ok(command) => {
+                        commands.push(command);
+                        quiet_since = tokio::time::Instant::now();
+                    }
+                    Err(_)
+                        if result.is_some()
+                            && quiet_since.elapsed() >= Duration::from_millis(60) =>
+                    {
+                        break;
+                    }
+                    Err(_) => {}
                 }
             }
-        };
-        result.unwrap();
-        let input = commands
-            .iter()
-            .filter(|command| {
-                command["method"].as_str().is_some_and(|method| {
-                    method == "Input.insertText" || method == "Input.dispatchKeyEvent"
+            calls.push((commands, result.expect("the result of the fill")));
+        }
+        calls
+    }
+
+    async fn assert_public_fill_input_protocol(value: &str, expected_input: Vec<Value>) {
+        let (page, peer) = input_protocol_page(Some(value));
+        let calls = public_fill_commands(page, peer, value, 2).await;
+        for (commands, result) in &calls {
+            result.as_ref().unwrap();
+            let input = commands
+                .iter()
+                .filter(|command| {
+                    command["method"].as_str().is_some_and(|method| {
+                        method == "Input.insertText" || method == "Input.dispatchKeyEvent"
+                    })
                 })
-            })
-            .map(|command| json!({ "method": command["method"], "params": command["params"] }))
-            .collect::<Vec<_>>();
-        assert_eq!(input, expected_input);
+                .map(|command| json!({ "method": command["method"], "params": command["params"] }))
+                .collect::<Vec<_>>();
+            assert_eq!(input, expected_input);
+        }
+
+        // The command order of a fill in a frame whose world the page already knows.
+        let (first, _) = &calls[0];
+        let (second, _) = &calls[1];
+        fill_command_position(
+            first,
+            "Page.createIsolatedWorld in the first fill",
+            |command| command["method"] == "Page.createIsolatedWorld",
+        );
+        assert!(
+            !fill_command_methods(second).contains(&"Page.createIsolatedWorld"),
+            "the second fill must use the cached world: {:?}",
+            fill_command_methods(second)
+        );
+        for commands in [first, second] {
+            let registration = fill_command_position(commands, "Runtime.addBinding", |command| {
+                command["method"] == "Runtime.addBinding"
+            });
+            let fill_script = fill_command_position(commands, "fill script", |command| {
+                fill_command_source(command).contains("type: 'insert-text'")
+            });
+            let ready_check = fill_command_position(commands, "ready check", |command| {
+                fill_command_source(command).contains("const ready =")
+            });
+            let receipt = fill_command_position(commands, "commencing receipt", |command| {
+                fill_command_source(command).contains("commitment: 'commencing'")
+            });
+            let first_input = commands
+                .iter()
+                .position(|command| {
+                    command["method"]
+                        .as_str()
+                        .is_some_and(|method| method.starts_with("Input."))
+                })
+                .expect("an input command");
+            assert!(
+                registration < fill_script,
+                "the registration must be written before the fill script"
+            );
+            assert_eq!(
+                ready_check, receipt,
+                "one command must hold the ready check and the commencing receipt"
+            );
+            assert!(fill_script < ready_check && ready_check < first_input);
+        }
+    }
+
+    #[tokio::test]
+    async fn public_fill_fails_closed_when_the_browser_rejects_the_binding() {
+        let (page, mut peer) = input_protocol_page(Some("Ada"));
+        peer.reject_add_binding = true;
+        let mut calls = public_fill_commands(page, peer, "Ada", 1).await;
+        let (commands, result) = calls.pop().unwrap();
+        let error = result
+            .expect_err("a fill without its binding must fail")
+            .to_string();
+        assert!(
+            error.contains("Rustwright action dispatch binding registration failed")
+                && error.contains("binding registration rejected"),
+            "unexpected binding failure: {error}"
+        );
+        let methods = fill_command_methods(&commands);
+        assert!(
+            !methods.iter().any(|method| method.starts_with("Input.")),
+            "no input may follow a rejected registration: {methods:?}"
+        );
+        assert!(
+            !commands.iter().any(|command| {
+                fill_command_source(command).contains("commitment: 'commencing'")
+            }),
+            "no commencing receipt may follow a rejected registration: {methods:?}"
+        );
+        let fill_script = fill_command_position(&commands, "fill script", |command| {
+            fill_command_source(command).contains("type: 'insert-text'")
+        });
+        let guard_cleanup = commands
+            .iter()
+            .rposition(|command| fill_command_source(command).contains("guard.cleanup();"))
+            .expect("the engine must remove the fill guard");
+        assert!(fill_script < guard_cleanup);
+    }
+
+    #[tokio::test]
+    async fn public_fill_starts_again_after_a_context_loss_behind_the_commencing_receipt() {
+        let (page, mut peer) = input_protocol_page(Some("Ada"));
+        peer.lose_context_after_commencing_receipt = true;
+        // The page of the next attempt has no guard, as after a new document.
+        peer.lose_fill_guard_after_pending = true;
+        let mut calls = public_fill_commands(page, peer, "Ada", 1).await;
+        let (commands, result) = calls.pop().unwrap();
+        result.unwrap();
+        let positions_of = |needle: &str| {
+            commands
+                .iter()
+                .enumerate()
+                .filter(|(_, command)| fill_command_source(command).contains(needle))
+                .map(|(position, _)| position)
+                .collect::<Vec<_>>()
+        };
+        let fill_scripts = positions_of("type: 'insert-text'");
+        let receipts = positions_of("commitment: 'commencing'");
+        let insert = fill_command_position(&commands, "Input.insertText", |command| {
+            command["method"] == "Input.insertText"
+        });
+        let methods = fill_command_methods(&commands);
+        assert_eq!(fill_scripts.len(), 2, "expected two attempts: {methods:?}");
+        assert_eq!(receipts.len(), 2, "expected two receipts: {methods:?}");
+        // The attempt that lost its context sends no input. The next attempt starts with a
+        // new fill script, and only that attempt inserts the text.
+        assert!(
+            receipts[0] < fill_scripts[1] && fill_scripts[1] < receipts[1] && receipts[1] < insert,
+            "unexpected order: {methods:?}"
+        );
+    }
+
+    #[test]
+    fn value_type_fill_checks_the_binding_before_it_sets_the_value() {
+        let value_branch = LOCATOR_FILL_TEMPLATE
+            .split("if (tagName === 'INPUT' && valueLikeInputTypes.has(inputType)) {")
+            .nth(1)
+            .expect("the branch of the fill script for inputs with a value type");
+        let binding_check = value_branch
+            .find("throw new Error('__rustwright_action_dispatch_binding_unavailable__');")
+            .expect("the binding check");
+        let set_value = value_branch
+            .find("valueSetter.call(el, value);")
+            .expect("the write of the value");
+        let receipt = value_branch
+            .find("binding(JSON.stringify({")
+            .expect("the receipt");
+        assert!(
+            binding_check < set_value,
+            "a fill without its binding must fail before it changes the value"
+        );
+        assert!(set_value < receipt);
     }
 
     #[tokio::test]
@@ -37981,21 +38205,12 @@ async fn evaluate_locator_fill_for_page(
         let json = match json {
             Some(json) => json,
             None => {
-                if let Some(frame_id) = resolution.frame_id.as_deref() {
-                    create_isolated_world_for_frame(
-                        &page.browser.client,
-                        &resolution.session_id,
-                        frame_id,
-                        deadline.remaining()?,
-                    )
-                    .await?;
+                // The registration below reaches the worlds that exist when the browser runs
+                // it. So the world of the frame must exist first. A world that this page
+                // already knows costs no command here.
+                if resolution.frame_id.is_some() {
+                    execution_context_for_locator_resolution(&page, &resolution, deadline).await?;
                 }
-                enable_action_dispatch_binding_for_session(
-                    &page.browser.client,
-                    &resolution.session_id,
-                    deadline.remaining()?,
-                )
-                .await?;
                 let dispatch_id = NEXT_ACTION_DISPATCH_ID
                     .fetch_add(1, Ordering::Relaxed)
                     .to_string();
@@ -38015,19 +38230,42 @@ async fn evaluate_locator_fill_for_page(
                         &serde_json::to_string(dispatch_guard.token())?,
                     );
                 action_dispatch_guard = Some(dispatch_guard);
+                let expression = locator_script(&resolution.locator_json, index, &dispatch_body);
+                // The registration goes out first, and the evaluation starts without a wait
+                // for its answer. The browser runs the commands of one session in order. So the
+                // script finds the binding, and the registration adds no round trip.
+                let registration = enqueue_action_dispatch_binding(
+                    &page.browser.client,
+                    &resolution.session_id,
+                    deadline.remaining()?,
+                )?;
                 if let Some(drop_cleanup) = drop_cleanup.as_deref_mut() {
                     drop_cleanup.arm_for_install(&resolution);
                 }
-                let expression = locator_script(&resolution.locator_json, index, &dispatch_body);
-                match evaluate_locator_resolution(
-                    &page,
-                    &resolution,
-                    expression,
-                    deadline,
-                    Duration::ZERO,
-                )
-                .await
-                {
+                let (registration, evaluation) = tokio::join!(
+                    registration.wait(),
+                    evaluate_locator_resolution(
+                        &page,
+                        &resolution,
+                        expression,
+                        deadline,
+                        Duration::ZERO,
+                    ),
+                );
+                if let Err(error) = registration {
+                    // The engine sent the script without a registration that the browser
+                    // confirmed. The result of the script stands only when a terminal receipt
+                    // came through the binding: then the binding works and the action is
+                    // complete.
+                    if action_dispatch_guard
+                        .as_ref()
+                        .and_then(PendingActionDispatchGuard::terminal_receipt)
+                        .is_none()
+                    {
+                        return Err(error);
+                    }
+                }
+                match evaluation {
                     Ok(json) => json,
                     Err(error) => {
                         if let Some(receipt) = action_dispatch_guard
@@ -38076,22 +38314,6 @@ async fn evaluate_locator_fill_for_page(
                 result["type"] = Value::String("pending".to_string());
                 return Ok(result.to_string());
             }
-            let ready_expression = fill_guard_ready_expression(&guard_key)?;
-            let ready_json = evaluate_locator_resolution(
-                &page,
-                &resolution,
-                ready_expression,
-                deadline,
-                Duration::ZERO,
-            )
-            .await?;
-            let ready =
-                decode_runtime_serialized_value(serde_json::from_str::<Value>(&ready_json)?)
-                    .as_bool();
-            if ready != Some(true) {
-                result["type"] = Value::String("pending".to_string());
-                return Ok(result.to_string());
-            }
             let dispatch_guard = action_dispatch_guard.as_ref().ok_or_else(|| {
                 RwError::Message("native fill dispatch was not registered".to_string())
             })?;
@@ -38119,30 +38341,44 @@ return null;
                 dispatch_id = serde_json::to_string(dispatch_guard.dispatch_id())?,
                 dispatch_token = serde_json::to_string(dispatch_guard.token())?,
             );
-            let commitment = evaluate_locator_resolution(
+            // One command does the settle, the ready check and the commencing receipt. The
+            // page sends the receipt in the task of the ready check, so no task of the page
+            // runs between the two, and the insert follows one round trip sooner.
+            let ready_expression = fill_guard_ready_expression(&guard_key)?;
+            let settle_expression = format!(
+                "({ready_expression}).then(ready => {{\nif (ready) {commitment_expression};\nreturn ready;\n}})"
+            );
+            let ready = match evaluate_locator_resolution(
                 &page,
                 &resolution,
-                commitment_expression,
+                settle_expression,
                 deadline,
                 Duration::ZERO,
             )
-            .await;
-            if let Err(error) = commitment {
-                if is_locator_wait_context_loss(&error) {
-                    if let Some(receipt) = dispatch_guard.terminal_receipt() {
-                        if let Some(terminal) = locator_wait_terminal_error(&page) {
-                            return Err(terminal);
-                        }
-                        return Ok(receipt);
-                    }
+            .await
+            {
+                Ok(ready_json) => {
+                    decode_runtime_serialized_value(serde_json::from_str::<Value>(&ready_json)?)
+                        .as_bool()
+                        == Some(true)
+                }
+                // The page sent the receipt, and then the browser destroyed the context before
+                // the answer. The insert was not sent, so the next attempt can start again.
+                Err(error)
+                    if dispatch_guard.has_commencing_receipt()
+                        && is_locator_wait_context_loss(&error) =>
+                {
                     if let Some(terminal) = locator_wait_terminal_error(&page) {
                         return Err(terminal);
                     }
-                    result["ok"] = Value::Bool(false);
-                    result["type"] = Value::String("pending".to_string());
-                    return Ok(result.to_string());
+                    false
                 }
-                return Err(error);
+                // Each other error fails the attempt.
+                Err(error) => return Err(error),
+            };
+            if !ready {
+                result["type"] = Value::String("pending".to_string());
+                return Ok(result.to_string());
             }
             if !dispatch_guard.has_commencing_receipt() {
                 return Err(RwError::Message(
@@ -51393,28 +51629,54 @@ async fn enable_action_dispatch_binding_for_session(
     session_id: &str,
     timeout: Duration,
 ) -> RwResult<()> {
-    match client
-        .send(
+    enqueue_action_dispatch_binding(client, session_id, timeout)?
+        .wait()
+        .await
+}
+
+/// A registration of the action binding that the engine wrote and the browser did not answer
+/// yet. A caller that drops it without `wait()` loses the answer of the browser.
+#[must_use = "the answer of the browser arrives only through `wait()`"]
+struct ActionDispatchBindingRegistration(QueuedCdpCommand);
+
+impl ActionDispatchBindingRegistration {
+    async fn wait(self) -> RwResult<()> {
+        match self.0.wait().await {
+            Ok(_) => Ok(()),
+            Err(RwError::Cdp { message, .. }) if message.contains("already exists") => Ok(()),
+            // The browser rejected the registration. The action must not run without its
+            // binding.
+            Err(error @ RwError::Cdp { .. }) => Err(RwError::Message(format!(
+                "Rustwright action dispatch binding registration failed: {error}"
+            ))),
+            // Each other error keeps its type, as for each other command of the action. So a
+            // deadline that ends in this command is a timeout of the action, and a connection
+            // to the browser that drops is a closed browser. A page whose session is gone is
+            // not in this group: the browser answers the command with a protocol error, which
+            // is the rejection above.
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Writes the registration of the action binding and returns before the browser answers.
+///
+/// The browser runs the commands of one session in the order of their arrival. So a command
+/// that the caller writes after this one finds the binding in each world that exists now, and
+/// the caller can wait for the two answers together.
+fn enqueue_action_dispatch_binding(
+    client: &CdpClient,
+    session_id: &str,
+    timeout: Duration,
+) -> RwResult<ActionDispatchBindingRegistration> {
+    client
+        .enqueue(
             "Runtime.addBinding",
             json!({ "name": ACTION_DISPATCH_BINDING_NAME }),
             Some(session_id),
             timeout,
         )
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(RwError::Cdp { message, .. }) if message.contains("already exists") => Ok(()),
-        // The browser rejected the registration. The action must not run without its binding.
-        Err(error @ RwError::Cdp { .. }) => Err(RwError::Message(format!(
-            "Rustwright action dispatch binding registration failed: {error}"
-        ))),
-        // Each other error keeps its type, as for each other command of the action. So a
-        // deadline that ends in this command is a timeout of the action, and a connection to
-        // the browser that drops is a closed browser. A page whose session is gone is not in
-        // this group: the browser answers the command with a protocol error, which is the
-        // rejection above.
-        Err(error) => Err(error),
-    }
+        .map(ActionDispatchBindingRegistration)
 }
 
 async fn enable_file_chooser_intercept_for_session(
