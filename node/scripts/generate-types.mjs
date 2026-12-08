@@ -15,12 +15,25 @@ export interface LaunchOptions {
   userDataDir?: string;
   env?: Record<string, string | number | boolean>;
   chromiumSandbox?: boolean;
-  proxy?: {
-    server: string;
-    bypass?: string;
-    username?: string;
-    password?: string;
-  };
+  proxy?: ProxySettings;
+  /** Waits this number of milliseconds after each navigation and each input action. */
+  slowMo?: number;
+}
+
+export interface ProxySettings {
+  server: string;
+  bypass?: string;
+  username?: string;
+  password?: string;
+}
+
+export interface ConnectOverCDPOptions {
+  /** Extra HTTP headers for the connection request. */
+  headers?: Record<string, string>;
+  /** Limit for the connection in milliseconds. The default is 30000. 0 means no limit. */
+  timeout?: number;
+  /** Waits this number of milliseconds after each navigation and each input action. */
+  slowMo?: number;
 }
 
 export interface GotoOptions {
@@ -55,16 +68,53 @@ export interface ContextOptions {
   timeout?: number;
   /** Default navigation timeout (ms) inherited by pages created from this context. */
   navigationTimeout?: number;
+  /** Starts the context with the network off. */
+  offline?: boolean;
+  /** Proxy for the requests of this context. A username or a password is not supported yet. */
+  proxy?: { server: string; bypass?: string };
+}
+
+export interface Cookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  /** Unix time in seconds. -1 for a session cookie. */
+  expires: number;
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite: 'Strict' | 'Lax' | 'None';
+  partitionKey?: string;
+}
+
+/** Give \`url\`, or \`domain\` and \`path\`. */
+export interface CookieParam {
+  name: string;
+  value: string;
+  url?: string;
+  domain?: string;
+  path?: string;
+  /** Unix time in seconds. Leave it out, or give -1, for a session cookie. */
+  expires?: number;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: 'Strict' | 'Lax' | 'None';
+  partitionKey?: string;
+}
+
+export interface ClearCookiesOptions {
+  name?: string | RegExp;
+  domain?: string | RegExp;
+  path?: string | RegExp;
 }
 
 export class Browser {
-  newPage(): Promise<Page>;
-  /**
-   * Compatibility shim: the alpha Node engine is single-process, so contexts do
-   * NOT provide the storage/cookie isolation of a real Playwright BrowserContext.
-   */
+  /** Opens a page in a new context. \`page.close()\` closes that context too. */
+  newPage(options?: ContextOptions): Promise<Page>;
+  /** Makes a context with its own cookies and storage. */
   newContext(options?: ContextOptions): Promise<BrowserContext>;
   contexts(): BrowserContext[];
+  isConnected(): boolean;
   close(): Promise<void>;
   wsEndpoint(): string;
 }
@@ -73,12 +123,19 @@ export class BrowserContext {
   browser(): Browser;
   pages(): Page[];
   newPage(): Promise<Page>;
+  /** With URLs, returns only the cookies that a request to one of the URLs sends. */
+  cookies(urls?: string | readonly string[]): Promise<Cookie[]>;
+  addCookies(cookies: readonly CookieParam[]): Promise<void>;
+  clearCookies(options?: ClearCookiesOptions): Promise<void>;
+  /** Applies to the open pages of the context and to each page that it opens later. */
+  setOffline(offline: boolean): Promise<void>;
   setDefaultTimeout(timeout: number): void;
   setDefaultNavigationTimeout(timeout: number): void;
   close(): Promise<void>;
 }
 
 export class Page {
+  context(): BrowserContext;
   goto(url: string, options?: GotoOptions): Promise<unknown | null>;
   click(selector: string, options?: ActionOptions): Promise<void>;
   fill(selector: string, value: string, options?: ActionOptions): Promise<void>;
@@ -88,11 +145,22 @@ export class Page {
   screenshot(options?: ScreenshotOptions): Promise<Buffer>;
   setDefaultTimeout(timeout: number): void;
   setDefaultNavigationTimeout(timeout: number): void;
+  /**
+   * A page from \`browser.newPage()\` closes its context here, and \`runBeforeUnload\` has no
+   * effect on it, as in Playwright.
+   */
   close(options?: { timeout?: number; runBeforeUnload?: boolean }): Promise<void>;
 }
 
 export const chromium: {
   launch(options?: LaunchOptions): Promise<Browser>;
+  /**
+   * Attaches to a Chromium that exposes a debugging port, by its HTTP or WebSocket URL.
+   * \`browser.close()\` closes the connection and leaves that browser running.
+   * \`browser.contexts()[0]\` is the default context of that browser.
+   */
+  connectOverCDP(endpointURL: string, options?: ConnectOverCDPOptions): Promise<Browser>;
+  connectOverCDP(options: ConnectOverCDPOptions & { endpointURL: string }): Promise<Browser>;
   executablePath(): Promise<string>;
 };
 

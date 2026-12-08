@@ -204,6 +204,19 @@ pub async fn launch_chromium(options_json: String) -> Result<Browser> {
     Ok(Browser { inner })
 }
 
+#[napi(js_name = "connectOverCdp")]
+pub async fn connect_over_cdp(
+    endpoint: String,
+    timeout: Option<f64>,
+    headers_json: Option<String>,
+) -> Result<Browser> {
+    let inner = blocking(move || {
+        rw::rustwright_connect_over_cdp_json(&endpoint, timeout, headers_json.as_deref())
+    })
+    .await?;
+    Ok(Browser { inner })
+}
+
 #[napi]
 pub struct Browser {
     inner: rw::RustwrightBrowser,
@@ -211,13 +224,6 @@ pub struct Browser {
 
 #[napi]
 impl Browser {
-    #[napi(js_name = "newPage")]
-    pub async fn new_page(&self) -> Result<Page> {
-        let browser = self.inner.clone();
-        let inner = blocking(move || browser.new_page()).await?;
-        Ok(Page { inner })
-    }
-
     #[napi]
     pub async fn close(&self) -> Result<()> {
         let browser = self.inner.clone();
@@ -227,6 +233,77 @@ impl Browser {
     #[napi(js_name = "wsEndpoint")]
     pub fn ws_endpoint(&self) -> String {
         self.inner.ws_endpoint()
+    }
+
+    #[napi(js_name = "isConnected")]
+    pub fn is_connected(&self) -> bool {
+        self.inner.is_connected()
+    }
+
+    #[napi(js_name = "newContext")]
+    pub async fn new_context(&self, options_json: Option<String>) -> Result<BrowserContext> {
+        let browser = self.inner.clone();
+        let inner = blocking(move || browser.new_context(options_json.as_deref())).await?;
+        Ok(BrowserContext { inner })
+    }
+
+    #[napi(js_name = "defaultContext")]
+    pub fn default_context(&self) -> BrowserContext {
+        BrowserContext {
+            inner: self.inner.default_context(),
+        }
+    }
+}
+
+#[napi]
+pub struct BrowserContext {
+    inner: rw::RustwrightBrowserContext,
+}
+
+#[napi]
+impl BrowserContext {
+    #[napi(js_name = "newPage")]
+    pub async fn new_page(&self) -> Result<Page> {
+        let context = self.inner.clone();
+        let inner = blocking(move || context.new_page()).await?;
+        Ok(Page { inner })
+    }
+
+    #[napi]
+    pub async fn pages(&self, timeout: Option<f64>) -> Result<Vec<Page>> {
+        let context = self.inner.clone();
+        let pages = blocking(move || context.pages(timeout)).await?;
+        Ok(pages.into_iter().map(|inner| Page { inner }).collect())
+    }
+
+    #[napi]
+    pub async fn cookies(&self, urls: Vec<String>) -> Result<String> {
+        let context = self.inner.clone();
+        blocking(move || context.cookies(&urls)).await
+    }
+
+    #[napi(js_name = "addCookies")]
+    pub async fn add_cookies(&self, cookies_json: String) -> Result<()> {
+        let context = self.inner.clone();
+        blocking(move || context.add_cookies(&cookies_json)).await
+    }
+
+    #[napi(js_name = "clearCookies")]
+    pub async fn clear_cookies(&self) -> Result<()> {
+        let context = self.inner.clone();
+        blocking(move || context.clear_cookies()).await
+    }
+
+    #[napi(js_name = "setOffline")]
+    pub async fn set_offline(&self, offline: bool) -> Result<()> {
+        let context = self.inner.clone();
+        blocking(move || context.set_offline(offline)).await
+    }
+
+    #[napi]
+    pub async fn close(&self, timeout: Option<f64>) -> Result<()> {
+        let context = self.inner.clone();
+        blocking(move || context.close(timeout)).await
     }
 }
 

@@ -86,15 +86,33 @@ class RecordingPage {
   }
 }
 
-class RecordingBrowser {
-  constructor() {
-    this.pages = [];
+class RecordingContext {
+  constructor(browser) {
+    this.browser = browser;
+    this.closeCalls = 0;
   }
 
   async newPage() {
     const page = new RecordingPage();
-    this.pages.push(page);
+    this.browser.pages.push(page);
     return page;
+  }
+
+  async close() {
+    this.closeCalls += 1;
+  }
+}
+
+class RecordingBrowser {
+  constructor() {
+    this.pages = [];
+    this.contexts = [];
+  }
+
+  async newContext() {
+    const context = new RecordingContext(this);
+    this.contexts.push(context);
+    return context;
   }
 
   async close() {}
@@ -181,6 +199,7 @@ test('context defaults populate context slots on existing and future pages', asy
   assert.deepEqual(browser.contexts(), [context]);
   await context.close();
   assert.deepEqual(browser.contexts(), []);
-  assert.equal(callsNamed(firstInner, 'close').length, 1);
-  assert.equal(callsNamed(secondInner, 'close').length, 1);
+  // The engine closes the pages of a context when it closes the context.
+  assert.equal(inner.contexts[0].closeCalls, 1);
+  assert.deepEqual(context.pages(), []);
 });
