@@ -22,6 +22,14 @@ All notable user-facing changes to Rustwright are documented in this file.
   not answer the mouse move before the timeout, the press and the release can
   still reach the page later. A click with a `delay` sends its press and
   release one at a time, as before.
+- `fill()` needs fewer round trips to the browser. A `fill()` of text into an
+  input, a textarea or an editable element saves 3 round trips. For example, a
+  fill of non-empty text needs 5 round trips, not 8, after the first action in
+  a document. A `fill()` of an input with a value type, for example `date`,
+  `color` or `range`, saves 2 round trips. On a local browser the gain is too
+  small to measure. Over a remote connection, for example `connect_over_cdp()`
+  to a cloud browser, each saved round trip saves one round-trip time of the
+  connection.
 
 ### Fixed
 
@@ -30,6 +38,10 @@ All notable user-facing changes to Rustwright are documented in this file.
 - The `goto` of the Node package, of the Rust crate and of the C API now raises `Page.goto: Download is starting` for a URL that starts a download, as the Python API does. Before, it raised `Page.goto: net::ERR_ABORTED at <url>`. Code that looks for `ERR_ABORTED` to find a download must look for the new message.
 - Fixed the error of an action whose timeout ends while the engine registers its action binding, for example `page.fill()` on an input that stays read-only. In a few of 1,000 runs with a short timeout, the call failed with `Rustwright action dispatch binding registration failed: timed out after 0 ms`. It now fails with its normal timeout error, which names the last state of the element. If the connection to the browser drops at that moment, the call now fails with the error of a closed browser.
 - Fixed `page.screenshot()` right after a navigation. For a moment after a navigation, the browser has no frame of the new page to copy, and it answers `Unable to capture screenshot`. Rustwright returned that answer as an error. So a new page, `goto()` and then `screenshot()` failed intermittently. Rustwright now sends the capture again, up to 5 times with short pauses. A new try counts only while the page shows the document that the screenshot started with: if the page navigates during the call, the call returns the error, as before.
+- A `fill()` of an input with a value type (for example `date`, `color` or
+  `range`) now checks for its action binding before it sets the value. Before,
+  a fill that failed because the binding was missing could leave the new value
+  in the input with no `input` or `change` event.
 
 ## [0.3.1] - 2026-11-24
 
