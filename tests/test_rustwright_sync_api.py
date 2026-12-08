@@ -16260,20 +16260,16 @@ def test_concurrent_locator_fills_keep_dispatch_bound_to_each_target():
             first_connection = None
             second_connection = None
             try:
-                launched_page = await launched.new_page()
                 target_url = data_url("<input id='a'><input id='b'>")
-                await launched_page.goto(target_url)
-
                 first_connection = await playwright.chromium.connect_over_cdp(
                     launched._ws_endpoint
                 )
+                # The page must be in the default context of the browser. A CDP connection
+                # does not list a page of `launched.new_page()`, which has its own context.
+                first_page = await first_connection.contexts[0].new_page()
+                await first_page.goto(target_url)
                 second_connection = await playwright.chromium.connect_over_cdp(
                     launched._ws_endpoint
-                )
-                first_page = next(
-                    page
-                    for page in first_connection.contexts[0].pages
-                    if page.url == target_url
                 )
                 second_page = next(
                     page
