@@ -44,6 +44,8 @@ All notable user-facing changes to Rustwright are documented in this file.
   a fill that failed because the binding was missing could leave the new value
   in the input with no `input` or `change` event.
 - Fixed `page.goto(url, wait_until="commit")`, which returned before the document committed. Rustwright ended the wait when the response arrived, so `page.url` was still the old URL right after the call, and a call that came at once could run in the old document. The wait now ends when the browser reports the commit of the new document, as in Playwright.
+- Fixed `page.goto()` that started while the page before it was still loading. The `load` or `DOMContentLoaded` event of that page could end the wait of the new navigation, so the call returned before the new page reached the requested load state. For example, `document.readyState` was `interactive` after a `goto()` with the default `wait_until="load"`. The wait now ignores these events until the new document commits.
+- Fixed `page.goto("about:blank", wait_until="networkidle")`, which raised a timeout error after 500 ms. The document has no response, and the wait took the end of its idle time for the deadline of the navigation. The call now returns `None` when the network was idle for 500 ms, as in Playwright.
 
 ## [0.3.1] - 2026-11-24
 
