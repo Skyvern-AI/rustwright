@@ -30,6 +30,7 @@ All notable user-facing changes to Rustwright are documented in this file.
   small to measure. Over a remote connection, for example `connect_over_cdp()`
   to a cloud browser, each saved round trip saves one round-trip time of the
   connection.
+- `page.goto()` to a URL that makes no request for a document, for example `about:blank`, now returns when the document commits and the requested load state arrives, for the load states `commit`, `domcontentloaded` and `load`. Before, Rustwright waited 250 ms more for a response that such a navigation never has.
 
 ### Fixed
 
@@ -42,6 +43,7 @@ All notable user-facing changes to Rustwright are documented in this file.
   `range`) now checks for its action binding before it sets the value. Before,
   a fill that failed because the binding was missing could leave the new value
   in the input with no `input` or `change` event.
+- Fixed `page.goto(url, wait_until="commit")`, which returned before the document committed. Rustwright ended the wait when the response arrived, so `page.url` was still the old URL right after the call, and a call that came at once could run in the old document. The wait now ends when the browser reports the commit of the new document, as in Playwright.
 
 ## [0.3.1] - 2026-11-24
 
