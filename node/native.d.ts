@@ -19,6 +19,21 @@ export declare class BrowserContext {
   close(timeout?: number | undefined | null): Promise<void>
 }
 
+/**
+ * The navigations of the main frame of one page, from the call of `watchNavigations()` to
+ * the call of `close()`.
+ */
+export declare class NavigationWatcher {
+  /**
+   * The URL of the next navigation, also of one in the same document. `null` after
+   * `timeout` milliseconds with no navigation, and after `close()`. Fails when no further
+   * navigation can come, for example after the browser disconnected.
+   */
+  next(timeout: number): Promise<string | null>
+  /** Stops the recording. The engine then drops the navigations that nobody read. */
+  close(): void
+}
+
 export declare class Page {
   targetId(): string
   setDefaultTimeout(timeout: number): void
@@ -26,6 +41,19 @@ export declare class Page {
   setContextDefaultTimeout(timeout: number): void
   setContextDefaultNavigationTimeout(timeout: number): void
   goto(url: string, waitUntil?: string | undefined | null, timeout?: number | undefined | null, referer?: string | undefined | null): Promise<string>
+  /** The URL of the main frame, from the navigation events that the engine received. */
+  url(): string
+  /**
+   * The time limit of a navigation call in milliseconds: the given value, or the default
+   * of the page or of its context. A call with no limit gives 24 hours.
+   */
+  navigationTimeout(timeout?: number | undefined | null): number
+  reload(waitUntil?: string | undefined | null, timeout?: number | undefined | null): Promise<string>
+  goBack(waitUntil?: string | undefined | null, timeout?: number | undefined | null): Promise<string>
+  goForward(waitUntil?: string | undefined | null, timeout?: number | undefined | null): Promise<string>
+  waitForLoadState(state?: string | undefined | null, timeout?: number | undefined | null): Promise<void>
+  /** Starts to record the navigations of the main frame. `waitForURL()` reads them. */
+  watchNavigations(): NavigationWatcher
   click(selector: string, timeout?: number | undefined | null): Promise<void>
   fill(selector: string, value: string, timeout?: number | undefined | null): Promise<void>
   title(timeout?: number | undefined | null): Promise<string>

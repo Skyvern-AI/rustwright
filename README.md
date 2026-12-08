@@ -341,7 +341,7 @@ See [`LIMITATIONS.md`](LIMITATIONS.md) for detail.
 - **Alpha** — API shape covered; full **behavioral** parity not yet proven.
 - **API coverage** — ~96% of Playwright's Python sync API (**515 of 536** methods; **411** exercised by the shared parity registry); the async API provides **488 of 536**. Full report: [`docs/PARITY.md`](docs/PARITY.md).
 - **Chromium only** — Firefox and WebKit error explicitly.
-- **Node bindings are early** — a subset of the surface is bridged (`launch`, `connectOverCDP`, browser contexts with cookies and offline mode, `newPage`, `goto`, `click`, `fill`, `title`, `textContent`, `evaluate`, `screenshot`, `close`); routing, tracing, and locators are Python-only for now.
+- **Node bindings are early** — a subset of the surface is bridged (`launch`, `connectOverCDP`, browser contexts with cookies and offline mode, `newPage`, `goto`, `reload`, `goBack`, `goForward`, `waitForLoadState`, `waitForURL`, `errors.TimeoutError`, `click`, `fill`, `title`, `textContent`, `evaluate`, `screenshot`, `close`); routing, tracing, and locators are Python-only for now.
 - **Async concurrency (Python)** — the async API wraps the sync engine via threads; recommended for **≈≤25 concurrent workflows/process**, not high fan-out.
 - **OOPIF** — residual gaps in non-main-frame `JSHandle` follow-ups and drag/screenshot/bounding-box.
 - **Automation detection is partial** — 3 of 4 public fingerprint targets clean in local runs (CreepJS still detects headless). **No undetectability promise.**

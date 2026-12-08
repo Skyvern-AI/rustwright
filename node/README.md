@@ -40,9 +40,11 @@ Currently bridged: `chromium.launch()`, `chromium.connectOverCDP()`,
 `browser.isConnected()`, `browser.close()`, `context.newPage()`,
 `context.pages()`, `context.cookies()`, `context.addCookies()`,
 `context.clearCookies()`, `context.setOffline()`, `context.close()`,
-`page.goto()`, `page.click()`, `page.fill()`, `page.title()`,
+`page.goto()`, `page.reload()`, `page.goBack()`, `page.goForward()`,
+`page.url()`, `page.waitForLoadState()`, `page.waitForURL()`,
+`page.waitForTimeout()`, `page.click()`, `page.fill()`, `page.title()`,
 `page.textContent()`, `page.evaluate()`, `page.screenshot()`,
-`page.context()`, and `page.close()`.
+`page.context()`, `page.close()`, and `errors.TimeoutError`.
 Not yet bridged: most context options, routes, downloads, tracing, workers,
 event waiters, JS handles, locators as first-class objects, Firefox, and WebKit.
 
@@ -80,6 +82,36 @@ const page = context.pages()[0] ?? (await context.newPage());
 console.log(await page.title());
 await browser.close(); // closes the connection and leaves that browser running
 ```
+
+A call that runs out of time fails with `errors.TimeoutError`, as in Playwright:
+
+```js
+import { chromium, errors } from 'rustwright';
+
+try {
+  await page.waitForURL('**/dashboard', { timeout: 5000 });
+} catch (error) {
+  if (error instanceof errors.TimeoutError) console.log(error.message);
+  // page.waitForURL: Timeout 5000ms exceeded.
+}
+```
+
+When `click()` or `fill()` runs out of time, the message also has a `Call log:`
+part with the state that still blocked the element, for example
+`element is not visible`.
+
+`reload()`, `goBack()`, `goForward()`, `waitForLoadState()` and `waitForURL()`
+use the navigation timeout of the page: the `timeout` option, else
+`page.setDefaultNavigationTimeout()`, else the default of the context, else
+30 seconds. `waitForURL()` takes a glob (`*` inside one path segment, `**`
+across segments, `{a,b}` for alternatives), a regular expression, or a function
+that gets a `URL`. `waitForURL()` stops with an error when the page closes or
+crashes before a URL matches. `waitForTimeout()` stops with an error when this
+package closes the page, its context, or its browser.
+
+`waitForLoadState('networkidle')` waits for the load and then 500 ms. It does
+not look at the requests that are open. `goto()` with
+`waitUntil: 'networkidle'` does.
 
 `connectOverCDP()` takes the options `headers`, `timeout`, and `slowMo`.
 `launch()` also takes `slowMo`: Rustwright then waits that number of

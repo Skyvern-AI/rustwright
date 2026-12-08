@@ -800,6 +800,13 @@ This table is parsed from `node/README.md`; it does not infer capabilities from 
 | `context.setOffline()` | ✅ bridged |
 | `context.close()` | ✅ bridged |
 | `page.goto()` | ✅ bridged |
+| `page.reload()` | ✅ bridged |
+| `page.goBack()` | ✅ bridged |
+| `page.goForward()` | ✅ bridged |
+| `page.url()` | ✅ bridged |
+| `page.waitForLoadState()` | ✅ bridged |
+| `page.waitForURL()` | ✅ bridged |
+| `page.waitForTimeout()` | ✅ bridged |
 | `page.click()` | ✅ bridged |
 | `page.fill()` | ✅ bridged |
 | `page.title()` | ✅ bridged |
@@ -808,6 +815,7 @@ This table is parsed from `node/README.md`; it does not infer capabilities from 
 | `page.screenshot()` | ✅ bridged |
 | `page.context()` | ✅ bridged |
 | `page.close()` | ✅ bridged |
+| `errors.TimeoutError` | ✅ bridged |
 | most context options | ❌ not yet bridged |
 | routes | ❌ not yet bridged |
 | downloads | ❌ not yet bridged |

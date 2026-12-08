@@ -66,6 +66,179 @@ async function paced(browser, operation) {
   }
 }
 
+const TARGET_CLOSED_MESSAGE = 'Target page, context or browser has been closed';
+
+// A test from the start of the text, also for a global or a sticky expression.
+function regExpMatches(regExp, text) {
+  regExp.lastIndex = 0;
+  return regExp.test(text);
+}
+
+class TimeoutError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'TimeoutError';
+  }
+}
+
+// The message of Playwright for a call that runs out of time. `detail` is what the engine
+// reports about the wait, for example the state that still blocked an element. It goes into
+// the call log, where Playwright puts its own report.
+function timeoutError(apiName, milliseconds, detail) {
+  const callLog = detail ? `\nCall log:\n  - ${detail}` : '';
+  return new TimeoutError(`${apiName}: Timeout ${milliseconds}ms exceeded.${callLog}`);
+}
+
+// The addon puts the kind of each of its errors in front of the message: the kind, U+0001,
+// the message. The kind `timeout:<milliseconds>` becomes a `TimeoutError`, as in Playwright,
+// and the message after it is the detail of the timeout, which can be empty. The kind `error`
+// becomes an `Error`. An error from somewhere else has no kind and stays as it is.
+function fromAddon(error, apiName) {
+  const tagged = error instanceof Error && typeof error.message === 'string' ? error.message : '';
+  const split = tagged.indexOf('\u0001');
+  if (split === -1) return error;
+  const kind = tagged.slice(0, split);
+  const message = tagged.slice(split + 1);
+  const timeout = /^timeout:(\d+)$/.exec(kind);
+  if (timeout) return timeoutError(apiName, timeout[1], message);
+  // Another text in front of U+0001 is not a kind of the addon.
+  return kind === 'error' ? new Error(message) : error;
+}
+
+// Waits for a call of the addon and gives its error the form that this package documents.
+async function addonCall(apiName, operation) {
+  try {
+    return await operation;
+  } catch (error) {
+    throw fromAddon(error, apiName);
+  }
+}
+
+function timeoutOption(options) {
+  return options.timeout == null ? undefined : Number(options.timeout);
+}
+
+function waitUntilOption(options) {
+  return options.waitUntil == null ? undefined : String(options.waitUntil);
+}
+
+const LOAD_STATES = new Set(['load', 'domcontentloaded', 'networkidle', 'commit']);
+
+const REGEX_SPECIAL = new Set(['$', '^', '+', '.', '*', '(', ')', '|', '\\', '?', '{', '}', '[', ']']);
+
+// The URL glob of Playwright. `*` matches inside one path segment and `**` matches across
+// segments. `{a,b}` matches one of its parts, and a group cannot contain a group. A backslash
+// makes the next character literal. Each other character is literal, also `?`.
+function globToRegExp(glob) {
+  const invalid = (reason) => new Error(`Invalid glob pattern ${JSON.stringify(glob)}: ${reason}`);
+  let source = '^';
+  let inGroup = false;
+  for (let index = 0; index < glob.length; index += 1) {
+    const char = glob[index];
+    if (char === '\\' && index + 1 < glob.length) {
+      index += 1;
+      source += REGEX_SPECIAL.has(glob[index]) ? `\\${glob[index]}` : glob[index];
+    } else if (char === '*') {
+      const before = glob[index - 1];
+      let stars = 1;
+      while (glob[index + 1] === '*') {
+        stars += 1;
+        index += 1;
+      }
+      if (stars === 1) {
+        source += '([^/]*)';
+      } else if (glob[index + 1] !== '/') {
+        source += '(.*)';
+      } else {
+        // `/**/` also matches one slash.
+        source += before === '/' ? '((.+/)|)' : '(.*/)';
+        index += 1;
+      }
+    } else if (char === '{') {
+      if (inGroup) throw invalid("nested '{' is not supported");
+      inGroup = true;
+      source += '(';
+    } else if (char === '}') {
+      if (!inGroup) throw invalid("unmatched '}'");
+      inGroup = false;
+      source += ')';
+    } else if (char === ',' && inGroup) {
+      source += '|';
+    } else {
+      source += REGEX_SPECIAL.has(char) || char === ',' ? `\\${char}` : char;
+    }
+  }
+  if (inGroup) throw invalid("unmatched '{'");
+  return new RegExp(`${source}$`);
+}
+
+// A glob that does not start with `*` gets the form that the browser reports for a URL: a
+// scheme and a host in lower case, no default port, and `/` for an empty path. A part between
+// two slashes that has a glob character goes through the URL parser as a placeholder, so the
+// parser does not change that character.
+function normalizeUrlGlob(glob) {
+  if (glob.startsWith('*')) return glob;
+  glob = glob.replaceAll('\\\\?', '?');
+  if (/^(about|data|chrome|edge|file):/.test(glob)) return glob;
+  const originals = new Map();
+  const placeholder = (original, replacement) => {
+    if (original.length === 0) return '';
+    originals.set(replacement, original);
+    return replacement;
+  };
+  const relative = glob
+    .split('/')
+    .map((part, index) => {
+      if (part === '.' || part === '..' || part === '') return part;
+      // A scheme with a glob, such as `http*:`, must stay a web scheme for the parser.
+      if (index === 0 && part.endsWith(':')) return /[*{]/.test(part) ? placeholder(part, 'http:') : part;
+      if (!/[*?{}\\]/.test(part)) return part;
+      const question = part.indexOf('?');
+      if (question === -1) return placeholder(part, `$_${index}_$`);
+      return (
+        placeholder(part.slice(0, question), `$_${index}_$`) +
+        placeholder(part.slice(question), `?$_${index}_$`)
+      );
+    })
+    .join('/');
+  let url;
+  try {
+    url = new URL(relative);
+  } catch {
+    return glob;
+  }
+  let resolved = url.toString();
+  for (const [replacement, original] of originals) {
+    const value = url.origin.includes(replacement) ? original.toLowerCase() : original;
+    resolved = resolved.replace(replacement, () => value);
+  }
+  return resolved;
+}
+
+// The URL argument of `waitForURL()`: a glob, a regular expression, a URLPattern, or a
+// function that gets a URL object.
+function urlMatcher(match) {
+  if (match === undefined || match === '') return () => true;
+  if (typeof match === 'string') match = globToRegExp(normalizeUrlGlob(match));
+  if (match instanceof RegExp) return (url) => regExpMatches(match, url);
+  if (typeof globalThis.URLPattern === 'function' && match instanceof globalThis.URLPattern) {
+    return (url) => match.test(url);
+  }
+  if (typeof match !== 'function') {
+    throw new Error('url parameter should be string, RegExp, URLPattern or function');
+  }
+  return (url) => {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return false;
+    }
+    // An error of the function goes to the caller of `waitForURL()`, as in Playwright.
+    return Boolean(match(parsed));
+  };
+}
+
 function normalizeScreenshotOptions(options = {}) {
   if (options == null) return {};
   const out = {};
@@ -85,7 +258,12 @@ function encodeEvaluateArg(arg) {
 }
 
 function decodeWireValue(wireJson) {
-  return native.decodeWire(wireJson);
+  try {
+    return native.decodeWire(wireJson);
+  } catch (error) {
+    // The decoder makes no timeout, so the error needs no name of a call.
+    throw fromAddon(error);
+  }
 }
 
 function parseRustJson(json) {
@@ -140,7 +318,8 @@ class Browser {
   async newContext(options = {}) {
     const normalized = normalizeContextOptions(options);
     const nativeOptions = JSON.stringify({ offline: normalized.offline, proxy: normalized.proxy });
-    const context = new BrowserContext(this, await this._inner.newContext(nativeOptions), normalized);
+    const inner = await addonCall('browser.newContext', this._inner.newContext(nativeOptions));
+    const context = new BrowserContext(this, inner, normalized);
     this._contexts.push(context);
     return context;
   }
@@ -154,7 +333,7 @@ class Browser {
   }
 
   async close() {
-    await this._inner.close();
+    await addonCall('browser.close', this._inner.close());
     for (const context of this._contexts.splice(0)) context._markClosed();
   }
 
@@ -175,10 +354,7 @@ function normalizeCookieUrls(urls) {
 // empty string was no filter.
 function cookieFieldMatches(value, filter) {
   if (filter == null) return true;
-  if (filter instanceof RegExp) {
-    filter.lastIndex = 0;
-    return filter.test(value);
-  }
+  if (filter instanceof RegExp) return regExpMatches(filter, value);
   return value === filter;
 }
 
@@ -230,32 +406,35 @@ class BrowserContext {
 
   async newPage() {
     if (this._ownerPage) throw new Error('Please use browser.newContext()');
-    if (this._closed) throw new Error('Target page, context or browser has been closed');
-    const inner = await this._inner.newPage();
+    if (this._closed) throw new Error(TARGET_CLOSED_MESSAGE);
+    const inner = await addonCall('browserContext.newPage', this._inner.newPage());
     // A `close()` that ran during the creation also closed this page.
-    if (this._closed) throw new Error('Target page, context or browser has been closed');
+    if (this._closed) throw new Error(TARGET_CLOSED_MESSAGE);
     return this._adoptPage(inner);
   }
 
   // Returns the cookies of this context. With URLs, returns only the cookies that a request
   // to one of the URLs sends.
   async cookies(urls) {
-    return JSON.parse(await this._inner.cookies(normalizeCookieUrls(urls)));
+    const cookies = this._inner.cookies(normalizeCookieUrls(urls));
+    return JSON.parse(await addonCall('browserContext.cookies', cookies));
   }
 
   async addCookies(cookies) {
-    await this._inner.addCookies(JSON.stringify(cookies === undefined ? null : cookies));
+    const added = this._inner.addCookies(JSON.stringify(cookies === undefined ? null : cookies));
+    await addonCall('browserContext.addCookies', added);
   }
 
   // Removes the cookies of this context. With `name`, `domain` or `path` (a string or a
   // regular expression each), removes only the cookies that match each given filter.
   async clearCookies(options = {}) {
     if (options == null) options = {};
+    const apiName = 'browserContext.clearCookies';
     if (options.name == null && options.domain == null && options.path == null) {
-      await this._inner.clearCookies();
+      await addonCall(apiName, this._inner.clearCookies());
       return;
     }
-    const matching = JSON.parse(await this._inner.cookies([])).filter(
+    const matching = JSON.parse(await addonCall(apiName, this._inner.cookies([]))).filter(
       (cookie) =>
         cookieFieldMatches(cookie.name, options.name) &&
         cookieFieldMatches(cookie.domain, options.domain) &&
@@ -266,12 +445,13 @@ class BrowserContext {
     // The browser then removes it. Playwright 1.59 removed all cookies and added the others
     // again. The value stays, because a browser can reject a cookie with an
     // empty name and an empty value.
-    await this._inner.addCookies(JSON.stringify(matching.map((cookie) => ({ ...cookie, expires: 0 }))));
+    const expired = JSON.stringify(matching.map((cookie) => ({ ...cookie, expires: 0 })));
+    await addonCall(apiName, this._inner.addCookies(expired));
   }
 
   // Applies to the open pages of this context and to each page that it opens later.
   async setOffline(offline) {
-    await this._inner.setOffline(Boolean(offline));
+    await addonCall('browserContext.setOffline', this._inner.setOffline(Boolean(offline)));
   }
 
   setDefaultTimeout(timeout) {
@@ -290,7 +470,7 @@ class BrowserContext {
 
   _markClosed() {
     this._closed = true;
-    this._pages.length = 0;
+    for (const page of this._pages.splice(0)) page._markClosed();
     const index = this._browser._contexts.indexOf(this);
     if (index !== -1) this._browser._contexts.splice(index, 1);
   }
@@ -312,7 +492,7 @@ class BrowserContext {
       if (this._closed) return Promise.resolve();
       // From here, `newPage()` fails.
       this._closed = true;
-      this._closing = this._inner.close(timeout).then(
+      this._closing = addonCall('browserContext.close', this._inner.close(timeout)).then(
         () => this._markClosed(),
         (error) => {
           this._closed = false;
@@ -329,6 +509,16 @@ class Page {
   constructor(inner, context) {
     this._inner = inner;
     this._context = context || null;
+    this._closed = false;
+    // One function for each `waitForTimeout()` in progress. The function ends that wait.
+    this._timeoutWaits = new Set();
+  }
+
+  // This package closed the page, its context, or its browser.
+  _markClosed() {
+    this._closed = true;
+    for (const end of this._timeoutWaits) end();
+    this._timeoutWaits.clear();
   }
 
   context() {
@@ -347,64 +537,157 @@ class Page {
     this._inner.setDefaultNavigationTimeout(Number(timeout));
   }
 
+  // The URL of the main frame.
+  url() {
+    return this._inner.url();
+  }
+
+  // A navigation: the engine call, the wait of `slowMo`, and the response of the main
+  // document, or null when the navigation has none.
+  async _navigate(apiName, operation) {
+    const response = await paced(this._browser, addonCall(apiName, operation));
+    return response === 'null' ? null : parseRustJson(response);
+  }
+
   async goto(url, options = {}) {
-    const response = await paced(
-      this._browser,
+    return this._navigate(
+      'page.goto',
       this._inner.goto(
         String(url),
-        options.waitUntil == null ? undefined : String(options.waitUntil),
-        options.timeout == null ? undefined : Number(options.timeout),
+        waitUntilOption(options),
+        timeoutOption(options),
         options.referer == null ? undefined : String(options.referer)
       )
     );
-    return response === 'null' ? null : parseRustJson(response);
+  }
+
+  async reload(options = {}) {
+    return this._navigate('page.reload', this._inner.reload(waitUntilOption(options), timeoutOption(options)));
+  }
+
+  // Returns null when the history has no entry in that direction.
+  async goBack(options = {}) {
+    return this._navigate('page.goBack', this._inner.goBack(waitUntilOption(options), timeoutOption(options)));
+  }
+
+  async goForward(options = {}) {
+    return this._navigate(
+      'page.goForward',
+      this._inner.goForward(waitUntilOption(options), timeoutOption(options))
+    );
+  }
+
+  // Waits until the document has the load state: `load` (the default), `domcontentloaded`,
+  // `networkidle` or `commit`.
+  async waitForLoadState(state, options = {}) {
+    await addonCall(
+      'page.waitForLoadState',
+      this._inner.waitForLoadState(state == null ? undefined : String(state), timeoutOption(options))
+    );
+  }
+
+  // Waits until the main frame has a URL that matches, and then for the load state. As in
+  // Playwright, the URL of each navigation counts, also of one in the same document.
+  async waitForURL(url, options = {}) {
+    const apiName = 'page.waitForURL';
+    const waitUntil = waitUntilOption(options);
+    // A wrong state fails here, and not after the wait for the URL. The message is that of
+    // Playwright.
+    if (waitUntil !== undefined && !LOAD_STATES.has(waitUntil)) {
+      throw new Error('waitUntil: expected one of (load|domcontentloaded|networkidle|commit)');
+    }
+    const matches = urlMatcher(url);
+    const limit = this._inner.navigationTimeout(timeoutOption(options));
+    const deadline = Date.now() + limit;
+    if (!matches(this.url())) {
+      const watcher = this._inner.watchNavigations();
+      try {
+        // The second check is after the start of the watcher, so no navigation is lost:
+        // `url()` has each navigation from before the watcher, and the watcher gives each
+        // later one.
+        let current = this.url();
+        while (!matches(current)) {
+          const left = deadline - Date.now();
+          // `next()` fails when no further navigation can come, and gives null after `left`.
+          current = left > 0 ? await addonCall(apiName, watcher.next(left)) : null;
+          if (current === null) throw timeoutError(apiName, limit);
+        }
+      } finally {
+        // The watcher costs work for each event of the browser, so it ends before the wait
+        // for the load state.
+        watcher.close();
+      }
+    }
+    // A page always has a committed document.
+    if (waitUntil === 'commit') return;
+    const left = Math.max(1, deadline - Date.now());
+    await this._inner.waitForLoadState(waitUntil, left).catch((error) => {
+      const failure = fromAddon(error, apiName);
+      // The engine names the time that was left. The caller gave the whole limit.
+      throw failure instanceof TimeoutError ? timeoutError(apiName, limit) : failure;
+    });
+  }
+
+  // Waits for `timeout` milliseconds. As in Playwright, a close of the page ends the wait
+  // with an error. So a long wait does not keep the process alive after the close.
+  waitForTimeout(timeout) {
+    return new Promise((resolve, reject) => {
+      if (this._closed) {
+        reject(new Error(TARGET_CLOSED_MESSAGE));
+        return;
+      }
+      const end = () => {
+        clearTimeout(timer);
+        reject(new Error(TARGET_CLOSED_MESSAGE));
+      };
+      const timer = setTimeout(() => {
+        this._timeoutWaits.delete(end);
+        resolve();
+      }, Number(timeout));
+      this._timeoutWaits.add(end);
+    });
   }
 
   async click(selector, options = {}) {
     await paced(
       this._browser,
-      this._inner.click(String(selector), options.timeout == null ? undefined : Number(options.timeout))
+      addonCall('page.click', this._inner.click(String(selector), timeoutOption(options)))
     );
   }
 
   async fill(selector, value, options = {}) {
     await paced(
       this._browser,
-      this._inner.fill(
-        String(selector),
-        String(value),
-        options.timeout == null ? undefined : Number(options.timeout)
-      )
+      addonCall('page.fill', this._inner.fill(String(selector), String(value), timeoutOption(options)))
     );
   }
 
   async title(options = {}) {
-    return this._inner.title(options.timeout == null ? undefined : Number(options.timeout));
+    return addonCall('page.title', this._inner.title(timeoutOption(options)));
   }
 
   async textContent(selector, options = {}) {
-    return this._inner.textContent(
-      String(selector),
-      options.timeout == null ? undefined : Number(options.timeout)
+    return addonCall(
+      'page.textContent',
+      this._inner.textContent(String(selector), timeoutOption(options))
     );
   }
 
   async evaluate(expression, arg, options = {}) {
     const source = typeof expression === 'function' ? expression.toString() : String(expression);
-    const timeout = options.timeout == null ? undefined : Number(options.timeout);
-    const json = await this._inner.evaluate(source, encodeEvaluateArg(arg), timeout);
-    return parseRustJson(json);
+    const evaluated = this._inner.evaluate(source, encodeEvaluateArg(arg), timeoutOption(options));
+    return parseRustJson(await addonCall('page.evaluate', evaluated));
   }
 
   async screenshot(options = {}) {
     const normalized = normalizeScreenshotOptions(options);
-    const bytes = await this._inner.screenshot(JSON.stringify(normalized));
+    const bytes = await addonCall('page.screenshot', this._inner.screenshot(JSON.stringify(normalized)));
     return Buffer.from(bytes);
   }
 
   async close(options = {}) {
     const context = this._context;
-    const timeout = options.timeout == null ? undefined : Number(options.timeout);
+    const timeout = timeoutOption(options);
     // A page from `browser.newPage()` owns its context. As in Playwright, its `close()` closes
     // that context, and the context closes the page. Playwright does not apply
     // `runBeforeUnload` to such a page either.
@@ -412,10 +695,10 @@ class Page {
       await context._close(timeout);
       return;
     }
-    await this._inner.close(
-      timeout,
-      options.runBeforeUnload == null ? undefined : Boolean(options.runBeforeUnload)
-    );
+    const runBeforeUnload = options.runBeforeUnload == null ? undefined : Boolean(options.runBeforeUnload);
+    await addonCall('page.close', this._inner.close(timeout, runBeforeUnload));
+    // With `runBeforeUnload`, the page can stay open.
+    if (!runBeforeUnload) this._markClosed();
     if (!context) return;
     const index = context._pages.indexOf(this);
     if (index !== -1) context._pages.splice(index, 1);
@@ -428,7 +711,8 @@ const chromium = {
   // that default context, and `browser.newPage()` opens its pages there. Its `close()` closes
   // the browser.
   async launch(options = {}) {
-    const inner = await native.launchChromium(JSON.stringify(normalizeLaunchOptions(options)));
+    const launched = native.launchChromium(JSON.stringify(normalizeLaunchOptions(options)));
+    const inner = await addonCall('chromium.launch', launched);
     const browser = new Browser(inner, options);
     if (options != null && hasOwn(options, 'userDataDir')) {
       const context = new BrowserContext(browser, inner.defaultContext(), {}, true);
@@ -450,13 +734,15 @@ const chromium = {
     // One limit for the connection and for the pages that are open: 30 s, or no limit for 0.
     const timeout = options.timeout == null ? 30000 : Number(options.timeout);
     const started = Date.now();
-    const inner = await native.connectOverCdp(String(endpointURL), timeout, headers);
+    const apiName = 'chromium.connectOverCDP';
+    const inner = await addonCall(apiName, native.connectOverCdp(String(endpointURL), timeout, headers));
     const browser = new Browser(inner, options);
     try {
       const context = new BrowserContext(browser, inner.defaultContext(), {}, true);
       browser._contexts.push(context);
       const remaining = timeout > 0 ? Math.max(1, timeout - (Date.now() - started)) : timeout;
-      for (const page of await context._inner.pages(remaining)) context._adoptPage(page);
+      const open = await addonCall(apiName, context._inner.pages(remaining));
+      for (const page of open) context._adoptPage(page);
     } catch (error) {
       await inner.close().catch(() => {});
       throw error;
@@ -470,9 +756,11 @@ const chromium = {
 
 module.exports = {
   chromium,
+  errors: { TimeoutError },
   Browser,
   BrowserContext,
   Page,
   _decodeWireValue: decodeWireValue,
+  _urlMatcher: urlMatcher,
   _native: native
 };

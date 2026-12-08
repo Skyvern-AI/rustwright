@@ -598,6 +598,13 @@ impl NavigationDetailReceiver {
         self.inner.dropped_count()
     }
 
+    /// True when no further navigation can come: the page closed or crashed, or the
+    /// connection to the browser ended. A `recv_timeout()` that returns `None` then did not
+    /// run out of time.
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
     #[doc(hidden)]
     pub fn recv_timeout_sequenced(&self, timeout: Duration) -> Option<(u64, NavigationDetail)> {
         self.inner
