@@ -9782,6 +9782,188 @@ multiline-compatible = """4.5.6"""
         assert!(write_rx.try_recv().is_err());
     }
 
+    const SCREENSHOT_NO_FRAME_MESSAGE: &str = "Unable to capture screenshot";
+
+    fn frame_navigated_event(session_id: &str, parent_id: Option<&str>) -> Value {
+        let mut frame = json!({ "id": "frame", "url": "http://example.test/" });
+        if let Some(parent_id) = parent_id {
+            frame["parentId"] = json!(parent_id);
+        }
+        json!({
+            "method": "Page.frameNavigated",
+            "sessionId": session_id,
+            "params": { "frame": frame },
+        })
+    }
+
+    /// Runs `capture_screenshot_when_ready` for the session "test-session" against a scripted
+    /// browser. The browser gives the answers of `answers` in order: `Ok` is the image data,
+    /// `Err` is the error message. `events_before_call` are in the event log after the
+    /// document cursor and before the first capture. Before the answer with the index of an
+    /// entry of `events_before_answer`, the browser reports that event. Returns the result
+    /// and the number of captures that the engine sent.
+    async fn run_scripted_capture(
+        answers: &[Result<&str, &str>],
+        events_before_call: &[Value],
+        events_before_answer: &[(usize, Value)],
+    ) -> (RwResult<Value>, usize) {
+        let (client, peer) = input_cdp_transport();
+        let InputCdpPeer {
+            mut write_rx,
+            pending,
+            events,
+            event_log,
+            ..
+        } = peer;
+        let report = |payload: Value| {
+            dispatch_cdp_payload(
+                payload,
+                Arc::clone(&pending),
+                events.clone(),
+                Arc::clone(&event_log),
+            );
+        };
+        let document_cursor = client.event_cursor();
+        for event in events_before_call {
+            report(event.clone());
+        }
+        let sent = AtomicUsize::new(0);
+        let browser = async {
+            loop {
+                let (payload, tracker) = match write_rx.recv().await {
+                    Some(CdpOutgoing::Text {
+                        payload, tracker, ..
+                    }) => (payload, tracker),
+                    _ => panic!("unexpected transport close"),
+                };
+                if let Some(tracker) = tracker {
+                    assert!(tracker.begin_write());
+                    tracker.finish(true);
+                }
+                let command = serde_json::from_str::<Value>(&payload).unwrap();
+                assert_eq!(command["method"], "Page.captureScreenshot");
+                assert_eq!(command["sessionId"], "test-session");
+                let index = sent.fetch_add(1, Ordering::SeqCst);
+                for (_, event) in events_before_answer
+                    .iter()
+                    .filter(|(answer_index, _)| *answer_index == index)
+                {
+                    report(event.clone());
+                }
+                let answer = answers.get(index).unwrap_or_else(|| {
+                    panic!("the engine sent capture {} with no answer", index + 1)
+                });
+                report(match answer {
+                    Ok(data) => json!({ "id": command["id"], "result": { "data": data } }),
+                    Err(message) => {
+                        json!({ "id": command["id"], "error": { "message": message } })
+                    }
+                });
+            }
+        };
+        let capture = capture_screenshot_when_ready(
+            &client,
+            "test-session",
+            "{}",
+            Duration::from_secs(5),
+            document_cursor,
+        );
+        let result = tokio::select! {
+            result = capture => result,
+            () = browser => unreachable!(),
+        };
+        (result, sent.load(Ordering::SeqCst))
+    }
+
+    fn assert_screenshot_no_frame_error(result: &RwResult<Value>) {
+        assert!(
+            matches!(result, Err(error) if is_screenshot_without_frame_error(error)),
+            "expected the answer of the first try: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshot_capture_is_sent_again_after_a_no_frame_answer() {
+        let (result, sent) =
+            run_scripted_capture(&[Err(SCREENSHOT_NO_FRAME_MESSAGE), Ok("image")], &[], &[]).await;
+        assert_eq!(result.unwrap()["data"], "image");
+        assert_eq!(sent, 2);
+    }
+
+    #[tokio::test]
+    async fn screenshot_capture_with_a_first_success_is_sent_once() {
+        let (result, sent) = run_scripted_capture(&[Ok("image")], &[], &[]).await;
+        assert_eq!(result.unwrap()["data"], "image");
+        assert_eq!(sent, 1);
+    }
+
+    #[tokio::test]
+    async fn screenshot_capture_stops_after_its_retry_limit() {
+        let answers = [Err(SCREENSHOT_NO_FRAME_MESSAGE); 6];
+        let (result, sent) = run_scripted_capture(&answers, &[], &[]).await;
+        assert_screenshot_no_frame_error(&result);
+        assert_eq!(sent, 1 + SCREENSHOT_NO_FRAME_RETRIES as usize);
+    }
+
+    #[tokio::test]
+    async fn screenshot_capture_does_not_retry_another_error() {
+        let (result, sent) =
+            run_scripted_capture(&[Err("Cannot take screenshot with 0 width.")], &[], &[]).await;
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("Cannot take screenshot with 0 width."),
+            "unexpected error: {error}"
+        );
+        assert_eq!(sent, 1);
+    }
+
+    #[tokio::test]
+    async fn screenshot_capture_keeps_the_first_answer_after_a_main_frame_navigation() {
+        // The navigation commits while the second capture runs. The second answer is for a
+        // document that the caller did not prepare.
+        let (result, sent) = run_scripted_capture(
+            &[
+                Err(SCREENSHOT_NO_FRAME_MESSAGE),
+                Ok("image of the new page"),
+            ],
+            &[],
+            &[(1, frame_navigated_event("test-session", None))],
+        )
+        .await;
+        assert_screenshot_no_frame_error(&result);
+        assert_eq!(sent, 2);
+
+        // The navigation committed after the document cursor and before the first capture,
+        // for example while the caller added a mask. No new try starts.
+        let (result, sent) = run_scripted_capture(
+            &[Err(SCREENSHOT_NO_FRAME_MESSAGE)],
+            &[frame_navigated_event("test-session", None)],
+            &[],
+        )
+        .await;
+        assert_screenshot_no_frame_error(&result);
+        assert_eq!(sent, 1);
+    }
+
+    #[tokio::test]
+    async fn screenshot_capture_retries_after_a_navigation_that_is_not_of_its_main_frame() {
+        // A navigation of a child frame, and a navigation of the main frame of a different
+        // session.
+        for event in [
+            frame_navigated_event("test-session", Some("main-frame")),
+            frame_navigated_event("other-session", None),
+        ] {
+            let (result, sent) = run_scripted_capture(
+                &[Err(SCREENSHOT_NO_FRAME_MESSAGE), Ok("image")],
+                &[event.clone()],
+                &[(1, event)],
+            )
+            .await;
+            assert_eq!(result.unwrap()["data"], "image");
+            assert_eq!(sent, 2);
+        }
+    }
+
     fn new_drag_test_client() -> (CdpClient, mpsc::UnboundedReceiver<CdpOutgoing>) {
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(4);
@@ -29479,7 +29661,7 @@ impl CdpClient {
     async fn send_raw_params_json(
         &self,
         method: &str,
-        params_json: String,
+        params_json: &str,
         session_id: Option<&str>,
         timeout: Duration,
     ) -> RwResult<Value> {
@@ -40987,7 +41169,7 @@ impl BackgroundOverrideGuard {
             .client
             .send_raw_params_json(
                 "Emulation.setDefaultBackgroundColorOverride",
-                "{}".to_string(),
+                "{}",
                 Some(&self.session_id),
                 Duration::from_secs(5),
             )
@@ -41014,7 +41196,7 @@ impl Drop for BackgroundOverrideGuard {
                 .client
                 .send_raw_params_json(
                     "Emulation.setDefaultBackgroundColorOverride",
-                    "{}".to_string(),
+                    "{}",
                     Some(&session_id),
                     Duration::from_secs(5),
                 )
@@ -41023,6 +41205,85 @@ impl Drop for BackgroundOverrideGuard {
             drop(screenshot_lock);
         });
     }
+}
+
+/// How many times a capture is sent again after the browser had no frame of the page to
+/// copy. A page that the browser does not draw, for example a tab in the background of a
+/// headed window, gives the same answer for as long as it is hidden, so the tries have a
+/// limit.
+const SCREENSHOT_NO_FRAME_RETRIES: u32 = 5;
+/// The pause before the first new try. Each later pause is two times as long.
+const SCREENSHOT_RETRY_FIRST_PAUSE: Duration = Duration::from_millis(5);
+
+fn is_screenshot_without_frame_error(error: &RwError) -> bool {
+    matches!(
+        error,
+        RwError::Cdp { message, .. } if message.contains("Unable to capture screenshot")
+    )
+}
+
+/// True when the event log has a committed navigation of the main frame of the session from
+/// `cursor` on. A log that no longer has the events from `cursor` on counts as a navigation.
+fn main_frame_navigated_since(client: &CdpClient, session_id: &str, cursor: u64) -> bool {
+    let log = client.event_log.lock().unwrap();
+    cursor < log.oldest_seq()
+        || log.iter_since(cursor).any(|(_, event)| {
+            event.get("method").and_then(Value::as_str) == Some("Page.frameNavigated")
+                && event.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                && event.pointer("/params/frame/parentId").is_none()
+        })
+}
+
+/// Sends `Page.captureScreenshot`, and sends it again while the browser answers "Unable to
+/// capture screenshot". That answer means that the browser has no frame of the page to
+/// copy, for example for a moment after a navigation. The next frame ends it, so a few
+/// tries with short pauses are enough. The browser gives the same answer for a capture
+/// that can never succeed, for example one that is too large. Such a capture uses all the
+/// tries and then returns the answer of the first try.
+///
+/// A new try counts only for the document that the caller prepared the capture for. The
+/// preparation can be a clip from the layout of the document, a mask or a style.
+/// `document_cursor` is the position of the event log before that preparation. When the
+/// main frame navigates after that position, the caller gets the answer of the first try,
+/// and no new try starts.
+async fn capture_screenshot_when_ready(
+    client: &CdpClient,
+    session_id: &str,
+    params_json: &str,
+    timeout: Duration,
+    document_cursor: u64,
+) -> RwResult<Value> {
+    let capture = move |time_limit: Duration| {
+        client.send_raw_params_json(
+            "Page.captureScreenshot",
+            params_json,
+            Some(session_id),
+            time_limit,
+        )
+    };
+    let deadline = OperationDeadline::new(timeout);
+    let mut answer = capture(timeout).await;
+    let mut pause = SCREENSHOT_RETRY_FIRST_PAUSE;
+    for _ in 0..SCREENSHOT_NO_FRAME_RETRIES {
+        if !matches!(&answer, Err(error) if is_screenshot_without_frame_error(error))
+            || main_frame_navigated_since(client, session_id, document_cursor)
+        {
+            break;
+        }
+        tokio::time::sleep(deadline.remaining_capped(pause).unwrap_or_default()).await;
+        let Ok(remaining) = deadline.remaining() else {
+            break;
+        };
+        let next_answer = capture(remaining).await;
+        // The navigation can commit while the new try runs. Its answer is then for a
+        // document that the caller did not prepare.
+        if main_frame_navigated_since(client, session_id, document_cursor) {
+            break;
+        }
+        answer = next_answer;
+        pause *= 2;
+    }
+    answer
 }
 
 async fn page_screenshot_async(
@@ -41034,9 +41295,13 @@ async fn page_screenshot_async(
     image_type: String,
     quality: Option<u32>,
     omit_background: bool,
+    document_cursor: Option<u64>,
 ) -> RwResult<Vec<u8>> {
     let client = Arc::clone(&page.browser.client);
     let session_id = page.session_id.clone();
+    // A caller that prepared the page for this capture gives the position of the event log
+    // from before its preparation. For each other caller the preparation starts here.
+    let document_cursor = document_cursor.unwrap_or_else(|| client.event_cursor());
     let transparent_background = omit_background && image_type != "jpeg";
     let mut screenshot_lock = Some(Arc::clone(&page.screenshot_lock).lock_owned().await);
     let mut background_guard = None;
@@ -41048,7 +41313,7 @@ async fn page_screenshot_async(
         client
             .send_raw_params_json(
                 "Emulation.setDefaultBackgroundColorOverride",
-                "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}".to_string(),
+                "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}",
                 Some(&session_id),
                 timeout,
             )
@@ -41069,9 +41334,9 @@ async fn page_screenshot_async(
         quality,
         clip.as_ref(),
     )?;
-    let capture_result = client
-        .send_raw_params_json("Page.captureScreenshot", params, Some(&session_id), timeout)
-        .await;
+    let capture_result =
+        capture_screenshot_when_ready(&client, &session_id, &params, timeout, document_cursor)
+            .await;
     if let Some(guard) = background_guard.as_mut() {
         let restore_result = guard.restore().await;
         if capture_result.is_ok() {
@@ -41583,6 +41848,7 @@ impl PyPage {
                 image_type.unwrap_or("png").to_string(),
                 quality,
                 omit_background.unwrap_or(false),
+                None,
             ),
             |py, bytes| Ok(PyBytes::new(py, &bytes).unbind().into_any()),
         )
@@ -42350,7 +42616,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 client
                     .send_raw_params_json(
                         "Page.setDocumentContent",
-                        params_json,
+                        &params_json,
                         Some(&session_id),
                         timeout,
                     )
@@ -43947,7 +44213,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (path=None, full_page=None, clip_json=None, timeout_ms=None, image_type=None, quality=None, omit_background=None))]
+    #[pyo3(signature = (path=None, full_page=None, clip_json=None, timeout_ms=None, image_type=None, quality=None, omit_background=None, document_cursor=None))]
     fn screenshot(
         &self,
         py: Python<'_>,
@@ -43958,6 +44224,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         image_type: Option<&str>,
         quality: Option<u32>,
         omit_background: Option<bool>,
+        document_cursor: Option<u64>,
     ) -> PyResult<Py<PyBytes>> {
         let page = Arc::clone(&self.inner);
         let path = path.map(ToString::to_string);
@@ -43984,6 +44251,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                     image_type,
                     quality,
                     omit_background,
+                    document_cursor,
                 ))
             })
             .map_err(py_err)?;
@@ -48984,6 +49252,7 @@ return waitForScrollSettle();
                 image_type,
                 quality,
                 omit_background,
+                None,
             ),
         ))
     }
