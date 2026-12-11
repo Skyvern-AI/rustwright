@@ -76,13 +76,18 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Node: a call that runs out of time now fails with `errors.TimeoutError` and a message such as `page.goto: Timeout 30000ms exceeded.`. Before this change, it failed with an `Error` and the message `timed out after 30000 ms`. The message names the limit of the call, also when a step of the engine ran out of its own time first. A click or a fill that runs out of time also gives the state that still blocked its element, in a `Call log:` part of the message.
 - Rust core: `RustwrightPage::wait_for_load_state()` now returns at once for the state `commit`, and its timeout limits the whole wait. Before this change, `commit` was an invalid input, the check of the ready state and the wait for the event each had the full time, and the 500 ms of `networkidle` had no limit. The limit now also applies to the 500 ms of `networkidle` in `reload()`. A `reload()` of the Rust core with `networkidle` now waits for the idle network one time. Before this change, it then waited 500 ms more.
 - Rust core: the receiver of `RustwrightPage::navigation_details()` now closes when the page closes or crashes, and when the connection to the browser ends. Before this change, `recv_timeout()` waited for its whole time in these cases.
+- On Windows, a launch now finds the debugging port of the browser up to about
+  50 ms sooner. A connect to a closed local port does not fail at once there.
+  In 0.3.1, a check that started before the browser opened the port ended only
+  at its limit of 50 ms. A launch now starts a new check at a short interval
+  and does not wait for the result of an earlier check. The interval is 2 ms,
+  or the tick of the system timer when that is longer. On Linux and macOS a
+  closed port refuses the connect at once, so a launch has one check open at a
+  time, as before.
 
 ### Fixed
 
 - Fixed `click`, `dblclick`, `hover`, `check`, `uncheck`, `scroll_into_view` and `drag_and_drop` of the shared Rust page API to use the default timeout of the page and of its context. Before this change, a call without a timeout waited 30 seconds, also after `setDefaultTimeout()`. This affects the Node package and the bindings that use the C API.
-
-### Fixed
-
 - Fixed a delay of 1 s before `page.goto()` raised `net::ERR_ABORTED` for a response with no content (status 204 or 205). Rustwright waited for a download event to tell such a response from a download. The browser gives that fact in its answer to the navigation, and Rustwright now reads it there.
 - Fixed `frame.goto()` in a child frame (an iframe) for a URL that starts a download. It raised `net::ERR_ABORTED`. It now raises `Download is starting`, as in Playwright.
 - The `goto` of the Node package, of the Rust crate and of the C API now raises `Page.goto: Download is starting` for a URL that starts a download, as the Python API does. Before, it raised `Page.goto: net::ERR_ABORTED at <url>`. Code that looks for `ERR_ABORTED` to find a download must look for the new message.

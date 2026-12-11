@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use futures_util::{future::try_join_all, SinkExt, StreamExt};
+use futures_util::{future::try_join_all, stream::FuturesUnordered, SinkExt, StreamExt};
 #[cfg(feature = "python")]
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 #[cfg(feature = "python")]
@@ -12960,6 +12960,52 @@ multiline-compatible = """4.5.6"""
         fn listen_for_oopif_events(&self) {
             spawn_page_oopif_event_listener(Arc::downgrade(&self.page));
         }
+    }
+
+    /// A port probe of the launch wait in a test: a future that gives `true` for an open
+    /// port, `false` for a failed connect, or no result.
+    type TestPortProbe = std::pin::Pin<Box<dyn Future<Output = bool>>>;
+
+    fn test_port_probes(results: &[Option<bool>]) -> FuturesUnordered<TestPortProbe> {
+        results
+            .iter()
+            .map(|result| -> TestPortProbe {
+                match *result {
+                    Some(open) => Box::pin(std::future::ready(open)),
+                    None => Box::pin(std::future::pending()),
+                }
+            })
+            .collect()
+    }
+
+    // On Linux a closed port refuses a connect at once, so a launch test never has a probe
+    // with no result. These tests give the wait such probes.
+    #[tokio::test]
+    async fn port_probe_wait_ends_when_one_probe_finds_the_port_open() {
+        let mut probes = test_port_probes(&[None, Some(true)]);
+        let started = tokio::time::Instant::now();
+        assert!(port_probe_found_open(&mut probes, Duration::from_secs(5)).await);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn port_probe_wait_keeps_a_probe_with_no_result() {
+        let mut probes = test_port_probes(&[None, Some(false)]);
+        let started = tokio::time::Instant::now();
+        assert!(!port_probe_found_open(&mut probes, Duration::from_millis(20)).await);
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        // The failed probe is gone, and the probe with no result stays for the next wait.
+        assert_eq!(probes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn port_probe_wait_keeps_its_interval_when_each_probe_failed() {
+        let mut probes = test_port_probes(&[Some(false), Some(false)]);
+        let started = tokio::time::Instant::now();
+        // An empty set must not count as an open port, and the wait must not end early.
+        assert!(!port_probe_found_open(&mut probes, Duration::from_millis(20)).await);
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(probes.is_empty());
     }
 
     /// A page whose target the browser already closed still closes with no error. The reply
@@ -58490,21 +58536,50 @@ fn should_retry_chromium_single_process(options: &LaunchOptions, error: &RwError
 /// the port, or a read of the `DevToolsActivePort` file.
 const LAUNCH_ENDPOINT_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
-/// Reports if a local TCP port accepts a connection. A connect to a closed local port fails at
-/// once. The limit is for a host that drops the packets instead.
+/// The time that one connect to the debugging port can take.
+const LAUNCH_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Reports if a local TCP port accepts a connection within `LAUNCH_PORT_PROBE_TIMEOUT`.
+///
+/// On Linux and macOS a connect to a closed local port fails at once. On Windows it does not
+/// fail at once: the system sends the request again after about 500 ms. A host can also drop
+/// the packets. The limit ends the connect in these cases.
 async fn local_port_is_open(port: u16) -> bool {
     let connect = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
     matches!(
-        tokio::time::timeout(Duration::from_millis(50), connect).await,
+        tokio::time::timeout(LAUNCH_PORT_PROBE_TIMEOUT, connect).await,
         Ok(Ok(_))
     )
+}
+
+/// Waits for the results of the port probes for at most `wait`.
+///
+/// Returns `true` when a probe finds the port open. Returns `false` after `wait` when no probe
+/// did, also if each probe failed before that time. A probe with no result stays in `probes`.
+async fn port_probe_found_open<F>(probes: &mut FuturesUnordered<F>, wait: Duration) -> bool
+where
+    F: Future<Output = bool>,
+{
+    let found_open = async {
+        while let Some(open) = probes.next().await {
+            if open {
+                return;
+            }
+        }
+        // No probe is left. Wait until `wait` ends, so that the caller keeps its interval.
+        std::future::pending::<()>().await
+    };
+    tokio::time::timeout(wait, found_open).await.is_ok()
 }
 
 /// Waits until the Chromium process of a launch answers on its debugging port, and returns the
 /// WebSocket endpoint of the browser.
 ///
-/// Chromium opens the port some tens of milliseconds after it starts. The wait checks the port
-/// at a short interval, which costs one refused connect for each check. The HTTP request for
+/// Chromium opens the port some tens of milliseconds after it starts. The wait starts a
+/// connect to the port (a probe) at a short interval, which costs one refused connect for each
+/// interval. A probe that started before Chromium listened can have no result until its limit
+/// (see `local_port_is_open`). The loop does not wait for that probe: the next probe starts
+/// one interval later. The port is open when one of the probes connects. The HTTP request for
 /// the endpoint costs much more, so it starts only when the port is open. Chromium answers
 /// that request when the browser is ready, so the launch ends at that moment and not at the
 /// next poll.
@@ -58518,6 +58593,11 @@ async fn poll_ws_endpoint(
     let version_url = format!("http://127.0.0.1:{port}/json/version");
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last_error: Option<RwError> = None;
+    // The probes that have no result yet. Where a closed port refuses a connect at once, this
+    // holds one probe at a time. Where the connect gets no result, it holds about 25 probes:
+    // the probe limit divided by the interval. A late wake-up of the loop can add some more
+    // for a moment.
+    let mut probes = FuturesUnordered::new();
     loop {
         if launch_was_cancelled(cancelled.as_ref()) {
             return Err(RwError::Message("browser launch was cancelled".to_string()));
@@ -58537,12 +58617,14 @@ async fn poll_ws_endpoint(
                 stderr_path,
             )));
         }
-        if !local_port_is_open(port).await {
+        probes.push(local_port_is_open(port));
+        if !port_probe_found_open(&mut probes, LAUNCH_ENDPOINT_POLL_INTERVAL).await {
             // The same error as the endpoint request gives for a closed port.
             last_error = Some(RwError::RemoteDiscoveryFailed);
-            tokio::time::sleep(LAUNCH_ENDPOINT_POLL_INTERVAL).await;
             continue;
         }
+        // Drop the probes that have no result. They must not hold a socket during the request.
+        probes.clear();
         let request_timeout = std::cmp::min(Duration::from_secs(2), deadline - now);
         match resolve_ws_endpoint(
             &version_url,
