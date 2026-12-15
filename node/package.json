@@ -44,7 +44,7 @@
     "test": "node --test"
   },
   "devDependencies": {
-    "@napi-rs/cli": "^3.10.9"
+    "@napi-rs/cli": "^3.12.0"
   },
   "napi": {
     "binaryName": "rustwright",
