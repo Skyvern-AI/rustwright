@@ -5,7 +5,7 @@ require 'monitor'
 require 'rbconfig'
 
 module Rustwright
-  VERSION = '0.3.1'
+  VERSION = '0.3.2'
   UNSET = Object.new.freeze
 
   class Error < StandardError; end
