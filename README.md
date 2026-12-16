@@ -130,7 +130,11 @@ server, use the standalone [`rustwright-mcp`](mcp/) package.
 
 <div align="center">
 
-<img src="docs/assets/rustwright_vs_playwright.gif" alt="Rustwright vs playwright-python live demo" width="360" />
+<img src="docs/assets/rustwright_vs_playwright_memory.gif" alt="Memory over time for the same form: Rustwright 38 MiB, Playwright 130 MiB, browser not counted" width="560" />
+
+<img src="docs/assets/rustwright_vs_playwright_timing.gif" alt="Rustwright and Playwright fill in the same form; Rustwright finishes in 18.7 s, Playwright in 22.5 s (one run, 14 July 2026, Rustwright 0.1.0-alpha)" width="560" />
+
+<sub>One recorded run of each tool, as an illustration. Sources and repeated measurements: <a href="benchmarks/form_fill/RESULTS.md">form-fill results</a>.</sub>
 
 </div>
 
