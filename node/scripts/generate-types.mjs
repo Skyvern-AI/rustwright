@@ -71,7 +71,10 @@ export namespace errors {
 }
 
 export interface RouteOptions {
-  /** The handler gets this many requests, and then the route is removed. The default is no limit. */
+  /**
+   * The route is removed when its n-th request starts. The default is no limit. As in Playwright,
+   * 0 allows one use.
+   */
   times?: number;
 }
 
@@ -147,8 +150,9 @@ export type RouteHandler = (route: Route, request: Request) => unknown | Promise
 
 export interface UnrouteAllOptions {
   /**
-   * 'wait' waits for the handlers that are running and throws what they threw. 'ignoreErrors'
-   * ignores their errors, and 'default' does not wait.
+   * 'wait' waits for the handlers that are running. 'ignoreErrors' drops the errors that they
+   * throw later, and 'default' does not wait. No behavior throws what a handler threw: that
+   * error is an unhandled rejection, as in Playwright.
    */
   behavior?: 'wait' | 'ignoreErrors' | 'default';
 }

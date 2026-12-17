@@ -257,13 +257,27 @@ function routeTarget(match) {
   return { glob: null, test: urlMatcher(match) };
 }
 
-// The `times` option as the Python package reads it: no limit for 0 and for nothing, 1 for a
-// negative number, and the next whole number for a fraction.
-function routeTimes(times) {
-  if (times == null || times === 0) return null;
-  const number = Number(times);
-  if (Number.isNaN(number)) throw new Error('route times must be a positive integer');
-  return number < 0 ? 1 : Math.max(1, Math.ceil(number));
+// Two route URLs are the same when they are equal strings, or regular expressions with the same
+// source and flags. This is `urlMatchesEqual()` of Playwright.
+function sameRouteUrl(first, second) {
+  if (first instanceof RegExp && second instanceof RegExp) {
+    return first.source === second.source && first.flags === second.flags;
+  }
+  return first === second;
+}
+
+// What a failed call about a request that is already gone must not report.
+const GONE_PATTERN = /closed|disconnected|Invalid InterceptionId|No resource with given|Session with given id/i;
+
+// Awaits a call about a paused request. A request that is gone with its page or browser is not
+// an error. Any other failure is reported as a warning, because nobody can handle it.
+async function ignoreGone(promise, what) {
+  try {
+    await promise;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!GONE_PATTERN.test(message)) process.emitWarning(`${what}: ${message}`, 'RustwrightRouteWarning');
+  }
 }
 
 function deferred() {
@@ -474,6 +488,9 @@ class Route {
     this._request = request;
     // Set while a handler can still answer.
     this._handling = null;
+    // An answer was tried, and it reached the browser.
+    this._attempted = false;
+    this._done = false;
   }
 
   request() {
@@ -494,8 +511,10 @@ class Route {
   async _answer(send) {
     const handling = this._handling;
     this._handling = null;
+    this._attempted = true;
     try {
       await send();
+      this._done = true;
     } finally {
       handling.resolve(true);
     }
@@ -578,7 +597,8 @@ class Route {
 
   async abort(errorCode = 'failed') {
     this._checkNotHandled();
-    const reason = ABORT_REASONS[errorCode == null ? 'failed' : String(errorCode)];
+    const key = errorCode == null ? 'failed' : String(errorCode);
+    const reason = hasOwn(ABORT_REASONS, key) ? ABORT_REASONS[key] : undefined;
     if (reason === undefined) throw new Error(`route.abort: Unknown error code: ${errorCode}`);
     await this._answer(() => addonCall('route.abort', this._session.fail(this._id, reason)));
   }
@@ -586,17 +606,29 @@ class Route {
   // No handler answered. The page gets the request as it is, with the overrides of a fallback.
   async _continueUnhandled() {
     this._handling = null;
-    await this._sendContinue().catch(() => {
-      // The page or its routing closed, so the request is gone.
-    });
+    this._done = true;
+    await ignoreGone(this._sendContinue(), 'route.continue');
   }
 
-  // A handler failed before it answered. The page must not wait for the request for ever.
+  // The request must not stay paused when a handler threw, or when its answer did not reach the
+  // browser. The request fails once, and a request that is gone is not an error.
   async _failUnhandled() {
-    if (this._handling === null) return;
+    if (this._done) return;
     this._handling = null;
-    await this._session.fail(this._id, 'Failed').catch(() => {});
+    this._done = true;
+    await ignoreGone(this._session.fail(this._id, 'Failed'), 'route.abort');
   }
+}
+
+// Where the error of a route handler goes. As in Playwright, it is an unhandled rejection. A test
+// can replace it.
+let routeErrorSink = (error) => {
+  Promise.reject(error);
+};
+
+function warnRouteSync(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!GONE_PATTERN.test(message)) process.emitWarning(`routing update: ${message}`, 'RustwrightRouteWarning');
 }
 
 // One call of `page.route()` or `context.route()`.
@@ -610,38 +642,51 @@ class RouteRegistration {
     this.glob = target.glob;
     this.test = target.test;
     this.handler = handler;
-    this.limit = routeTimes(times);
+    // As in Playwright: no limit without the option. `times: 0` and `times: null` expire the
+    // route at its first use, and a fraction rounds up.
+    this.times = times === undefined ? Number.MAX_SAFE_INTEGER : times;
     this.handled = 0;
     this.removed = false;
-    // The invocations of the handler that are still running, and the errors that it threw.
+    this.ignoreErrors = false;
+    this.urlTest = null;
+    // The invocations of the handler that are still running.
     this.active = new Set();
-    this.errors = [];
   }
 
-  matches(paused) {
-    return this.glob !== null ? paused.matched.includes(this.id) : this.test(paused.url);
+  // Matches the URL that the request has now: after `route.fallback({ url })` it is the new one.
+  // The engine already matched the glob against the URL of the paused request.
+  matches(paused, url) {
+    if (url === paused.url) return this.glob !== null ? paused.matched.includes(this.id) : this.test(url);
+    if (this.test !== null) return this.test(url);
+    if (this.urlTest === null) {
+      this.urlTest = this.match === undefined || this.match === '' ? () => true : urlMatcher(this.match);
+    }
+    return this.urlTest(url);
   }
 
-  // Counts one use, and removes the route after its last one.
+  // Counts one use, and removes the route when it is its last one.
   take() {
-    if (this.limit !== null && this.handled >= this.limit) return false;
+    const expires = this.handled + 1 >= this.times;
     this.handled += 1;
-    if (this.limit !== null && this.handled >= this.limit) this.owner._expireRoute(this);
-    return true;
+    if (expires) this.owner._expireRoute(this);
   }
 
-  // Runs the handler. True when the request is handled, and false for a `fallback()`.
+  // Runs the handler. True when the request is handled, and false for a `fallback()`. A handler
+  // that throws fails the request and then rejects, as an event handler of Playwright does.
   async invoke(route) {
     const invocation = deferred();
     this.active.add(invocation.promise);
     const answered = route._startHandling();
     try {
       await this.handler(route, route.request());
-      return await answered;
+      const handled = await answered;
+      // The handler caught the error of an answer that did not reach the browser.
+      if (route._attempted && !route._done) await route._failUnhandled();
+      return handled;
     } catch (error) {
-      this.errors.push(error);
+      if (this.ignoreErrors) return false;
       await route._failUnhandled();
-      return true;
+      throw error;
     } finally {
       this.active.delete(invocation.promise);
       invocation.resolve();
@@ -651,17 +696,14 @@ class RouteRegistration {
 
 let nextRouteId = 1;
 
-// Removes the routes that `unroute()` and `unrouteAll()` name, and then does what the behavior
-// says: 'wait' waits for the handlers that are running and throws the first error that one
-// of them threw.
+// What `unroute()` and `unrouteAll()` do with the routes that they removed. 'wait' waits for the
+// handlers that are running. 'ignoreErrors' makes the errors that they throw after this call
+// disappear. The default does neither, and no behavior throws what a handler threw.
 async function finishUnroute(removed, behavior) {
-  for (const registration of removed) registration.removed = true;
-  if (behavior === 'wait') {
+  if (behavior === 'ignoreErrors') {
+    for (const registration of removed) registration.ignoreErrors = true;
+  } else if (behavior === 'wait') {
     await Promise.all(removed.flatMap((registration) => [...registration.active]));
-  }
-  if (behavior === 'ignoreErrors' || behavior === 'default') return;
-  for (const registration of removed) {
-    if (registration.errors.length > 0) throw registration.errors[0];
   }
 }
 
@@ -847,7 +889,7 @@ class BrowserContext {
   _expireRoute(registration) {
     this._routes = this._routes.filter((item) => item !== registration);
     registration.removed = true;
-    this._syncPages().catch(() => {});
+    this._syncPages().catch(warnRouteSync);
   }
 
   _syncPages() {
@@ -871,9 +913,11 @@ class BrowserContext {
 
   async unroute(url, handler) {
     const removed = this._routes.filter(
-      (registration) => registration.match === url && (handler === undefined || registration.handler === handler)
+      (registration) => sameRouteUrl(registration.match, url) && (!handler || registration.handler === handler)
     );
     if (removed.length === 0) return;
+    // A request that is being handled right now skips a route that is removed.
+    for (const registration of removed) registration.removed = true;
     this._routes = this._routes.filter((registration) => !removed.includes(registration));
     await this._syncPages();
     await finishUnroute(removed, undefined);
@@ -882,6 +926,7 @@ class BrowserContext {
   async unrouteAll(options = {}) {
     const behavior = options == null ? undefined : options.behavior;
     const removed = this._routes;
+    for (const registration of removed) registration.removed = true;
     this._routes = [];
     await this._syncPages();
     await finishUnroute(removed, behavior);
@@ -992,6 +1037,8 @@ class Page {
     this._routeSession = null;
     this._routeChain = null;
     this._routeUpdate = Promise.resolve();
+    // The requests whose handlers have not settled.
+    this._dispatching = new Set();
   }
 
   // This package closed the page, its context, or its browser.
@@ -1001,7 +1048,7 @@ class Page {
     this._timeoutWaits.clear();
     const session = this._routeSession;
     this._routeSession = null;
-    if (session) session.close().catch(() => {});
+    if (session) ignoreGone(session.close(), 'routing close');
   }
 
   context() {
@@ -1159,8 +1206,15 @@ class Page {
     const registrations = this._routeRegistrations();
     if (registrations.length === 0) {
       const session = this._routeSession;
+      if (session === null) return;
+      if (this._dispatching.size > 0) {
+        // A handler that runs can still answer its request, so the browser keeps pausing
+        // requests until the handlers settle. The engine continues the new requests meanwhile.
+        await addonCall('page.route', session.setRoutes([]));
+        return;
+      }
       this._routeSession = null;
-      if (session) await session.close().catch(() => {});
+      await session.close().catch(warnRouteSync);
       return;
     }
     // napi reads a missing optional field as `undefined` and rejects `null`.
@@ -1180,7 +1234,8 @@ class Page {
   }
 
   // Reads the paused requests until the routing ends, and runs the handlers of each one without
-  // waiting for the one before.
+  // waiting for the one before. An error of a handler is not caught here: as in Playwright, it
+  // is an unhandled rejection, unless `unrouteAll({ behavior: 'ignoreErrors' })` removed it.
   _pumpRoutes(session) {
     (async () => {
       for (;;) {
@@ -1191,15 +1246,29 @@ class Page {
           return;
         }
         if (paused === null) return;
-        this._dispatchRoute(session, paused).catch(() => {});
+        const dispatch = this._dispatchRoute(session, paused);
+        this._dispatching.add(dispatch);
+        const finish = () => {
+          this._dispatching.delete(dispatch);
+          // The last route went while this handler ran: the routing can end now.
+          if (this._dispatching.size === 0 && this._routeSession === session && this._routeRegistrations().length === 0) {
+            this._syncRoutes().catch(warnRouteSync);
+          }
+        };
+        dispatch.then(finish, (error) => {
+          finish();
+          routeErrorSink(error);
+        });
       }
     })();
   }
 
   async _dispatchRoute(session, paused) {
-    const route = new Route(session, paused, new Request(paused));
+    const request = new Request(paused);
+    const route = new Route(session, paused, request);
     for (const registration of this._routeHandlers()) {
-      if (registration.removed || !registration.matches(paused) || !registration.take()) continue;
+      if (registration.removed || !registration.matches(paused, request.url())) continue;
+      registration.take();
       if (await registration.invoke(route)) return;
     }
     await route._continueUnhandled();
@@ -1208,7 +1277,7 @@ class Page {
   _expireRoute(registration) {
     this._routes = this._routes.filter((item) => item !== registration);
     registration.removed = true;
-    this._syncRoutes().catch(() => {});
+    this._syncRoutes().catch(warnRouteSync);
   }
 
   // Calls `handler(route, request)` for each request that matches `url`: a glob, a regular
@@ -1233,9 +1302,11 @@ class Page {
   // handler. When no route is left, the page stops pausing requests.
   async unroute(url, handler) {
     const removed = this._routes.filter(
-      (registration) => registration.match === url && (handler === undefined || registration.handler === handler)
+      (registration) => sameRouteUrl(registration.match, url) && (!handler || registration.handler === handler)
     );
     if (removed.length === 0) return;
+    // A request that is being handled right now skips a route that is removed.
+    for (const registration of removed) registration.removed = true;
     this._routes = this._routes.filter((registration) => !removed.includes(registration));
     await this._syncRoutes();
     await finishUnroute(removed, undefined);
@@ -1246,6 +1317,7 @@ class Page {
   async unrouteAll(options = {}) {
     const behavior = options == null ? undefined : options.behavior;
     const removed = this._routes;
+    for (const registration of removed) registration.removed = true;
     this._routes = [];
     await this._syncRoutes();
     await finishUnroute(removed, behavior);
@@ -1366,5 +1438,8 @@ module.exports = {
   _decodeWireValue: decodeWireValue,
   _urlMatcher: urlMatcher,
   _routeGlob: (glob) => normalizeUrlGlob(glob),
+  _setRouteErrorSink: (sink) => {
+    routeErrorSink = sink;
+  },
   _native: native
 };

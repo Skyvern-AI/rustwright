@@ -6,7 +6,6 @@
 //! when the binding sets the routes, and matched here. A request that matches no glob, when
 //! the binding has no other kind of route, is continued here, without a call into the binding.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use base64::Engine;
@@ -18,8 +17,10 @@ use super::{
     page_end_from_cdp, BrowserInner, CdpClient, PageInner, RustwrightPage, RwError, RwResult,
 };
 
-/// Paused requests that wait for the binding. A full queue holds back the listener, and so
-/// the browser, which is the backpressure. The binding reads the queue without waiting.
+/// Paused requests that wait for the binding. The binding reads the queue without waiting, so
+/// it stays short. A full queue holds back the listener task only. The browser events that
+/// arrive meanwhile wait in the broadcast channel of the client, which keeps 4096 events and
+/// then drops the oldest ones for this listener (`Lagged`). The browser is not slowed down.
 const REQUEST_QUEUE: usize = 1024;
 
 const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -201,7 +202,9 @@ fn matches_run(
 /// example a regular expression or a function, is matched by the binding.
 #[derive(Debug, Clone)]
 pub struct RouteSpec {
+    /// The id that `RoutedRequest::matched` reports.
     pub id: u32,
+    /// The glob, when the engine matches this route.
     pub glob: Option<String>,
 }
 
@@ -237,13 +240,21 @@ impl RouteTable {
 /// [`RustwrightRouteSession::fail`].
 #[derive(Debug, Clone)]
 pub struct RoutedRequest {
+    /// The id of the paused request in the `Fetch` domain. The answer names it.
     pub id: String,
+    /// The `Network` id of the request, when the browser has one.
     pub network_id: Option<String>,
+    /// The frame that sent the request.
     pub frame_id: Option<String>,
+    /// The resource type, as the browser names it (`Fetch`, `Script`).
     pub resource_type: String,
+    /// The URL of the request.
     pub url: String,
+    /// The HTTP method.
     pub method: String,
+    /// The headers, in the order that the browser reports them, with their case.
     pub headers: Vec<(String, String)>,
+    /// The body, when the browser sent it with the event.
     pub post_data: Option<Vec<u8>>,
     /// The ids of the routes with a glob that match the URL.
     pub matched: Vec<u32>,
@@ -252,9 +263,13 @@ pub struct RoutedRequest {
 /// What `Route.continue()` changes in the request.
 #[derive(Debug, Default, Clone)]
 pub struct ContinueOverrides {
+    /// A new URL with the same scheme.
     pub url: Option<String>,
+    /// A new method.
     pub method: Option<String>,
+    /// Headers that replace all of the request headers.
     pub headers: Option<Vec<(String, String)>>,
+    /// A new body.
     pub post_data: Option<Vec<u8>>,
 }
 
@@ -380,19 +395,26 @@ fn paused_request(event: &mut Value) -> Option<RoutedRequest> {
     })
 }
 
+/// The listener task of a session. Dropping it stops the task, also when a call of the session
+/// is cancelled half way.
 struct Listener {
     abort: AbortHandle,
     table: Arc<RwLock<Arc<RouteTable>>>,
 }
 
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
 /// The routing of one page. Created by [`RustwrightPage::route_session`].
 pub struct RustwrightRouteSession {
     page: Arc<PageInner>,
-    /// `None` until the first routes, and after `close()`. The lock also orders the calls of
-    /// `set_routes()` and `close()`.
+    /// `None` until the first routes, and after `close()`. A listener that exists means that
+    /// the page can pause requests, so `Drop` and `close()` disable `Fetch` for it. The lock
+    /// also orders the calls of `set_routes()` and `close()`.
     listener: tokio::sync::Mutex<Option<Listener>>,
-    /// True while this session has `Fetch` enabled. `Drop` reads it.
-    fetch_enabled: AtomicBool,
     requests: tokio::sync::Mutex<mpsc::Receiver<RoutedRequest>>,
     /// The only sender moves into the listener task, so the queue ends with that task.
     sender: Mutex<Option<mpsc::Sender<RoutedRequest>>>,
@@ -405,7 +427,6 @@ impl RustwrightPage {
         RustwrightRouteSession {
             page: Arc::clone(&self.inner),
             listener: tokio::sync::Mutex::new(None),
-            fetch_enabled: AtomicBool::new(false),
             requests: tokio::sync::Mutex::new(requests),
             sender: Mutex::new(Some(sender)),
         }
@@ -443,6 +464,12 @@ impl RustwrightRouteSession {
         // The subscription starts before `Fetch.enable`, so no paused request is missed.
         let events = self.client().subscribe();
         let abort = spawn_listener(&self.page, events, Arc::clone(&shared), sender);
+        // The listener is stored before the command goes out. If this call is cancelled or the
+        // command fails after the browser accepted it, `close()` and `Drop` still disable `Fetch`.
+        *listener = Some(Listener {
+            abort,
+            table: shared,
+        });
         let enabled = self
             .client()
             .send(
@@ -453,14 +480,13 @@ impl RustwrightRouteSession {
             )
             .await;
         if let Err(error) = enabled {
-            abort.abort();
+            // A command that timed out can still reach the browser later and pause every
+            // request. This undoes it. Its own failure adds nothing to the first error.
+            drop(self.disable().await);
+            // The session is over: the listener stops, and the queue ends with it.
+            *listener = None;
             return Err(error);
         }
-        self.fetch_enabled.store(true, Ordering::Release);
-        *listener = Some(Listener {
-            abort,
-            table: shared,
-        });
         Ok(())
     }
 
@@ -471,6 +497,8 @@ impl RustwrightRouteSession {
         self.requests.lock().await.recv().await
     }
 
+    /// Answers the paused request with this response. A `None` timeout is the default of the
+    /// client.
     pub async fn fulfill(
         &self,
         request_id: &str,
@@ -490,6 +518,7 @@ impl RustwrightRouteSession {
         self.send("Fetch.fulfillRequest", params, timeout_ms).await
     }
 
+    /// Sends the paused request on, with the overrides that are set.
     pub async fn continue_request(
         &self,
         request_id: &str,
@@ -510,6 +539,7 @@ impl RustwrightRouteSession {
         self.send("Fetch.continueRequest", params, timeout_ms).await
     }
 
+    /// Fails the paused request with a network error reason (`Failed`, `Aborted`, ...).
     pub async fn fail(
         &self,
         request_id: &str,
@@ -532,8 +562,14 @@ impl RustwrightRouteSession {
         Ok(())
     }
 
+    async fn disable(&self) -> RwResult<()> {
+        self.send("Fetch.disable", json!({}), None).await
+    }
+
     /// Stops the routing: the page no longer pauses requests, and `next()` returns `None`
-    /// when the requests that are queued have been read.
+    /// when the requests that are queued have been read. `Fetch.disable` goes out first, so
+    /// the requests that are paused in the meantime still reach the listener. The listener
+    /// stops after the command, also when it failed, and then the error is returned.
     pub async fn close(&self) -> RwResult<()> {
         let mut listener = self.listener.lock().await;
         // Without routes there is no listener, and this ends the queue.
@@ -541,20 +577,21 @@ impl RustwrightRouteSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let Some(listener) = listener.take() else {
+        let Some(running) = listener.take() else {
             return Ok(());
         };
-        listener.abort.abort();
-        self.fetch_enabled.store(false, Ordering::Release);
-        self.client()
-            .send(
-                "Fetch.disable",
-                json!({}),
-                Some(&self.page.session_id),
-                BrowserInner::command_timeout(None),
-            )
-            .await?;
-        Ok(())
+        let disabled = self.disable().await;
+        drop(running);
+        disabled
+    }
+}
+
+impl std::fmt::Debug for RustwrightRouteSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RustwrightRouteSession")
+            .field("session_id", &self.page.session_id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -564,22 +601,21 @@ impl Drop for RustwrightRouteSession {
         let Some(listener) = self.listener.get_mut().take() else {
             return;
         };
-        listener.abort.abort();
-        if !self.fetch_enabled.swap(false, Ordering::AcqRel) {
-            return;
-        }
+        drop(listener);
         let client = Arc::clone(self.client());
         let session_id = self.page.session_id.clone();
         self.page.browser.runtime.handle().spawn(async move {
             // The page can be gone already. Then there is nothing to disable.
-            let _ = client
-                .send(
-                    "Fetch.disable",
-                    json!({}),
-                    Some(&session_id),
-                    BrowserInner::command_timeout(None),
-                )
-                .await;
+            drop(
+                client
+                    .send(
+                        "Fetch.disable",
+                        json!({}),
+                        Some(&session_id),
+                        BrowserInner::command_timeout(None),
+                    )
+                    .await,
+            );
         });
     }
 }
@@ -619,7 +655,13 @@ fn spawn_listener(
                 Ok(event) => event,
                 // Events were dropped. A paused request among them stays paused, as it does
                 // for the Python listener, because the browser does not send it again.
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    eprintln!(
+                        "rustwright: routing missed {missed} browser events, and a request that \
+                         was paused among them stays paused"
+                    );
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             };
             let method = event
@@ -937,6 +979,149 @@ mod tests {
         let request = runtime.block_on(session.next()).unwrap();
         assert_eq!(request.id, "any");
         assert!(request.matched.is_empty());
+    }
+
+    fn start(
+        runtime: &tokio::runtime::Runtime,
+        harness: &mut RustwrightNavigationHarness,
+        session: &Arc<RustwrightRouteSession>,
+        routes: Vec<RouteSpec>,
+    ) {
+        let setting = {
+            let session = Arc::clone(session);
+            runtime.spawn(async move { session.set_routes(&routes).await })
+        };
+        harness.reply_next("Fetch.enable", json!({}));
+        runtime.block_on(setting).unwrap().unwrap();
+    }
+
+    fn glob_route(id: u32, glob: &str) -> RouteSpec {
+        RouteSpec {
+            id,
+            glob: Some(glob.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_failed_enable_sends_a_disable_and_leaves_no_listener() {
+        let mut harness = RustwrightNavigationHarness::new(64);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let session = Arc::new(harness.page().route_session());
+        let setting = {
+            let session = Arc::clone(&session);
+            let routes = vec![glob_route(1, "**/*.js")];
+            runtime.spawn(async move { session.set_routes(&routes).await })
+        };
+        let enable = harness.next_command("Fetch.enable");
+        // The browser answers with an error.
+        harness.emit(json!({ "id": enable["id"], "error": { "message": "refused" } }));
+        // A late enable can still have taken effect, so the engine undoes it.
+        let disable = harness.next_command("Fetch.disable");
+        harness.reply(&disable, json!({}));
+        assert!(runtime.block_on(setting).unwrap().is_err());
+        // The session is over, as one that was closed: its queue ends, and the binding makes a
+        // new session for the next routes.
+        assert!(runtime.block_on(session.next()).is_none());
+        let routes = vec![glob_route(1, "**/*.js")];
+        assert!(matches!(
+            runtime.block_on(session.set_routes(&routes)),
+            Err(RwError::Closed)
+        ));
+    }
+
+    #[test]
+    fn close_sends_disable_first_and_a_queued_request_is_still_read() {
+        let mut harness = RustwrightNavigationHarness::new(64);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let session = Arc::new(harness.page().route_session());
+        start(
+            &runtime,
+            &mut harness,
+            &session,
+            vec![glob_route(1, "**/*.js")],
+        );
+        harness.emit(paused_event("queued", "http://a.test/app.js"));
+        // Wait until the listener queued it.
+        let first = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), session.next()).await });
+        let first = first.unwrap().unwrap();
+        assert_eq!(first.id, "queued");
+        harness.emit(paused_event("second", "http://a.test/b.js"));
+        let closing = {
+            let session = Arc::clone(&session);
+            runtime.spawn(async move { session.close().await })
+        };
+        let disable = harness.next_command("Fetch.disable");
+        // The listener still runs while the command is out, so this one is queued too.
+        harness.emit(paused_event("third", "http://a.test/c.js"));
+        harness.reply(&disable, json!({}));
+        runtime.block_on(closing).unwrap().unwrap();
+        let mut rest = Vec::new();
+        while let Some(request) = runtime.block_on(session.next()) {
+            rest.push(request.id);
+        }
+        assert!(rest.contains(&"second".to_string()));
+    }
+
+    #[test]
+    fn a_failed_disable_is_returned_and_the_listener_still_stops() {
+        let mut harness = RustwrightNavigationHarness::new(64);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let session = Arc::new(harness.page().route_session());
+        start(
+            &runtime,
+            &mut harness,
+            &session,
+            vec![glob_route(1, "**/*.js")],
+        );
+        let closing = {
+            let session = Arc::clone(&session);
+            runtime.spawn(async move { session.close().await })
+        };
+        let disable = harness.next_command("Fetch.disable");
+        harness.emit(json!({ "id": disable["id"], "error": { "message": "gone" } }));
+        assert!(runtime.block_on(closing).unwrap().is_err());
+        assert!(runtime.block_on(session.next()).is_none());
+    }
+
+    #[test]
+    fn the_queue_ends_when_the_page_target_is_destroyed() {
+        let mut harness = RustwrightNavigationHarness::new(64);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let session = Arc::new(harness.page().route_session());
+        start(
+            &runtime,
+            &mut harness,
+            &session,
+            vec![glob_route(1, "**/*.js")],
+        );
+        harness.emit(json!({
+            "method": "Target.targetDestroyed",
+            "params": { "targetId": "test-target" }
+        }));
+        let next = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), session.next()).await });
+        assert!(next.unwrap().is_none());
+    }
+
+    #[test]
+    fn an_event_of_another_page_session_is_ignored() {
+        let mut harness = RustwrightNavigationHarness::new(64);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let session = Arc::new(harness.page().route_session());
+        start(
+            &runtime,
+            &mut harness,
+            &session,
+            vec![glob_route(1, "**/*.js")],
+        );
+        let mut other = paused_event("other", "http://a.test/x.js");
+        other["sessionId"] = json!("another-session");
+        harness.emit(other);
+        let nothing = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(50), session.next()).await
+        });
+        assert!(nothing.is_err());
     }
 
     #[test]

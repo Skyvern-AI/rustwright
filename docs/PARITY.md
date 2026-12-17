@@ -771,6 +771,7 @@ Missing async exports: `FormData`, `ScreencastFrame`, `ScreencastSize`, `Virtual
 ## Documented limitations
 
 - Chromium only. Firefox and WebKit entry points currently raise unsupported browser errors.
+- Node routing follows Playwright where the Python package differs: page routes run before context routes, `times: 0` allows one use, and `unroute()` does not throw handler errors (they are unhandled rejections). `request.resourceType()` is `'xhr'` for `fetch()`, as in Python.
 - Behavioral parity is not fully proven. Rustwright exposes a broad Playwright-shaped API, but API-surface coverage is not the same as complete browser behavior parity.
 - Async support currently wraps the sync implementation through Python thread execution. It is not recommended above roughly 25 concurrent workflows per process. Native async is planned; see [`docs/async-design.md`](async-design.md).
 - OOPIF support is new. Cross-origin frame locator actions work in covered cases, but non-main-frame remote `JSHandle` follow-up operations remain a gap, and drag, screenshot, and bounding-box behavior in OOPIFs is not yet claimed as full parity.
@@ -823,7 +824,7 @@ This table is parsed from `node/README.md`; it does not infer capabilities from 
 | `page.close()` | ✅ bridged |
 | `errors.TimeoutError` | ✅ bridged |
 | most context options | ❌ not yet bridged |
-| `route.fetch()` | ❌ not yet bridged |
+| API requests in routes | ❌ not yet bridged |
 | downloads | ❌ not yet bridged |
 | tracing | ❌ not yet bridged |
 | workers | ❌ not yet bridged |

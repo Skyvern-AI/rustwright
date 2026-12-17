@@ -23,6 +23,8 @@ class FakeSession {
     this.setCalls = 0;
     this.closed = false;
     this.sent = [];
+    this.events = [];
+    this.failNext = null;
     this.queue = [];
     this.waiting = [];
   }
@@ -30,6 +32,7 @@ class FakeSession {
   async setRoutes(specs) {
     this.setCalls += 1;
     this.specs = specs;
+    this.events.push(`set:${specs.length}`);
   }
 
   next() {
@@ -45,6 +48,11 @@ class FakeSession {
   }
 
   async fulfill(id, status, headers, body, phrase) {
+    this.events.push('fulfill');
+    if (this.failNext === 'fulfill') {
+      this.failNext = null;
+      throw new Error('the browser refused the answer');
+    }
     this.sent.push({ kind: 'fulfill', id, status, headers, body, phrase });
   }
 
@@ -53,10 +61,12 @@ class FakeSession {
   }
 
   async fail(id, reason) {
+    this.events.push('fail');
     this.sent.push({ kind: 'fail', id, reason });
   }
 
   async close() {
+    this.events.push('close');
     this.closed = true;
     for (const waiting of this.waiting.splice(0)) waiting(null);
   }
@@ -104,8 +114,9 @@ require.cache[nativePath] = {
 
 let chromium;
 let routeGlob;
+let setRouteErrorSink;
 try {
-  ({ chromium, _routeGlob: routeGlob } = require('../index.cjs'));
+  ({ chromium, _routeGlob: routeGlob, _setRouteErrorSink: setRouteErrorSink } = require('../index.cjs'));
 } finally {
   if (cachedNative) require.cache[nativePath] = cachedNative;
   else delete require.cache[nativePath];
@@ -168,10 +179,8 @@ test('the first route starts the session, and the last unroute closes it', async
   assert.deepEqual(session.specs.map((spec) => spec.glob ?? null), [null]);
   assert.equal(session.closed, false);
 
+  // Another RegExp object with the same source and flags is the same route, as in Playwright.
   await page.unroute(/css$/);
-  // A regular expression is another object, so it was not removed.
-  assert.equal(session.closed, false);
-  await page.unrouteAll();
   assert.equal(session.closed, true);
 });
 
@@ -292,28 +301,32 @@ test('times removes the route after its last use', async () => {
   assert.deepEqual(session.sent.map((sent) => sent.kind), ['fulfill', 'fulfill']);
 });
 
-test('the times option follows the Python package', async () => {
+test('the times option follows Playwright', async () => {
   const { page } = await setup();
-  const count = async (times) => {
+  const count = async (options) => {
     let calls = 0;
     await page.route('**/*', (route) => {
       calls += 1;
       return route.fallback();
-    }, { times });
+    }, options);
     const current = sessions[sessions.length - 1];
     const ids = current.specs.map((spec) => spec.id);
+    const before = current.sent.length;
     for (let index = 0; index < 3; index += 1) {
       current.push(paused(`r${index}`, 'http://a.test/', ids));
     }
-    await until(() => current.sent.length === 3);
+    await until(() => current.sent.length === before + 3);
     await page.unrouteAll();
     return calls;
   };
-  assert.equal(await count(1.2), 2);
-  assert.equal(await count(-4), 1);
-  assert.equal(await count(0), 3);
+  assert.equal(await count({ times: 1.2 }), 2);
+  assert.equal(await count({ times: -4 }), 1);
+  // Playwright expires the route at its first use for 0 and for null.
+  assert.equal(await count({ times: 0 }), 1);
+  assert.equal(await count({ times: null }), 1);
+  assert.equal(await count({ times: 2 }), 2);
+  assert.equal(await count({}), 3);
   assert.equal(await count(undefined), 3);
-  await assert.rejects(page.route('**/*', () => {}, { times: 'x' }), /route times must be a positive integer/);
 });
 
 test('fulfill sends the status, the headers and the body', async () => {
@@ -493,28 +506,61 @@ test('a route that was answered cannot be answered again', async () => {
   assert.equal(session.sent.length, 1);
 });
 
-test('a handler that throws fails the request and the error reaches unroute', async () => {
+// Runs `body` and returns the errors of the handlers that nobody caught. In production they are
+// unhandled rejections, and the test runner would fail on those.
+async function collectRejections(body) {
+  const seen = [];
+  setRouteErrorSink((error) => seen.push(error));
+  try {
+    await body();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  } finally {
+    setRouteErrorSink((error) => {
+      Promise.reject(error);
+    });
+  }
+  return seen;
+}
+
+test('a handler that throws fails the request, and unroute does not throw', async () => {
   const { page } = await setup();
   const handler = () => {
     throw new Error('handler broke');
   };
   await page.route('**/*', handler);
   const [session] = sessions;
-  session.push(paused('r1', 'http://a.test/', session.specs.map((spec) => spec.id)));
-  await until(() => session.sent.length === 1);
+  const seen = await collectRejections(async () => {
+    session.push(paused('r1', 'http://a.test/', session.specs.map((spec) => spec.id)));
+    await until(() => session.sent.length === 1);
+    await page.unroute('**/*', handler);
+  });
   assert.deepEqual(session.sent[0], { kind: 'fail', id: 'r1', reason: 'Failed' });
-  await assert.rejects(page.unroute('**/*', handler), /handler broke/);
-
-  // The last unroute closed that session, so a new route makes another one.
-  await page.route('**/*', handler);
-  const next = sessions[sessions.length - 1];
-  assert.notEqual(next, session);
-  next.push(paused('r2', 'http://a.test/', next.specs.map((spec) => spec.id)));
-  await until(() => next.sent.length === 1);
-  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  // As in Playwright, the error is an unhandled rejection, and unroute() does not throw it.
+  assert.deepEqual(seen.map((error) => error.message), ['handler broke']);
 });
 
-test('unrouteAll with wait lets the running handler finish and throws what it threw', async () => {
+test('ignoreErrors drops the error of a handler that throws after unroute', async () => {
+  const { page } = await setup();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/*', async () => {
+    await gate;
+    throw new Error('late failure');
+  });
+  const [session] = sessions;
+  session.push(paused('r1', 'http://a.test/', session.specs.map((spec) => spec.id)));
+  await until(() => session.waiting.length === 0 && session.queue.length === 0);
+  const seen = await collectRejections(async () => {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+  assert.deepEqual(seen, []);
+});
+
+test('unrouteAll with wait lets the running handler finish', async () => {
   const { page } = await setup();
   let release;
   const gate = new Promise((resolve) => {
@@ -523,27 +569,168 @@ test('unrouteAll with wait lets the running handler finish and throws what it th
   await page.route('**/*', async (route) => {
     await gate;
     await route.fulfill({ body: 'late' });
-    throw new Error('after the answer');
   });
   const [session] = sessions;
   session.push(paused('r1', 'http://a.test/', session.specs.map((spec) => spec.id)));
   await until(() => session.waiting.length === 0 && session.queue.length === 0);
   let finished = false;
-  const unrouted = page.unrouteAll({ behavior: 'wait' }).then(
-    () => {
-      finished = true;
-    },
-    (error) => {
-      finished = true;
-      return error;
-    }
-  );
+  const unrouted = page.unrouteAll({ behavior: 'wait' }).then(() => {
+    finished = true;
+  });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(finished, false, 'unrouteAll waits for the handler');
   release();
-  const error = await unrouted;
-  assert.equal(error.message, 'after the answer');
+  await unrouted;
   assert.equal(session.sent[0].kind, 'fulfill');
+  assert.equal(session.events.at(-1), 'close');
+});
+
+test('a route with times 1 still answers after its use ended the routing', async () => {
+  const { page } = await setup();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/*', async (route) => {
+    await gate;
+    await route.fulfill({ body: 'mock' });
+  }, { times: 1 });
+  const [session] = sessions;
+  session.push(paused('r1', 'http://a.test/', session.specs.map((spec) => spec.id)));
+  await until(() => session.waiting.length === 0 && session.queue.length === 0);
+  await until(() => session.events.includes('set:0'));
+  assert.equal(session.closed, false, 'the browser keeps pausing requests while the handler runs');
+  release();
+  await until(() => session.closed);
+  assert.deepEqual(session.events.filter((event) => event === 'fulfill' || event === 'close'), ['fulfill', 'close']);
+});
+
+test('the last unroute waits for a handler that runs before it ends the routing', async () => {
+  const { page } = await setup();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const handler = async (route) => {
+    await gate;
+    await route.fulfill({ body: 'mock' });
+  };
+  await page.route('**/*', handler);
+  const [session] = sessions;
+  session.push(paused('r1', 'http://a.test/', session.specs.map((spec) => spec.id)));
+  await until(() => session.waiting.length === 0 && session.queue.length === 0);
+  await page.unroute('**/*', handler);
+  assert.equal(session.closed, false);
+  // A request that arrives now has no route left, and the engine can continue it.
+  assert.equal(session.specs.length, 0);
+  release();
+  await until(() => session.closed);
+  assert.deepEqual(session.events.filter((event) => event === 'fulfill' || event === 'close'), ['fulfill', 'close']);
+  // A new route after that makes a new session.
+  await page.route('**/*', () => {});
+  assert.equal(sessions.length, 2);
+});
+
+test('a route added while the last handler runs keeps the session', async () => {
+  const { page } = await setup();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const handler = async (route) => {
+    await gate;
+    await route.fulfill({ body: 'mock' });
+  };
+  await page.route('**/*', handler);
+  const [session] = sessions;
+  session.push(paused('r1', 'http://a.test/', session.specs.map((spec) => spec.id)));
+  await until(() => session.waiting.length === 0 && session.queue.length === 0);
+  await page.unroute('**/*', handler);
+  await page.route('**/*.js', () => {});
+  release();
+  await until(() => session.sent.length === 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sessions.length, 1);
+  assert.equal(session.closed, false);
+});
+
+test('an answer that the browser refused fails the request once', async () => {
+  const { page } = await setup();
+  await page.route('**/*', (route) => route.fulfill({ body: 'x' }));
+  const [session] = sessions;
+  session.failNext = 'fulfill';
+  const seen = await collectRejections(async () => {
+    session.push(paused('r1', 'http://a.test/', session.specs.map((spec) => spec.id)));
+    await until(() => session.sent.length === 1);
+  });
+  assert.deepEqual(session.sent, [{ kind: 'fail', id: 'r1', reason: 'Failed' }]);
+  assert.deepEqual(seen.map((error) => error.message), ['the browser refused the answer']);
+});
+
+test('a handler that catches the error of a refused answer still frees the request', async () => {
+  const { page } = await setup();
+  await page.route('**/*', async (route) => {
+    try {
+      await route.fulfill({ body: 'x' });
+    } catch {
+      // The handler gives up.
+    }
+  });
+  const [session] = sessions;
+  session.failNext = 'fulfill';
+  session.push(paused('r1', 'http://a.test/', session.specs.map((spec) => spec.id)));
+  await until(() => session.sent.length === 1);
+  assert.deepEqual(session.sent, [{ kind: 'fail', id: 'r1', reason: 'Failed' }]);
+});
+
+test('later handlers are matched against the URL that a fallback set', async () => {
+  const { page } = await setup();
+  const seen = [];
+  await page.route('**/b', (route) => {
+    seen.push('b');
+    return route.fulfill({ body: 'b' });
+  });
+  await page.route(/a$/, (route) => {
+    seen.push('a');
+    return route.fallback({ url: 'http://a.test/b' });
+  });
+  const [session] = sessions;
+  const ids = session.specs.map((spec) => spec.id);
+  // The engine matched the glob against the original URL, and it did not match.
+  session.push(paused('r1', 'http://a.test/a', []));
+  await until(() => session.sent.length === 1);
+  assert.deepEqual(seen, ['a', 'b']);
+  assert.equal(session.sent[0].kind, 'fulfill');
+  assert.ok(ids.length === 2);
+});
+
+test('a route function sees the URL after a fallback too', async () => {
+  const { page } = await setup();
+  const seen = [];
+  await page.route((url) => url.pathname === '/b', (route) => {
+    seen.push('fn');
+    return route.fulfill({ body: 'b' });
+  });
+  await page.route('**/a', (route) => route.fallback({ url: 'http://a.test/b' }));
+  const [session] = sessions;
+  session.push(paused('r1', 'http://a.test/a', session.specs.map((spec) => spec.id)));
+  await until(() => session.sent.length === 1);
+  assert.deepEqual(seen, ['fn']);
+});
+
+test('an abort code that is an inherited property of an object is unknown', async () => {
+  const { page } = await setup();
+  const outcomes = [];
+  await page.route('**/*', async (route) => {
+    for (const code of ['constructor', 'toString', '__proto__']) {
+      outcomes.push(await route.abort(code).then(() => 'sent', (error) => error.message));
+    }
+    await route.abort();
+  });
+  const [session] = sessions;
+  session.push(paused('r1', 'http://a.test/', session.specs.map((spec) => spec.id)));
+  await until(() => session.sent.length === 1);
+  assert.deepEqual(outcomes.map((outcome) => outcome.startsWith('route.abort: Unknown error code')), [true, true, true]);
 });
 
 test('the request reports what the page sent', async () => {

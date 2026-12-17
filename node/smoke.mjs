@@ -419,6 +419,19 @@ async function checkRouting(browser) {
     check(later._routeSession === null, 'the last unroute must end the routing of the page');
     const fromServer = await later.evaluate(async () => (await (await fetch('/echo')).json()).source);
     check(fromServer === 'server', `the page must reach the server after unroute, got ${fromServer}`);
+    // The use of a route with `times: 1` ends the routing, and an async handler still answers.
+    await later.route('**/echo', async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await route.fulfill({ json: { source: 'async' } });
+    }, { times: 1 });
+    const fromAsync = await later.evaluate(async () => (await (await fetch('/echo')).json()).source);
+    check(fromAsync === 'async', `an async handler of a times:1 route must answer, got ${fromAsync}`);
+    for (let turn = 0; turn < 50 && later._routeSession !== null; turn += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    check(later._routeSession === null, 'the routing must end after the handler of the last route settled');
+    const afterTimes = await later.evaluate(async () => (await (await fetch('/echo')).json()).source);
+    check(afterTimes === 'server', `a route with times:1 must not answer twice, got ${afterTimes}`);
     // A RegExp route has no glob, so the engine passes it every request.
     await later.route(/\/echo$/, (route) => route.fulfill({ json: { source: 'regexp' } }));
     const fromRegexp = await later.evaluate(async () => (await (await fetch('/echo')).json()).source);
