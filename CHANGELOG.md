@@ -4,6 +4,22 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Node: `page.route()`, `context.route()`, `page.unroute()`, `context.unroute()`,
+  `page.unrouteAll()` and `context.unrouteAll()` route the HTTP requests of a
+  page. A route takes a glob, a regular expression, a `URLPattern`, or a
+  function of a `URL`, and the `times` option. The handler gets a `Route` with
+  `fulfill()`, `continue()`, `abort()` and `fallback()`, and a `Request` with
+  `url()`, `method()`, `headers()`, `postData()` and `resourceType()`. A page
+  with no route pauses no request. `route.fetch()` and `fulfill({ response })`
+  are not bridged yet.
+- Rust core: `RustwrightPage::route_session()` returns a
+  `RustwrightRouteSession` that pauses the requests of a page, matches URL
+  globs, continues a request that no glob matches, and answers a request with
+  `fulfill()`, `continue_request()` or `fail()`. The Python package keeps its
+  own routing.
+
 ## [0.3.2] - 2026-12-15
 
 ### Added

@@ -307,6 +307,124 @@ async function checkContexts(browser) {
   }
 }
 
+// Routing: a page that has no route pays nothing, and the routes answer, change and block
+// requests.
+async function checkRouting(browser) {
+  const hits = [];
+  const server = createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => {
+      body += chunk;
+    });
+    request.on('end', () => {
+      hits.push(`${request.method} ${request.url}`);
+      if (request.url === '/app.js') {
+        response.setHeader('content-type', 'text/javascript');
+        response.end("window.script = 'server';");
+        return;
+      }
+      if (request.url === '/echo') {
+        response.setHeader('content-type', 'application/json');
+        response.end(JSON.stringify({ source: 'server', method: request.method, test: request.headers['x-test'] || null, body }));
+        return;
+      }
+      response.setHeader('content-type', 'text/html');
+      response.end('<title>routing</title><script src="/app.js"></script>');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const echo = (init) => page.evaluate(async (init) => {
+    try {
+      const response = await fetch('/echo', init);
+      return await response.json();
+    } catch (error) {
+      return { failed: String(error) };
+    }
+  }, init);
+  try {
+    await page.goto(`${origin}/page`);
+    check(page._routeSession === null, 'a page with no route must have no routing session');
+    check((await echo()).source === 'server', 'a request with no route must reach the server');
+
+    // fulfill
+    const seen = [];
+    await page.route('**/echo', async (route, request) => {
+      seen.push([request.url(), request.method(), request.resourceType(), request.headers()['x-test'], request.postData()]);
+      await route.fulfill({ status: 202, headers: { 'x-mocked': '1' }, json: { source: 'mock' } });
+    });
+    hits.length = 0;
+    const mocked = await echo({ method: 'POST', body: '{"a":1}', headers: { 'x-test': 'orig', 'content-type': 'application/json' } });
+    check(mocked.source === 'mock' && hits.length === 0, `fulfill must answer without the server, got ${JSON.stringify(mocked)} ${hits}`);
+    check(
+      JSON.stringify(seen[0]) === JSON.stringify([`${origin}/echo`, 'POST', 'xhr', 'orig', '{"a":1}']),
+      `the request fields were ${JSON.stringify(seen[0])}`
+    );
+
+    // The last route runs first. continue() with overrides and a fallback chain.
+    await page.route('**/echo', async (route) => {
+      await route.fallback({ headers: { 'x-test': 'from-fallback' } });
+    });
+    await page.route('**/echo', (route) => route.continue({ method: 'PUT', postData: 'changed' }));
+    hits.length = 0;
+    const changed = await echo({ method: 'POST', body: 'original' });
+    check(
+      changed.source === 'server' && changed.method === 'PUT' && changed.body === 'changed' && hits.length === 1,
+      `continue must send the overrides, got ${JSON.stringify(changed)}`
+    );
+    await page.unrouteAll();
+
+    // fallback goes down the chain to the handler of the first route, with its override.
+    await page.route('**/echo', (route) => route.continue());
+    await page.route('**/echo', (route) => route.fallback({ headers: { 'x-test': 'fallback' } }));
+    check((await echo()).test === 'fallback', 'a fallback override must reach the next handler');
+    await page.unrouteAll();
+
+    // abort
+    await page.route('**/echo', (route) => route.abort('connectionrefused'));
+    const aborted = await echo();
+    check(typeof aborted.failed === 'string', `abort must fail the request, got ${JSON.stringify(aborted)}`);
+    await page.unrouteAll();
+
+    // times: the route answers one request, and the next one reaches the server.
+    await page.route('**/echo', (route) => route.fulfill({ json: { source: 'once' } }), { times: 1 });
+    const once = await echo();
+    const after = await echo();
+    check(once.source === 'once' && after.source === 'server', `times: 1 gave ${once.source} then ${after.source}`);
+    check(page._routeSession === null, 'a route that ran out of uses must end the routing of the page');
+
+    // A route that matches nothing here: the engine continues each request itself.
+    await page.route('**/never-matches', () => {
+      throw new Error('this handler must not run');
+    });
+    await page.goto(`${origin}/page`);
+    check((await page.evaluate(() => window.script)) === 'server', 'a request that no route matches must reach the server');
+
+    // A glob for scripts.
+    await page.route('**/*.js', (route) => route.fulfill({ body: "window.script = 'mock';", contentType: 'text/javascript' }));
+    await page.goto(`${origin}/page`);
+    check((await page.evaluate(() => window.script)) === 'mock', 'a route for **/*.js must replace the script');
+    await page.unrouteAll();
+
+    // A route of the context reaches a page that opens later, and unroute stops it.
+    const handler = (route) => route.fulfill({ json: { source: 'context' } });
+    await context.route('**/echo', handler);
+    const later = await context.newPage();
+    await later.goto(`${origin}/page`);
+    const fromLater = await later.evaluate(async () => (await (await fetch('/echo')).json()).source);
+    check(fromLater === 'context', `a context route must reach a page that opens later, got ${fromLater}`);
+    await context.unroute('**/echo', handler);
+    check(later._routeSession === null, 'the last unroute must end the routing of the page');
+    const fromServer = await later.evaluate(async () => (await (await fetch('/echo')).json()).source);
+    check(fromServer === 'server', `the page must reach the server after unroute, got ${fromServer}`);
+  } finally {
+    await context.close();
+    server.close();
+  }
+}
+
 // A browser from `launch({ userDataDir })`: the profile of that folder is the default context.
 async function checkProfile() {
   const site = await listen('profile');
@@ -355,6 +473,7 @@ try {
   await context.close();
   await checkContexts(browser);
   await checkNavigation(browser);
+  await checkRouting(browser);
   await checkProfile();
   console.log(JSON.stringify({
     title,
@@ -364,6 +483,7 @@ try {
     contextPages,
     contexts: 'ok',
     navigation: 'ok',
+    routing: 'ok',
     screenshotBytes: screenshot.length,
     screenshotPath
   }, null, 2));

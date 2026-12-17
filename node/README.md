@@ -42,11 +42,14 @@ Currently bridged: `chromium.launch()`, `chromium.connectOverCDP()`,
 `context.clearCookies()`, `context.setOffline()`, `context.close()`,
 `page.goto()`, `page.reload()`, `page.goBack()`, `page.goForward()`,
 `page.url()`, `page.waitForLoadState()`, `page.waitForURL()`,
-`page.waitForTimeout()`, `page.click()`, `page.fill()`, `page.title()`,
+`page.waitForTimeout()`, `page.route()`, `page.unroute()`,
+`page.unrouteAll()`, `context.route()`, `context.unroute()`,
+`context.unrouteAll()`, `page.click()`, `page.fill()`, `page.title()`,
 `page.textContent()`, `page.evaluate()`, `page.screenshot()`,
 `page.context()`, `page.close()`, and `errors.TimeoutError`.
-Not yet bridged: most context options, routes, downloads, tracing, workers,
-event waiters, JS handles, locators as first-class objects, Firefox, and WebKit.
+Not yet bridged: most context options, `route.fetch()`, downloads, tracing,
+workers, event waiters, JS handles, locators as first-class objects, Firefox,
+and WebKit.
 
 A browser context has its own cookies and storage:
 
@@ -116,3 +119,45 @@ not look at the requests that are open. `goto()` with
 `connectOverCDP()` takes the options `headers`, `timeout`, and `slowMo`.
 `launch()` also takes `slowMo`: Rustwright then waits that number of
 milliseconds after each navigation and each input action, as Playwright does.
+
+## Routing
+
+`page.route()` and `context.route()` call a handler for each request whose URL
+matches a glob, a regular expression, a `URLPattern`, or a function that gets a
+`URL`. The handler answers with `route.fulfill()`, `route.continue()` or
+`route.abort()`, or passes the request on with `route.fallback()`:
+
+```js
+await page.route('**/api/user', (route) =>
+  route.fulfill({ status: 200, json: { name: 'Ada' } })
+);
+await page.route('**/*.png', (route) => route.abort());
+await page.route('**/api/**', (route, request) =>
+  route.continue({ headers: { ...request.headers(), 'x-trace': '1' } })
+);
+```
+
+- `route.fulfill()` takes `status`, `headers`, `body`, `json`, `contentType` and
+  `path`. `route.continue()` and `route.fallback()` take `url`, `method`,
+  `headers` and `postData`. `route.abort()` takes the error codes of Playwright.
+- The last handler that was added runs first. A route of a page runs before a
+  route of its context. `route.fallback()` passes the request to the next
+  handler, with the overrides that it set. A request that every handler passed
+  on is continued with those overrides.
+- A handler must answer, or call `route.fallback()`. A request stays paused
+  until then. A handler that throws before it answers fails the request, and
+  `unroute()` or `unrouteAll({ behavior: 'wait' })` throws that error.
+- `{ times: n }` removes the route after `n` requests. `unroute(url, handler)`
+  removes the routes with that `url` (the same string or object) and, with
+  `handler`, that handler. `unrouteAll({ behavior })` takes `'wait'`,
+  `'ignoreErrors'` and `'default'`.
+- A page pays for routing only while it has a route: with no route it pauses no
+  request and keeps no listener. When every route is a glob, the engine
+  continues a request that matches none of them, with one command to the
+  browser and no call into JavaScript. `context.route()` also applies to the
+  pages that the context opens later.
+- `request.url()`, `method()`, `headers()`, `postData()`, `postDataBuffer()`,
+  `postDataJSON()`, `headerValue()` and `resourceType()` are bridged. The
+  resource type of a `fetch()` call is `'xhr'`, as in the Python package.
+  `route.fetch()`, `fulfill({ response })`, `request.frame()`,
+  `request.response()` and `request.redirectedFrom()` are not bridged yet.

@@ -259,6 +259,14 @@ pub fn decode_wire<'env>(env: &'env Env, wire_json: String) -> Result<Unknown<'e
     WireMaterializer::new(env, &graph).materialize()
 }
 
+/// True when the URL matches the glob. A glob that does not compile is an error. `index.cjs`
+/// uses it to check the glob of a route when the route is added.
+#[napi(js_name = "urlGlobMatches")]
+pub fn url_glob_matches(glob: String, url: String) -> Result<bool> {
+    let pattern = rw::GlobPattern::compile(&glob).map_err(napi_error)?;
+    Ok(pattern.is_match(&url))
+}
+
 #[napi(js_name = "chromiumExecutablePath")]
 pub async fn chromium_executable_path() -> Result<Option<String>> {
     Ok(rw::rustwright_chromium_executable_path())
@@ -577,6 +585,161 @@ impl Page {
     pub async fn close(&self, timeout: Option<f64>, run_before_unload: Option<bool>) -> Result<()> {
         let page = self.inner.clone();
         blocking(move || page.close(timeout, run_before_unload.unwrap_or(false))).await
+    }
+
+    /// The routing of this page. It does nothing to the page until `setRoutes()`.
+    #[napi(js_name = "routeSession")]
+    pub fn route_session(&self) -> RouteSession {
+        RouteSession {
+            inner: Arc::new(self.inner.route_session()),
+        }
+    }
+}
+
+/// A route that `setRoutes()` gets. A route with a `glob` is matched in the engine. A route
+/// without one is matched by `index.cjs`, so each request goes there.
+#[napi(object)]
+pub struct RouteSpec {
+    pub id: u32,
+    pub glob: Option<String>,
+}
+
+#[napi(object)]
+pub struct HeaderEntry {
+    pub name: String,
+    pub value: String,
+}
+
+/// A request that the page paused. Exactly one call of `fulfill()`, `continueRequest()` or
+/// `fail()` with its `id` must follow.
+#[napi(object)]
+pub struct PausedRequest {
+    pub id: String,
+    pub network_id: Option<String>,
+    pub frame_id: Option<String>,
+    pub resource_type: String,
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<HeaderEntry>,
+    pub post_data: Option<Buffer>,
+    /// The ids of the routes with a glob that match the URL.
+    pub matched: Vec<u32>,
+}
+
+#[napi(object)]
+pub struct ContinueOptions {
+    pub url: Option<String>,
+    pub method: Option<String>,
+    pub headers: Option<Vec<HeaderEntry>>,
+    pub post_data: Option<Buffer>,
+}
+
+fn header_pairs(entries: Vec<HeaderEntry>) -> Vec<(String, String)> {
+    entries
+        .into_iter()
+        .map(|entry| (entry.name, entry.value))
+        .collect()
+}
+
+/// The routing of one page. A page that has no routes pays nothing for it.
+#[napi]
+pub struct RouteSession {
+    inner: Arc<rw::RustwrightRouteSession>,
+}
+
+#[napi]
+impl RouteSession {
+    /// Sets the routes. The first call with routes pauses the requests of the page. A glob
+    /// that does not compile is an error, and the earlier routes stay.
+    #[napi(js_name = "setRoutes")]
+    pub async fn set_routes(&self, routes: Vec<RouteSpec>) -> Result<()> {
+        let session = Arc::clone(&self.inner);
+        let routes: Vec<rw::RouteSpec> = routes
+            .into_iter()
+            .map(|route| rw::RouteSpec {
+                id: route.id,
+                glob: route.glob,
+            })
+            .collect();
+        session.set_routes(&routes).await.map_err(engine_error)
+    }
+
+    /// The next paused request that a route can handle. `null` after `close()` and when the
+    /// page or the browser closed.
+    #[napi]
+    pub async fn next(&self) -> Result<Option<PausedRequest>> {
+        let session = Arc::clone(&self.inner);
+        Ok(session.next().await.map(|request| PausedRequest {
+            id: request.id,
+            network_id: request.network_id,
+            frame_id: request.frame_id,
+            resource_type: request.resource_type,
+            url: request.url,
+            method: request.method,
+            headers: request
+                .headers
+                .into_iter()
+                .map(|(name, value)| HeaderEntry { name, value })
+                .collect(),
+            post_data: request.post_data.map(Buffer::from),
+            matched: request.matched,
+        }))
+    }
+
+    #[napi]
+    pub async fn fulfill(
+        &self,
+        id: String,
+        status: u32,
+        headers: Vec<HeaderEntry>,
+        body: Option<Buffer>,
+        phrase: Option<String>,
+    ) -> Result<()> {
+        let session = Arc::clone(&self.inner);
+        let status = u16::try_from(status)
+            .map_err(|_| napi_error(format!("status code {status} is out of range")))?;
+        let headers = header_pairs(headers);
+        let body: &[u8] = body.as_deref().unwrap_or_default();
+        session
+            .fulfill(&id, status, &headers, body, phrase.as_deref(), None)
+            .await
+            .map_err(engine_error)
+    }
+
+    #[napi(js_name = "continueRequest")]
+    pub async fn continue_request(
+        &self,
+        id: String,
+        options: Option<ContinueOptions>,
+    ) -> Result<()> {
+        let session = Arc::clone(&self.inner);
+        let overrides = match options {
+            Some(options) => rw::ContinueOverrides {
+                url: options.url,
+                method: options.method,
+                headers: options.headers.map(header_pairs),
+                post_data: options.post_data.map(|bytes| bytes.to_vec()),
+            },
+            None => rw::ContinueOverrides::default(),
+        };
+        session
+            .continue_request(&id, &overrides, None)
+            .await
+            .map_err(engine_error)
+    }
+
+    /// `reason` is the name of a CDP `Network.ErrorReason`, for example `Failed`.
+    #[napi]
+    pub async fn fail(&self, id: String, reason: String) -> Result<()> {
+        let session = Arc::clone(&self.inner);
+        session.fail(&id, &reason, None).await.map_err(engine_error)
+    }
+
+    /// Stops the routing: the page no longer pauses requests, and `next()` gives `null`.
+    #[napi]
+    pub async fn close(&self) -> Result<()> {
+        let session = Arc::clone(&self.inner);
+        session.close().await.map_err(engine_error)
     }
 }
 

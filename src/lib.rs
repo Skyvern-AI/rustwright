@@ -43,8 +43,11 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue, Uri};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream};
 
+mod route;
 mod startup_timing;
 mod telemetry;
+
+pub use route::{ContinueOverrides, GlobPattern, RouteSpec, RoutedRequest, RustwrightRouteSession};
 
 pub type RwResult<T> = Result<T, RwError>;
 type CdpPendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<RwResult<Value>>>>>;
@@ -46107,19 +46110,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let session_id = page.session_id.clone();
         browser
             .block_on(async move {
-                let mut params = json!({ "requestId": request_id });
-                if let Some(url) = url {
-                    params["url"] = Value::String(url);
-                }
-                if let Some(method) = method {
-                    params["method"] = Value::String(method);
-                }
-                if let Some(headers) = headers {
-                    params["headers"] = headers;
-                }
-                if let Some(post_data_base64) = post_data_base64 {
-                    params["postData"] = Value::String(post_data_base64);
-                }
+                let params = route::continue_params(
+                    &request_id,
+                    url.as_deref(),
+                    method.as_deref(),
+                    headers,
+                    post_data_base64.as_deref(),
+                );
                 client
                     .send("Fetch.continueRequest", params, Some(&session_id), timeout)
                     .await?;
@@ -46219,7 +46216,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 client
                     .send(
                         "Fetch.failRequest",
-                        json!({ "requestId": request_id, "errorReason": error_reason }),
+                        route::fail_params(&request_id, &error_reason),
                         Some(&session_id),
                         timeout,
                     )
@@ -46251,15 +46248,8 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let session_id = page.session_id.clone();
         browser
             .block_on(async move {
-                let mut params = json!({
-                    "requestId": request_id,
-                    "responseCode": status,
-                    "responseHeaders": headers,
-                    "body": body,
-                });
-                if let Some(phrase) = phrase {
-                    params["responsePhrase"] = Value::String(phrase);
-                }
+                let params =
+                    route::fulfill_params(&request_id, status, headers, &body, phrase.as_deref());
                 client
                     .send("Fetch.fulfillRequest", params, Some(&session_id), timeout)
                     .await?;

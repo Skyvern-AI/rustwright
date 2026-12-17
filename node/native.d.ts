@@ -61,12 +61,78 @@ export declare class Page {
   evaluate(expression: string, argJson?: string | undefined | null, timeout?: number | undefined | null): Promise<string>
   screenshot(optionsJson?: string | undefined | null): Promise<Buffer>
   close(timeout?: number | undefined | null, runBeforeUnload?: boolean | undefined | null): Promise<void>
+  /** The routing of this page. It does nothing to the page until `setRoutes()`. */
+  routeSession(): RouteSession
+}
+
+/** The routing of one page. A page that has no routes pays nothing for it. */
+export declare class RouteSession {
+  /**
+   * Sets the routes. The first call with routes pauses the requests of the page. A glob
+   * that does not compile is an error, and the earlier routes stay.
+   */
+  setRoutes(routes: Array<RouteSpec>): Promise<void>
+  /**
+   * The next paused request that a route can handle. `null` after `close()` and when the
+   * page or the browser closed.
+   */
+  next(): Promise<PausedRequest | null>
+  fulfill(id: string, status: number, headers: Array<HeaderEntry>, body?: Buffer | undefined | null, phrase?: string | undefined | null): Promise<void>
+  continueRequest(id: string, options?: ContinueOptions | undefined | null): Promise<void>
+  /** `reason` is the name of a CDP `Network.ErrorReason`, for example `Failed`. */
+  fail(id: string, reason: string): Promise<void>
+  /** Stops the routing: the page no longer pauses requests, and `next()` gives `null`. */
+  close(): Promise<void>
 }
 
 export declare function chromiumExecutablePath(): Promise<string | null>
 
 export declare function connectOverCdp(endpoint: string, timeout?: number | undefined | null, headersJson?: string | undefined | null): Promise<Browser>
 
+export interface ContinueOptions {
+  url?: string
+  method?: string
+  headers?: Array<HeaderEntry>
+  postData?: Buffer
+}
+
 export declare function decodeWire(wireJson: string): unknown
 
+export interface HeaderEntry {
+  name: string
+  value: string
+}
+
 export declare function launchChromium(optionsJson: string): Promise<Browser>
+
+/**
+ * A request that the page paused. Exactly one call of `fulfill()`, `continueRequest()` or
+ * `fail()` with its `id` must follow.
+ */
+export interface PausedRequest {
+  id: string
+  networkId?: string
+  frameId?: string
+  resourceType: string
+  url: string
+  method: string
+  headers: Array<HeaderEntry>
+  postData?: Buffer
+  /** The ids of the routes with a glob that match the URL. */
+  matched: Array<number>
+}
+
+/**
+ * A route that `setRoutes()` gets. A route with a `glob` is matched in the engine. A route
+ * without one is matched by `index.cjs`, so each request goes there.
+ */
+export interface RouteSpec {
+  id: number
+  glob?: string
+}
+
+/**
+ * True when the URL matches the glob. A glob that does not compile is an error. `index.cjs`
+ * uses it to check the glob of a route when the route is added.
+ */
+export declare function urlGlobMatches(glob: string, url: string): boolean

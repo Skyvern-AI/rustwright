@@ -53,8 +53,8 @@ type RuntimeURLPattern = typeof globalThis extends {
   : never;
 
 /**
- * A URL to wait for. A string is a glob: `*` matches inside one path segment, `**` matches
- * across segments, and `{a,b}` matches one of its parts.
+ * A URL to wait for or to route. A string is a glob: `*` matches inside one path segment,
+ * `**` matches across segments, and `{a,b}` matches one of its parts.
  */
 export type URLMatch = string | RegExp | RuntimeURLPattern | ((url: URL) => boolean);
 
@@ -65,6 +65,89 @@ export interface ActionOptions {
 export namespace errors {
   /** The error of each call that runs out of time. Its `name` is 'TimeoutError'. */
   class TimeoutError extends Error {}
+}
+
+export interface RouteOptions {
+  /** The handler gets this many requests, and then the route is removed. The default is no limit. */
+  times?: number;
+}
+
+/** The names of the errors that `route.abort()` gives to the page. The default is 'failed'. */
+export type RouteAbortCode =
+  | 'aborted'
+  | 'accessdenied'
+  | 'addressunreachable'
+  | 'blockedbyclient'
+  | 'blockedbyresponse'
+  | 'connectionaborted'
+  | 'connectionclosed'
+  | 'connectionfailed'
+  | 'connectionrefused'
+  | 'connectionreset'
+  | 'failed'
+  | 'internetdisconnected'
+  | 'namenotresolved'
+  | 'timedout';
+
+export interface RouteFulfillOptions {
+  /** The default is 200. */
+  status?: number;
+  headers?: Record<string, string>;
+  /** Give `body`, `json` or `path`. */
+  body?: string | Buffer | Uint8Array;
+  /** Serialized as the body. The content type is 'application/json' unless `contentType` is set. */
+  json?: unknown;
+  contentType?: string;
+  /** The body is this file, and its content type follows its extension. */
+  path?: string;
+}
+
+export interface RouteContinueOptions {
+  /** The new URL must have the scheme of the request. */
+  url?: string;
+  method?: string;
+  /** Replaces the headers of the request. */
+  headers?: Record<string, string>;
+  /** A value that is not a string or a buffer is sent as JSON. */
+  postData?: string | Buffer | Uint8Array | object;
+}
+
+export interface Request {
+  url(): string;
+  method(): string;
+  /** The names are in lower case. */
+  headers(): Record<string, string>;
+  /** The browser reports the headers once, so this equals `headers()`. */
+  allHeaders(): Promise<Record<string, string>>;
+  headersArray(): Promise<Array<{ name: string; value: string }>>;
+  headerValue(name: string): Promise<string | null>;
+  postData(): string | null;
+  postDataBuffer(): Buffer | null;
+  /** A form body gives an object, and another body is parsed as JSON. */
+  postDataJSON(): unknown;
+  /** In lower case, for example 'document', 'xhr', 'fetch', 'image', 'script'. */
+  resourceType(): string;
+}
+
+/** Answer with one call of `fulfill()`, `continue()`, `abort()` or `fallback()`. */
+export interface Route {
+  request(): Request;
+  fulfill(options?: RouteFulfillOptions): Promise<void>;
+  /** Sends the request on, with the overrides of this call and of earlier `fallback()` calls. */
+  continue(options?: RouteContinueOptions): Promise<void>;
+  abort(errorCode?: RouteAbortCode): Promise<void>;
+  /** Passes the request to the next handler, and sets overrides for the request that stay. */
+  fallback(options?: RouteContinueOptions): Promise<void>;
+}
+
+export type RouteHandler = (route: Route, request: Request) => unknown | Promise<unknown>;
+
+export interface UnrouteAllOptions {
+  /**
+   * 'wait' waits for the handlers that are running and throws what they threw. 'ignoreErrors'
+   * ignores their errors, and 'default' does not wait.
+   */
+  behavior?: 'wait' | 'ignoreErrors' | 'default';
 }
 
 export interface ScreenshotOptions {
@@ -150,6 +233,14 @@ export class BrowserContext {
   clearCookies(options?: ClearCookiesOptions): Promise<void>;
   /** Applies to the open pages of the context and to each page that it opens later. */
   setOffline(offline: boolean): Promise<void>;
+  /**
+   * Calls the handler for each request of each page of the context that matches the URL, also for
+   * a page that opens later. A route of a page runs before a route of its context.
+   */
+  route(url: URLMatch, handler: RouteHandler, options?: RouteOptions): Promise<void>;
+  /** Removes the routes that were added with this `url` (the same value) and, with `handler`, that handler. */
+  unroute(url: URLMatch, handler?: RouteHandler): Promise<void>;
+  unrouteAll(options?: UnrouteAllOptions): Promise<void>;
   setDefaultTimeout(timeout: number): void;
   setDefaultNavigationTimeout(timeout: number): void;
   close(): Promise<void>;
@@ -173,6 +264,16 @@ export class Page {
   waitForURL(url: URLMatch, options?: NavigationOptions): Promise<void>;
   /** Waits for a number of milliseconds. A close of the page ends the wait with an error. */
   waitForTimeout(timeout: number): Promise<void>;
+  /**
+   * Calls the handler for each request of the page that matches the URL. The last handler that
+   * was added runs first. The handler must answer with `route.fulfill()`, `route.continue()` or
+   * `route.abort()`, or pass the request on with `route.fallback()`. The page pauses requests
+   * only while it has a route.
+   */
+  route(url: URLMatch, handler: RouteHandler, options?: RouteOptions): Promise<void>;
+  /** Removes the routes that were added with this `url` (the same value) and, with `handler`, that handler. */
+  unroute(url: URLMatch, handler?: RouteHandler): Promise<void>;
+  unrouteAll(options?: UnrouteAllOptions): Promise<void>;
   click(selector: string, options?: ActionOptions): Promise<void>;
   fill(selector: string, value: string, options?: ActionOptions): Promise<void>;
   title(options?: ActionOptions): Promise<string>;

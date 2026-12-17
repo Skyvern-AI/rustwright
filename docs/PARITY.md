@@ -807,6 +807,12 @@ This table is parsed from `node/README.md`; it does not infer capabilities from 
 | `page.waitForLoadState()` | ✅ bridged |
 | `page.waitForURL()` | ✅ bridged |
 | `page.waitForTimeout()` | ✅ bridged |
+| `page.route()` | ✅ bridged |
+| `page.unroute()` | ✅ bridged |
+| `page.unrouteAll()` | ✅ bridged |
+| `context.route()` | ✅ bridged |
+| `context.unroute()` | ✅ bridged |
+| `context.unrouteAll()` | ✅ bridged |
 | `page.click()` | ✅ bridged |
 | `page.fill()` | ✅ bridged |
 | `page.title()` | ✅ bridged |
@@ -817,7 +823,7 @@ This table is parsed from `node/README.md`; it does not infer capabilities from 
 | `page.close()` | ✅ bridged |
 | `errors.TimeoutError` | ✅ bridged |
 | most context options | ❌ not yet bridged |
-| routes | ❌ not yet bridged |
+| `route.fetch()` | ❌ not yet bridged |
 | downloads | ❌ not yet bridged |
 | tracing | ❌ not yet bridged |
 | workers | ❌ not yet bridged |

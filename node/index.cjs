@@ -239,6 +239,432 @@ function urlMatcher(match) {
   };
 }
 
+// A route URL is a glob, a regular expression, a URLPattern, or a function. The engine matches a
+// glob, and the engine continues a request that matches no glob, so a page with only globs
+// needs no call into JavaScript for such a request. A route of another kind is matched here.
+function routeTarget(match) {
+  if (match === undefined || match === '') return { glob: '**', test: null };
+  if (typeof match === 'string') {
+    const glob = normalizeUrlGlob(match);
+    try {
+      // A glob that does not compile is an error of the call that adds the route.
+      native.urlGlobMatches(glob, '');
+    } catch (error) {
+      throw fromAddon(error);
+    }
+    return { glob, test: null };
+  }
+  return { glob: null, test: urlMatcher(match) };
+}
+
+// The `times` option as the Python package reads it: no limit for 0 and for nothing, 1 for a
+// negative number, and the next whole number for a fraction.
+function routeTimes(times) {
+  if (times == null || times === 0) return null;
+  const number = Number(times);
+  if (Number.isNaN(number)) throw new Error('route times must be a positive integer');
+  return number < 0 ? 1 : Math.max(1, Math.ceil(number));
+}
+
+function deferred() {
+  const result = {};
+  result.promise = new Promise((resolve) => {
+    result.resolve = resolve;
+  });
+  return result;
+}
+
+const ABORT_REASONS = {
+  aborted: 'Aborted',
+  accessdenied: 'AccessDenied',
+  addressunreachable: 'AddressUnreachable',
+  blockedbyclient: 'BlockedByClient',
+  blockedbyresponse: 'BlockedByResponse',
+  connectionaborted: 'ConnectionAborted',
+  connectionclosed: 'ConnectionClosed',
+  connectionfailed: 'ConnectionFailed',
+  connectionrefused: 'ConnectionRefused',
+  connectionreset: 'ConnectionReset',
+  failed: 'Failed',
+  internetdisconnected: 'InternetDisconnected',
+  namenotresolved: 'NameNotResolved',
+  timedout: 'TimedOut'
+};
+
+// The types of the files that `route.fulfill({ path })` serves, by extension.
+const MIME_TYPES = {
+  '.html': 'text/html',
+  '.htm': 'text/html',
+  '.css': 'text/css',
+  '.js': 'text/javascript',
+  '.mjs': 'text/javascript',
+  '.json': 'application/json',
+  '.map': 'application/json',
+  '.txt': 'text/plain',
+  '.csv': 'text/csv',
+  '.xml': 'application/xml',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.pdf': 'application/pdf',
+  '.wasm': 'application/wasm',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg'
+};
+
+function routeHeaderEntries(headers, apiName) {
+  if (headers == null) return undefined;
+  return Object.entries(headers).map(([name, value], index) => {
+    if (typeof value !== 'string') {
+      throw new Error(`${apiName}: headers[${index}].value: expected string, got ${typeof value}`);
+    }
+    return { name, value };
+  });
+}
+
+// The body of an override of `route.continue()` or `route.fallback()`: a string, a buffer, or a
+// value that becomes JSON.
+function routePostData(postData) {
+  if (typeof postData === 'string') return Buffer.from(postData, 'utf8');
+  if (Buffer.isBuffer(postData)) return postData;
+  if (postData instanceof Uint8Array) return Buffer.from(postData);
+  return Buffer.from(JSON.stringify(postData), 'utf8');
+}
+
+// A request that a route handler gets. It reads the fields that the addon sent, and a
+// `route.fallback()` or `route.continue()` with overrides changes what it reports.
+class Request {
+  constructor(paused) {
+    this._resourceType = paused.resourceType.toLowerCase();
+    this._url = paused.url;
+    this._method = paused.method;
+    this._entries = paused.headers;
+    this._headers = null;
+    this._postData = paused.postData == null ? null : paused.postData;
+    // What `route.fallback()` set. `route.continue()` sends it.
+    this._overrides = {};
+  }
+
+  url() {
+    return this._url;
+  }
+
+  method() {
+    return this._method;
+  }
+
+  resourceType() {
+    return this._resourceType;
+  }
+
+  // The names in lower case, as in Playwright. A name that comes twice has its values joined.
+  headers() {
+    if (this._headers === null) {
+      const headers = {};
+      for (const { name, value } of this._entries) {
+        const key = name.toLowerCase();
+        headers[key] = hasOwn(headers, key) ? `${headers[key]}, ${value}` : value;
+      }
+      this._headers = headers;
+    }
+    return { ...this._headers };
+  }
+
+  // The browser reports the headers once, so this is the same as `headers()`.
+  async allHeaders() {
+    return this.headers();
+  }
+
+  async headersArray() {
+    return this._entries.map(({ name, value }) => ({ name, value }));
+  }
+
+  async headerValue(name) {
+    const headers = this.headers();
+    const key = String(name).toLowerCase();
+    return hasOwn(headers, key) ? headers[key] : null;
+  }
+
+  postData() {
+    return this._postData === null ? null : this._postData.toString('utf8');
+  }
+
+  postDataBuffer() {
+    return this._postData;
+  }
+
+  postDataJSON() {
+    const text = this.postData();
+    if (text === null) return null;
+    if ((this.headers()['content-type'] || '').includes('application/x-www-form-urlencoded')) {
+      return Object.fromEntries(new URLSearchParams(text));
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`POST data is not a valid JSON object: ${text}`);
+    }
+  }
+
+  _applyOverrides(overrides) {
+    if (overrides.url !== undefined) {
+      this._overrides.url = overrides.url;
+      this._url = overrides.url;
+    }
+    if (overrides.method !== undefined) {
+      this._overrides.method = overrides.method;
+      this._method = overrides.method;
+    }
+    if (overrides.headers !== undefined) {
+      this._overrides.headers = overrides.headers;
+      this._entries = overrides.headers;
+      this._headers = null;
+    }
+    if (overrides.postData !== undefined) {
+      this._overrides.postData = overrides.postData;
+      this._postData = overrides.postData;
+    }
+  }
+}
+
+// The overrides of `route.continue()` and `route.fallback()`, checked and in the form of the
+// addon.
+function routeOverrides(apiName, options, request) {
+  const overrides = {};
+  if (options == null) return overrides;
+  if (options.url != null) {
+    const url = String(options.url);
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error(`${apiName}: Invalid URL`);
+    }
+    let original = null;
+    try {
+      original = new URL(request.url());
+    } catch {
+      // A request URL that does not parse has no scheme to compare.
+    }
+    if (original !== null && original.protocol !== parsed.protocol) {
+      throw new Error(`${apiName}: New URL must have same protocol as overridden URL`);
+    }
+    overrides.url = url;
+  }
+  if (options.method != null) overrides.method = String(options.method);
+  if (options.headers != null) overrides.headers = routeHeaderEntries(options.headers, apiName);
+  if (options.postData != null) overrides.postData = routePostData(options.postData);
+  return overrides;
+}
+
+// The answer to one paused request. A handler answers with `fulfill()`, `continue()` or
+// `abort()`, or passes the request on with `fallback()`.
+class Route {
+  constructor(session, paused, request) {
+    this._session = session;
+    this._id = paused.id;
+    this._request = request;
+    // Set while a handler can still answer.
+    this._handling = null;
+  }
+
+  request() {
+    return this._request;
+  }
+
+  _startHandling() {
+    this._handling = deferred();
+    return this._handling.promise;
+  }
+
+  _checkNotHandled() {
+    if (this._handling === null) throw new Error('Route is already handled!');
+  }
+
+  // Takes the right to answer, runs the answer, and tells the chain of handlers that the
+  // request is handled, also when the answer failed.
+  async _answer(send) {
+    const handling = this._handling;
+    this._handling = null;
+    try {
+      await send();
+    } finally {
+      handling.resolve(true);
+    }
+  }
+
+  _sendContinue() {
+    const { url, method, headers, postData } = this._request._overrides;
+    const options = url === undefined && method === undefined && headers === undefined && postData === undefined
+      ? undefined
+      : { url, method, headers, postData };
+    return addonCall('route.continue', this._session.continueRequest(this._id, options));
+  }
+
+  async fulfill(options = {}) {
+    this._checkNotHandled();
+    if (options == null) options = {};
+    if (options.response !== undefined) {
+      throw new Error('route.fulfill: the `response` option is not supported yet');
+    }
+    if (options.json !== undefined && options.body !== undefined) {
+      throw new Error('Can specify either body or json parameters');
+    }
+    let body = options.body;
+    if (options.json !== undefined) body = JSON.stringify(options.json);
+    if (body !== undefined && typeof body !== 'string' && !Buffer.isBuffer(body) && !(body instanceof Uint8Array)) {
+      throw new Error(`route.fulfill: body: expected string, got ${typeof body}`);
+    }
+    let bytes = null;
+    if (options.path != null) {
+      bytes = await require('node:fs/promises').readFile(String(options.path));
+      // Another call can have answered while the file was read.
+      this._checkNotHandled();
+    } else if (typeof body === 'string') {
+      bytes = Buffer.from(body, 'utf8');
+    } else if (body !== undefined) {
+      bytes = Buffer.from(body);
+    }
+    const headers = {};
+    for (const key of Object.keys(options.headers || {})) {
+      headers[key.toLowerCase()] = String(options.headers[key]);
+    }
+    if (options.contentType) {
+      headers['content-type'] = String(options.contentType);
+    } else if (options.json !== undefined) {
+      headers['content-type'] = 'application/json';
+    } else if (options.path != null) {
+      const extension = require('node:path').extname(String(options.path)).toLowerCase();
+      headers['content-type'] = MIME_TYPES[extension] || 'application/octet-stream';
+    }
+    if (bytes !== null && bytes.length > 0 && !hasOwn(headers, 'content-length')) {
+      headers['content-length'] = String(bytes.length);
+    }
+    const status = options.status ? Number(options.status) : 200;
+    if (!Number.isInteger(status)) {
+      throw new Error(`route.fulfill: status: expected integer, got ${typeof options.status}`);
+    }
+    const phrase = require('node:http').STATUS_CODES[status] || '';
+    const entries = Object.entries(headers).map(([name, value]) => ({ name, value }));
+    await this._answer(() =>
+      addonCall('route.fulfill', this._session.fulfill(this._id, status, entries, bytes === null ? undefined : bytes, phrase))
+    );
+  }
+
+  // Sends the request on, with the overrides of this call and of an earlier `fallback()`.
+  async continue(options = {}) {
+    this._checkNotHandled();
+    this._request._applyOverrides(routeOverrides('route.continue', options, this._request));
+    await this._answer(() => this._sendContinue());
+  }
+
+  // Passes the request to the next handler. The overrides stay for that handler and for the
+  // continue at the end of the chain.
+  async fallback(options = {}) {
+    this._checkNotHandled();
+    this._request._applyOverrides(routeOverrides('route.fallback', options, this._request));
+    const handling = this._handling;
+    this._handling = null;
+    handling.resolve(false);
+  }
+
+  async abort(errorCode = 'failed') {
+    this._checkNotHandled();
+    const reason = ABORT_REASONS[errorCode == null ? 'failed' : String(errorCode)];
+    if (reason === undefined) throw new Error(`route.abort: Unknown error code: ${errorCode}`);
+    await this._answer(() => addonCall('route.abort', this._session.fail(this._id, reason)));
+  }
+
+  // No handler answered. The page gets the request as it is, with the overrides of a fallback.
+  async _continueUnhandled() {
+    this._handling = null;
+    await this._sendContinue().catch(() => {
+      // The page or its routing closed, so the request is gone.
+    });
+  }
+
+  // A handler failed before it answered. The page must not wait for the request for ever.
+  async _failUnhandled() {
+    if (this._handling === null) return;
+    this._handling = null;
+    await this._session.fail(this._id, 'Failed').catch(() => {});
+  }
+}
+
+// One call of `page.route()` or `context.route()`.
+class RouteRegistration {
+  constructor(owner, match, handler, times) {
+    const target = routeTarget(match);
+    this.id = nextRouteId;
+    nextRouteId = (nextRouteId + 1) % 0x100000000;
+    this.owner = owner;
+    this.match = match;
+    this.glob = target.glob;
+    this.test = target.test;
+    this.handler = handler;
+    this.limit = routeTimes(times);
+    this.handled = 0;
+    this.removed = false;
+    // The invocations of the handler that are still running, and the errors that it threw.
+    this.active = new Set();
+    this.errors = [];
+  }
+
+  matches(paused) {
+    return this.glob !== null ? paused.matched.includes(this.id) : this.test(paused.url);
+  }
+
+  // Counts one use, and removes the route after its last one.
+  take() {
+    if (this.limit !== null && this.handled >= this.limit) return false;
+    this.handled += 1;
+    if (this.limit !== null && this.handled >= this.limit) this.owner._expireRoute(this);
+    return true;
+  }
+
+  // Runs the handler. True when the request is handled, and false for a `fallback()`.
+  async invoke(route) {
+    const invocation = deferred();
+    this.active.add(invocation.promise);
+    const answered = route._startHandling();
+    try {
+      await this.handler(route, route.request());
+      return await answered;
+    } catch (error) {
+      this.errors.push(error);
+      await route._failUnhandled();
+      return true;
+    } finally {
+      this.active.delete(invocation.promise);
+      invocation.resolve();
+    }
+  }
+}
+
+let nextRouteId = 1;
+
+// Removes the routes that `unroute()` and `unrouteAll()` name, and then does what the behavior
+// says: 'wait' waits for the handlers that are running and throws the first error that one
+// of them threw.
+async function finishUnroute(removed, behavior) {
+  for (const registration of removed) registration.removed = true;
+  if (behavior === 'wait') {
+    await Promise.all(removed.flatMap((registration) => [...registration.active]));
+  }
+  if (behavior === 'ignoreErrors' || behavior === 'default') return;
+  for (const registration of removed) {
+    if (registration.errors.length > 0) throw registration.errors[0];
+  }
+}
+
 function normalizeScreenshotOptions(options = {}) {
   if (options == null) return {};
   const out = {};
@@ -368,6 +794,8 @@ class BrowserContext {
     this._closing = null;
     this._ownerPage = null;
     this._pages = [];
+    // The routes of `context.route()`. Each page of the context handles them.
+    this._routes = [];
     this._defaultTimeout = options.timeout;
     this._defaultNavigationTimeout = options.navigationTimeout;
 
@@ -410,7 +838,53 @@ class BrowserContext {
     const inner = await addonCall('browserContext.newPage', this._inner.newPage());
     // A `close()` that ran during the creation also closed this page.
     if (this._closed) throw new Error(TARGET_CLOSED_MESSAGE);
-    return this._adoptPage(inner);
+    const page = this._adoptPage(inner);
+    // The first request of the page already goes through the routes of the context.
+    if (this._routes.length > 0) await page._syncRoutes();
+    return page;
+  }
+
+  _expireRoute(registration) {
+    this._routes = this._routes.filter((item) => item !== registration);
+    registration.removed = true;
+    this._syncPages().catch(() => {});
+  }
+
+  _syncPages() {
+    return Promise.all(this._pages.map((page) => page._syncRoutes()));
+  }
+
+  // As `page.route()`, for each page of this context and for each page that it opens later. A
+  // route of a page runs before a route of its context.
+  async route(url, handler, options = {}) {
+    if (this._closed) throw new Error(TARGET_CLOSED_MESSAGE);
+    const registration = new RouteRegistration(this, url, handler, options == null ? undefined : options.times);
+    this._routes.push(registration);
+    try {
+      await this._syncPages();
+    } catch (error) {
+      this._routes = this._routes.filter((item) => item !== registration);
+      await this._syncPages().catch(() => {});
+      throw error;
+    }
+  }
+
+  async unroute(url, handler) {
+    const removed = this._routes.filter(
+      (registration) => registration.match === url && (handler === undefined || registration.handler === handler)
+    );
+    if (removed.length === 0) return;
+    this._routes = this._routes.filter((registration) => !removed.includes(registration));
+    await this._syncPages();
+    await finishUnroute(removed, undefined);
+  }
+
+  async unrouteAll(options = {}) {
+    const behavior = options == null ? undefined : options.behavior;
+    const removed = this._routes;
+    this._routes = [];
+    await this._syncPages();
+    await finishUnroute(removed, behavior);
   }
 
   // Returns the cookies of this context. With URLs, returns only the cookies that a request
@@ -512,6 +986,12 @@ class Page {
     this._closed = false;
     // One function for each `waitForTimeout()` in progress. The function ends that wait.
     this._timeoutWaits = new Set();
+    // The routes of `page.route()`, the routing of the engine (made on the first route), the
+    // handlers in the order that they run, and the last update of the routing in progress.
+    this._routes = [];
+    this._routeSession = null;
+    this._routeChain = null;
+    this._routeUpdate = Promise.resolve();
   }
 
   // This package closed the page, its context, or its browser.
@@ -519,6 +999,9 @@ class Page {
     this._closed = true;
     for (const end of this._timeoutWaits) end();
     this._timeoutWaits.clear();
+    const session = this._routeSession;
+    this._routeSession = null;
+    if (session) session.close().catch(() => {});
   }
 
   context() {
@@ -648,6 +1131,121 @@ class Page {
     });
   }
 
+  // The handlers of this page, then those of its context. In each, the last one added runs first.
+  _routeHandlers() {
+    if (this._routeChain === null) {
+      const chain = [...this._routes].reverse();
+      if (this._context) chain.push(...[...this._context._routes].reverse());
+      this._routeChain = chain;
+    }
+    return this._routeChain;
+  }
+
+  _routeRegistrations() {
+    return this._context ? [...this._routes, ...this._context._routes] : [...this._routes];
+  }
+
+  // Makes the engine pause the requests that a route can match, and only those pages that have a
+  // route pay for it. The calls run one after the other.
+  _syncRoutes() {
+    this._routeChain = null;
+    const update = this._routeUpdate.then(() => this._applyRoutes());
+    this._routeUpdate = update.catch(() => {});
+    return update;
+  }
+
+  async _applyRoutes() {
+    if (this._closed) return;
+    const registrations = this._routeRegistrations();
+    if (registrations.length === 0) {
+      const session = this._routeSession;
+      this._routeSession = null;
+      if (session) await session.close().catch(() => {});
+      return;
+    }
+    const specs = registrations.map((registration) => ({ id: registration.id, glob: registration.glob }));
+    if (this._routeSession) {
+      await addonCall('page.route', this._routeSession.setRoutes(specs));
+      return;
+    }
+    const session = this._inner.routeSession();
+    await addonCall('page.route', session.setRoutes(specs));
+    this._routeSession = session;
+    this._pumpRoutes(session);
+  }
+
+  // Reads the paused requests until the routing ends, and runs the handlers of each one without
+  // waiting for the one before.
+  _pumpRoutes(session) {
+    (async () => {
+      for (;;) {
+        let paused;
+        try {
+          paused = await session.next();
+        } catch {
+          return;
+        }
+        if (paused === null) return;
+        this._dispatchRoute(session, paused).catch(() => {});
+      }
+    })();
+  }
+
+  async _dispatchRoute(session, paused) {
+    const route = new Route(session, paused, new Request(paused));
+    for (const registration of this._routeHandlers()) {
+      if (registration.removed || !registration.matches(paused) || !registration.take()) continue;
+      if (await registration.invoke(route)) return;
+    }
+    await route._continueUnhandled();
+  }
+
+  _expireRoute(registration) {
+    this._routes = this._routes.filter((item) => item !== registration);
+    registration.removed = true;
+    this._syncRoutes().catch(() => {});
+  }
+
+  // Calls `handler(route, request)` for each request that matches `url`: a glob, a regular
+  // expression, a URLPattern, or a function of a URL. A handler must answer with
+  // `route.fulfill()`, `route.continue()` or `route.abort()`, or pass the request on with
+  // `route.fallback()`. The last handler that was added runs first. The page pays for routing
+  // only while it has a route.
+  async route(url, handler, options = {}) {
+    if (this._closed) throw new Error(TARGET_CLOSED_MESSAGE);
+    const registration = new RouteRegistration(this, url, handler, options == null ? undefined : options.times);
+    this._routes.push(registration);
+    try {
+      await this._syncRoutes();
+    } catch (error) {
+      this._routes = this._routes.filter((item) => item !== registration);
+      await this._syncRoutes().catch(() => {});
+      throw error;
+    }
+  }
+
+  // Removes the routes with this `url` (the same string or object) and, with `handler`, that
+  // handler. When no route is left, the page stops pausing requests.
+  async unroute(url, handler) {
+    const removed = this._routes.filter(
+      (registration) => registration.match === url && (handler === undefined || registration.handler === handler)
+    );
+    if (removed.length === 0) return;
+    this._routes = this._routes.filter((registration) => !removed.includes(registration));
+    await this._syncRoutes();
+    await finishUnroute(removed, undefined);
+  }
+
+  // `behavior` 'wait' waits for the handlers that are running and throws what they threw.
+  // 'ignoreErrors' ignores their errors, and 'default' does not wait.
+  async unrouteAll(options = {}) {
+    const behavior = options == null ? undefined : options.behavior;
+    const removed = this._routes;
+    this._routes = [];
+    await this._syncRoutes();
+    await finishUnroute(removed, behavior);
+  }
+
   async click(selector, options = {}) {
     await paced(
       this._browser,
@@ -762,5 +1360,6 @@ module.exports = {
   Page,
   _decodeWireValue: decodeWireValue,
   _urlMatcher: urlMatcher,
+  _routeGlob: (glob) => normalizeUrlGlob(glob),
   _native: native
 };
