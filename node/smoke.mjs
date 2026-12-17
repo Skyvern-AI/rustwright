@@ -419,6 +419,11 @@ async function checkRouting(browser) {
     check(later._routeSession === null, 'the last unroute must end the routing of the page');
     const fromServer = await later.evaluate(async () => (await (await fetch('/echo')).json()).source);
     check(fromServer === 'server', `the page must reach the server after unroute, got ${fromServer}`);
+    // A RegExp route has no glob, so the engine passes it every request.
+    await later.route(/\/echo$/, (route) => route.fulfill({ json: { source: 'regexp' } }));
+    const fromRegexp = await later.evaluate(async () => (await (await fetch('/echo')).json()).source);
+    check(fromRegexp === 'regexp', `a RegExp route must answer, got ${fromRegexp}`);
+    await later.unrouteAll();
   } finally {
     await context.close();
     server.close();

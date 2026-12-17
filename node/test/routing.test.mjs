@@ -159,13 +159,13 @@ test('the first route starts the session, and the last unroute closes it', async
   await page.route('**/*.js', first);
   assert.equal(sessions.length, 1);
   const [session] = sessions;
-  assert.deepEqual(session.specs.map((spec) => spec.glob), ['**/*.js']);
+  assert.deepEqual(session.specs.map((spec) => spec.glob ?? null), ['**/*.js']);
 
   await page.route(/css$/, second);
-  assert.deepEqual(session.specs.map((spec) => spec.glob), ['**/*.js', null]);
+  assert.deepEqual(session.specs.map((spec) => spec.glob ?? null), ['**/*.js', null]);
 
   await page.unroute('**/*.js', first);
-  assert.deepEqual(session.specs.map((spec) => spec.glob), [null]);
+  assert.deepEqual(session.specs.map((spec) => spec.glob ?? null), [null]);
   assert.equal(session.closed, false);
 
   await page.unroute(/css$/);

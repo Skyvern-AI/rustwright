@@ -1163,7 +1163,12 @@ class Page {
       if (session) await session.close().catch(() => {});
       return;
     }
-    const specs = registrations.map((registration) => ({ id: registration.id, glob: registration.glob }));
+    // napi reads a missing optional field as `undefined` and rejects `null`.
+    const specs = registrations.map((registration) =>
+      registration.glob === null
+        ? { id: registration.id }
+        : { id: registration.id, glob: registration.glob }
+    );
     if (this._routeSession) {
       await addonCall('page.route', this._routeSession.setRoutes(specs));
       return;
