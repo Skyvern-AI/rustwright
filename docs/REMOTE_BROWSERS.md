@@ -20,6 +20,23 @@ async with async_playwright() as playwright:
     browser = await playwright.chromium.connect_over_cdp("http://browser:9222")
 ```
 
+Managed browser providers often return a complete authenticated `wss://` browser URL with a provider-specific path and query. Pass the URL unchanged, and use an environment variable so the token does not appear in source code or shell history. For example, [Cloudbrowser's connection guide](https://cloudbrowser.tv/docs/connections) shows how to create one of these endpoints:
+
+```python
+import os
+
+from rustwright.sync_api import sync_playwright
+
+
+with sync_playwright() as playwright:
+    browser = playwright.chromium.connect_over_cdp(
+        os.environ["CLOUDBROWSER_CDP_URL"]
+    )
+    page = browser.contexts[0].pages[0]
+    page.goto("https://example.com")
+    print(page.title())
+```
+
 `BrowserType.connect()` is intentionally unsupported. It rejects every endpoint
 before network I/O. This is a breaking change for Rustwright 0.3.0. Replace:
 
