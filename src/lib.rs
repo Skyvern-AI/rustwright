@@ -4663,7 +4663,7 @@ multiline-compatible = """4.5.6"""
     }
 
     #[tokio::test]
-    async fn input_protocol_type_a_dispatches_raw_character_and_release_events() {
+    async fn input_protocol_type_a_dispatches_key_down_with_text_then_key_up() {
         let (client, mut peer) = input_cdp_transport();
         let (result, commands) = tokio::join!(
             dispatch_typed_character(
@@ -4675,7 +4675,7 @@ multiline-compatible = """4.5.6"""
                 InputDispatchPolicy::ActionDeadline,
                 BrowserKeyboardPlatform::Control,
             ),
-            peer.commands(3),
+            peer.commands(2),
         );
         result.unwrap();
 
@@ -4687,12 +4687,7 @@ multiline-compatible = """4.5.6"""
             params,
             vec![
                 json!({
-                    "type": "rawKeyDown", "key": "a", "code": "KeyA",
-                    "modifiers": 0, "windowsVirtualKeyCode": 65,
-                    "nativeVirtualKeyCode": 65, "location": 0,
-                }),
-                json!({
-                    "type": "char", "key": "a", "code": "KeyA",
+                    "type": "keyDown", "key": "a", "code": "KeyA",
                     "modifiers": 0, "windowsVirtualKeyCode": 65,
                     "nativeVirtualKeyCode": 65, "location": 0,
                     "text": "a", "unmodifiedText": "a",
@@ -4722,7 +4717,7 @@ multiline-compatible = """4.5.6"""
                 InputDispatchPolicy::ActionDeadline,
                 BrowserKeyboardPlatform::Control,
             ),
-            peer.commands(5),
+            peer.commands(4),
         );
         result.unwrap();
         assert_eq!(
@@ -4737,12 +4732,7 @@ multiline-compatible = """4.5.6"""
                     "nativeVirtualKeyCode": 16, "location": 1,
                 }),
                 json!({
-                    "type": "rawKeyDown", "key": "A", "code": "KeyA",
-                    "modifiers": 8, "windowsVirtualKeyCode": 65,
-                    "nativeVirtualKeyCode": 65, "location": 0,
-                }),
-                json!({
-                    "type": "char", "key": "A", "code": "KeyA",
+                    "type": "keyDown", "key": "A", "code": "KeyA",
                     "modifiers": 8, "windowsVirtualKeyCode": 65,
                     "nativeVirtualKeyCode": 65, "location": 0,
                     "text": "A", "unmodifiedText": "A",
@@ -5060,12 +5050,12 @@ multiline-compatible = """4.5.6"""
                 Duration::from_millis(30),
                 BrowserKeyboardPlatform::Control,
             ),
-            peer.commands(6),
+            peer.commands(4),
         );
         result.unwrap();
-        assert_eq!(commands.len(), 6);
+        assert_eq!(commands.len(), 4);
         assert!(
-            started.elapsed() >= Duration::from_millis(200),
+            started.elapsed() >= Duration::from_millis(4 * 20 + 2 * 50),
             "each CDP send must renew its budget and both requested delays must elapse"
         );
 
@@ -5176,18 +5166,18 @@ multiline-compatible = """4.5.6"""
         let operation = std::thread::spawn(move || {
             page.type_text_with_timeout_and_cancel("#target", "a", None, Some(1_000.0), None)
         });
-        let commands = peer.commands(6).await;
+        let commands = peer.commands(5).await;
         operation.join().unwrap().unwrap();
         let input = commands
             .iter()
             .filter(|command| command["method"] == "Input.dispatchKeyEvent")
             .collect::<Vec<_>>();
-        assert_eq!(input.len(), 3);
-        assert_eq!(input[0]["params"]["type"], "rawKeyDown");
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["params"]["type"], "keyDown");
         assert_eq!(input[0]["params"]["key"], "a");
-        assert_eq!(input[1]["params"]["type"], "char");
-        assert_eq!(input[1]["params"]["text"], "a");
-        assert_eq!(input[2]["params"]["type"], "keyUp");
+        assert_eq!(input[0]["params"]["text"], "a");
+        assert_eq!(input[0]["params"]["unmodifiedText"], "a");
+        assert_eq!(input[1]["params"]["type"], "keyUp");
     }
 
     #[tokio::test]
@@ -51853,7 +51843,6 @@ fn native_key_event_params(
     descriptor: &NativeKeyDescriptor,
     event_type: &str,
     modifiers: i64,
-    include_text: bool,
 ) -> Value {
     let mut params = json!({
         "type": event_type,
@@ -51867,7 +51856,7 @@ fn native_key_event_params(
     if descriptor.location == 3 {
         params["isKeypad"] = Value::Bool(true);
     }
-    if include_text {
+    if matches!(event_type, "keyDown" | "char") {
         if let Some(text) = &descriptor.text {
             params["text"] = Value::String(text.clone());
             params["unmodifiedText"] = Value::String(text.clone());
@@ -51967,7 +51956,7 @@ async fn dispatch_typed_character(
     } else {
         character.to_string()
     };
-    dispatch_key_press(
+    dispatch_key_press_impl(
         client,
         session_id,
         &key,
@@ -51976,6 +51965,7 @@ async fn dispatch_typed_character(
         delay_policy,
         None,
         platform,
+        KeyTextDispatch::OnKeyDown,
     )
     .await
 }
@@ -52364,6 +52354,13 @@ fn parse_key_chord(key: &str, platform: BrowserKeyboardPlatform) -> RwResult<Key
     Ok(KeyChord { modifiers, base })
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum KeyTextDispatch {
+    OnKeyDown,
+    SeparateChar,
+    Suppress,
+}
+
 async fn dispatch_key_press(
     client: &CdpClient,
     session_id: &str,
@@ -52383,7 +52380,7 @@ async fn dispatch_key_press(
         delay_policy,
         cancel,
         platform,
-        true,
+        KeyTextDispatch::SeparateChar,
     )
     .await
 }
@@ -52407,7 +52404,7 @@ async fn dispatch_key_press_without_text(
         delay_policy,
         cancel,
         platform,
-        false,
+        KeyTextDispatch::Suppress,
     )
     .await
 }
@@ -52422,7 +52419,7 @@ async fn dispatch_key_press_impl(
     delay_policy: InputDispatchPolicy,
     cancel: Option<&CancelToken>,
     platform: BrowserKeyboardPlatform,
-    emit_text: bool,
+    text_dispatch: KeyTextDispatch,
 ) -> RwResult<()> {
     let KeyChord {
         modifiers: resolved_modifiers,
@@ -52460,7 +52457,7 @@ async fn dispatch_key_press_impl(
             if let Err(error) = client
                 .send(
                     "Input.dispatchKeyEvent",
-                    native_key_event_params(descriptor, "rawKeyDown", modifiers, false),
+                    native_key_event_params(descriptor, "rawKeyDown", modifiers),
                     Some(session_id),
                     dispatch_timeout,
                 )
@@ -52473,8 +52470,11 @@ async fn dispatch_key_press_impl(
 
         let base_modifier_mask = native_modifier_mask(&base.key).unwrap_or(0);
         let base_down_modifiers = modifiers | base_modifier_mask;
-        let include_text =
-            emit_text && base.text.is_some() && base_down_modifiers & (1 | 2 | 4) == 0;
+        let text_dispatch = if base.text.is_some() && base_down_modifiers & (1 | 2 | 4) == 0 {
+            text_dispatch
+        } else {
+            KeyTextDispatch::Suppress
+        };
         if action_result.is_ok() {
             let dispatch_timeout = if resolved_modifiers.is_empty() {
                 Ok(first_dispatch_timeout)
@@ -52484,8 +52484,14 @@ async fn dispatch_key_press_impl(
             match dispatch_timeout {
                 Ok(dispatch_timeout) => {
                     base_attempted = true;
+                    // Let Chromium skip the text when the page cancels keydown.
+                    let down_type = if text_dispatch == KeyTextDispatch::OnKeyDown {
+                        "keyDown"
+                    } else {
+                        "rawKeyDown"
+                    };
                     let mut key_down =
-                        native_key_event_params(&base, "rawKeyDown", base_down_modifiers, false);
+                        native_key_event_params(&base, down_type, base_down_modifiers);
                     if let Some(commands) =
                         native_editing_commands(&base, base_down_modifiers, platform)
                     {
@@ -52509,7 +52515,7 @@ async fn dispatch_key_press_impl(
             }
         }
 
-        if action_result.is_ok() && include_text {
+        if action_result.is_ok() && text_dispatch == KeyTextDispatch::SeparateChar {
             let char_timeout = match input_transport_timeout(deadline, delay_policy) {
                 Ok(remaining) => Ok(remaining),
                 // Once rawKeyDown reached the transport, complete the character
@@ -52523,7 +52529,7 @@ async fn dispatch_key_press_impl(
                         client
                             .send_with_write_status(
                                 "Input.dispatchKeyEvent",
-                                native_key_event_params(&base, "char", base_down_modifiers, true),
+                                native_key_event_params(&base, "char", base_down_modifiers),
                                 Some(session_id),
                                 dispatch_timeout,
                             )
@@ -52560,7 +52566,6 @@ async fn dispatch_key_press_impl(
                         &base,
                         "keyUp",
                         base_down_modifiers & !base_modifier_mask,
-                        false,
                     ),
                     Some(session_id),
                     KEY_RELEASE_CLEANUP_TIMEOUT,
@@ -52575,7 +52580,7 @@ async fn dispatch_key_press_impl(
             if let Err(error) = client
                 .send(
                     "Input.dispatchKeyEvent",
-                    native_key_event_params(descriptor, "keyUp", modifiers, false),
+                    native_key_event_params(descriptor, "keyUp", modifiers),
                     Some(session_id),
                     KEY_RELEASE_CLEANUP_TIMEOUT,
                 )
