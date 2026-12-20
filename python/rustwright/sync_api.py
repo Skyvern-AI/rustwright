@@ -16481,6 +16481,44 @@ _PAGE_OBSERVATION_EVENTS = {
 }
 
 
+class _BindingServer(ThreadingHTTPServer):
+    """The local server of the page bindings.
+
+    ``stop()`` ends the accept loop at once. ``shutdown()`` waits for the 0.5 s poll of ``serve_forever()``.
+    """
+
+    # The loop looks for the stop flag at least this often, for a stop that cannot open a connection.
+    timeout = 5.0
+    _stopping = False
+
+    def __init__(self, handler: type[BaseHTTPRequestHandler]) -> None:
+        super().__init__(("127.0.0.1", 0), handler)
+        # Do not use the value of socket.setdefaulttimeout().
+        self.socket.settimeout(None)
+        thread = threading.Thread(target=self._accept_loop, daemon=True, name="rustwright-binding-server")
+        thread.start()
+        self._accept_thread = thread
+
+    def _accept_loop(self) -> None:
+        while not self._stopping:
+            self.handle_request()
+
+    def verify_request(self, request: Any, client_address: Any) -> bool:
+        return not self._stopping
+
+    def stop(self) -> None:
+        self._stopping = True
+        try:
+            # The loop waits for a connection. This one wakes it, and verify_request drops it.
+            socket.create_connection(self.server_address, timeout=0.2).close()
+        except OSError:
+            # No free file descriptor, or a full queue. Do not hold the page close: the loop ends by itself.
+            pass
+        else:
+            self._accept_thread.join()
+        self.server_close()
+
+
 class Page:
     def __init__(
         self,
@@ -16632,8 +16670,7 @@ class Page:
         self._worker_core_interest = False
         self._bindings: dict[str, tuple[Callable[..., Any], bool, bool]] = {}
         self._context_binding_names: set[str] = set()
-        self._binding_server: Optional[ThreadingHTTPServer] = None
-        self._binding_server_thread: Optional[threading.Thread] = None
+        self._binding_server: Optional[_BindingServer] = None
         self._binding_endpoint: Optional[str] = None
         self._binding_dispatch_name: Optional[str] = None
         self._binding_seq_name = _page_internal_global("bindingSeq")
@@ -19392,11 +19429,8 @@ class Page:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), BindingHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True, name="rustwright-binding-server")
-        thread.start()
+        server = _BindingServer(BindingHandler)
         self._binding_server = server
-        self._binding_server_thread = thread
         self._binding_endpoint = f"http://127.0.0.1:{server.server_address[1]}/binding"
         return self._binding_endpoint
 
@@ -21834,8 +21868,7 @@ class Page:
                     pass
                 self._fetch_enabled = False
             if self._binding_server is not None:
-                self._binding_server.shutdown()
-                self._binding_server.server_close()
+                self._binding_server.stop()
                 self._binding_server = None
             if self._crash_session is not None:
                 try:

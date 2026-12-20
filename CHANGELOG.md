@@ -4,6 +4,12 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Python: `page.close()`, `context.close()` and `browser.close()` no longer
+  wait up to 0.5 s for each page that uses `route_web_socket()`,
+  `expose_function()` or `expose_binding()`.
+
 ## [0.3.2] - 2026-12-15
 
 ### Added
