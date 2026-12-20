@@ -15,6 +15,9 @@ All notable user-facing changes to Rustwright are documented in this file.
   Loading those modules takes about 40 ms. Rustwright skips that work
   at import and when a page first uses these bindings. The server also
   skips the reverse name lookup at startup.
+- When typing a character with a key definition, the Rust core now sends one
+  `keyDown` with the text and one `keyUp`, as Playwright does. This saves one
+  browser round trip per character in `type()` and `press_sequentially()`.
 
 ### Fixed
 
