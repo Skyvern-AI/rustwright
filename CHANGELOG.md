@@ -4,6 +4,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-20
+
 ### Changed
 
 - Python: `import rustwright` now waits until first use to load the sync API.
@@ -346,6 +348,7 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Added an experimental Node.js binding for launching Chromium and performing core page navigation, interaction, evaluation, screenshot, and lifecycle operations.
 
 [Unreleased]: https://github.com/Skyvern-AI/rustwright/commits/main
+[0.3.3]: https://github.com/Skyvern-AI/rustwright/releases/tag/v0.3.3
 [0.3.2]: https://github.com/Skyvern-AI/rustwright/releases/tag/v0.3.2
 [0.3.1]: https://github.com/Skyvern-AI/rustwright/releases/tag/v0.3.1
 [0.3.0]: https://github.com/Skyvern-AI/rustwright/releases/tag/v0.3.0
