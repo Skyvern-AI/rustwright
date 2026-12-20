@@ -52844,8 +52844,14 @@ async fn create_page_async(
         .as_deref()
         .expect("a newly created target guard is armed")
         .to_string();
-    let page =
-        attach_existing_page(browser, target_id, context_id, Duration::from_secs(10)).await?;
+    let page = attach_page(
+        browser,
+        target_id,
+        context_id,
+        Duration::from_secs(10),
+        true,
+    )
+    .await?;
     page.close_target_on_drop.store(true, Ordering::SeqCst);
     target_guard.disarm();
     Ok(page)
@@ -52856,6 +52862,16 @@ async fn attach_existing_page(
     target_id: String,
     context_id: Option<String>,
     timeout: Duration,
+) -> RwResult<Arc<PageInner>> {
+    attach_page(browser, target_id, context_id, timeout, false).await
+}
+
+async fn attach_page(
+    browser: Arc<BrowserInner>,
+    target_id: String,
+    context_id: Option<String>,
+    timeout: Duration,
+    new_target: bool,
 ) -> RwResult<Arc<PageInner>> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -52914,6 +52930,7 @@ async fn attach_existing_page(
             generation,
             remaining,
             Arc::clone(&session_cleanup),
+            new_target,
         );
         let attached_page = match tokio::time::timeout(remaining, attach).await {
             Ok(Ok(page)) => page,
@@ -52965,6 +52982,7 @@ async fn attach_existing_page_unregistered(
     registry_generation: u64,
     timeout: Duration,
     session_cleanup: Arc<AttachedSessionCleanup>,
+    new_target: bool,
 ) -> RwResult<UnregisteredPage> {
     let session_id = startup_timing::measure_phase_async(
         browser.startup_probe.as_deref(),
@@ -52991,27 +53009,31 @@ async fn attach_existing_page_unregistered(
     session_cleanup.set_session(session_id.clone());
     let session_guard = AttachedSessionGuard::new(session_cleanup);
     let (page_events, event_stream_start_cursor) = browser.client.subscribe_with_cursor();
-    initialize_attached_page_session(
-        &browser.client,
-        &session_id,
-        Duration::from_secs(5),
-        browser.startup_probe.as_deref(),
-    )
-    .await?;
-    startup_timing::measure_phase_async(
-        browser.startup_probe.as_deref(),
-        startup_timing::Phase::PageStealth,
-        Some(startup_timing::ParentPhase::PageCreate),
-        install_stealth_defaults(&browser, &session_id),
-    )
-    .await?;
-    startup_timing::measure_phase_async(
-        browser.startup_probe.as_deref(),
-        startup_timing::Phase::PageIframeAttach,
-        Some(startup_timing::ParentPhase::PageCreate),
-        enable_page_iframe_auto_attach(&browser.client, &session_id, Duration::from_secs(5)),
-    )
-    .await?;
+    if new_target {
+        initialize_new_page_session(&browser, &session_id).await?;
+    } else {
+        initialize_attached_page_session(
+            &browser.client,
+            &session_id,
+            Duration::from_secs(5),
+            browser.startup_probe.as_deref(),
+        )
+        .await?;
+        startup_timing::measure_phase_async(
+            browser.startup_probe.as_deref(),
+            startup_timing::Phase::PageStealth,
+            Some(startup_timing::ParentPhase::PageCreate),
+            install_stealth_defaults(&browser, &session_id),
+        )
+        .await?;
+        startup_timing::measure_phase_async(
+            browser.startup_probe.as_deref(),
+            startup_timing::Phase::PageIframeAttach,
+            Some(startup_timing::ParentPhase::PageCreate),
+            enable_page_iframe_auto_attach(&browser.client, &session_id, Duration::from_secs(5)),
+        )
+        .await?;
+    }
     let page_inner = startup_timing::measure_phase_async(
         browser.startup_probe.as_deref(),
         startup_timing::Phase::PageStateAndFrameTree,
@@ -53365,6 +53387,136 @@ fn register_attached_iframe_session_at_sequence(
 }
 
 const DEFAULT_ATTACHED_SESSION_DOMAINS: [&str; 3] = ["Page.enable", "DOM.enable", "Network.enable"];
+
+// Only a target protected by CreatedTargetGuard can run later commands
+// before an earlier command has succeeded.
+async fn initialize_new_page_session(browser: &BrowserInner, session_id: &str) -> RwResult<()> {
+    let client = &browser.client;
+    let probe = browser.startup_probe.as_deref();
+    let parent = Some(startup_timing::ParentPhase::PageCreate);
+    let timeout = Duration::from_secs(5);
+    let enqueue = |method: &str, params| client.enqueue(method, params, Some(session_id), timeout);
+    let domains = DEFAULT_ATTACHED_SESSION_DOMAINS.map(|method| enqueue(method, json!({})));
+    let binding = enqueue_action_dispatch_binding(client, session_id, timeout);
+    let focus = enqueue_focus_emulation(client, session_id, timeout);
+    let chooser = enqueue(
+        "Page.setInterceptFileChooserDialog",
+        json!({ "enabled": true }),
+    );
+
+    let enqueue_identity = |identity: Value| {
+        let overrides = (!identity.is_null()).then(|| {
+            [
+                enqueue("Network.setUserAgentOverride", identity.clone()),
+                enqueue("Emulation.setUserAgentOverride", identity),
+            ]
+        });
+        let script = stealth_init_script();
+        let scripts = [
+            enqueue(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": script }),
+            ),
+            enqueue(
+                "Runtime.evaluate",
+                json!({
+                    "expression": script,
+                    "awaitPromise": false,
+                    "returnByValue": true,
+                }),
+            ),
+        ];
+        let auto_attach = enqueue(
+            "Target.setAutoAttach",
+            json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": false,
+                "flatten": true,
+                "filter": [
+                    { "type": "iframe", "exclude": false },
+                    { "exclude": true },
+                ],
+            }),
+        );
+        (overrides, scripts, auto_attach)
+    };
+    let cached = browser.stealth_user_agent_override.lock().unwrap().clone();
+    let queued = cached.map(enqueue_identity);
+    let version = queued
+        .is_none()
+        .then(|| client.enqueue("Browser.getVersion", json!({}), None, timeout));
+
+    // Commands are queued early. Each phase measures its own waits.
+    // wait() starts each command's timeout within the outer attachment deadline.
+    let wait = |command: RwResult<QueuedCdpCommand>| async move { command?.wait().await };
+    startup_timing::measure_phase_async(
+        probe,
+        startup_timing::Phase::PageDomains,
+        parent,
+        try_join_all(domains.map(wait)),
+    )
+    .await?;
+    startup_timing::measure_phase_async(
+        probe,
+        startup_timing::Phase::PageOptionalAttach,
+        parent,
+        async {
+            binding?.wait().await?;
+            chooser?.wait().await?;
+            Ok::<_, RwError>(())
+        },
+    )
+    .await?;
+    let auto_attach = startup_timing::measure_phase_async(
+        probe,
+        startup_timing::Phase::PageStealth,
+        parent,
+        async {
+            let (overrides, scripts, auto_attach) = if let Some(commands) = queued {
+                commands
+            } else {
+                let version = version.expect("a cache miss queues Browser.getVersion");
+                // Another page may have populated the cache during the earlier waits.
+                let cached = browser.stealth_user_agent_override.lock().unwrap().clone();
+                let identity = if let Some(identity) = cached {
+                    drop(version);
+                    identity
+                } else {
+                    let version = version?.wait().await?;
+                    browser.keyboard_platform.set_once_from_version(&version);
+                    let identity = version
+                        .get("userAgent")
+                        .and_then(Value::as_str)
+                        .map(stealth_identity_override)
+                        .unwrap_or(Value::Null);
+                    *browser.stealth_user_agent_override.lock().unwrap() = Some(identity.clone());
+                    identity
+                };
+                enqueue_identity(identity)
+            };
+            if let Some(commands) = overrides {
+                for command in commands {
+                    command?.wait().await?;
+                }
+            }
+            try_join_all(scripts.map(wait)).await?;
+            Ok::<_, RwError>(auto_attach)
+        },
+    )
+    .await?;
+    startup_timing::measure_phase_async(
+        probe,
+        startup_timing::Phase::PageIframeAttach,
+        parent,
+        async { auto_attach?.wait().await.map(|_| ()) },
+    )
+    .await?;
+    if let Ok(mut focus) = focus {
+        // A missing optional reply must not delay attachment.
+        let _ = focus.command.response.try_recv();
+    }
+    Ok(())
+}
 
 async fn initialize_attached_page_session(
     client: &Arc<CdpClient>,
