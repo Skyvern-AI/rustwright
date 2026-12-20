@@ -4,11 +4,11 @@ This dependency-free Java 23 package uses the finalized `java.lang.foreign` API.
 
 ## Install (Maven Central)
 
-The Maven Central coordinates are `io.github.skyvern-ai:rustwright:0.3.2`. Add the dependency with Gradle:
+The Maven Central coordinates are `io.github.skyvern-ai:rustwright:0.3.3`. Add the dependency with Gradle:
 
 ```kotlin
 dependencies {
-    implementation("io.github.skyvern-ai:rustwright:0.3.2")
+    implementation("io.github.skyvern-ai:rustwright:0.3.3")
 }
 ```
 
@@ -18,7 +18,7 @@ Or with Maven:
 <dependency>
   <groupId>io.github.skyvern-ai</groupId>
   <artifactId>rustwright</artifactId>
-  <version>0.3.2</version>
+  <version>0.3.3</version>
 </dependency>
 ```
 
