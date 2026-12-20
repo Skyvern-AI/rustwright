@@ -20,6 +20,9 @@ All notable user-facing changes to Rustwright are documented in this file.
   browser round trip per character in `type()` and `press_sequentially()`.
 - `new_page()` now needs fewer round trips to Chromium. Rustwright sends
   independent setup commands in order before waiting for their replies.
+- Locator reads and actions such as `count()`, `is_visible()`, and `fill()`
+  send smaller scripts to the browser. Each JavaScript execution context
+  loads only the helpers a call needs and reuses them on later calls.
 
 ### Fixed
 
