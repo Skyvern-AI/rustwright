@@ -21,6 +21,9 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Python: `page.close()`, `context.close()` and `browser.close()` no longer
   wait up to 0.5 s for each page that uses `route_web_socket()`,
   `expose_function()` or `expose_binding()`.
+- In the sync and async Python APIs, `context.close()` now writes the HAR file
+  when `context.route_from_har(..., update=True)` starts recording after
+  context creation.
 
 ## [0.3.2] - 2026-12-15
 

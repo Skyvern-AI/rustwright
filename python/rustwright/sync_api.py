@@ -14508,10 +14508,19 @@ class BrowserContext:
                 label="BrowserContext.route_from_har: options.mode",
             )
             _load_feature("har")
-            self._record_har_path = har_path
-            self._record_har_url_filter = route_url
-            self._record_har_content = content_mode
-            self._record_har_mode = har_mode
+            with self._rustwright_sync_close_condition:
+                if (
+                    self._closed
+                    or self._rustwright_sync_close_state != _SYNC_CLOSE_OPEN
+                    or self._rustwright_async_close_state != "open"
+                ):
+                    return
+                self._record_har_path = har_path
+                self._record_har_url_filter = route_url
+                self._record_har_content = content_mode
+                self._record_har_mode = har_mode
+                self._rustwright_sync_close_har_written = False
+                self._rustwright_async_close_har_written = False
             for page in self._pages:
                 self._enable_har_recording_for_page(page)
             return
