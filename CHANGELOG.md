@@ -4,6 +4,18 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Python: `import rustwright` now waits until first use to load the sync API.
+  Both APIs import faster because they load modules for HTTP requests and
+  trace archives only when needed. Playwright now loads the device table
+  when you first read `playwright.devices`.
+- Python: The local server for `route_web_socket()`, `expose_function()`
+  and `expose_binding()` no longer uses Python's HTTP server modules.
+  Loading those modules takes about 40 ms. Rustwright skips that work
+  at import and when a page first uses these bindings. The server also
+  skips the reverse name lookup at startup.
+
 ### Fixed
 
 - Python: `page.close()`, `context.close()` and `browser.close()` no longer

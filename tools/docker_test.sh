@@ -132,12 +132,6 @@ case "$mode" in
       tools \
       docs \
       src \
-      python/rustwright/__init__.py \
-      python/rustwright/_devices.py \
-      python/rustwright/async_api.py \
-      python/rustwright/cli.py \
-      python/rustwright/pytest_plugin.py \
-      python/rustwright/sync_api.py \
       python/playwright \
       python/pytest_playwright \
       Cargo.lock \
@@ -149,6 +143,9 @@ case "$mode" in
       CODE_ARCHITECTURE.md
     do
       add_worktree_mount "$worktree_path"
+    done
+    for module_path in "${HOST_WORKDIR}"/python/rustwright/*.py; do
+      add_worktree_mount "python/rustwright/${module_path##*/}"
     done
     for readonly_worktree_path in agent/Cargo.toml agent/src; do
       if [ -e "${HOST_WORKDIR}/${readonly_worktree_path}" ]; then
