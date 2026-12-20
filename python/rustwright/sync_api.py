@@ -6,41 +6,78 @@ import collections.abc
 import copy
 import functools
 import fnmatch
-import hashlib
-import http.client as http_client
 import inspect
 import json
 import math
-import mimetypes
 import os
 import re
-import secrets
 import shutil
-import socket
-import ssl
-import subprocess
 import sys
 import tempfile
 import threading
 import time
-import uuid
 import warnings
-import zipfile
 from datetime import datetime, timezone
 from dataclasses import InitVar, dataclass, field
-from http.cookiejar import Cookie as CookieJarCookie, CookieJar
-from html import escape
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http import HTTPStatus
+from importlib import import_module as _import_module
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Pattern, Type, TypedDict, Union, get_type_hints
-from urllib import error as url_error
 from urllib import parse as url_parse
-from urllib import request as url_request
 
-from . import _rustwright
-from ._devices import DEVICE_DESCRIPTORS as _DEVICE_DESCRIPTORS
+from . import _bind_exports, _rustwright
 from ._backend import BackendMarker, backend_marker
+
+# Read deferred imports through the module so callers can still patch them.
+_api = sys.modules[__name__]
+_LAZY_IMPORTS = {
+    "hashlib": ("hashlib", None),
+    "http_client": ("http.client", None),
+    "mimetypes": ("mimetypes", None),
+    "secrets": ("secrets", None),
+    "socket": ("socket", None),
+    "ssl": ("ssl", None),
+    "subprocess": ("subprocess", None),
+    "zipfile": ("zipfile", None),
+    "url_request": ("urllib.request", None),
+    "CookieJarCookie": ("http.cookiejar", "Cookie"),
+    "CookieJar": ("http.cookiejar", "CookieJar"),
+    "escape": ("html", "escape"),
+    "_BindingServer": ("._binding_server", "_BindingServer"),
+    "_DEVICE_DESCRIPTORS": ("._devices", "DEVICE_DESCRIPTORS"),
+    "_NoRedirectHandler": ("._redirects", "_NoRedirectHandler"),
+    "_LimitedRedirectHandler": ("._redirects", "_LimitedRedirectHandler"),
+}
+_LAZY_LOADED: dict[str, Any] = {}
+
+# These writers can run after Python has disabled imports.
+_FEATURE_IMPORTS = {
+    "har": ("zipfile", "hashlib", "mimetypes"),
+    "trace": ("zipfile", "hashlib"),
+    "video": ("subprocess",),
+}
+
+
+def _load_feature(name: str) -> None:
+    for module in _FEATURE_IMPORTS[name]:
+        getattr(_api, module)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_LOADED:
+        return _LAZY_LOADED[name]
+    if name not in _LAZY_IMPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attribute = _LAZY_IMPORTS[name]
+    module = _import_module(module_name, __package__)
+    value = getattr(module, attribute) if attribute else module
+    return _LAZY_LOADED.setdefault(name, value)
+
+
+def __dir__() -> list[str]:
+    return sorted(globals().keys() | _LAZY_IMPORTS.keys())
+
 
 _TEST_ID_ATTRIBUTE = "data-testid"
 _CUSTOM_SELECTOR_ENGINES: dict[str, str] = {}
@@ -189,7 +226,7 @@ _PICK_LOCATOR_CANCEL_SCRIPT = """(key) => {
 
 
 def _page_internal_global(prefix: str) -> str:
-    return f"__cdp_{prefix}_{uuid.uuid4().hex}"
+    return f"__cdp_{prefix}_{os.urandom(16).hex()}"
 
 
 class BrowserBindResult(TypedDict):
@@ -2167,6 +2204,8 @@ def _fetch_request_via_proxy(request: "Request", proxy: dict[str, str], timeout_
     _drop_header(request_headers, "host")
     _drop_header(request_headers, "content-length")
     timeout_seconds = None if timeout_ms == 0 else max(0.001, timeout_ms / 1000)
+    url_request = _api.url_request
+    HTTPError = url_request.HTTPError
     opener = url_request.build_opener(
         url_request.ProxyHandler(
             {
@@ -2191,7 +2230,7 @@ def _fetch_request_via_proxy(request: "Request", proxy: dict[str, str], timeout_
                 _body=response.read(),
                 _headers_array_raw=_headers_array_from_http_message(response.headers),
             )
-    except url_error.HTTPError as response:
+    except HTTPError as response:
         return APIResponse(
             url=response.geturl(),
             status=int(response.code),
@@ -3200,7 +3239,7 @@ def _file_payloads(files: Any) -> list[dict[str, str]]:
             payloads.append(
                 {
                     "name": path.name,
-                    "mime_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+                    "mime_type": _api.mimetypes.guess_type(path.name)[0] or "application/octet-stream",
                     "buffer": base64.b64encode(data).decode("ascii"),
                 }
             )
@@ -3932,8 +3971,10 @@ _EVENT_DISPATCH_SEQUENCE: contextvars.ContextVar[
 )
 
 def _running_asyncio_loop_and_task() -> tuple[Any, Any]:
-    import asyncio
-
+    # Listener removal can run under the dispatch lock or during shutdown.
+    asyncio = sys.modules.get("asyncio")
+    if asyncio is None or not hasattr(asyncio, "get_running_loop") or not hasattr(asyncio, "current_task"):
+        return None, None
     try:
         loop = asyncio.get_running_loop()
         return loop, asyncio.current_task(loop=loop)
@@ -4992,6 +5033,7 @@ def _load_har_entries(path: Any, *, method: str = "route_from_har") -> dict[tupl
     if not har_path.exists():
         raise Error(f"{method}: ENOENT: no such file or directory, open '{har_path}'")
     attachments: dict[str, bytes] = {}
+    zipfile = _api.zipfile
     try:
         if zipfile.is_zipfile(har_path):
             with zipfile.ZipFile(har_path) as archive:
@@ -6252,12 +6294,12 @@ def _har_attachment_extension(mime_type: str) -> str:
         return ".js"
     if normalized == "application/json":
         return ".json"
-    extension = mimetypes.guess_extension(normalized or "application/octet-stream") or ".bin"
+    extension = _api.mimetypes.guess_extension(normalized or "application/octet-stream") or ".bin"
     return ".jpg" if extension == ".jpe" else extension
 
 
 def _har_attachment_name(body: bytes, mime_type: str) -> str:
-    return f"{hashlib.sha1(body).hexdigest()}{_har_attachment_extension(mime_type)}"
+    return f"{_api.hashlib.sha1(body).hexdigest()}{_har_attachment_extension(mime_type)}"
 
 
 def _har_content(
@@ -6390,7 +6432,7 @@ def _write_har(
     }
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.suffix.lower() == ".zip":
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        with _api.zipfile.ZipFile(output, "w", compression=_api.zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("har.har", json.dumps(har, indent=2))
             if resolved_content_mode == "attach":
                 for name, body in attachments.items():
@@ -6448,7 +6490,7 @@ def _trace_network_entry_from_response(
     }
     post_data = request.post_data_buffer
     if post_data:
-        post_sha1 = hashlib.sha1(post_data).hexdigest()
+        post_sha1 = _api.hashlib.sha1(post_data).hexdigest()
         resources[post_sha1] = post_data
         request_payload["postData"] = {
             "mimeType": _content_type(request.headers),
@@ -6460,7 +6502,7 @@ def _trace_network_entry_from_response(
         body = b""
     content: dict[str, Any] = {"mimeType": _content_type(response.headers)}
     if body:
-        body_sha1 = hashlib.sha1(body).hexdigest()
+        body_sha1 = _api.hashlib.sha1(body).hexdigest()
         resources[body_sha1] = body
         content["_sha1"] = body_sha1
     return {
@@ -7060,13 +7102,24 @@ class APIRequestContext(_EventEmitter):
         self._fail_on_status_code = bool(fail_on_status_code)
         self._max_redirects = max_redirects
         self._client_certificates = list(client_certificates or [])
-        self._cookie_jar = CookieJar()
+        self._cookies: Optional[_api.CookieJar] = None
+        self._cookie_jar_lock = threading.Lock()
         self._browser_context = browser_context
         self._closed = False
         self._closed_reason: Optional[str] = None
         self._default_opener: Any = None
         if storage_state is not None:
             self._load_storage_state(storage_state)
+
+    @property
+    def _cookie_jar(self) -> _api.CookieJar:
+        # Browser contexts also create a request context, even without HTTP requests.
+        if self._cookies is None:
+            cookie_jar_type = _api.CookieJar
+            with self._cookie_jar_lock:
+                if self._cookies is None:
+                    self._cookies = cookie_jar_type()
+        return self._cookies
 
     def _client_certificate_for_url(self, url: str) -> Optional[dict[str, Any]]:
         origin = _url_origin(url)
@@ -7075,7 +7128,7 @@ class APIRequestContext(_EventEmitter):
                 return certificate
         return None
 
-    def _load_client_certificate(self, context: ssl.SSLContext, certificate: dict[str, Any]) -> None:
+    def _load_client_certificate(self, context: _api.ssl.SSLContext, certificate: dict[str, Any]) -> None:
         temp_paths: list[str] = []
 
         def material_path(path_key: str, bytes_key: str) -> str:
@@ -7102,7 +7155,7 @@ class APIRequestContext(_EventEmitter):
                 pem_handle.close()
                 temp_paths.append(pem_path)
                 passphrase = "" if certificate.get("passphrase") is None else str(certificate.get("passphrase"))
-                proc = subprocess.run(
+                proc = _api.subprocess.run(
                     [
                         openssl,
                         "pkcs12",
@@ -7191,10 +7244,10 @@ class APIRequestContext(_EventEmitter):
             parsed = url_parse.urlsplit(current_url)
             path = url_parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
             headers_for_request = dict(request_headers)
-            cookie_request = url_request.Request(current_url, headers=headers_for_request, method="GET")
+            cookie_request = _api.url_request.Request(current_url, headers=headers_for_request, method="GET")
             self._cookie_jar.add_cookie_header(cookie_request)
             headers_for_request = {str(name): str(value) for name, value in cookie_request.header_items()}
-            connection = http_client.HTTPConnection(
+            connection = _api.http_client.HTTPConnection(
                 parsed.hostname,
                 parsed.port,
                 timeout=timeout_seconds,
@@ -7359,6 +7412,11 @@ class APIRequestContext(_EventEmitter):
             raise TimeoutError(f"{api_method}: Timeout {timeout_display}ms exceeded.")
         client_certificate = self._client_certificate_for_url(target_url)
         timeout_seconds = None if timeout_ms is None or timeout_ms == 0 else max(0.001, timeout_ms / 1000)
+        http_client, socket = _api.http_client, _api.socket
+        url_request, ssl = _api.url_request, _api.ssl
+        HTTPError, URLError = url_request.HTTPError, url_request.URLError
+        if max_redirects is not None:
+            _NoRedirectHandler, _LimitedRedirectHandler = _api._NoRedirectHandler, _api._LimitedRedirectHandler
         if (
             method == "GET"
             and body is None
@@ -7458,7 +7516,7 @@ class APIRequestContext(_EventEmitter):
                     return self._response_or_raise(api_method, api_response, fail_on_status_code)
             except _MaxRedirectsExceeded as exc:
                 raise Error(f"{api_method}: Max redirect count exceeded") from exc
-            except url_error.HTTPError as response:
+            except HTTPError as response:
                 api_response = APIResponse(
                     url=response.geturl(),
                     status=int(response.code),
@@ -7469,7 +7527,7 @@ class APIRequestContext(_EventEmitter):
                 )
                 self._sync_to_browser_context()
                 return self._response_or_raise(api_method, api_response, fail_on_status_code)
-            except (url_error.URLError, http_client.RemoteDisconnected, ConnectionResetError, OSError) as exc:
+            except (URLError, http_client.RemoteDisconnected, ConnectionResetError, OSError) as exc:
                 reason = getattr(exc, "reason", None)
                 if timeout_display is not None and (
                     isinstance(reason, socket.timeout) or "timed out" in str(exc).lower()
@@ -7764,24 +7822,6 @@ class _MaxRedirectsExceeded(Exception):
     pass
 
 
-class _NoRedirectHandler(url_request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        return None
-
-
-class _LimitedRedirectHandler(url_request.HTTPRedirectHandler):
-    def __init__(self, max_redirects: int):
-        super().__init__()
-        self._max_redirects = max_redirects
-        self._redirects = 0
-
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        if self._redirects >= self._max_redirects:
-            raise _MaxRedirectsExceeded()
-        self._redirects += 1
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
 def _append_query_params(url: str, params: Any = None) -> str:
     if params is None:
         return url
@@ -8059,7 +8099,7 @@ for (const database of databases) {
 
 def _encode_multipart(multipart: dict[str, Any]) -> tuple[str, bytes]:
     boundary = "----WebKitFormBoundary" + "".join(
-        secrets.choice(_MULTIPART_BOUNDARY_ALPHABET) for _ in range(16)
+        _api.secrets.choice(_MULTIPART_BOUNDARY_ALPHABET) for _ in range(16)
     )
     chunks: list[bytes] = []
     for name, value in multipart.items():
@@ -8099,7 +8139,7 @@ def _encode_multipart(multipart: dict[str, Any]) -> tuple[str, bytes]:
     return boundary, b"".join(chunks)
 
 
-def _cookie_from_storage_state(payload: dict[str, Any]) -> CookieJarCookie:
+def _cookie_from_storage_state(payload: dict[str, Any]) -> _api.CookieJarCookie:
     domain = str(payload.get("domain") or "")
     path = str(payload.get("path") or "/")
     expires = payload.get("expires")
@@ -8109,7 +8149,7 @@ def _cookie_from_storage_state(payload: dict[str, Any]) -> CookieJarCookie:
         rest["HttpOnly"] = True
     if payload.get("sameSite"):
         rest["SameSite"] = str(payload.get("sameSite"))
-    return CookieJarCookie(
+    return _api.CookieJarCookie(
         version=0,
         name=str(payload.get("name") or ""),
         value=str(payload.get("value") or ""),
@@ -8130,7 +8170,7 @@ def _cookie_from_storage_state(payload: dict[str, Any]) -> CookieJarCookie:
     )
 
 
-def _cookie_to_storage_state(cookie: CookieJarCookie) -> dict[str, Any]:
+def _cookie_to_storage_state(cookie: _api.CookieJarCookie) -> dict[str, Any]:
     same_site = cookie._rest.get("SameSite") if hasattr(cookie, "_rest") else None
     return {
         "name": cookie.name,
@@ -8144,7 +8184,7 @@ def _cookie_to_storage_state(cookie: CookieJarCookie) -> dict[str, Any]:
     }
 
 
-def _sync_cookie_jar_to_browser_context(context: Any, cookie_jar: CookieJar) -> None:
+def _sync_cookie_jar_to_browser_context(context: Any, cookie_jar: _api.CookieJar) -> None:
     if context is None or context.is_closed():
         return
     cookies = [_cookie_to_storage_state(cookie) for cookie in cookie_jar]
@@ -9986,6 +10026,13 @@ class _LocalEventContextManager:
         return self._value
 
 
+def _http_status_phrase(status: int) -> str:
+    try:
+        return HTTPStatus(status).phrase
+    except ValueError:
+        return "Unknown"
+
+
 class Route(_EventEmitter):
     def __init__(self, page: "Page", route_request_id: str, request: Request):
         self._page = page
@@ -10181,6 +10228,8 @@ class Route(_EventEmitter):
                     _drop_header(request_headers, "cookie")
                 else:
                     _set_header(request_headers, "Cookie", cookie_header)
+        url_request, ssl = _api.url_request, _api.ssl
+        HTTPError, URLError = url_request.HTTPError, url_request.URLError
         http_credentials = _option_value(context_options, "http_credentials", "httpCredentials")
         auth_handlers: list[Any] = []
         if isinstance(http_credentials, dict):
@@ -10231,9 +10280,11 @@ class Route(_EventEmitter):
             )
             if redirect_count < 0:
                 raise AssertionError("Route.fetch: 'max_redirects' must be greater than or equal to '0'")
+            _NoRedirectHandler, _LimitedRedirectHandler = _api._NoRedirectHandler, _api._LimitedRedirectHandler
             redirect_handlers.append(
                 _NoRedirectHandler() if redirect_count == 0 else _LimitedRedirectHandler(redirect_count)
             )
+        CookieJar = _api.CookieJar
         cookie_jar = CookieJar()
         opener_handlers: list[Any] = [url_request.HTTPCookieProcessor(cookie_jar)]
         ignore_https_errors = bool(_option_value(context_options, "ignore_https_errors", "ignoreHTTPSErrors"))
@@ -10277,7 +10328,7 @@ class Route(_EventEmitter):
                     )
                     _sync_cookie_jar_to_browser_context(self._page.context, cookie_jar)
                     return api_response
-            except url_error.HTTPError as response:
+            except HTTPError as response:
                 api_response = APIResponse(
                     url=response.geturl(),
                     status=int(response.code),
@@ -10290,7 +10341,7 @@ class Route(_EventEmitter):
                 return api_response
             except _MaxRedirectsExceeded as exc:
                 raise Error("route.fetch: Max redirect count exceeded") from exc
-            except url_error.URLError as exc:
+            except URLError as exc:
                 if attempt + 1 >= attempts:
                     raise Error(f"route.fetch() failed: {exc}") from None
                 time.sleep(0.05)
@@ -10357,7 +10408,7 @@ class Route(_EventEmitter):
                 else:
                     _set_header_entries(response_headers, key, str(value))
         response_status = int(status if status else (response.status if response is not None else 200))
-        response_phrase = http_client.responses.get(response_status, "Unknown")
+        response_phrase = _http_status_phrase(response_status)
         payload: bytes
         if json is not None:
             payload = __import__("json").dumps(json).encode("utf-8")
@@ -10369,7 +10420,7 @@ class Route(_EventEmitter):
             path_value = Path(path)
             with open(path_value, "rb") as handle:
                 payload = handle.read()
-            inferred_content_type = content_type or mimetypes.guess_type(str(path_value))[0] or "application/octet-stream"
+            inferred_content_type = content_type or _api.mimetypes.guess_type(str(path_value))[0] or "application/octet-stream"
             _set_header_entries(response_headers, "content-type", inferred_content_type)
         elif body is not None:
             payload = body if isinstance(body, bytes) else str(body).encode("utf-8")
@@ -11680,7 +11731,10 @@ class Playwright(_EventEmitter):
         self.webkit = BrowserType("webkit")
         self.request = APIRequest()
         self.selectors = Selectors()
-        self._devices = copy.deepcopy(_DEVICE_DESCRIPTORS)
+
+    @functools.cached_property
+    def _devices(self) -> dict[str, dict[str, Any]]:
+        return copy.deepcopy(_api._DEVICE_DESCRIPTORS)
 
     @property
     def devices(self) -> dict[str, dict[str, Any]]:
@@ -12596,8 +12650,11 @@ class Clock(_EventEmitter):
         self._install_time: Optional[int] = None
         self._id = f"clock-{id(self)}"
         self._control_name = _page_internal_global("clock")
-        self._script_source = _clock_shim_script(self._control_name)
         self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
+
+    @functools.cached_property
+    def _script_source(self) -> str:
+        return _clock_shim_script(self._control_name)
 
     def _pages(self) -> list["Page"]:
         if self._page is not None:
@@ -12827,9 +12884,9 @@ class Screencast(_EventEmitter):
         return None
 
     def show_chapter(self, title: str, *, description: Optional[str] = None, duration: Optional[float] = None) -> None:
-        text = f"<strong>{escape(str(title))}</strong>"
+        text = f"<strong>{_api.escape(str(title))}</strong>"
         if description:
-            text += f"<div>{escape(str(description))}</div>"
+            text += f"<div>{_api.escape(str(description))}</div>"
         self.show_overlay(text, duration=duration)
 
 
@@ -12843,8 +12900,9 @@ class Video(_EventEmitter):
         size: Optional[dict[str, int]] = None,
     ):
         self._page = page
+        _load_feature("video")
         self._ffmpeg_path = shutil.which("ffmpeg")
-        stem = uuid.uuid4().hex
+        stem = os.urandom(16).hex()
         artifact_dir = Path(directory)
         artifact_dir.mkdir(parents=True, exist_ok=True)
         self._path = artifact_dir / f"{stem}.webm" if self._ffmpeg_path else artifact_dir / f"{stem}.jpg"
@@ -12942,7 +13000,9 @@ class Video(_EventEmitter):
             str(self._path),
         ]
         try:
-            subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=10)
+            _api.subprocess.run(
+                command, stdout=_api.subprocess.DEVNULL, stderr=_api.subprocess.DEVNULL, check=True, timeout=10
+            )
             try:
                 self._frame_path.unlink()
             except FileNotFoundError:
@@ -13054,7 +13114,7 @@ class Tracing(_EventEmitter):
         self._title: Optional[str] = None
         self._start_wall_time_ms = 0
         self._start_monotonic_ms = 0.0
-        self._context_id = f"browser-context@{uuid.uuid4().hex}"
+        self._context_id = f"browser-context@{os.urandom(16).hex()}"
         self._network_handlers: dict["Page", Callable[..., Any]] = {}
         self._action_events: list[dict[str, Any]] = []
         self._artifact_resources: dict[str, bytes] = {}
@@ -13085,6 +13145,7 @@ class Tracing(_EventEmitter):
             raise Error("tracing has already started")
         if self._context._browser is None:
             raise Error("tracing requires an attached browser")
+        _load_feature("trace")
         self._title = title or name
         self._snapshots = bool(snapshots)
         self._screenshots = bool(screenshots)
@@ -13377,7 +13438,7 @@ class Tracing(_EventEmitter):
                 data = base64.b64decode(data)
             except Exception:
                 return False
-        sha1 = f"{hashlib.sha1(data).hexdigest()}.png"
+        sha1 = f"{_api.hashlib.sha1(data).hexdigest()}.png"
         self._artifact_resources[sha1] = data
         width, height = _png_dimensions(data)
         self._action_events.append(
@@ -13469,7 +13530,7 @@ class Tracing(_EventEmitter):
         network_body = "\n".join(json.dumps(event, separators=(",", ":")) for event in network_events)
         if network_body:
             network_body += "\n"
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        with _api.zipfile.ZipFile(output, "w", compression=_api.zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("trace.trace", trace_body)
             archive.writestr("trace.network", network_body)
             archive.writestr(
@@ -13537,6 +13598,8 @@ class BrowserContext:
             if self._record_har_path
             else None
         )
+        if self._record_har_path:
+            _load_feature("har")
         self._record_video_dir = _option_value(self._options, "record_video_dir", "recordVideoDir")
         record_video = self._options.get("recordVideo")
         if self._record_video_dir is None and isinstance(record_video, dict):
@@ -14444,6 +14507,7 @@ class BrowserContext:
                 update_mode,
                 label="BrowserContext.route_from_har: options.mode",
             )
+            _load_feature("har")
             self._record_har_path = har_path
             self._record_har_url_filter = route_url
             self._record_har_content = content_mode
@@ -16481,44 +16545,6 @@ _PAGE_OBSERVATION_EVENTS = {
 }
 
 
-class _BindingServer(ThreadingHTTPServer):
-    """The local server of the page bindings.
-
-    ``stop()`` ends the accept loop at once. ``shutdown()`` waits for the 0.5 s poll of ``serve_forever()``.
-    """
-
-    # The loop looks for the stop flag at least this often, for a stop that cannot open a connection.
-    timeout = 5.0
-    _stopping = False
-
-    def __init__(self, handler: type[BaseHTTPRequestHandler]) -> None:
-        super().__init__(("127.0.0.1", 0), handler)
-        # Do not use the value of socket.setdefaulttimeout().
-        self.socket.settimeout(None)
-        thread = threading.Thread(target=self._accept_loop, daemon=True, name="rustwright-binding-server")
-        thread.start()
-        self._accept_thread = thread
-
-    def _accept_loop(self) -> None:
-        while not self._stopping:
-            self.handle_request()
-
-    def verify_request(self, request: Any, client_address: Any) -> bool:
-        return not self._stopping
-
-    def stop(self) -> None:
-        self._stopping = True
-        try:
-            # The loop waits for a connection. This one wakes it, and verify_request drops it.
-            socket.create_connection(self.server_address, timeout=0.2).close()
-        except OSError:
-            # No free file descriptor, or a full queue. Do not hold the page close: the loop ends by itself.
-            pass
-        else:
-            self._accept_thread.join()
-        self.server_close()
-
-
 class Page:
     def __init__(
         self,
@@ -16531,7 +16557,7 @@ class Page:
         self._context = context
         self._opener: Optional["Page"] = None
         self._target_id = str(getattr(core, "target_id", "") or "")
-        self._trace_page_id = f"page@{uuid.uuid4().hex}"
+        self._trace_page_id = f"page@{os.urandom(16).hex()}"
         self._owns_context = False
         self._slow_mo_ms = getattr(context, "_slow_mo_ms", 0.0) if context is not None else 0.0
         self._default_timeout = 30_000.0
@@ -16670,7 +16696,7 @@ class Page:
         self._worker_core_interest = False
         self._bindings: dict[str, tuple[Callable[..., Any], bool, bool]] = {}
         self._context_binding_names: set[str] = set()
-        self._binding_server: Optional[_BindingServer] = None
+        self._binding_server: Optional[_api._BindingServer] = None
         self._binding_endpoint: Optional[str] = None
         self._binding_dispatch_name: Optional[str] = None
         self._binding_seq_name = _page_internal_global("bindingSeq")
@@ -19087,6 +19113,7 @@ class Page:
                 label="Page.route_from_har: options.content",
             )
             har_mode = _normalize_har_mode(update_mode, label="Page.route_from_har: options.mode")
+            _load_feature("har")
             self._har_recordings.append((har_path, url, content_mode, har_mode))
             self.on("request", lambda _: None)
             self.on("response", lambda _: None)
@@ -19396,40 +19423,7 @@ class Page:
         if self._binding_endpoint:
             return self._binding_endpoint
 
-        page = self
-
-        class BindingHandler(BaseHTTPRequestHandler):
-            def do_OPTIONS(self) -> None:
-                self.send_response(204)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "content-type")
-                self.send_header("Access-Control-Allow-Private-Network", "true")
-                self.end_headers()
-
-            def do_POST(self) -> None:
-                content_length = int(self.headers.get("Content-Length", "0") or "0")
-                raw_body = self.rfile.read(content_length)
-                try:
-                    payload = json.loads(raw_body.decode("utf-8") or "{}")
-                    response = page._handle_binding_payload(payload)
-                    status = 200
-                except Exception as exc:
-                    response = {"ok": False, "error": str(exc)}
-                    status = 500
-                body = json.dumps(response, separators=(",", ":")).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Private-Network", "true")
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: Any) -> None:
-                return
-
-        server = _BindingServer(BindingHandler)
+        server = _api._BindingServer(self._handle_binding_payload)
         self._binding_server = server
         self._binding_endpoint = f"http://127.0.0.1:{server.server_address[1]}/binding"
         return self._binding_endpoint
@@ -28869,7 +28863,7 @@ class Touchscreen(_EventEmitter):
         )
 
 
-def _ws_read_exact(conn: socket.socket, size: int) -> Optional[bytes]:
+def _ws_read_exact(conn: _api.socket.socket, size: int) -> Optional[bytes]:
     data = b""
     while len(data) < size:
         chunk = conn.recv(size - len(data))
@@ -28879,7 +28873,7 @@ def _ws_read_exact(conn: socket.socket, size: int) -> Optional[bytes]:
     return data
 
 
-def _ws_read_frame(conn: socket.socket) -> tuple[bool, int, bytes] | None:
+def _ws_read_frame(conn: _api.socket.socket) -> tuple[bool, int, bytes] | None:
     header = _ws_read_exact(conn, 2)
     if header is None:
         return None
@@ -28908,7 +28902,7 @@ def _ws_read_frame(conn: socket.socket) -> tuple[bool, int, bytes] | None:
     return final, opcode, payload
 
 
-def _ws_send_frame(conn: socket.socket, opcode: int, payload: bytes, *, mask: bool = True) -> None:
+def _ws_send_frame(conn: _api.socket.socket, opcode: int, payload: bytes, *, mask: bool = True) -> None:
     first = 0x80 | (opcode & 0x0F)
     length = len(payload)
     if length < 126:
@@ -28956,7 +28950,7 @@ class _WebSocketServerRoute(_EventEmitter):
     def protocol(self) -> str:
         return self._protocol
 
-    def _connect(self, url: str) -> socket.socket:
+    def _connect(self, url: str) -> _api.socket.socket:
         parsed = url_parse.urlsplit(url)
         if parsed.scheme not in {"ws", "wss"}:
             raise Error("WebSocketRoute.connect_to_server() currently supports ws:// and wss:// URLs")
@@ -28967,9 +28961,9 @@ class _WebSocketServerRoute(_EventEmitter):
         path = parsed.path or "/"
         if parsed.query:
             path = f"{path}?{parsed.query}"
-        raw_conn = socket.create_connection((host, port), timeout=5)
+        raw_conn = _api.socket.create_connection((host, port), timeout=5)
         if parsed.scheme == "wss":
-            context = ssl._create_unverified_context() if self._ignore_https_errors else ssl.create_default_context()
+            context = _api.ssl._create_unverified_context() if self._ignore_https_errors else _api.ssl.create_default_context()
             conn = context.wrap_socket(raw_conn, server_hostname=host)
         else:
             conn = raw_conn
@@ -29000,7 +28994,7 @@ class _WebSocketServerRoute(_EventEmitter):
         if " 101 " not in text.split("\r\n", 1)[0]:
             conn.close()
             raise Error("WebSocket server did not accept the upgrade")
-        accept_expected = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
+        accept_expected = base64.b64encode(_api.hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
         if accept_expected.lower() not in text.lower():
             conn.close()
             raise Error("WebSocket server returned an invalid accept key")
@@ -29047,10 +29041,11 @@ class _WebSocketServerRoute(_EventEmitter):
     def _reader_loop(self) -> None:
         fragmented_opcode: Optional[int] = None
         fragmented_chunks: list[bytes] = []
+        socket_timeout = _api.socket.timeout
         while not self._closed:
             try:
                 frame = _ws_read_frame(self._conn)
-            except socket.timeout:
+            except socket_timeout:
                 continue
             except OSError:
                 break
@@ -30719,3 +30714,5 @@ __all__ = [
     "Worker",
     "backend_marker",
 ]
+
+_bind_exports(globals())

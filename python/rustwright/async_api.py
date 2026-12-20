@@ -13,7 +13,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Optional, Type, Union
 
-from . import _rustwright
+from . import _bind_exports, _rustwright
 from .sync_api import (
     _ACTION_CANCELLATION,
     APIRequest as SyncAPIRequest,
@@ -4536,3 +4536,5 @@ __all__ = [
     "backend_marker",
     "expect",
 ]
+
+_bind_exports(globals())

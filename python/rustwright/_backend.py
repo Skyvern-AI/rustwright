@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from importlib import metadata
-from pathlib import Path
 from typing import Optional, TypedDict
 
 from . import _rustwright
@@ -25,6 +23,8 @@ class BackendMarker(TypedDict):
 
 
 def _version() -> str:
+    from importlib import metadata
+
     try:
         return metadata.version("rustwright")
     except metadata.PackageNotFoundError:
@@ -33,6 +33,8 @@ def _version() -> str:
 
 def backend_marker(api_module: str | None = None) -> BackendMarker:
     """Return JSON-safe evidence that this API is backed by Rustwright CDP."""
+
+    from pathlib import Path
 
     module_name = api_module or "rustwright"
     api_package = module_name.split(".", 1)[0]
