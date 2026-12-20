@@ -18,6 +18,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 - When typing a character with a key definition, the Rust core now sends one
   `keyDown` with the text and one `keyUp`, as Playwright does. This saves one
   browser round trip per character in `type()` and `press_sequentially()`.
+- `new_page()` now needs fewer round trips to Chromium. Rustwright sends
+  independent setup commands in order before waiting for their replies.
 
 ### Fixed
 
