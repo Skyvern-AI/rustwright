@@ -286,7 +286,151 @@ Keep raw results under `.benchmark-data/results/`. Keep summaries and checker
 reports under `.benchmark-data/reports/`. These paths are untracked. Do not
 commit the generated artifacts.
 
+## Form-Fill Speed
+
+On 21 December 2026, we compared `rustwright==0.3.3` and `playwright==1.66.0`
+(playwright-python) from PyPI. Both used Python 3.11.16 and Chrome for Testing
+160.0.8195.19.
+
+**Workload.** The [paired harness](benchmarks/form_fill/paired/) serves
+[`job_form.html`](benchmarks/form_fill/fixtures/job_form.html) on the test
+machine. Both tools fill 22 fields including two file selections in headless
+Chrome without scripted pauses. The harness takes the page offline before
+filling the form and saves a screenshot after each field. It checks the
+values of the other 20 fields. For files, it checks only that selection succeeds.
+
+### Form-fill method
+
+We ran the form job directly on five fresh Ubuntu 24.04 CI runners. Each had
+8 CPUs and 30 GiB of memory. The CI pool assigned AMD EPYC processors to
+machines 1, 3, 4 and 5 and an Intel Xeon processor to machine 2.
+
+We ran outside a Testbox, without a separate container per repetition.
+We set no memory or swap limit. Under the [default benchmark policy](#default-path),
+the [launch-claim checker](tools/check_launch_latency_claim.py) requires the
+full strict suite in a warm browser. It does not cover this single-form test.
+
+On each machine, we measured 40 pairs per mode. In each pair, the two tools
+ran one after the other on that machine. We tested Rustwright 0.3.2 as a control
+on those machines in the same run. The repository includes the
+[harness](benchmarks/form_fill/paired/) and [reproduction steps](benchmarks/form_fill/README.md#paired-timing).
+
+We excluded the first pair in cold mode and the first three pairs in warm mode.
+Rustwright ran first in every warm-up pair. The harness shuffled the measured pairs
+with seed `20261217` for cold runs and `20261218` for warm runs.
+Each tool ran first in 20 of the 40 measured pairs per mode on each machine.
+
+- Cold timing starts when the process starts and ends when it exits. It includes browser startup.
+- Warm timing covers one job in an open browser, from creating a browser context to closing it.
+
+### Form-fill results
+
+**Speedup.** For each mode on each machine, we divided Playwright's median time
+by Rustwright's median time. We kept all five machines and took the median of
+their ratios. The median was 2.564× cold (2.537× to 2.627×) and 2.071× warm
+(2.068× to 2.144×). The README rounds the cold result to 2.6×.
+
+The table shows each tool's median time in milliseconds.
+
+| Machine | Cold Rustwright | Cold Playwright | Cold ratio | Warm Rustwright | Warm Playwright | Warm ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 847.6 | 2165.3 | 2.555× | 885.2 | 1897.5 | 2.144× |
+| 2 | 837.8 | 2200.7 | 2.627× | 883.1 | 1833.7 | 2.076× |
+| 3 | 842.1 | 2196.4 | 2.608× | 884.6 | 1831.7 | 2.071× |
+| 4 | 851.3 | 2159.5 | 2.537× | 885.0 | 1833.2 | 2.071× |
+| 5 | 844.8 | 2166.3 | 2.564× | 885.8 | 1831.4 | 2.068× |
+
+Rustwright won 200 of 200 cold pairs and 200 of 200 warm pairs. No jobs failed.
+
+**Control.** In the same run on the same machines, `rustwright==0.3.2` from PyPI
+had a median speedup of 1.830× cold (1.823× to 1.838×) and 1.757× warm
+(1.756× to 1.782×) against Playwright. It won 200 of 200 pairs in each mode.
+No jobs failed.
+
+| Mode | Machine 1 | Machine 2 | Machine 3 | Machine 4 | Machine 5 |
+|---|---:|---:|---:|---:|---:|
+| Cold | 1.838× | 1.835× | 1.830× | 1.828× | 1.823× |
+| Warm | 1.756× | 1.782× | 1.757× | 1.757× | 1.761× |
+
+**Spread.** Of 200 cold Rustwright jobs, 56 took more than 12% longer than
+the fastest Rustwright job on their machine. Those 56 jobs took 999.4 to
+1048.0 ms. The other 144 took 800.2 to 891.3 ms. Across the five machines,
+Rustwright's warm medians ranged from 883.1 to 885.8 ms.
+
+| Cold results | Machine 1 | Machine 2 | Machine 3 | Machine 4 | Machine 5 |
+|---|---:|---:|---:|---:|---:|
+| Jobs above the 12% threshold | 8 of 40 | 8 of 40 | 16 of 40 | 13 of 40 | 11 of 40 |
+| Smallest speedup in a pair | 2.068× | 2.079× | 2.074× | 2.067× | 2.056× |
+
+**Browser commands.** Both tools connected to a running browser through a
+local relay that counted commands. The counts exclude browser startup.
+
+In `share`, each of the five machines ran 10 pairs on 22 fields including
+two file selections. On every machine, the median was 871 commands per job
+for Rustwright and 2182 for Playwright. In `distance` (30 pairs on one
+machine, 20 fields without file selections), the medians were 853 commands
+for Rustwright and 2076 for Playwright.
+
+**Other sets.** Each of these sets ran on one CI machine, with AMD EPYC for
+`recorded_fast`, `recorded`, `distance` and `suite`, and Intel Xeon for `demo`.
+
+The first four rows show median times from process start to
+exit (`wall_ms`). The three recording modes include browser startup.
+In `distance`, the browser was already running. The last two rows show
+medians for library startup through the first open page (`launch_ms`) and
+for loading the form until it was ready and offline (`navigation_ms`).
+
+| Set | Rustwright | Playwright | Ratio | Pairs Rustwright won |
+|---|---:|---:|---:|---:|
+| Visible browser and screen recording, no pauses (`recorded_fast`) | 908.8 ms | 2208.1 ms | 2.430× | 30/30 |
+| Equal window sizes and no probe button (`demo`, source of both README GIFs) | 874.3 ms | 2216.5 ms | 2.535× | 30/30 |
+| Visible browser with 11.6 s of scripted pauses (`recorded`) | 12298.4 ms | 13618.1 ms | 1.107× | 30/30 |
+| **Simulated** network with a 55 ms round trip, 20 fields without file selections (`distance`) | 43271.2 ms | 76384.2 ms | 1.765× | 30/30 |
+| Library start, connection and first page | 2001 ms | 614 ms | 0.307× | 0/30 |
+| Load the form until it is ready and offline | 700.9 ms | 595.1 ms | 0.849× | 0/30 |
+
+In `distance`, the local relay delayed each message by 27.5 ms in each
+direction. We did not test a real remote browser.
+
+**Recordings.** The README GIFs show pair 13 of 30 from `demo`. We recorded
+both tools in a visible browser under Xvfb on one Intel Xeon CI machine.
+Rustwright finished in 0.87 s and Playwright in 2.22 s. Across the 30 pairs,
+the median reduction in [peak client memory](#client-memory-form-fill-diagnostic)
+was 84.9% (84.8% to 85.0%).
+
+**Small tasks.** The harness selects the tasks that pass on both tools
+from a suite of 19. For each tool in each pair, it opens a browser and
+runs each selected task five times. It times the task itself, excluding
+page creation and closure. It adds the mean times of the selected tasks.
+The table shows each tool's median of those sums across 40 pairs.
+
+| Reference | Tasks | Rustwright | Playwright | Ratio | Pairs Rustwright won |
+|---|---:|---:|---:|---:|---:|
+| Playwright 1.66.0, Chrome 160 | 16 of 19 | 827.6 ms | 1203.6 ms | 1.454× | 40/40 |
+
+The harness excluded `evaluate_json`, `fill_input` and `wait_for_selector`
+because Playwright 1.66.0 failed their checks.
+
+Rustwright was slower on four tasks. The timeout test waits for four fixed
+timeouts and took about 490 ms with each tool.
+
+| Task | Ratio against Playwright 1.66.0 |
+|---|---:|
+| `fill_browser_constrained_and_controlled_values` | 0.537× |
+| `fill_forced_ineligible_matrix` | 0.967× |
+| `screenshot` | 0.844× |
+| `wait_for_selector_timeout_messages_match_playwright` | 0.998× |
+
+**Reproduction.** On each of five fresh CI machines, follow
+[Paired timing](benchmarks/form_fill/README.md#paired-timing) with
+`rustwright==0.3.3` and `playwright==1.66.0`. Keep the default seed. Use
+`wall_ms` for cold runs and `total_ms` for warm runs. Save the results, then
+repeat both modes on the same machines with `rustwright==0.3.2` for the control.
+
 ## Local Diagnostic: Trusted Input Default
+
+The README no longer uses this result. See
+[Form-Fill Speed](#form-fill-speed).
 
 On 2026-07-03, after disabling untrusted DOM action fast paths by default, a
 local non-Docker warm-browser `equivalent` suite diagnostic ran 5 iterations
@@ -332,6 +476,11 @@ footprint; Rustwright ships none, which is the source of the ~70% reduction
 uncontrolled WAN and the exact build commit was not pinned — illustrative of
 the driver-free architecture, not a durable capped-CI benchmark. Durable
 numbers should come from repeated, capped runs.
+
+We sampled Python, driver and browser memory every 100 ms. For each tool,
+we calculated peak client memory as the largest combined Python and driver
+PSS in any sample. In pair 13, shown in the README GIFs, the peaks were
+23.9 MiB for Rustwright 0.3.3 and 158.3 MiB for Playwright, a reduction of 84.9%.
 
 ## Avoid Host/Main Chrome
 
