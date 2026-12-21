@@ -371,6 +371,9 @@ def main() -> None:
             executable = os.environ.get("BENCH_CHROMIUM_EXECUTABLE", "").strip()
             if executable:
                 launch_options["executable_path"] = executable
+            window_args = os.environ.get("BENCH_WINDOW_ARGS", "").split()
+            if window_args:
+                launch_options["args"] = window_args
             browser = playwright.chromium.launch(**launch_options)
             context = browser.new_context(
                 viewport={"width": 400, "height": 600}, service_workers="block"
@@ -457,7 +460,7 @@ def main() -> None:
                 raise AssertionError("A field action or screenshot did not complete")
 
             try:
-                probe = run_library_probes(
+                probe = None if os.environ.get("BENCH_SKIP_PROBE") == "1" else run_library_probes(
                     page, reps=int(os.environ.get("BENCH_PROBE_REPS", "20"))
                 )
             except Exception:
