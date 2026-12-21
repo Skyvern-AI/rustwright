@@ -66,6 +66,52 @@ Remote CDP runs only measure the local client/driver container. The remote
 browser is outside both local PSS and cgroup scope, so remote memory is not an
 end-to-end browser-memory comparison.
 
+## Paired timing
+
+`paired/run_pairs.py` runs one tool after the other in each pair. It balances
+and shuffles the order of the measured pairs. The form tests use the local
+page `fixtures/job_form.html`. The results of 21 December 2026 are in
+[`BENCHMARK.md`](../../BENCHMARK.md#form-fill-speed).
+
+Run it on Linux, in a container or on a CI runner, from the repository root. Keep
+the two environments outside the checkout: the `suite` mode refuses a Playwright
+package whose path contains `rustwright`.
+
+```bash
+envs="$(mktemp -d)"
+python -m venv "$envs/rw" && "$envs/rw/bin/pip" install rustwright==0.3.3 psutil
+python -m venv "$envs/pw" && "$envs/pw/bin/pip" install playwright==1.66.0 psutil
+"$envs/pw/bin/python" -m playwright install --with-deps --no-shell chromium
+export BENCH_CHROMIUM_EXECUTABLE="$("$envs/pw/bin/python" -c 'from playwright.sync_api import sync_playwright as s; p=s().start(); print(p.chromium.executable_path); p.stop()')"
+for mode in cold warm; do
+  python benchmarks/form_fill/paired/run_pairs.py "$mode" --pairs 40 \
+    --python-rustwright "$envs/rw/bin/python" --python-playwright "$envs/pw/bin/python" \
+    --output ".benchmark-data/results/$mode.json"
+  python benchmarks/form_fill/paired/summarize.py ".benchmark-data/results/$mode.json"
+done
+```
+
+To repeat the other sets, change the mode and `--pairs` in the example.
+The default is 40 measured pairs. The harness runs Rustwright first in each
+warm-up pair and excludes those pairs from the summary.
+
+| Mode | Measured pairs | Warm-up pairs |
+|---|---|---:|
+| `cold`, `suite` | `--pairs 40` | 1 |
+| `warm` | `--pairs 40` | 3 |
+| `share` | `--pairs 10` | 1 |
+| `distance`, `recorded_fast`, `demo`, `recorded` | `--pairs 30` | 1 |
+
+The `suite` mode runs the small tasks. The three recording modes need Xvfb,
+x11-utils and ffmpeg. Set `BENCH_RECORD_FPS=60` for `recorded_fast` and `demo`.
+Use the default 24 fps for `recorded`. The README GIFs use `demo`, which sets
+equal window sizes and skips the probe button.
+
+For `share` and `distance`, run `python -m pip install websockets` with the
+Python interpreter that runs `run_pairs.py`. Both modes use a local relay.
+The `share` job fills 22 fields including two file selections. The `distance`
+job fills 20 fields without file selections.
+
 ## Fairness protocol
 
 For an A/B comparison:

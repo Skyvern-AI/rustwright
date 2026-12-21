@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sample job application</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 Inter, "Liberation Sans", Arial, sans-serif; color: #1f2430; background: #fff; }
+  header { padding: 20px; border-bottom: 1px solid #e4e7ee; }
+  header h1 { margin: 0 0 4px; font-size: 22px; line-height: 1.25; }
+  header p { margin: 0; color: #5b6475; }
+  main { padding: 20px; max-width: 720px; }
+  h2 { font-size: 18px; margin: 26px 0 8px; }
+  .field { margin: 0 0 18px; position: relative; }
+  label { display: block; font-weight: 600; margin: 0 0 6px; }
+  .required { color: #b42318; }
+  input[type=text], input[type=email], input[type=tel], textarea {
+    width: 100%; padding: 10px 12px; font: inherit; color: inherit;
+    border: 1px solid #b6bdca; border-radius: 6px; background: #fff; }
+  textarea { min-height: 88px; resize: vertical; }
+  .select__control { display: flex; align-items: center; min-height: 44px; padding: 4px 12px;
+    border: 1px solid #b6bdca; border-radius: 6px; background: #fff; }
+  .select__value { white-space: nowrap; }
+  .select__input { flex: 1; min-width: 40px; border: 0; outline: 0; padding: 6px 0; font: inherit; }
+  .select__arrow { color: #7b8496; }
+  .select__menu { position: absolute; z-index: 10; left: 0; right: 0; margin: 4px 0 0; padding: 4px 0;
+    max-height: 220px; overflow: auto; list-style: none; background: #fff; border: 1px solid #cfd5e0;
+    border-radius: 6px; box-shadow: 0 8px 22px rgba(20, 28, 45, .16); }
+  .select__option { padding: 8px 12px; cursor: pointer; }
+  .select__option:hover { background: #eef3ff; }
+  .file-upload { border: 1px dashed #b6bdca; border-radius: 6px; padding: 14px; }
+  .file-upload output { display: block; margin-top: 6px; color: #5b6475; }
+  button[type=submit] { width: 100%; padding: 12px; border: 0; border-radius: 6px; color: #fff; background: #2456d6; font: inherit; font-weight: 600; }
+  button[type=submit]:disabled { background: #9aa8c7; }
+</style>
+</head>
+<body>
+<header><h1>Automation Engineer</h1><p>Sample posting for a benchmark. Nothing here can be sent.</p></header>
+<main>
+  <section id="posting"></section>
+  <h2>Apply for this job</h2>
+  <form id="application" autocomplete="off" novalidate></form>
+</main>
+<script>
+(() => {
+  const posting = document.getElementById('posting');
+  const topics = ['About the team', 'What you will do', 'What you will bring', 'How we work', 'Benefits'];
+  topics.forEach((topic, t) => {
+    const h = document.createElement('h2');
+    h.textContent = topic;
+    posting.appendChild(h);
+    const list = document.createElement('ul');
+    for (let i = 1; i <= 8; i += 1) {
+      const li = document.createElement('li');
+      li.textContent = `Sample line ${t + 1}.${i}: build, test and maintain browser automation for everyday back-office work.`;
+      list.appendChild(li);
+    }
+    posting.appendChild(list);
+  });
+
+  const countries = [['United States', '+1'], ['Argentina', '+54'], ['Australia', '+61'], ['Austria', '+43'], ['Belgium', '+32'],
+    ['Brazil', '+55'], ['Canada', '+1'], ['Chile', '+56'], ['Colombia', '+57'], ['Czechia', '+420'], ['Denmark', '+45'],
+    ['Egypt', '+20'], ['Finland', '+358'], ['France', '+33'], ['Germany', '+49'], ['Greece', '+30'], ['Hungary', '+36'],
+    ['Iceland', '+354'], ['India', '+91'], ['Indonesia', '+62'], ['Ireland', '+353'], ['Israel', '+972'], ['Italy', '+39'],
+    ['Japan', '+81'], ['Kenya', '+254'], ['Malaysia', '+60'], ['Mexico', '+52'], ['Morocco', '+212'], ['Netherlands', '+31'],
+    ['New Zealand', '+64'], ['Nigeria', '+234'], ['Norway', '+47'], ['Peru', '+51'], ['Philippines', '+63'], ['Poland', '+48'],
+    ['Portugal', '+351'], ['Romania', '+40'], ['Singapore', '+65'], ['South Africa', '+27'], ['South Korea', '+82'],
+    ['Spain', '+34'], ['Sweden', '+46'], ['Switzerland', '+41'], ['Thailand', '+66'], ['Turkey', '+90'], ['Ukraine', '+380'],
+    ['United Kingdom', '+44'], ['Uruguay', '+598'], ['Vietnam', '+84']];
+  const schools = ['Aalborg University'];
+  for (let i = 1; i <= 120; i += 1) schools.push(`Sample University ${i}`);
+  const yesNo = ['Yes', 'No'];
+  const decline = 'Decline To Self Identify';
+
+  const fields = [
+    ['text', 'first_name', 'First Name', true],
+    ['text', 'last_name', 'Last Name', true],
+    ['text', 'preferred_name', 'Preferred First Name'],
+    ['email', 'email', 'Email', true],
+    ['select', 'country', 'Country', true, countries.map(([name, code]) => [`${name} ${code}`, `${name} ${code}`])],
+    ['tel', 'phone', 'Phone', true],
+    ['file', 'resume', 'Resume/CV', true],
+    ['file', 'cover_letter', 'Cover Letter'],
+    ['select', 'school--0', 'School', true, schools],
+    ['select', 'degree--0', 'Degree', true, ["Associate's Degree", "Bachelor's Degree", "Master's Degree", 'Doctorate', 'Other']],
+    ['text', 'question_31369421003', 'Location', true],
+    ['text', 'question_31369422003', 'LinkedIn Profile'],
+    ['select', 'question_31369423003', 'How did you hear about this open position?', true, ['Friend', 'Job board', 'LinkedIn', 'Search engine', 'Other']],
+    ['text', 'question_31369424003', 'When are you looking to start a new position?', true],
+    ['text', 'question_31369425003', 'Target hourly rate', true],
+    ['select', 'question_31369426003', 'Authorized to work in the United States?', true, yesNo],
+    ['select', 'question_31369427003', 'Require employment visa sponsorship?', true, yesNo],
+    ['textarea', 'question_31369428003', 'Additional information for consideration?'],
+    ['select', 'gender', 'Gender', false, ['Female', 'Male', 'Non-binary', decline]],
+    ['select', 'hispanic_ethnicity', 'Are you Hispanic/Latino?', false, ['Yes', 'No', decline]],
+    ['select', 'veteran_status', 'Veteran Status', false, ['I am a veteran', 'I am not a veteran', "I don't wish to answer"]],
+    ['select', 'disability_status', 'Disability Status', false, ['Yes, I have a disability', 'No, I do not have a disability', 'I do not want to answer']],
+  ];
+
+  const form = document.getElementById('application');
+  const make = (tag, attributes = {}, text = '') => {
+    const element = document.createElement(tag);
+    Object.entries(attributes).forEach(([name, value]) => element.setAttribute(name, value));
+    if (text) element.textContent = text;
+    return element;
+  };
+
+  const addSelect = (wrapper, id, options) => {
+    const control = make('div', { class: 'select__control' });
+    const value = make('div', { class: 'select__value' });
+    const input = make('input', { id, class: 'select__input', role: 'combobox', 'aria-expanded': 'false', 'aria-autocomplete': 'list', type: 'text' });
+    control.append(value, input, make('span', { class: 'select__arrow', 'aria-hidden': 'true' }, '▾'));
+    wrapper.appendChild(control);
+    input.style.width = 'auto';
+    input.style.border = '0';
+    input.style.padding = '6px 0';
+    const entries = options.map(option => (Array.isArray(option) ? option : [option, option]));
+    let menu = null;
+    const close = () => {
+      if (menu) menu.remove();
+      menu = null;
+      input.setAttribute('aria-expanded', 'false');
+    };
+    const open = () => {
+      const needle = input.value.trim().toLowerCase();
+      if (!menu) {
+        menu = make('ul', { class: 'select__menu', role: 'listbox' });
+        menu.addEventListener('mousedown', event => event.preventDefault());
+        wrapper.appendChild(menu);
+        input.setAttribute('aria-expanded', 'true');
+      }
+      menu.replaceChildren(...entries
+        .filter(([label]) => label.toLowerCase().includes(needle))
+        .map(([label, shown]) => {
+          const option = make('li', { class: 'select__option', role: 'option' }, label);
+          option.addEventListener('click', () => {
+            value.textContent = shown;
+            input.value = '';
+            close();
+          });
+          return option;
+        }));
+    };
+    control.addEventListener('click', () => { input.focus(); open(); });
+    input.addEventListener('input', open);
+    input.addEventListener('blur', close);
+  };
+
+  fields.forEach(([kind, id, label, required, options]) => {
+    const wrapper = make('div', { class: 'field' });
+    const caption = make('label', { for: id }, label);
+    if (required) caption.appendChild(make('span', { class: 'required' }, ' *'));
+    wrapper.appendChild(caption);
+    if (kind === 'select') {
+      addSelect(wrapper, id, options);
+    } else if (kind === 'textarea') {
+      wrapper.appendChild(make('textarea', { id, name: id }));
+    } else if (kind === 'file') {
+      const box = make('div', { class: 'file-upload' });
+      const input = make('input', { id, type: 'file', accept: '.pdf' });
+      const output = make('output', {}, 'No file chosen');
+      input.addEventListener('change', () => { output.textContent = input.files.length ? `Attached: ${input.files[0].name}` : 'No file chosen'; });
+      box.append(input, output);
+      wrapper.appendChild(box);
+    } else {
+      wrapper.appendChild(make('input', { id, name: id, type: kind }));
+    }
+    form.appendChild(wrapper);
+  });
+  form.appendChild(make('button', { type: 'submit' }, 'Submit application'));
+})();
+</script>
+</body>
+</html>
