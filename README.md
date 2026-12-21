@@ -2,7 +2,7 @@
 
 <img src="docs/assets/banner.png" alt="Rustwright — a drop-in replacement for Playwright" width="840" />
 
-**A Rust rewrite of Playwright**, a popular browser automation library. Rustwright is interoperable with Playwright but runs on an in-process Rust CDP engine — **[2.55× faster](#benchmarks)** and **[70% less memory](BENCHMARK.md#client-memory-form-fill-diagnostic)** (no Node driver), with no Playwright automation fingerprint. Alpha; Chromium-only.
+**A Rust rewrite of Playwright**, a popular browser automation library. Rustwright is interoperable with Playwright but runs on an in-process Rust CDP engine — **[2.6× faster](#benchmarks)** and **[70% less memory](BENCHMARK.md#client-memory-form-fill-diagnostic)** (no Node driver), with no Playwright automation fingerprint. Alpha; Chromium-only.
 
 [![status: alpha](https://img.shields.io/badge/status-alpha-orange)](#project-status)
 [![tests](https://img.shields.io/github/actions/workflow/status/Skyvern-AI/rustwright/test.yml?label=tests)](https://github.com/Skyvern-AI/rustwright/actions/workflows/test.yml)
@@ -130,11 +130,11 @@ server, use the standalone [`rustwright-mcp`](mcp/) package.
 
 <div align="center">
 
-<img src="docs/assets/rustwright_vs_playwright_memory.gif" alt="Memory over time for the same form: Rustwright 38 MiB, Playwright 130 MiB, browser not counted" width="560" />
+<img src="docs/assets/rustwright_vs_playwright_memory.gif" alt="70% less memory: library memory while both tools fill the same form. Rustwright peaks at 24 MiB, Playwright at 158 MiB." width="560" />
 
-<img src="docs/assets/rustwright_vs_playwright_timing.gif" alt="Rustwright and Playwright fill in the same form; Rustwright finishes in 18.7 s, Playwright in 22.5 s (one run, 14 July 2026, Rustwright 0.1.0-alpha)" width="560" />
+<img src="docs/assets/rustwright_vs_playwright_timing.gif" alt="2.6× faster: Rustwright and Playwright fill the same form side by side. Rustwright finishes in 0.87 s, Playwright in 2.22 s." width="560" />
 
-<sub>One recorded run of each tool, as an illustration. Sources and repeated measurements: <a href="benchmarks/form_fill/RESULTS.md">form-fill results</a>.</sub>
+<sub>Recorded on 21 December 2026 with Rustwright 0.3.3 and playwright-python 1.66.0. Both GIFs play at quarter speed; the clock shows real seconds. The end cards show one recorded pair; 2.6× is the <a href="BENCHMARK.md#form-fill-speed">five-machine median</a>. The chart counts the library's own processes (Python and the Playwright driver), not the browser: this pair measured 85% less, and 70% is an <a href="BENCHMARK.md#client-memory-form-fill-diagnostic">earlier measurement</a>.</sub>
 
 </div>
 
@@ -313,13 +313,24 @@ Local fingerprint runs — default Playwright failed webdriver/headless checks t
 
 ## Benchmarks
 
-The headline numbers are local diagnostics, not yet capped-CI evidence. On speed, one dev-host run (warm browser, 5 iterations) won 16 of 17 case means:
+On 21 December 2026, we compared Rustwright 0.3.3 and playwright-python 1.66.0 from PyPI on five CI machines (four AMD EPYC, one Intel Xeon). Both tools used Chrome for Testing 160.0.8195.19. Each machine ran 40 measured pairs per mode on a form with 22 fields including two file selections.
 
-| Run | Cases | Rustwright | playwright-python | Speedup |
-|---|---:|---:|---:|---:|
-| Local dev host (warm browser, 5 iterations) | 17 | 5,256 ms | 13,418 ms | **[2.55×](BENCHMARK.md#local-diagnostic-trusted-input-default)** |
+Cold timing covers the whole process from start to exit, including browser startup. Warm timing covers one job in an open browser.
 
-Treat it as a diagnostic, not a launch claim — it is not capped-Docker/CI evidence. Methodology: [`BENCHMARK.md`](BENCHMARK.md).
+| Mode | Rustwright | playwright-python | Median speedup | Range across machines | Pairs Rustwright won |
+|---|---:|---:|---:|---:|---:|
+| Cold | 844.8 ms | 2166.3 ms | **[2.564×](BENCHMARK.md#form-fill-speed)** | 2.537× to 2.627× | 200 of 200 |
+| Warm | 885.0 ms | 1833.2 ms | 2.071× | 2.068× to 2.144× | 200 of 200 |
+
+On each machine, we divided Playwright's median time by Rustwright's. Each row shows the median and range of those five ratios. Both times are medians from a machine with the median ratio for that mode. No jobs failed.
+
+We ran this [single-form test](BENCHMARK.md#form-fill-method) directly on five fresh CI machines, without containers or memory limits.
+
+In the same run on the same machines, Rustwright 0.3.2 had a median speedup of 1.830× cold and 1.757× warm.
+
+Of 200 cold Rustwright jobs, 56 took more than 12% longer than the fastest Rustwright job on their machine. The smallest cold speedup per machine ranged from 2.056× to 2.079×.
+
+Rustwright is not faster at everything. In a simulated-network test (20 fields without file selections, a local relay that adds a 55 ms round trip), starting the library, connecting and opening the first page took a median of 2001 ms with Rustwright and 614 ms with Playwright. Playwright was faster at this step in all 30 pairs. Rustwright finished the whole job faster in all 30 pairs (43.27 s against 76.38 s). We did not measure shorter jobs or a real remote browser. See [`BENCHMARK.md`](BENCHMARK.md#form-fill-speed) for the method, all results and the tasks where Rustwright was slower.
 
 On memory, a [form-fill diagnostic](BENCHMARK.md#client-memory-form-fill-diagnostic) recorded the client library's footprint at **133.5 MiB for playwright-python (Python + Node driver) versus 40.6 MiB for Rustwright (no driver) — about 70% less**; a separate [async-concurrency diagnostic](docs/async-design.md#update-high-concurrency-fixes-2026-07) measured ~66% less on the same client-stack basis. Both cover the part the library controls — Chromium-dominated whole-process memory is roughly equal — and both are demo-grade diagnostics, not capped-CI evidence.
 
