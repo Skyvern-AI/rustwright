@@ -16328,6 +16328,13 @@ def test_locator_fill_uses_effective_contenteditable_host_for_nested_locator(pag
     assert page.locator("#editor").text_content() == "new"
     assert page.locator("#sibling").input_value() == "sibling"
 
+    page.set_content('<div id="host" contenteditable></div>')
+    page.locator("#host").evaluate("""host => {
+        host.attachShadow({mode:'open'}).innerHTML = '<div id="editor" contenteditable>Old</div>';
+    }""")
+    page.locator("#editor").fill("New")
+    assert page.locator("#editor").text_content() == "New"
+
 
 def test_locator_fill_guard_is_invisible_to_page_script(page):
     # The locator script runs in a CDP isolated world, so its globalThis is not the
@@ -17115,6 +17122,10 @@ def test_locator_count_nth_and_text(page):
     assert items.last.inner_text() == "Three"
     assert items.all_inner_texts() == ["One", "Two", "Three"]
     assert [item.inner_text() for item in items.all()] == ["One", "Two", "Three"]
+
+    page.set_content("<svg><text>X</text></svg>")
+    assert page.locator("svg").all_inner_texts() == [None]
+    assert page.locator("xpath=//*[local-name()='svg']").all_inner_texts() == [None]
 
 
 def test_simple_css_count_fast_path_covers_indexed_and_shadow_fallback(page):
@@ -18105,10 +18116,8 @@ def test_simple_role_count_and_attribute_fast_paths(page):
     assert page.get_by_role("button", name="Hidden")._try_fast_simple_role_count(timeout=500) == 0
     assert page.get_by_role("button", name="Save")._try_fast_simple_role_visibility(timeout=500) is True
     assert page.get_by_role("button", name="Hidden")._try_fast_simple_role_visibility(timeout=500) is False
-    assert page.get_by_role("button")._try_fast_simple_role_evaluate_all(
+    assert page.get_by_role("button").evaluate_all(
         "(els) => els.map(el => el.id)",
-        None,
-        method="Locator.evaluate_all",
     ) == ["save", "image-button", "hidden-name", "disabled"]
     assert page.get_by_role("button", name="Save record").get_attribute("id") == "save"
     assert page.get_by_role("button", name="Hidden").count() == 0
@@ -18124,12 +18133,14 @@ def test_simple_role_count_and_attribute_fast_paths(page):
 
     assert page.get_by_role("button", name=re.compile("Search"))._try_fast_simple_role_count(timeout=500) == 1
     assert page.get_by_role("button", name=re.compile("Search"))._try_fast_simple_role_visibility(timeout=500) is True
-    assert page.get_by_role("button", name=re.compile("Search"))._try_fast_simple_role_evaluate_all(
+    assert page.get_by_role("button", name=re.compile("Search")).evaluate_all(
         "(els) => els.map(el => el.id)",
-        None,
-        method="Locator.evaluate_all",
     ) == ["image-button"]
     assert page.get_by_role("button", disabled=False)._try_fast_simple_role_count(timeout=500) == 3
+    page.evaluate("() => { window.observe = () => 42; window.matches = 'page' }")
+    assert page.get_by_role("button").evaluate_all("els => observe()") == 42
+    assert page.locator("#save").evaluate("() => matches") == "page"
+    assert page.locator("#save").evaluate_all("(document.getElementById('save').remove(), es => es.length)") == 1
 
 
 def test_role_name_aggregates_nested_swagger_operation_content(page):
@@ -18213,6 +18224,86 @@ def test_get_by_text_regex_matches_raw_full_text(page):
     assert page.get_by_text(re.compile("AB")).evaluate_all(ids) == []
     assert page.get_by_text(re.compile("A\u200bB")).evaluate_all(ids) == ["zero-width"]
     assert page.get_by_text("AB", exact=True).evaluate_all(ids) == ["zero-width"]
+
+
+def test_named_form_fields_do_not_hide_text_nodes(page):
+    page.set_content('<form style="display:contents">Go<input name="childNodes" hidden><input name="children" hidden></form>')
+    expect(page.get_by_text("Go")).to_be_visible()
+    assert page.locator('form:text-is("Go")').count() == 1
+    with pytest.raises(TimeoutError, match="not visible"):
+        page.locator("form").screenshot(timeout=150)
+    page.evaluate("() => { setTimeout(() => document.querySelector('form').style.display = 'block', 100) }")
+    assert page.locator("form").screenshot(timeout=2000)
+
+    page.set_content('<form name="host"></form><button id="a">A</button><button id="b">B</button>')
+    assert page.get_by_role("button").count() == 2
+    both = page.locator("#a").or_(page.locator("#b"))
+    assert both.count() == 2
+    page.set_content('<form><input id="a" name="lastElementChild"><input id="b" name="parentNode"></form>')
+    assert both.evaluate_all("els => els.map(e => e.id)") == ["a", "b"]
+
+
+def test_label_uses_element_text_and_prefers_labelledby(page):
+    page.set_content('<label for="x">First<script>0</script></label><input id="x"><input aria-label="Wrong" aria-labelledby="x">')
+    assert page.get_by_label("First", exact=True).get_attribute("id") == "x"
+    assert page.get_by_label("Wrong").count() == 0
+
+
+def test_role_names_use_accessible_label_and_shadow_content(page):
+    page.set_content("""
+        <label for="f">Pay<span aria-hidden="true">Now</span></label>
+        <x-pay id="f" role="button" style="display:block"></x-pay>
+        <x-h role="button" style="display:block"><span>Go</span></x-h>
+        <map name="m"><area href="/go" alt="Go"></map>
+        <script>
+          customElements.define('x-pay', class extends HTMLElement { static formAssociated = true });
+          document.querySelector('x-h').attachShadow({mode:'open'}).innerHTML = 'Ready <slot></slot>';
+        </script>
+    """)
+    assert page.get_by_role("button", name="Pay", exact=True).count() == 1
+    assert page.get_by_label("PayNow", exact=True).count() == 1
+    assert page.get_by_role("button", name="Ready Go", exact=True).count() == 1
+    assert page.get_by_role("link", name="Go", include_hidden=True).count() == 1
+    assert page.get_by_role("button", name="PayNow", exact=True, include_hidden=True).count() == 1
+    page.locator("label").evaluate("el => el.hidden = true")
+    assert page.get_by_role("button", name="PayNow", exact=True).count() == 1
+
+    page.set_content("""
+        <select><option label="" title="One"></option></select>
+        <x-h aria-disabled="true"></x-h>
+        <script>document.querySelector('x-h').attachShadow({mode:'open'}).innerHTML =
+          '<button aria-disabled="false">Go</button><button>Stop</button><h2>Title</h2>';</script>
+    """)
+    assert page.get_by_role("option", name="One").count() == 1
+    assert page.get_by_role("button", disabled=False).all_inner_texts() == ["Go"]
+    assert page.get_by_role("heading").is_enabled()
+
+
+def test_near_adds_the_gaps_between_axes(page):
+    page.set_content('<div style="position:absolute;left:0;top:0;width:10px;height:10px;visibility:hidden" id="a"></div>'
+                     '<div style="position:absolute;left:40px;top:40px;width:10px;height:10px" id="b"></div>')
+    assert page.locator("#b:near(#a,50)").count() == 0
+    assert page.locator("#b:near(#a,60)").count() == 1
+    page.set_content("""
+        <style>* { position:absolute; inset:0; padding:0; border:0; width:10px; height:10px }</style>
+        <button id="first" style="left:40px"></button><button id="second"></button>
+        <a id="a"></a><a id="b" style="left:20px"></a>
+    """)
+    assert page.locator("button:near(#a):near(#b)").first.get_attribute("id") == "first"
+
+
+def test_text_runs_and_global_regexes(page):
+    page.set_content("<p>go<!-- -->od<b>good</b>bye</p><p>good</p>")
+    assert page.locator('text="good"').count() == 3
+    assert page.locator("text=/good/g").count() == 2
+    expect(page.locator("p").first).to_have_text("goodgoodbye")
+    expect(page.locator("b")).not_to_have_text(re.compile("GOOD", re.I), ignore_case=False)
+    with pytest.raises(Error, match="regular expression"):
+        page.locator("text=/[/").count()
+    page.set_content("<script></script>")
+    assert page.locator('div:text-matches("[")').count() == 0
+    with pytest.raises(Error, match="regular expression"):
+        page.locator('script:text-matches("[")').count()
 
 
 def test_aria_snapshot_urls_match_upstream_yaml_quoting(page):
@@ -18337,7 +18428,7 @@ def test_get_by_role_supports_common_state_filters(page):
         <progress id="progress" value="1" max="2" aria-label="Loading"></progress>
         <meter id="meter" value="0.5">half</meter>
         <output id="status">7</output>
-        <select id="choice" aria-label="Choice"><option id="native-option">One</option></select>
+        <select id="choice" aria-label="Choice"><option id="native-option" value="1">One</option></select>
         <select id="many" multiple aria-label="Many"><option id="many-option">Many One</option></select>
         <nav id="nav" aria-label="Primary"></nav>
         <main id="main"></main>
@@ -20496,6 +20587,9 @@ def test_get_by_test_id_accepts_regex_matchers(playwright, page):
     playwright.selectors.set_test_id_attribute("data-qa")
     try:
         assert page.get_by_test_id(re.compile("save$")).evaluate_all(ids) == ["custom"]
+        playwright.selectors.set_test_id_attribute("data-qa,data-testid")
+        assert page.get_by_test_id(re.compile("save$")).evaluate_all(ids) == ["save", "custom"]
+        assert page.get_by_test_id("custom-save").evaluate_all(ids) == ["custom"]
     finally:
         playwright.selectors.set_test_id_attribute("data-testid")
 
@@ -20610,6 +20704,10 @@ def test_selectors_register_custom_engine(playwright, page):
     assert inside.first.inner_text() == "Inside"
     inside.first.click()
     assert page.evaluate("document.body.dataset.custom") == "yes"
+    playwright.selectors.register("dup", "({queryAll(r){const e=r.querySelector('button'); return [e,e]}})")
+    duplicate = page.locator("dup=x")
+    assert page.locator("button").and_(duplicate).count() == 1
+    assert duplicate.nth(1).count() == 0
 
 
 def test_selectors_register_accepts_hyphenated_engine_and_content_script(playwright, page):
@@ -29393,32 +29491,35 @@ def test_input_button_submit_text_selectors_match_playwright(page):
     ids = "(els) => els.map(el => el.id)"
     assert page.get_by_text("Save").evaluate_all(ids) == ["button-input", "button"]
     assert page.get_by_text("Send").evaluate_all(ids) == ["submit-input"]
-    assert page.get_by_text("Clear").count() == 0
+    assert page.get_by_text("Clear").count() == 1
+    assert page.get_by_text("Clear").evaluate_all(ids) == ["reset-input"]
     assert page.get_by_text("Submit").count() == 0
     assert page.get_by_text("Reset").count() == 0
     assert page.get_by_text("Typed Text").count() == 0
     assert page.get_by_text("Area Text").evaluate_all(ids) == ["textarea"]
     assert page.locator("text=Save").evaluate_all(ids) == ["button-input", "button"]
     assert page.locator("text=Send").evaluate_all(ids) == ["submit-input"]
-    assert page.locator("text=Clear").count() == 0
+    assert page.locator("text=Clear").count() == 1
+    assert page.locator("text=Clear").evaluate_all(ids) == ["reset-input"]
     assert page.locator("text=Submit").count() == 0
     assert page.locator("text=Reset").count() == 0
     assert page.locator('input:text("Save")').evaluate_all(ids) == ["button-input"]
     assert page.locator('input:text("Send")').evaluate_all(ids) == ["submit-input"]
-    assert page.locator('input:text("Clear")').count() == 0
+    assert page.locator('input:text("Clear")').count() == 1
+    assert page.locator('input:text("Clear")').evaluate_all(ids) == ["reset-input"]
     assert page.locator('input:text("Submit")').count() == 0
     assert page.locator('input:text("Reset")').count() == 0
     assert page.locator('#container:has-text("Send")').get_attribute("id") == "container"
-    assert page.locator('#container:has-text("Clear")').count() == 0
+    assert page.locator('#container:has-text("Clear")').count() == 1
     assert page.locator("#container").filter(has_text="Send").get_attribute("id") == "container"
-    assert page.locator("#container").filter(has_not_text="Clear").get_attribute("id") == "container"
+    assert page.locator("#container").filter(has_not_text="Clear").count() == 0
     expect(page.locator("#button-input")).to_have_text("Save")
     expect(page.locator("#button-input")).to_contain_text("av")
     expect(page.locator("#submit-input")).to_have_text("Send")
     expect(page.locator("#submit-input")).to_contain_text("en")
-    expect(page.locator("#reset-input")).not_to_have_text("Clear")
-    expect(page.locator("#reset-input")).not_to_contain_text("le")
-    expect(page.locator("input")).to_have_text(["Save", "Send", "", "", "", ""])
+    expect(page.locator("#reset-input")).to_have_text("Clear")
+    expect(page.locator("#reset-input")).to_contain_text("le")
+    expect(page.locator("input")).to_have_text(["Save", "Send", "Clear", "", "", ""])
     expect(page.locator("input")).to_contain_text(["Save", "Send"])
 
 
@@ -29808,6 +29909,24 @@ def test_shadow_piercing_preserves_per_root_candidate_order(page):
     assert targets.count() == 2
     assert targets.nth(0).get_attribute("id") == "light"
     assert targets.nth(1).get_attribute("id") == "shadow"
+    both = targets.or_(page.locator("#shadow"))
+    assert both.all_text_contents() == ["shadow", "light"]
+    assert targets.and_(both).all_text_contents() == ["shadow", "light"]
+    assert both.and_(targets).all_text_contents() == ["light", "shadow"]
+    for selector in ["#light, #shadow", ":is(#light, #shadow)"]:
+        assert page.locator(selector).all_text_contents() == ["shadow", "light"]
+
+    page.set_content("""
+        <x-h></x-h><button id="b">B</button>
+        <script>document.querySelector('x-h').attachShadow({mode:'open'}).innerHTML =
+          '<button id="a">A</button>';</script>
+    """)
+    for selector in ["button:is(#a,#b)", "button:where(#a,#b)"]:
+        assert page.locator(selector).first.inner_text() == "B"
+    for selector in ["#a,#b", ":is(:is(#a,#b))", ":where(:is(#a,#b))"]:
+        target = page.locator(selector).first
+        assert target.inner_text() == "A"
+        assert target.aria_snapshot() == '- button "A"'
 
 
 def test_shadow_piercing_preserves_recursive_per_root_candidate_order(page):
@@ -29889,6 +30008,17 @@ def test_shadow_validation_probe_uses_svg_xml_owner_document(page):
     ] == [
         "target"
     ]
+
+    page.goto("data:text/html,<body id='body'><div><i id='one'></i><i id='two'></i></div></body>")
+    html = page.query_selector("html")
+    assert html is not None
+    assert [e.get_attribute("id") for e in html.query_selector_all(":scope > body")] == ["body"]
+    assert html.query_selector_all("html > body") == []
+
+    detached = page.query_selector("div")
+    assert detached is not None
+    detached.evaluate("el => el.remove()")
+    assert [e.get_attribute("id") for e in detached.query_selector_all("#two, :scope > i")] == ["one", "two"]
 
 
 @pytest.mark.parametrize("unrelated_shadow", [False, True])
@@ -30097,9 +30227,19 @@ def test_shadow_piercing_has_matches_descendant_in_open_root(page):
         """
     )
 
+    assert page.locator("div:has(:scope > .child)").count() == 1
+    assert page.locator("#match:has(:is(:scope, #match))").count() == 1
+    assert page.locator("#match:has(:is(#match))").count() == 0
+    assert page.locator("#match").filter(has=page.locator("div .child")).count() == 0
     assert page.locator("div:has(.child)").evaluate_all("(els) => els.map(el => el.id)") == [
         "match"
     ]
+
+    page.set_content("<div><b><i></i></b></div><a></a><b></b>")
+    for selector in ["i:has(* :is(:scope))", "html:has(:scope *)"]:
+        assert page.locator(selector).count() == 0
+    assert page.locator("div").filter(has=page.locator(":scope :has(:scope>i)")).count() == 0
+    assert page.locator("a:has(:is(:scope+*))").count() == 1
 
 
 @pytest.mark.parametrize("root_arrangement", ["zero", "related", "unrelated"])
@@ -44480,32 +44620,35 @@ def test_async_input_button_submit_text_selectors_match_playwright():
             ids = "(els) => els.map(el => el.id)"
             assert await page.get_by_text("Save").evaluate_all(ids) == ["button-input", "button"]
             assert await page.get_by_text("Send").evaluate_all(ids) == ["submit-input"]
-            assert await page.get_by_text("Clear").count() == 0
+            assert await page.get_by_text("Clear").count() == 1
+            assert await page.get_by_text("Clear").evaluate_all(ids) == ["reset-input"]
             assert await page.get_by_text("Submit").count() == 0
             assert await page.get_by_text("Reset").count() == 0
             assert await page.get_by_text("Typed Text").count() == 0
             assert await page.get_by_text("Area Text").evaluate_all(ids) == ["textarea"]
             assert await page.locator("text=Save").evaluate_all(ids) == ["button-input", "button"]
             assert await page.locator("text=Send").evaluate_all(ids) == ["submit-input"]
-            assert await page.locator("text=Clear").count() == 0
+            assert await page.locator("text=Clear").count() == 1
+            assert await page.locator("text=Clear").evaluate_all(ids) == ["reset-input"]
             assert await page.locator("text=Submit").count() == 0
             assert await page.locator("text=Reset").count() == 0
             assert await page.locator('input:text("Save")').evaluate_all(ids) == ["button-input"]
             assert await page.locator('input:text("Send")').evaluate_all(ids) == ["submit-input"]
-            assert await page.locator('input:text("Clear")').count() == 0
+            assert await page.locator('input:text("Clear")').count() == 1
+            assert await page.locator('input:text("Clear")').evaluate_all(ids) == ["reset-input"]
             assert await page.locator('input:text("Submit")').count() == 0
             assert await page.locator('input:text("Reset")').count() == 0
             assert await page.locator('#container:has-text("Send")').get_attribute("id") == "container"
-            assert await page.locator('#container:has-text("Clear")').count() == 0
+            assert await page.locator('#container:has-text("Clear")').count() == 1
             assert await page.locator("#container").filter(has_text="Send").get_attribute("id") == "container"
-            assert await page.locator("#container").filter(has_not_text="Clear").get_attribute("id") == "container"
+            assert await page.locator("#container").filter(has_not_text="Clear").count() == 0
             await async_expect(page.locator("#button-input")).to_have_text("Save")
             await async_expect(page.locator("#button-input")).to_contain_text("av")
             await async_expect(page.locator("#submit-input")).to_have_text("Send")
             await async_expect(page.locator("#submit-input")).to_contain_text("en")
-            await async_expect(page.locator("#reset-input")).not_to_have_text("Clear")
-            await async_expect(page.locator("#reset-input")).not_to_contain_text("le")
-            await async_expect(page.locator("input")).to_have_text(["Save", "Send", "", "", "", ""])
+            await async_expect(page.locator("#reset-input")).to_have_text("Clear")
+            await async_expect(page.locator("#reset-input")).to_contain_text("le")
+            await async_expect(page.locator("input")).to_have_text(["Save", "Send", "Clear", "", "", ""])
             await async_expect(page.locator("input")).to_contain_text(["Save", "Send"])
             await browser.close()
 
