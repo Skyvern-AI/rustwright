@@ -239,6 +239,13 @@ function urlMatcher(match) {
   };
 }
 
+function optionalBoolean(options, name) {
+  const value = options[name];
+  if (value === undefined || typeof value === 'boolean') return value;
+  if (value instanceof Boolean) return value.valueOf();
+  throw new Error(`${name}: expected boolean, got ${typeof value}`);
+}
+
 function normalizeScreenshotOptions(options = {}) {
   if (options == null) return {};
   const out = {};
@@ -247,8 +254,13 @@ function normalizeScreenshotOptions(options = {}) {
   if (hasOwn(options, 'clip')) out.clip = options.clip;
   if (hasOwn(options, 'timeout')) out.timeout = Number(options.timeout);
   if (hasOwn(options, 'type')) out.type = String(options.type);
-  if (hasOwn(options, 'quality')) out.quality = Number(options.quality);
-  if (hasOwn(options, 'omitBackground')) out.omitBackground = Boolean(options.omitBackground);
+  if (options.quality !== undefined) {
+    const value = options.quality instanceof Number ? options.quality.valueOf() : options.quality;
+    if (typeof value !== 'number') throw new Error(`quality: expected integer, got ${typeof value}`);
+    // Preserve non-finite numbers through JSON for the core's integer check.
+    out.quality = String(value);
+  }
+  out.omitBackground = optionalBoolean(options, 'omitBackground');
   return out;
 }
 
@@ -332,6 +344,14 @@ class Browser {
     return this._inner.isConnected();
   }
 
+  version() {
+    try {
+      return this._inner.version();
+    } catch (error) {
+      throw fromAddon(error, 'browser.version');
+    }
+  }
+
   async close() {
     await addonCall('browser.close', this._inner.close());
     for (const context of this._contexts.splice(0)) context._markClosed();
@@ -404,10 +424,10 @@ class BrowserContext {
     return page;
   }
 
-  async newPage() {
+  async newPage(options = {}) {
     if (this._ownerPage) throw new Error('Please use browser.newContext()');
     if (this._closed) throw new Error(TARGET_CLOSED_MESSAGE);
-    const inner = await addonCall('browserContext.newPage', this._inner.newPage());
+    const inner = await addonCall('browserContext.newPage', this._inner.newPage(optionalBoolean(options, 'background')));
     // A `close()` that ran during the creation also closed this page.
     if (this._closed) throw new Error(TARGET_CLOSED_MESSAGE);
     return this._adoptPage(inner);
@@ -641,6 +661,10 @@ class Page {
       this._browser,
       addonCall('page.fill', this._inner.fill(String(selector), String(value), timeoutOption(options)))
     );
+  }
+
+  async content(options = {}) {
+    return addonCall('page.content', this._inner.content(optionalBoolean(options, 'includeShadow')));
   }
 
   async title(options = {}) {

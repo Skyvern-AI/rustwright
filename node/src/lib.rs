@@ -296,6 +296,11 @@ impl Browser {
         blocking(move || browser.close()).await
     }
 
+    #[napi]
+    pub fn version(&self) -> Result<String> {
+        self.inner.version().map_err(engine_error)
+    }
+
     #[napi(js_name = "wsEndpoint")]
     pub fn ws_endpoint(&self) -> String {
         self.inner.ws_endpoint()
@@ -329,9 +334,10 @@ pub struct BrowserContext {
 #[napi]
 impl BrowserContext {
     #[napi(js_name = "newPage")]
-    pub async fn new_page(&self) -> Result<Page> {
+    pub async fn new_page(&self, background: Option<bool>) -> Result<Page> {
         let context = self.inner.clone();
-        let inner = blocking(move || context.new_page()).await?;
+        let inner =
+            blocking(move || context.new_page_with_background(background.unwrap_or(false))).await?;
         Ok(Page { inner })
     }
 
@@ -393,7 +399,7 @@ struct ScreenshotOptions {
     timeout: Option<f64>,
     #[serde(rename = "type")]
     image_type: Option<String>,
-    quality: Option<u32>,
+    quality: Option<String>,
     omit_background: Option<bool>,
 }
 
@@ -527,6 +533,12 @@ impl Page {
     }
 
     #[napi]
+    pub async fn content(&self, include_shadow: Option<bool>) -> Result<String> {
+        let page = self.inner.clone();
+        blocking(move || page.content(include_shadow.unwrap_or(false))).await
+    }
+
+    #[napi]
     pub async fn title(&self, timeout: Option<f64>) -> Result<String> {
         with_action_limit(&self.inner, timeout, |page, timeout| page.title(timeout)).await
     }
@@ -566,18 +578,23 @@ impl Page {
         };
         let page = self.inner.clone();
         let clip_json = options.clip.map(|clip| clip.to_string());
-        let bytes = blocking(move || {
-            page.screenshot(
+        let bytes = run_blocking(move || {
+            page.screenshot_with_quality(
                 options.path.as_deref(),
                 options.full_page,
                 clip_json.as_deref(),
                 options.timeout,
                 options.image_type.as_deref(),
-                options.quality,
+                options.quality.as_deref(),
                 options.omit_background,
+                None,
             )
         })
-        .await?;
+        .await?
+        .map_err(|err| match err {
+            rw::RwError::InvalidInput(message) => napi_error(message),
+            other => engine_error(other),
+        })?;
         Ok(bytes.into())
     }
 

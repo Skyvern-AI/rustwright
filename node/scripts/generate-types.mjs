@@ -139,6 +139,7 @@ export class Browser {
   newContext(options?: ContextOptions): Promise<BrowserContext>;
   contexts(): BrowserContext[];
   isConnected(): boolean;
+  version(): string;
   close(): Promise<void>;
   wsEndpoint(): string;
 }
@@ -146,7 +147,7 @@ export class Browser {
 export class BrowserContext {
   browser(): Browser;
   pages(): Page[];
-  newPage(): Promise<Page>;
+  newPage(options?: { background?: boolean }): Promise<Page>;
   /** With URLs, returns only the cookies that a request to one of the URLs sends. */
   cookies(urls?: string | readonly string[]): Promise<Cookie[]>;
   addCookies(cookies: readonly CookieParam[]): Promise<void>;
@@ -178,6 +179,7 @@ export class Page {
   waitForTimeout(timeout: number): Promise<void>;
   click(selector: string, options?: ActionOptions): Promise<void>;
   fill(selector: string, value: string, options?: ActionOptions): Promise<void>;
+  content(options?: { includeShadow?: boolean }): Promise<string>;
   title(options?: ActionOptions): Promise<string>;
   textContent(selector: string, options?: ActionOptions): Promise<string | null>;
   evaluate<T = unknown>(expression: string | ((arg?: unknown) => T | Promise<T>), arg?: unknown, options?: ActionOptions): Promise<T>;
