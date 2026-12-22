@@ -17,7 +17,7 @@ import threading
 import time
 import warnings
 from contextlib import contextmanager as _contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dataclasses import InitVar, dataclass, field
 from http import HTTPStatus
 from importlib import import_module as _import_module
@@ -28,6 +28,8 @@ from urllib import parse as url_parse
 
 from . import _bind_exports, _rustwright
 from ._backend import BackendMarker, backend_marker
+from ._delivery import hand_over
+from ._events import internal_context
 
 # Read deferred imports through the module so callers can still patch them.
 _api = sys.modules[__name__]
@@ -4099,26 +4101,21 @@ class _DialogDispatch:
         self.page._dismiss_dialog_if_unhandled(self.dialog)
 
 def _register_once_listener(owner: Any, event: str, f: Callable[..., Any]) -> None:
-    def register() -> None:
-        owner.remove_listener(event, f)
+    owner.remove_listener(event, f)
 
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            owner.remove_listener(event, wrapper)
-            return f(*args, **kwargs)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        owner.remove_listener(event, wrapper)
+        return f(*args, **kwargs)
 
-        owner.on(event, wrapper)
-        wrappers = getattr(owner, "_once_event_wrappers", None)
-        if not isinstance(wrappers, list):
-            wrappers = []
-            setattr(owner, "_once_event_wrappers", wrappers)
-        wrappers.append((event, f, wrapper))
-
-    dispatch_lock = getattr(owner, "_event_dispatch_lock", None)
-    if dispatch_lock is None:
-        register()
-    else:
-        with dispatch_lock:
-            register()
+    if isinstance(owner, Page):
+        owner._on(event, wrapper, original=f)
+        return
+    owner.on(event, wrapper)
+    wrappers = getattr(owner, "_once_event_wrappers", None)
+    if not isinstance(wrappers, list):
+        wrappers = []
+        setattr(owner, "_once_event_wrappers", wrappers)
+    wrappers.append((event, f, wrapper))
 
 
 def _pop_once_listener_wrapper(owner: Any, event: str, f: Callable[..., Any]) -> Optional[Callable[..., Any]]:
@@ -4164,6 +4161,13 @@ _PAUSE_CALL_LOCATION: contextvars.ContextVar[Optional[DebuggerLocation]] = conte
     "rustwright_pause_call_location",
     default=None,
 )
+
+
+internal_context.update((
+    _ACTION_CANCELLATION, _EVENT_DISPATCH_SEQUENCE, _EVENT_DISPATCH_OWNER,
+    _EVENT_DISPATCH_REGISTRATION, _EVENT_DISPATCH_DEFERRED, _EVENT_DIALOG_DISPATCH,
+    _EVENT_DIALOG_CLAIM, _PAUSE_CALL_LOCATION,
+))
 
 
 def _pause_call_location() -> DebuggerLocation:
@@ -4214,12 +4218,7 @@ class Debugger(_EventEmitter):
         # that wait when the token is cancelled.
         self._pause_resume_token: Any = None
         self._pause_lock = threading.Lock()
-        # Held while the pages of the context have the resume hook of a
-        # `page.pause()` call. `resume()` ends a pause before the core has
-        # removed the hook, and the next pause must not add its hook until
-        # then: its hook leaves a `window.playwright` that it finds alone,
-        # also the one that the core is about to remove.
-        self._pause_hook_lock = threading.Lock()
+        self._pause_gate = None
 
     @property
     def paused_details(self) -> Optional[DebuggerPausedDetails]:
@@ -4262,6 +4261,8 @@ class Debugger(_EventEmitter):
             # the reported pause ends with this call: when this call returns,
             # the debugger is not paused.
             self._paused_details = {"location": location, "title": "Pause"}
+            if self._pause_gate is None:
+                self._pause_gate = _rustwright._PauseGate()
             token = self._pause_resume_token = _rustwright._RustCancelToken()
         return token
 
@@ -5336,15 +5337,6 @@ def _event_deadline_for_target(target: Any, timeout: Any, *, method: str) -> tup
     return (None if timeout_ms is None else time.monotonic() + (timeout_ms / 1000)), timeout_display
 
 
-def _event_remaining_ms(event: str, timeout_display: str, deadline: Optional[float]) -> float:
-    if deadline is None:
-        return 1000.0
-    remaining = (deadline - time.monotonic()) * 1000
-    if remaining <= 0:
-        raise TimeoutError(_event_timeout_message(event, timeout_display))
-    return remaining
-
-
 def _owner_is_closed(owner: Any) -> bool:
     try:
         is_closed = getattr(owner, "is_closed", None)
@@ -5389,15 +5381,28 @@ def _prepare_owner_event_rejection(owner: Any) -> None:
 def _event_wait_step(remaining: float, owner: Any = None) -> float:
     if owner is None:
         return remaining
-    _prepare_owner_event_rejection(owner)
+    # The waiter may already hold an event from before the close.
+    if not _owner_is_closed(owner):
+        _prepare_owner_event_rejection(owner)
     return min(remaining, 50.0)
+
+
+def _join_thread(thread: threading.Thread, timeout: Optional[float] = None) -> None:
+    if thread.is_alive():
+        hand_over()
+        thread.join(timeout)
+
+
+def _sleep(seconds: float) -> None:
+    hand_over()
+    time.sleep(seconds)
 
 
 def _sleep_until_next_poll(deadline: float, interval: float = 0.02) -> None:
     _check_action_cancelled()
     remaining = deadline - time.monotonic()
     if remaining > 0:
-        time.sleep(min(interval, remaining))
+        _sleep(min(interval, remaining))
     _check_action_cancelled()
 
 
@@ -5412,16 +5417,6 @@ def _actionability_probe_timeout(remaining_ms: float, timeout_disabled: bool = F
     if timeout_disabled:
         return min(remaining_ms, 1_000.0)
     return max(remaining_ms, 1.0)
-
-
-def _handle_event_wait_timeout(owner: Any, event: str, timeout_display: str, deadline: Optional[float]) -> None:
-    if owner is not None:
-        _raise_if_owner_unavailable(owner, use_close_reason=True)
-    if deadline is None:
-        return
-    if (deadline - time.monotonic()) > 0:
-        return
-    raise TimeoutError(_event_timeout_message(event, timeout_display))
 
 
 def _owner_event_pump_threads(owner: Any) -> "set[threading.Thread]":
@@ -5478,6 +5473,9 @@ def _wait_for_ready_event_or_owner_close(
             if remaining <= 0:
                 raise TimeoutError(_event_timeout_message(event, timeout_display))
             wait_timeout = min(remaining, 0.05)
+        if ready.is_set():
+            return
+        hand_over()
         if ready.wait(wait_timeout):
             return
 
@@ -7187,6 +7185,7 @@ class APIRequestContext(_EventEmitter):
                 pem_handle.close()
                 temp_paths.append(pem_path)
                 passphrase = "" if certificate.get("passphrase") is None else str(certificate.get("passphrase"))
+                hand_over()
                 proc = _api.subprocess.run(
                     [
                         openssl,
@@ -7267,6 +7266,7 @@ class APIRequestContext(_EventEmitter):
         remaining_time: Callable[[], Optional[float]],
         ignore_https_errors: bool,
     ) -> collections.abc.Iterator[Any]:
+        hand_over()
         url = request.full_url
         parsed = url_parse.urlsplit(url)
         if (
@@ -7530,7 +7530,7 @@ class APIRequestContext(_EventEmitter):
                         raise Error(f"route.fetch() failed: {exc}") from None
                     raise Error(f"{api_method}: {exc}") from exc
                 remaining = remaining_time()
-                time.sleep(delay if remaining is None else min(delay, remaining))
+                _sleep(delay if remaining is None else min(delay, remaining))
                 remaining_time()
                 delay *= 2
                 attempt += 1
@@ -7943,7 +7943,7 @@ def _route_cookie_header_for_url(page: Any, request: "Request", url: str) -> tup
     if page is None or page.is_closed():
         return _context_cookie_header_for_url(context, url)
     try:
-        session = context.new_cdp_session(page)
+        session = CDPSession(_call(page._core.cdp_session))
     except Error:
         return _context_cookie_header_for_url(context, url)
     try:
@@ -9680,7 +9680,7 @@ class _PopupEventContextManager:
             0,
         )
         if exc_type is None and self._thread is not None:
-            self._thread.join()
+            _join_thread(self._thread)
         elif self._waiter is not None:
             self._waiter.close()
         self._waiter = None
@@ -9938,7 +9938,7 @@ class _LocalEventContextManager:
         self._reject_popup_handler: Optional[Callable[..., Any]] = None
         self._reject_close_handler: Optional[Callable[..., Any]] = None
         self._page_log_sequences: dict[Page, int] = {}
-        self._predicate_results: dict[int, list[tuple[Any, str]]] = {}
+        self._predicate_results: dict[int, list[tuple[Any, Any, str]]] = {}
         self._predicate_lock = threading.Lock()
         self._settle_lock = threading.Lock()
 
@@ -9946,20 +9946,35 @@ class _LocalEventContextManager:
         if self._event not in {"request", "response"}:
             return self._predicate is None or bool(self._predicate(value))
 
-        value_id = id(value)
+        from concurrent.futures import Future
+
+        # The listener and history scan share one predicate call per observation.
+        evaluate = False
         with self._predicate_lock:
-            pending = self._predicate_results.get(value_id, [])
-            opposite = "fallback" if source == "handler" else "handler"
-            for index, (pending_value, pending_source) in enumerate(pending):
-                if pending_value is value and pending_source == opposite:
+            pending = self._predicate_results.setdefault(id(value), [])
+            for index, (other, result, origin) in enumerate(pending):
+                if other is value and origin != source:
                     pending.pop(index)
                     if not pending:
-                        self._predicate_results.pop(value_id, None)
-                    # The other path owns both evaluation and settlement.
-                    return False
-            pending.append((value, source))
-            self._predicate_results[value_id] = pending
-        return self._predicate is None or bool(self._predicate(value))
+                        del self._predicate_results[id(value)]
+                    break
+            else:
+                result = Future()
+                pending.append((value, result, source))
+                evaluate = True
+        if evaluate:
+            try:
+                result.set_result(self._predicate is None or bool(self._predicate(value)))
+            except BaseException as exc:
+                result.set_exception(exc)
+        if not result.done():
+            hand_over()
+        try:
+            return result.result()
+        except BaseException as exc:
+            # Dispatch isolates listener errors. Deliver this one to the waiter.
+            self._settle(error=exc)
+            return False
 
     def _settle(self, value: Any = None, *, error: Optional[BaseException] = None) -> None:
         with self._settle_lock:
@@ -10021,6 +10036,7 @@ class _LocalEventContextManager:
                         if remaining <= 0:
                             break
                         step = min(0.05, remaining) if self._page_log_sequences else remaining
+                    hand_over()
                     self._ready.wait(step)
                 if not self._ready.is_set():
                     fallback = self._fallback_context_network_event()
@@ -10048,6 +10064,8 @@ class _LocalEventContextManager:
             events, next_sequence = page._network_log_snapshot_since(self._event, sequence)
             self._page_log_sequences[page] = next_sequence
             for event in events:
+                if self._ready.is_set():
+                    return None
                 if self._predicate_accepts(event, source="fallback"):
                     return event
         return None
@@ -10431,7 +10449,7 @@ class Dialog(_EventEmitter):
         self.default_value = "" if default_value is None else str(default_value)
         self._handled = False
         self._fallback_lock = threading.Lock()
-        self._handle_lock = threading.Lock()
+        self._handling = False
         self._fallback_attempted = False
         self._captured = False
         self._dispatch: Optional[_DialogDispatch] = None
@@ -10499,26 +10517,25 @@ class Dialog(_EventEmitter):
         for release in releases:
             release()
 
-    def accept(self, prompt_text: Optional[str] = None) -> None:
-        with self._handle_lock:
-            if self._handled:
-                raise Error("Dialog.accept: Cannot accept dialog which is already handled!")
+    def _handle(self, action: str, prompt_text: Optional[str]) -> None:
+        with self._fallback_lock:
+            if self._handled or self._handling:
+                raise Error(f"Dialog.{action}: Cannot {action} dialog which is already handled!")
+            self._handling = True
+        try:
             if prompt_text is not None and not isinstance(prompt_text, str):
                 raise Error(f"Dialog.accept: prompt_text: expected string, got {_playwright_type_name(prompt_text)}")
-            _call(
-                self._page._core.handle_dialog,
-                True,
-                self.default_value if prompt_text is None and self.type == "prompt" else prompt_text,
-                self._page._default_timeout,
-            )
+            _call(self._page._core.handle_dialog, action == "accept", prompt_text, self._page._default_timeout)
             self._mark_handled()
+        finally:
+            with self._fallback_lock:
+                self._handling = False
+
+    def accept(self, prompt_text: Optional[str] = None) -> None:
+        self._handle("accept", self.default_value if prompt_text is None and self.type == "prompt" else prompt_text)
 
     def dismiss(self) -> None:
-        with self._handle_lock:
-            if self._handled:
-                raise Error("Dialog.dismiss: Cannot dismiss dialog which is already handled!")
-            _call(self._page._core.handle_dialog, False, None, self._page._default_timeout)
-            self._mark_handled()
+        self._handle("dismiss", None)
 
 
 def _console_arg_handle_payload(value: Any) -> dict[str, Any]:
@@ -11740,113 +11757,121 @@ class Selectors(_EventEmitter):
         )
 
 
-class CDPSession(_EventEmitter):
-    def __init__(
-        self,
-        core: Any,
-        *,
-        browser: Optional["Browser"] = None,
-        owner_page: Optional["Page"] = None,
-        browser_owned: bool = False,
-    ):
+_cdp_owners = threading.RLock()
+
+
+class CDPSession:
+    def __init__(self, core: Any, *, browser: Optional["Browser"] = None, owner_page: Optional["Page"] = None, loop: Any = None):
         self._core = core
         self._browser = browser
         self._owner_page = owner_page
-        self._browser_owned = browser_owned
-        self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
-        self._event_threads: dict[str, threading.Thread] = {}
-        self._detached = False
-        self._closed_by_owner = False
+        self._owner = owner_page or browser
+        self._released = False
+        if self._owner is not None:
+            from ._delivery import for_owner
+            from ._events import Emitter
 
-    def send(self, method: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-        if self._detached:
-            if self._closed_by_owner:
-                raise TargetClosedError(f"CDPSession.send: {_TARGET_CLOSED_MESSAGE}")
-            raise Error("CDP session is detached")
-        normalized_params = params or {}
-        payload = json.loads(_call(self._core.send, str(method), json.dumps(normalized_params), 30_000.0))
+            context = getattr(owner_page, "_context", None)
+            connection = browser or getattr(context, "_browser", None) or context or owner_page
+            self._delivery = for_owner(connection, loop)
+            self._emitter = Emitter(
+                self._delivery, core.delivery_key, core.interest, self._messages, _event_handler_positional_args
+            )
+            with _cdp_owners:
+                self._owner._owned_cdp_sessions.append(self)
+            try:
+                _call(self._core.claim)
+            except Error:
+                self._forget()
+                raise
+
+    @property
+    def _detached(self) -> bool:
+        return self._released or (self._owner is not None and self._core.end_reason() is not None)
+
+    def _timeout(self, timeout: Optional[Union[float, timedelta]]) -> float:
+        if timeout is None:
+            return 0 if self._owner is not None else 30_000.0
+        if isinstance(timeout, timedelta):
+            timeout = timeout / timedelta(milliseconds=1)
+        ms = _validate_timeout_value(timeout, method="CDPSession.send")
+        if not math.isfinite(ms):
+            try:
+                json.dumps(ms, allow_nan=False)
+            except ValueError as exc:
+                raise Error(f"CDPSession.send: {exc}") from None
+        if ms < 0:
+            raise _method_timeout_error("CDPSession.send", ms)
+        return ms
+
+    def _result(self, method: str, params: dict[str, Any], raw: str) -> dict[str, Any]:
         if method == "Browser.setDownloadBehavior" and self._browser is not None:
-            self._browser._remember_browser_download_behavior(normalized_params)
-        if not isinstance(payload, dict):
-            return {}
-        return payload
+            self._browser._remember_browser_download_behavior(params)
+        payload = json.loads(raw)
+        return payload if isinstance(payload, dict) else {}
+
+    def send(
+        self, method: str, params: Optional[dict[str, Any]] = None, *,
+        timeout: Optional[Union[float, timedelta]] = None,
+    ) -> dict[str, Any]:
+        if self._owner is not None:
+            self._delivery.before_call()
+        params = params or {}
+        ms = self._timeout(timeout)
+        try:
+            raw = _call(self._core.send, str(method), json.dumps(params), ms)
+        except TimeoutError:
+            raise _method_timeout_error("CDPSession.send", ms) from None
+        except TargetClosedError as exc:
+            if str(exc) != _TARGET_CLOSED_MESSAGE:
+                raise Error(str(exc)) from None
+            raise TargetClosedError(f"CDPSession.send: {_TARGET_CLOSED_MESSAGE}") from None
+        return self._result(method, params, raw)
 
     def _event_waiter(self, event: str) -> Any:
-        if self._detached:
-            raise Error("CDP session is detached")
         return self._core.event_waiter(str(event))
 
     def _wait_for_event(self, event: str, *, timeout: Optional[float] = None, waiter: Any = None) -> dict[str, Any]:
         waiter = waiter or self._event_waiter(event)
         payload = json.loads(_call(waiter.wait, timeout or 30_000.0))
-        if not isinstance(payload, dict):
-            return {}
-        return payload
+        return payload if isinstance(payload, dict) else {}
 
     def detach(self) -> None:
-        if self._detached:
-            return
-        _call(self._core.detach, 30_000.0)
-        self._detached = True
-        if self._owner_page is not None:
-            try:
-                self._owner_page._owned_cdp_sessions.remove(self)
-            except ValueError:
-                pass
-        if self._browser is not None and self._browser_owned:
-            try:
-                self._browser._owned_cdp_sessions.remove(self)
-            except ValueError:
-                pass
-        _emit_event(self._event_handlers, "close", self)
+        if self._owner is not None:
+            self._delivery.before_call()
+            _call_with_method_prefix("CDPSession.detach", self._core.detach)
+        self._forget()
+
+    def _forget(self) -> None:
+        with _cdp_owners:
+            self._released = True
+            if self._owner is not None:
+                try:
+                    self._owner._owned_cdp_sessions.remove(self)
+                except ValueError:
+                    pass
 
     def _mark_owner_closed(self) -> None:
-        if self._detached:
-            return
-        self._detached = True
-        self._closed_by_owner = True
-        _emit_event(self._event_handlers, "close", self)
-
-    def _mark_browser_closed(self) -> None:
-        if self._detached:
-            return
-        self._detached = True
-        self._closed_by_owner = True
+        self._core.mark_closed()
+        self._forget()
 
     def on(self, event: str, f: Callable[..., Any]) -> None:
-        super().on(event, f)
-        if event != "close":
-            self._ensure_event_thread(event)
+        self._emitter.add(event, f)
 
     def once(self, event: str, f: Callable[..., Any]) -> None:
-        _register_once_listener(self, event, f)
+        self._emitter.add(event, f, once=True)
 
-    def _ensure_event_thread(self, event: str) -> None:
-        existing = self._event_threads.get(event)
-        if existing is not None and existing.is_alive():
-            return
-        waiter = self._event_waiter(event)
-        thread = threading.Thread(
-            target=self._event_loop,
-            args=(event, waiter),
-            daemon=True,
-            name=f"rustwright-cdp-{event}-listener",
-        )
-        self._event_threads[event] = thread
-        thread.start()
+    def remove_listener(self, event: str, f: Callable[..., Any]) -> None:
+        self._emitter.remove(event, f)
 
-    def _event_loop(self, event: str, waiter: Any) -> None:
-        while not self._detached:
-            if not self._event_handlers.get(event):
-                time.sleep(0.05)
-                continue
-            try:
-                payload = self._wait_for_event(event, timeout=500.0, waiter=waiter)
-            except TimeoutError:
-                continue
-            except Error:
-                break
-            _emit_event(self._event_handlers, event, payload)
+    def _messages(self, kind: str, payload: str) -> list[tuple[str, Any]]:
+        if kind == "end":
+            self._forget()
+            if payload == "detached" or (payload == "owner_closed" and self._owner_page is not None):
+                return [("close", getattr(self, "_rustwright_async_cdp_session", self))]
+            return []
+        event = json.loads(payload)
+        return [(event["method"], event["params"]), ("event", event)]
 
 
 def _ax_value(payload: Any) -> Any:
@@ -11993,7 +12018,24 @@ def _options_from_explicit_kwargs(values: Dict[str, Any], *, include_none: Itera
     }
 
 
-class Browser:
+class _CDPSessionOwner:
+    _sessions: list[CDPSession]
+
+    @property
+    def _owned_cdp_sessions(self) -> list[CDPSession]:
+        with _cdp_owners:
+            if self._sessions:
+                self._sessions[:] = [session for session in self._sessions if not session._detached]
+            return self._sessions
+
+    def _mark_owned_cdp_sessions_closed(self) -> None:
+        with _cdp_owners:
+            sessions, self._sessions = self._sessions, []
+        for session in sessions:
+            session._mark_owner_closed()
+
+
+class Browser(_CDPSessionOwner):
     def __init__(self, core: Any, *, launch_options: Optional[Dict[str, Any]] = None):
         self._core = core
         launch_options = launch_options or {}
@@ -12014,7 +12056,7 @@ class Browser:
         # `headless=False`. `page.pause()` stops the script only in such a
         # browser, as in Playwright.
         self._headed = bool(launch_options.get("headed"))
-        self._owned_cdp_sessions: list[CDPSession] = []
+        self._sessions: list[CDPSession] = []
         self._closed = False
         self._rustwright_sync_close_state = _SYNC_CLOSE_OPEN
         self._rustwright_sync_close_condition = threading.Condition()
@@ -12220,6 +12262,7 @@ class Browser:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     _raise_close_wait_timeout("Browser.close")
+                hand_over()
                 self._rustwright_sync_close_condition.wait(timeout=remaining)
 
     def _begin_browser_close(self) -> bool:
@@ -12238,6 +12281,7 @@ class Browser:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             _raise_close_wait_timeout("Browser.close")
+                        hand_over()
                         self._rustwright_sync_close_condition.wait(timeout=remaining)
                     outcome = self._rustwright_sync_close_outcomes[waited_generation]
                 finally:
@@ -12403,7 +12447,7 @@ class Browser:
     def _adopt_cdp_default_context(self) -> None:
         context = BrowserContext(None, browser=self, options={})
         try:
-            default_context_id = self.new_browser_cdp_session().send("Target.getBrowserContexts").get(
+            default_context_id = self._browser_command("Target.getBrowserContexts").get(
                 "defaultBrowserContextId"
             )
         except Error:
@@ -12438,7 +12482,7 @@ class Browser:
                 self._stop_page_event_pumps()
                 self._emit_disconnected()
                 return
-            time.sleep(0.05)
+            _sleep(0.05)
 
     def _stop_page_event_pumps(self) -> None:
         for context in list(self._contexts):
@@ -12453,15 +12497,15 @@ class Browser:
     def browser_type(self) -> BrowserType:
         return BrowserType("chromium")
 
-    def new_browser_cdp_session(self) -> CDPSession:
-        session = CDPSession(_call(self._core.browser_cdp_session), browser=self, browser_owned=True)
-        self._owned_cdp_sessions.append(session)
-        return session
+    def _browser_command(self, method: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        payload = json.loads(_call(self._core.browser_command, method, json.dumps(params or {})))
+        return payload if isinstance(payload, dict) else {}
 
-    def _mark_owned_cdp_sessions_closed(self) -> None:
-        for session in list(self._owned_cdp_sessions):
-            session._mark_browser_closed()
-        self._owned_cdp_sessions.clear()
+    def new_browser_cdp_session(self) -> CDPSession:
+        return CDPSession(_call(self._core.browser_cdp_session), browser=self)
+
+    def _root_session(self) -> CDPSession:
+        return CDPSession(_call(self._core.root_cdp_session))
 
     def _remember_browser_download_behavior(self, params: dict[str, Any]) -> None:
         if "browserContextId" in params:
@@ -12481,14 +12525,7 @@ class Browser:
             return
         params = copy.deepcopy(self._browser_download_behavior)
         params["browserContextId"] = context_id
-        session = self.new_browser_cdp_session()
-        try:
-            session.send("Browser.setDownloadBehavior", params)
-        finally:
-            try:
-                session.detach()
-            except Error:
-                pass
+        self._browser_command("Browser.setDownloadBehavior", params)
 
     def start_tracing(
         self,
@@ -12509,7 +12546,7 @@ class Browser:
         ])
         if screenshots:
             trace_categories.append("disabled-by-default-devtools.screenshot")
-        self._tracing_session = self.new_browser_cdp_session()
+        self._tracing_session = self._root_session()
         self._tracing_path = path
         self._tracing_session.send(
             "Tracing.start",
@@ -12781,7 +12818,7 @@ class Screencast(_EventEmitter):
             except Error:
                 pass
         if self._thread is not None:
-            self._thread.join(timeout=1.0)
+            _join_thread(self._thread, timeout=1.0)
         self._session = None
         self._thread = None
 
@@ -12934,6 +12971,7 @@ class Video(_EventEmitter):
             str(self._path),
         ]
         try:
+            hand_over()
             _api.subprocess.run(
                 command, stdout=_api.subprocess.DEVNULL, stderr=_api.subprocess.DEVNULL, check=True, timeout=10
             )
@@ -12965,7 +13003,7 @@ class Video(_EventEmitter):
 
     def _wait_for_page_close(self) -> None:
         while not self._page.is_closed():
-            time.sleep(0.05)
+            _sleep(0.05)
 
     def path(self) -> Path:
         if not self._deleted:
@@ -13110,7 +13148,7 @@ class Tracing(_EventEmitter):
         self._source_file_indexes.clear()
         self._source_files.clear()
         self._source_stacks.clear()
-        self._session = self._context._browser.new_browser_cdp_session()
+        self._session = self._context._browser._root_session()
         categories = [
             "devtools.timeline",
             "disabled-by-default-devtools.timeline",
@@ -13804,6 +13842,7 @@ class BrowserContext:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     _raise_close_wait_timeout("BrowserContext.close")
+                hand_over()
                 self._rustwright_sync_close_condition.wait(timeout=remaining)
 
     def _try_begin_async_close(self) -> Optional[bool]:
@@ -13966,6 +14005,8 @@ class BrowserContext:
                         reservation = _api._Future()
                         self._popup_adoptions[target_id] = reservation
                 if pending is not None:
+                    if not pending.done():
+                        hand_over()
                     adopted = pending.result()
                     if opener is not None:
                         adopted._opener = opener
@@ -14119,6 +14160,7 @@ class BrowserContext:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             _raise_close_wait_timeout("BrowserContext.close")
+                        hand_over()
                         self._rustwright_sync_close_condition.wait(timeout=remaining)
                     outcome = self._rustwright_sync_close_outcomes[waited_generation]
                 finally:
@@ -14564,15 +14606,7 @@ class BrowserContext:
     ) -> dict[str, Any]:
         if self._browser is None:
             return {}
-        session = self._browser.new_browser_cdp_session()
-        try:
-            payload = session.send(method, params or {})
-            return payload if isinstance(payload, dict) else {}
-        finally:
-            try:
-                session.detach()
-            except Error:
-                pass
+        return self._browser._browser_command(method, params)
 
     def storage_state(
         self,
@@ -14844,21 +14878,19 @@ class BrowserContext:
     ) -> "_ContextConsoleEventContextManager":
         return _ContextConsoleEventContextManager(self, predicate, timeout)
 
+    def _cdp_target(self, page: Union["Page", "Frame"]) -> tuple["Page", Optional[str]]:
+        if isinstance(page, Page):
+            return page, None
+        if not isinstance(page, Frame):
+            raise Error("BrowserContext.new_cdp_session: page: expected Page or Frame")
+        if page._detached or (not page._is_main and not page._frame_id):
+            raise Error("BrowserContext.new_cdp_session: Frame was detached or has no frame id")
+        return page._page, None if page._is_main else page._frame_id
+
     def new_cdp_session(self, page: Union["Page", "Frame"]) -> CDPSession:
-        if page is None:
-            raise Error("new_cdp_session() requires a Page or Frame")
-        target = getattr(page, "_page", page)
-        core = getattr(target, "_core", None)
-        if core is None:
-            raise Error("new_cdp_session() requires an attached Page or Frame")
-        new_session = getattr(core, "new_cdp_session", None)
-        if new_session is not None:
-            session = CDPSession(_call(new_session), owner_page=target)
-        else:
-            session = CDPSession(_call(core.cdp_session), owner_page=target)
-        if isinstance(target, Page):
-            target._owned_cdp_sessions.append(session)
-        return session
+        target, frame = self._cdp_target(page)
+        core = _call_with_method_prefix("BrowserContext.new_cdp_session", target._core.new_cdp_session, frame)
+        return CDPSession(core, owner_page=target)
 
     def route_web_socket(self, url: Any, handler: Callable[..., Any]) -> None:
         _validate_url_glob(self._base_url, url, method="BrowserContext.route_web_socket", web_socket=True)
@@ -15633,7 +15665,7 @@ class Frame(_EventEmitter):
         _DocumentWait(self, "state", state, timeout).run()
 
     def wait_for_timeout(self, timeout: float) -> None:
-        time.sleep(_normalize_wait_timeout(timeout, method="Frame.wait_for_timeout") / 1000)
+        _sleep(_normalize_wait_timeout(timeout, method="Frame.wait_for_timeout") / 1000)
 
     def wait_for_function(
         self,
@@ -15689,7 +15721,7 @@ class Frame(_EventEmitter):
                     handle.dispose()
             if matched:
                 return handle
-            time.sleep(interval)
+            _sleep(interval)
         raise TimeoutError(f"{method}: Timeout {timeout_display}ms exceeded.")
 
     def add_script_tag(
@@ -16401,7 +16433,7 @@ _PAGE_OBSERVATION_EVENTS = {
 }
 
 
-class Page:
+class Page(_CDPSessionOwner):
     def __init__(
         self,
         core: Any,
@@ -16493,7 +16525,7 @@ class Page:
         self._crash_waiter: Any = None
         self._crash_lock = threading.Lock()
         self._crashed = False
-        self._owned_cdp_sessions: list[CDPSession] = []
+        self._sessions: list[CDPSession] = []
         self._download_dir: Optional[str] = None
         self._accept_downloads = True
         self._downloads_enabled = False
@@ -16521,6 +16553,7 @@ class Page:
         self._pick_locator_state_name = _page_internal_global("pickLocator")
         self._pick_locator_cancelled = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
+        self._worker_starting: Optional[threading.Event] = None
         self._worker_thread_stop = threading.Event()
         self._worker_thread_lock = threading.Lock()
         self._worker_auto_attach_configured = False
@@ -16598,7 +16631,7 @@ class Page:
 
     def _slow_mo(self) -> None:
         if self._slow_mo_ms > 0:
-            time.sleep(self._slow_mo_ms / 1000)
+            _sleep(self._slow_mo_ms / 1000)
 
     def _trace_begin_action(self, method: str, params: Optional[dict[str, Any]] = None) -> Optional[str]:
         if self._context is None:
@@ -17046,6 +17079,7 @@ class Page:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
+                hand_over()
                 self._console_dispatch_condition.wait(timeout=remaining)
 
     def _network_history_lock_for(self) -> Any:
@@ -17366,7 +17400,8 @@ class Page:
             self._workers.clear()
             self._closed_workers_by_session.clear()
         self._worker_console_forwards.clear()
-        self._owned_cdp_sessions.clear()
+        with _cdp_owners:
+            self._sessions.clear()
         self._routes.clear()
         self._redirect_headers.clear()
         self._websocket_routes.clear()
@@ -17545,7 +17580,7 @@ class Page:
                                 self._clear_context_pageload_pending()
                                 self._trace_end_action(call_id, result={"response": {"url": response.url, "status": response.status}})
                                 return self._remember_navigation_response(response)
-                        time.sleep(0.02)
+                        _sleep(0.02)
                 raise
             if lifecycle_event is not None and lifecycle_generation is not None:
                 self._wait_for_page_cdp_event_dispatch(
@@ -17706,23 +17741,6 @@ class Page:
         timeout: Optional[float] = None,
     ) -> _ConsoleEventContextManager:
         return _event_context_manager(self, "console", predicate, timeout)
-
-    def _wait_for_dialog_event(
-        self,
-        matcher: Any = None,
-        *,
-        timeout: Optional[float] = None,
-        waiter: Any = None,
-        reject_on_close: bool = True,
-    ) -> Dialog:
-        return _wait_for_descriptor_event(
-            self,
-            "dialog",
-            matcher,
-            timeout=timeout,
-            waiter=waiter,
-            reject_on_close=reject_on_close,
-        )
 
     def _page_error_event_waiter(self, timeout_ms: Optional[float] = None) -> Any:
         return _call(self._core.page_error_event_waiter, timeout_ms)
@@ -17925,13 +17943,9 @@ class Page:
             _call(setter, interested, self._default_timeout)
         self._worker_core_interest = interested
 
-    def _sync_worker_event_interest(self) -> None:
-        with self._worker_interest_lock:
-            self._sync_worker_event_interest_locked()
-
     def _set_worker_event_interest(self, interested: bool) -> None:
         with self._worker_interest_lock:
-            self._worker_listener_interest = bool(interested)
+            self._worker_listener_interest = interested
             self._sync_worker_event_interest_locked()
 
     def _set_worker_forwarding_interest(self, interested: bool) -> None:
@@ -18101,21 +18115,21 @@ class Page:
 
         with self._worker_console_forward_lock:
             with self._event_dispatch_condition:
-                if not self._event_handlers.get("console"):
-                    return
-                if key in self._worker_console_forwards:
+                if not self._event_handlers.get("console") or key in self._worker_console_forwards:
                     return
                 self._worker_console_forwards[key] = (worker, forward)
-            try:
-                worker.on("console", forward)
-            except BaseException:
-                with self._event_dispatch_condition:
-                    if self._worker_console_forwards.get(key) == (worker, forward):
-                        self._worker_console_forwards.pop(key, None)
-                try:
-                    worker.remove_listener("console", forward)
-                finally:
-                    raise
+        try:
+            worker.on("console", forward)
+        except BaseException:
+            with self._worker_console_forward_lock:
+                if self._worker_console_forwards.get(key) == (worker, forward):
+                    self._worker_console_forwards.pop(key, None)
+            worker.remove_listener("console", forward)
+            raise
+        with self._worker_console_forward_lock:
+            removed = self._worker_console_forwards.get(key) != (worker, forward)
+        if removed:
+            worker.remove_listener("console", forward)
 
     def _detach_worker_console_propagation(self, *, force: bool = False) -> None:
         with self._worker_console_forward_lock:
@@ -18513,6 +18527,7 @@ class Page:
             return
         with self._active_route_condition:
             while self._active_route_handlers > 0:
+                hand_over()
                 self._active_route_condition.wait(timeout=0.05)
 
     def _ensure_proxy_auth(self, username: str, password: str) -> None:
@@ -18537,7 +18552,7 @@ class Page:
     def _auth_loop(self) -> None:
         while self._event_listeners_active() and self._fetch_auth_enabled:
             if self._proxy_auth_credentials is None and self._http_auth_credentials is None:
-                time.sleep(0.05)
+                _sleep(0.05)
                 continue
             try:
                 payload = json.loads(_call(self._auth_waiter.wait, 500.0))
@@ -18672,7 +18687,7 @@ class Page:
         listening = True
         while listening and self._event_listeners_active():
             if not self._fetch_enabled:
-                time.sleep(0.05)
+                _sleep(0.05)
                 continue
             try:
                 payload = json.loads(_call(self._route_waiter.wait, 500.0))
@@ -20634,7 +20649,7 @@ class Page:
             return list(self._workers.values())
 
     def wait_for_timeout(self, timeout: float) -> None:
-        time.sleep(_normalize_wait_timeout(timeout, method="Page.wait_for_timeout") / 1000)
+        _sleep(_normalize_wait_timeout(timeout, method="Page.wait_for_timeout") / 1000)
 
     def is_closed(self) -> bool:
         return self._closed
@@ -20653,7 +20668,7 @@ class Page:
                 pass
         pump = getattr(self, "_event_pump_thread", None)
         if pump is not None and pump is not threading.current_thread():
-            pump.join(timeout=1.0)
+            _join_thread(pump, timeout=1.0)
 
     def _stop_worker_thread(self) -> None:
         lock = getattr(self, "_worker_thread_lock", None)
@@ -20664,18 +20679,12 @@ class Page:
             self._worker_thread_stop.set()
             worker = self._worker_thread
         if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=0.2)
+            _join_thread(worker, timeout=0.2)
 
     def _reap_worker_event_threads(self) -> None:
         for worker in list(self._workers.values()):
             worker._closed = True
             worker._reap_event_threads()
-
-    def _mark_owned_cdp_sessions_closed(self) -> None:
-        sessions = list(self._owned_cdp_sessions)
-        self._owned_cdp_sessions.clear()
-        for session in sessions:
-            session._mark_owner_closed()
 
     def _remove_page_from_context(self) -> None:
         if self._context is not None and self in self._context._pages:
@@ -20699,6 +20708,10 @@ class Page:
                 if remaining <= 0:
                     break
             with self._request_log_condition:
+                remaining = deadline - time.monotonic()
+                if self._request_log_generation != generation or remaining <= 0:
+                    break
+                hand_over()
                 self._request_log_condition.wait(timeout=remaining)
             with self._network_history_lock_for():
                 if self._request_log_generation != generation:
@@ -20854,9 +20867,8 @@ class Page:
             _print_pause_hint(location)
             # A pause that starts right after `debugger.resume()` waits here
             # until the core has removed the hook of the pause before it.
-            with debugger._pause_hook_lock:
-                peers = [page._core for page in context._pages if page is not self and not page._closed]
-                _call(self._core.pause, token, peers, **_action_cancel_kwargs())
+            peers = [page._core for page in context._pages if page is not self and not page._closed]
+            _call(self._core.pause, token, peers, debugger._pause_gate, **_action_cancel_kwargs())
         finally:
             debugger._end_page_pause(token)
         return None
@@ -20989,7 +21001,7 @@ class Page:
                     selector = state.get("selector")
                     if selector:
                         return self.locator(str(selector))
-                time.sleep(min(0.05, max(0.001, remaining)))
+                _sleep(min(0.05, max(0.001, remaining)))
         finally:
             self.cancel_pick_locator()
 
@@ -21035,6 +21047,7 @@ class Page:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         _raise_close_wait_timeout("Page.close")
+                    hand_over()
                     self._rustwright_sync_close_condition.wait(timeout=remaining)
                 outcome = self._rustwright_sync_close_outcomes[generation]
             finally:
@@ -21081,6 +21094,7 @@ class Page:
                             remaining = deadline - time.monotonic()
                             if remaining <= 0:
                                 _raise_close_wait_timeout("Page.close")
+                            hand_over()
                             self._rustwright_sync_close_condition.wait(timeout=remaining)
                         outcome = self._rustwright_sync_close_outcomes[waited_generation]
                     finally:
@@ -21095,6 +21109,7 @@ class Page:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     _raise_close_wait_timeout("Page.close")
+                hand_over()
                 self._rustwright_sync_close_condition.wait(timeout=remaining)
             if self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSED:
                 outcome = self._rustwright_sync_close_outcomes.get(self._rustwright_sync_close_generation)
@@ -21155,9 +21170,11 @@ class Page:
                     return True
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self._fallback_close_dialog()
-                    return False
+                    break
+                hand_over()
                 self._event_dispatch_condition.wait(timeout=remaining)
+        self._fallback_close_dialog()
+        return False
 
 
 
@@ -21260,6 +21277,7 @@ class Page:
                 _write_har(har_path, [self], url_filter, content_mode=content_mode, har_mode=har_mode)
             # Bounded wait: a blocked route handler must not stall close. Without the lock,
             # the Fetch flags can race the route thread; close accepts that.
+            hand_over()
             acquired = self._active_route_condition.acquire(timeout=1.0)
             try:
                 if not acquired or self._fetch_enabled or self._fetch_auth_enabled or self._fetch_cache_disabled:
@@ -21273,6 +21291,7 @@ class Page:
                 if acquired:
                     self._active_route_condition.release()
             if self._binding_server is not None:
+                hand_over()
                 self._binding_server.stop()
                 self._binding_server = None
             if self._crash_session is not None:
@@ -21508,6 +21527,7 @@ class Page:
                 if not state.executing:
                     self._retire_event_handler_registration_locked(state)
                     return
+                hand_over()
                 self._event_dispatch_condition.wait()
 
     def _listener_registration_cursor(self, event: str) -> Optional[int]:
@@ -21748,19 +21768,24 @@ class Page:
 
 
     def on(self, event: str, f: Callable[..., Any]) -> None:
+        self._on(event, f)
+
+    def _on(self, event: str, f: Callable[..., Any], *, original: Any = None) -> None:
+        if event == "console":
+            self._ensure_console_thread()
+        elif event == "pageerror":
+            self._ensure_page_error_thread()
         with self._event_dispatch_condition:
             if event == "console":
                 start_forwarding = not self._event_handlers.get("console")
                 self._set_worker_forwarding_interest(True)
             if event in {"console", "worker"}:
                 self._set_worker_event_interest(True)
-            if event == "console":
-                self._ensure_console_thread()
-            elif event == "pageerror":
-                self._ensure_page_error_thread()
             removed = _remove_listener_from_handlers(self, event, f, self._event_handlers)
             self._cancel_event_handler_locked(event, removed)
             self._event_handlers.setdefault(event, []).append(f)
+            if original is not None:
+                self.__dict__.setdefault("_once_event_wrappers", []).append((event, original, f))
             if event in {"console", "pageerror"}:
                 self._event_handler_cursors[(event, id(f))] = self._listener_registration_cursor(event)
             self._event_handler_registrations[(event, id(f))] = _EventHandlerRegistration(event, f)
@@ -21969,6 +21994,7 @@ class Page:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return
+                hand_over()
                 self._page_cdp_event_condition.wait(timeout=remaining)
 
     def _mark_context_pageload_pending(self) -> None:
@@ -22147,10 +22173,12 @@ class Page:
         browser = self._context._browser if self._context is not None else None
         if browser is None or not self._target_id:
             return
-        session = browser.new_browser_cdp_session()
+        if self._closing or self._closed or browser._closed:
+            return
+        session = browser._root_session()
         try:
-            session.send("Target.setDiscoverTargets", {"discover": True})
             self._crash_waiter = session._event_waiter("Target.targetCrashed")
+            session.send("Target.setDiscoverTargets", {"discover": True})
         except Error:
             try:
                 session.detach()
@@ -22200,7 +22228,7 @@ class Page:
     def _download_loop(self) -> None:
         while self._event_listeners_active():
             if not self._event_handlers.get("download"):
-                time.sleep(0.05)
+                _sleep(0.05)
                 continue
             try:
                 event = self._wait_for_download_event(timeout=500.0, waiter=self._download_waiter)
@@ -22226,7 +22254,7 @@ class Page:
     def _file_chooser_loop(self) -> None:
         while self._event_listeners_active():
             if not self._event_handlers.get("filechooser"):
-                time.sleep(0.05)
+                _sleep(0.05)
                 continue
             try:
                 event = self._wait_for_file_chooser_event(timeout=500.0, waiter=self._file_chooser_waiter)
@@ -22279,7 +22307,7 @@ class Page:
     def _websocket_loop(self) -> None:
         while self._event_listeners_active():
             if not self._event_handlers.get("websocket"):
-                time.sleep(0.05)
+                _sleep(0.05)
                 continue
             try:
                 event = self._wait_for_websocket_event(timeout=500.0, waiter=self._websocket_waiter)
@@ -22290,22 +22318,37 @@ class Page:
             self._dispatch_event_handlers("websocket", event)
 
     def _ensure_worker_thread(self) -> None:
-        lock = getattr(self, "_worker_thread_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._worker_thread_lock = lock
-        with lock:
-            existing = self._worker_thread
-            if existing is not None and existing.is_alive():
+        while True:
+            with self._worker_thread_lock:
                 self._worker_thread_stop.clear()
-                return
-            self._worker_thread_stop.clear()
-            self._worker_waiter = self._worker_event_waiter(
-                configure=not self._worker_auto_attach_configured,
-            )
-            thread = threading.Thread(target=self._worker_loop, daemon=True, name="rustwright-worker-listener")
-            self._worker_thread = thread
-            thread.start()
+                if self._worker_thread is not None and self._worker_thread.is_alive():
+                    return
+                starting = self._worker_starting
+                if starting is None:
+                    # Reserve the cursor before another registration can see the start.
+                    waiter = self._worker_event_waiter(configure=False)
+                    self._worker_starting = threading.Event()
+                    break
+            hand_over()
+            starting.wait()
+            # If setup failed, the next listener reserves its own waiter.
+        try:
+            if not self._worker_auto_attach_configured:
+                _call(self._core.configure_worker_events, self._default_timeout)
+                self._worker_auto_attach_configured = True
+            with self._event_dispatch_condition, self._worker_thread_lock:
+                if self._worker_thread_stop.is_set() or not self._event_listeners_active():
+                    return
+                if not (self._event_handlers.get("console") or self._event_handlers.get("worker")):
+                    return
+                self._worker_waiter = waiter
+                thread = threading.Thread(target=self._worker_loop, daemon=True, name="rustwright-worker-listener")
+                self._worker_thread = thread
+                thread.start()
+        finally:
+            with self._worker_thread_lock:
+                self._worker_starting.set()
+                self._worker_starting = None
 
     def _worker_loop(self) -> None:
         current_thread = threading.current_thread()
@@ -22323,6 +22366,7 @@ class Page:
                         self._worker_thread = None
                         return
                 if not has_handlers:
+                    hand_over()
                     self._worker_thread_stop.wait(0.05)
                     continue
                 try:
@@ -26173,7 +26217,7 @@ class ElementHandle(_EventEmitter):
                 return
             if state == "editable" and self.is_editable():
                 return
-            time.sleep(0.05)
+            _sleep(0.05)
         raise TimeoutError(timeout_message)
 
     def screenshot(
@@ -26685,7 +26729,7 @@ class Keyboard(_EventEmitter):
             return
         seconds = max(float(delay), 0.0) / 1000.0
         if seconds:
-            time.sleep(seconds)
+            _sleep(seconds)
 
     def _split_shortcut(self, key: str) -> tuple[list[str], str]:
         if "+" not in key or key == "+":
@@ -27174,7 +27218,7 @@ class Mouse(_EventEmitter):
             return
         seconds = max(delay, 0.0) / 1000.0
         if seconds:
-            time.sleep(seconds)
+            _sleep(seconds)
 
     def _normalize_point(self, method: str, x: Any, y: Any) -> tuple[float, float]:
         return (
@@ -27291,8 +27335,10 @@ def _ws_send_frame(conn: _api.socket.socket, opcode: int, payload: bytes, *, mas
     if mask:
         mask_key = os.urandom(4)
         payload = bytes(byte ^ mask_key[index % 4] for index, byte in enumerate(payload))
+        hand_over()
         conn.sendall(header + mask_key + payload)
     else:
+        hand_over()
         conn.sendall(header + payload)
 
 
@@ -27311,6 +27357,7 @@ class _WebSocketServerRoute(_EventEmitter):
         self._ignore_https_errors = bool(ignore_https_errors)
         self._protocols = [str(protocol) for protocol in (protocols or []) if str(protocol)]
         self._protocol = ""
+        hand_over()
         self._conn = self._connect(url)
         self._reader_thread = threading.Thread(
             target=self._reader_loop,
@@ -27689,7 +27736,7 @@ class WebSocket(_EventEmitter):
     def _event_loop(self, event: str) -> None:
         while not self._closed:
             if not self._event_handlers_for_emitter().get(event):
-                time.sleep(0.05)
+                _sleep(0.05)
                 continue
             try:
                 self._wait_for_event(event, timeout=500.0)
@@ -27938,6 +27985,7 @@ class Worker(_EventEmitter):
                         stop_decided = True
                         return
                 if not handlers:
+                    hand_over()
                     stop.wait(0.05)
                     continue
                 try:
@@ -27978,7 +28026,7 @@ class Worker(_EventEmitter):
             threads = list(self._event_threads.values())
         for thread in threads:
             if thread is not threading.current_thread():
-                thread.join(timeout=1.0)
+                _join_thread(thread, timeout=1.0)
         with self._event_thread_lock:
             for event, thread in list(self._event_threads.items()):
                 if not thread.is_alive():
@@ -28092,7 +28140,7 @@ class _Expectation:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            time.sleep(min(0.05, remaining))
+            _sleep(min(0.05, remaining))
             remaining_ms = (deadline - time.monotonic()) * 1000
             if remaining_ms <= 0:
                 break

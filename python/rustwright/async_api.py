@@ -9,6 +9,7 @@ import json
 import re
 import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Literal, Optional, Type, Union
@@ -18,6 +19,8 @@ from .sync_api import (
     _ACTION_CANCELLATION,
     _DocumentWait,
     _NavigationContextManager,
+    _TARGET_CLOSED_MESSAGE,
+    _call_with_method_prefix,
     APIRequest as SyncAPIRequest,
     APIRequestContext as SyncAPIRequestContext,
     APIResponse as SyncAPIResponse,
@@ -112,6 +115,7 @@ from .sync_api import (
     _PAUSE_CALL_LOCATION,
 )
 from .sync_api import sync_playwright as _sync_playwright
+from ._events import internal_context
 from ._async_generated import (
     _AsyncAPIRequestContextGeneratedMixin,
     _AsyncAPIRequestGeneratedMixin,
@@ -120,7 +124,6 @@ from ._async_generated import (
     _AsyncBrowserContextGeneratedMixin,
     _AsyncBrowserGeneratedMixin,
     _AsyncBrowserTypeGeneratedMixin,
-    _AsyncCDPSessionGeneratedMixin,
     _AsyncClockGeneratedMixin,
     _AsyncDebuggerGeneratedMixin,
     _AsyncDialogGeneratedMixin,
@@ -152,6 +155,8 @@ from ._async_generated import (
 _ASYNC_CLOSE_OWNER: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "_rustwright_async_close_owner", default=None
 )
+
+internal_context.add(_ASYNC_CLOSE_OWNER)
 
 _ASYNC_EXECUTOR_LOCK = threading.Lock()
 _ASYNC_EXECUTOR: Optional[concurrent.futures.Executor] = None
@@ -504,13 +509,14 @@ def _native_page_hot_path_supported(page: Any) -> bool:
     browser = context._browser if context is not None else None
     return bool(
         not page._owned_cdp_sessions
+        and not any(page._event_handlers.values())
         and not page._routes
         and not page._bindings
         and not page._locator_handlers
         and not page._har_recordings
         and not page._fetch_enabled
         and not page._slow_mo_ms
-        and (context is None or not context._options)
+        and (context is None or (not context._options and not context.tracing._recording))
         and (browser is None or not browser._owned_cdp_sessions)
     )
 
@@ -2414,8 +2420,40 @@ class AsyncExpect:
             self._timeout = timeout
 
 
-class AsyncCDPSession(_AsyncCDPSessionGeneratedMixin, _AsyncWrapper):
-    pass
+class AsyncCDPSession(_AsyncWrapper):
+    def on(self, event: str, f: Any) -> None:
+        self._sync.on(event, f)
+
+    def once(self, event: str, f: Any) -> None:
+        self._sync.once(event, f)
+
+    def remove_listener(self, event: str, f: Any) -> None:
+        self._sync.remove_listener(event, f)
+
+    async def send(
+        self, method: str, params: Optional[dict[str, Any]] = None, *,
+        timeout: Optional[Union[float, timedelta]] = None,
+    ) -> dict[str, Any]:
+        self._sync._delivery.before_call()
+        params = params or {}
+        ms = self._sync._timeout(timeout)
+        args = str(method), json.dumps(params), ms
+        response = self._sync._core.send_async(*args)
+        try:
+            raw = await _await_native_method("CDPSession.send", response)
+        except TimeoutError:
+            raise _method_timeout_error("CDPSession.send", ms) from None
+        except TargetClosedError as exc:
+            if _TARGET_CLOSED_MESSAGE in str(exc):
+                raise
+            raise Error(str(exc)) from None
+        return self._sync._result(method, params, raw)
+
+    async def detach(self) -> None:
+        self._sync._delivery.before_call()
+        response = self._sync._core.detach_async()
+        await _await_native_method("CDPSession.detach", response)
+        self._sync._forget()
 
 
 class AsyncAccessibility(_AsyncAccessibilityGeneratedMixin, _AsyncWrapper):
@@ -2427,6 +2465,13 @@ class AsyncTracing(_AsyncTracingGeneratedMixin, _AsyncWrapper):
 
 
 class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
+    async def new_browser_cdp_session(self) -> "AsyncCDPSession":
+        from ._delivery import check_loop
+
+        check_loop(self._loop)
+        core = await _await_native_method("Browser.new_browser_cdp_session", self._sync._core.browser_cdp_session_async())
+        return _wrap_async_cdp_session(SyncCDPSession(core, browser=self._sync, loop=self._loop))
+
     async def __aenter__(self) -> "AsyncBrowser":
         return self
 
@@ -2647,6 +2692,16 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
 
 
 class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
+    async def new_cdp_session(self, page: Union["AsyncPage", "AsyncFrame"]) -> "AsyncCDPSession":
+        from ._delivery import check_loop
+
+        check_loop(self._loop)
+        target, frame = self._sync._cdp_target(_unwrap_async_arg(page))
+        method = "BrowserContext.new_cdp_session"
+        attach = _call_with_method_prefix(method, target._core.new_cdp_session_async, frame)
+        core = await _await_native_method(method, attach)
+        return _wrap_async_cdp_session(SyncCDPSession(core, owner_page=target, loop=self._loop))
+
     async def __aenter__(self) -> "AsyncBrowserContext":
         return self
 
@@ -3230,7 +3285,7 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         await _await_document(await _start_document_wait(self._sync, "url", wait_until, timeout, url))
 
     async def evaluate(self, expression: str, arg: Any = None) -> Any:
-        if not _native_page_hot_path_supported(self._sync):
+        if not _native_page_hot_path_supported(self._sync) or getattr(self._sync, "_active_page_cdp_event_contexts", 0):
             return await _run_sync_call(self._sync.evaluate, expression, _unwrap_async_arg(arg))
         normalized_expression = _normalize_string_option(
             expression,
