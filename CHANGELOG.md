@@ -26,6 +26,17 @@ All notable user-facing changes to Rustwright are documented in this file.
   routes and `record_har_url_filter` now use the context's `base_url`.
 - Python: `frame.goto()` no longer times out when the address redirects or
   contains `#` or `[...]`.
+- Page and frame URLs now keep the fragment (such as `#/login`) after
+  navigation and reload. URL waits and assertions can match the full address.
+  After `goto()` changes the fragment, the next navigation wait no longer
+  ends on that change.
+- In Python, `expect_navigation()` now ignores navigations in other frames.
+  It also finishes when a document such as `about:blank` has no response.
+- If the browser reports no response for an empty error page, Python's
+  `goto()` now raises the navigation error. It used to report `401 Unauthorized`.
+- In Python, waits for the load state no longer time out on an offscreen
+  lazy-loaded image or a stylesheet link without an address. `set_content()`
+  now waits for slow frames to load.
 
 ## [0.3.3] - 2026-12-20
 
