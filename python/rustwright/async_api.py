@@ -478,7 +478,10 @@ def _native_locator(sync_page: SyncPage, selector: str, strict: Optional[bool], 
 def _native_page_options_supported(context: SyncBrowserContext) -> bool:
     if not isinstance(context, SyncBrowserContext):
         return False
-    unsupported_context_events = set(context._event_handlers) - {"page", "close"}
+    unsupported_context_events = any(
+        handlers and event not in {"page", "close", "_popup_error"}
+        for event, handlers in context._event_handlers.items()
+    )
     return bool(
         context._core is not None
         and not context._options
@@ -567,9 +570,6 @@ async def _finish_native_page(context: SyncBrowserContext, core: Any) -> SyncPag
             with context._rustwright_sync_close_condition:
                 if page in context._pages:
                     context._pages.remove(page)
-        popup_handler = context._popup_bridge_handlers.pop(page, None)
-        if popup_handler is not None:
-            page.remove_listener("popup", popup_handler)
         try:
             await _await_cleanup_completion(
                 core.close_async(page._default_timeout, False)

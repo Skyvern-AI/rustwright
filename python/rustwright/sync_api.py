@@ -33,6 +33,7 @@ from ._backend import BackendMarker, backend_marker
 _api = sys.modules[__name__]
 _LAZY_IMPORTS = {
     "hashlib": ("hashlib", None),
+    "_Future": ("concurrent.futures", "Future"),
     "http_client": ("http.client", None),
     "mimetypes": ("mimetypes", None),
     "secrets": ("secrets", None),
@@ -1536,6 +1537,11 @@ class TimeoutError(Error):
 
 class TargetClosedError(Error):
     """Raised when an operation targets a closed page, context, or browser."""
+
+
+class _PopupClosedDuringSetup(TargetClosedError):
+    """The popup disappeared before its context could publish it."""
+
 
 class UnknownOutcomeError(Error):
     """Raised when an input command outcome is unknown and replay may duplicate it."""
@@ -8681,11 +8687,38 @@ def _page_download_payload_matches(page: "Page", payload: Any) -> bool:
 
 
 def _page_popup_from_core(page: "Page", core: Any) -> "Page":
-    popup = Page(core, context=page._context)
-    popup._opener = page
     if page._context is not None:
-        page._context._adopt_popup(popup)
+        return page._context._adopt_popup(core, opener=page)
+    popup = Page(core)
+    popup._opener = page
     return popup
+
+
+def _listen_for_targets(owner: Any, kind: str, waiter: Any, wait: Callable[..., Any]) -> None:
+    def active() -> bool:
+        return owner._event_listeners_active() if kind == "popup" else not owner._closed
+
+    try:
+        while active() and not waiter.closed:
+            try:
+                event = wait(timeout=500.0, waiter=waiter)
+            except TimeoutError:
+                continue
+            except Exception as exc:
+                if not active() or (isinstance(exc, Error) and exc.kind == "disconnected"):
+                    break
+                import logging
+
+                logging.getLogger("rustwright").warning("Could not deliver %s: %s", kind, exc)
+                if kind == "popup" and owner._context is not None:
+                    _emit_event(owner._context._event_handlers, "_popup_error", exc)
+                continue
+            if kind == "popup":
+                owner._dispatch_event_handlers("popup", event)
+        if active() and kind == "popup" and owner._context is not None:
+            _emit_event(owner._context._event_handlers, "_popup_error", Error("CDP event stream closed"))
+    finally:
+        waiter.close()
 
 
 def _context_background_page_from_core(context: "BrowserContext", core: Any) -> "Page":
@@ -9063,6 +9096,14 @@ def _wait_for_descriptor_event(
         if callable(acquire):
             release = acquire()
     try:
+        if waiter is None and kind in {"popup", "backgroundpage", "serviceworker"}:
+            descriptor = _event_waiter_descriptor(kind)
+            if deadline is _UNSET:
+                deadline, timeout_display = _event_deadline_for_target(
+                    target, timeout, method=method or descriptor.timeout_method,
+                )
+            waiter = descriptor.waiter_factory(target)
+            release = waiter.close
         value = _wait_for_descriptor_event_impl(
             target,
             kind,
@@ -9175,7 +9216,7 @@ def _wait_for_descriptor_event_impl(
                 poll_deadline = min(poll_deadline, deadline)
             _sleep_until_next_poll(poll_deadline)
             continue
-        except Error:
+        except Error as exc:
             if owner is not None:
                 try:
                     _raise_if_owner_unavailable(owner, use_close_reason=True)
@@ -9185,11 +9226,22 @@ def _wait_for_descriptor_event_impl(
                     close_reason = getattr(owner, "_closed_reason", None)
                     if close_reason:
                         raise Error(str(close_reason))
+            if kind in {"popup", "backgroundpage", "serviceworker"} and exc.kind == "disconnected":
+                raise _copy_wire_error_metadata(exc, Error("CDP event stream closed")) from None
             raise
         payload = descriptor.decode_payload(raw_payload)
         if descriptor.payload_filter is not None and not descriptor.payload_filter(target, payload):
             continue
-        value = descriptor.payload_to_value(target, payload)
+        try:
+            value = descriptor.payload_to_value(target, payload)
+        except TimeoutError as exc:
+            if kind not in {"popup", "backgroundpage", "serviceworker"}:
+                raise
+            raise Error(f"{kind} setup exceeded its time limit") from exc
+        except _PopupClosedDuringSetup:
+            if owner is not None:
+                _raise_if_owner_unavailable(owner, use_close_reason=True)
+            continue
         if not descriptor.apply_predicate or descriptor.matches(target, matcher, value):
             if descriptor.on_match is not None:
                 descriptor.on_match(target, value)
@@ -9314,6 +9366,8 @@ class _NativeEventContextManager:
                         self._release_dialog_interest_lease()
                 self._complete = True
         finally:
+            if self._kind in {"backgroundpage", "serviceworker"} and self._waiter is not None:
+                self._waiter.close()
             self._waiter = None
             self._competing_waiter = None
             self._release_worker_interest_lease()
@@ -9601,20 +9655,24 @@ class _PopupEventContextManager:
     def __enter__(self) -> "_PopupEventContextManager":
         self._page._active_page_cdp_event_contexts = getattr(self._page, "_active_page_cdp_event_contexts", 0) + 1
         self._waiter = _event_waiter_descriptor("popup").waiter_factory(self._page)
-        self._thread = threading.Thread(target=self._wait_for_popup, daemon=True, name="rustwright-expect-popup")
+        self._thread = threading.Thread(
+            target=self._wait_for_popup, args=(self._waiter,), daemon=True, name="rustwright-expect-popup",
+        )
         self._thread.start()
         return self
 
-    def _wait_for_popup(self) -> None:
+    def _wait_for_popup(self, waiter: Any) -> None:
         try:
             self._value = self._page._wait_for_popup_event(
                 self._matcher,
                 timeout=self._timeout,
-                waiter=self._waiter,
+                waiter=waiter,
                 reject_on_close=True,
             )
         except BaseException as exc:
             self._error = exc
+        finally:
+            waiter.close()
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self._page._active_page_cdp_event_contexts = max(
@@ -9623,9 +9681,11 @@ class _PopupEventContextManager:
         )
         if exc_type is None and self._thread is not None:
             self._thread.join()
-            if self._error is not None:
-                raise self._error
+        elif self._waiter is not None:
+            self._waiter.close()
         self._waiter = None
+        if exc_type is None and self._error is not None:
+            raise self._error
 
     @property
     def value(self) -> "Page":
@@ -9875,10 +9935,12 @@ class _LocalEventContextManager:
         self._value: Any = None
         self._error: Optional[BaseException] = None
         self._handler: Optional[Callable[..., Any]] = None
+        self._reject_popup_handler: Optional[Callable[..., Any]] = None
         self._reject_close_handler: Optional[Callable[..., Any]] = None
         self._page_log_sequences: dict[Page, int] = {}
-        self._predicate_results: dict[int, list[tuple[Any, bool, str]]] = {}
+        self._predicate_results: dict[int, list[tuple[Any, str]]] = {}
         self._predicate_lock = threading.Lock()
+        self._settle_lock = threading.Lock()
 
     def _predicate_accepts(self, value: Any, *, source: str) -> bool:
         if self._event not in {"request", "response"}:
@@ -9888,16 +9950,23 @@ class _LocalEventContextManager:
         with self._predicate_lock:
             pending = self._predicate_results.get(value_id, [])
             opposite = "fallback" if source == "handler" else "handler"
-            for index, (pending_value, accepted, pending_source) in enumerate(pending):
+            for index, (pending_value, pending_source) in enumerate(pending):
                 if pending_value is value and pending_source == opposite:
                     pending.pop(index)
                     if not pending:
                         self._predicate_results.pop(value_id, None)
-                    return accepted
-            accepted = self._predicate is None or bool(self._predicate(value))
-            pending.append((value, accepted, source))
+                    # The other path owns both evaluation and settlement.
+                    return False
+            pending.append((value, source))
             self._predicate_results[value_id] = pending
-            return accepted
+        return self._predicate is None or bool(self._predicate(value))
+
+    def _settle(self, value: Any = None, *, error: Optional[BaseException] = None) -> None:
+        with self._settle_lock:
+            if not self._ready.is_set():
+                self._value = value
+                self._error = error
+                self._ready.set()
 
     def __enter__(self) -> "_LocalEventContextManager":
         if self._event in {"request", "response"} and hasattr(self._target, "_pages"):
@@ -9912,17 +9981,20 @@ class _LocalEventContextManager:
                 value = args[0]
             else:
                 value = args
-            if self._predicate_accepts(value, source="handler"):
-                self._value = value
-                self._ready.set()
+            if not self._ready.is_set() and self._predicate_accepts(value, source="handler"):
+                self._settle(value)
 
         self._handler = handler
+        if self._event == "page":
+            def reject_popup(error: BaseException) -> None:
+                self._settle(error=error)
+
+            self._reject_popup_handler = reject_popup
+            self._target.on("_popup_error", reject_popup)
         self._target.on(self._event, handler)
         if self._event != "close" and hasattr(self._target, "on"):
             def reject_on_close(*_: Any) -> None:
-                if not self._ready.is_set():
-                    self._error = Error(_TARGET_CLOSED_MESSAGE)
-                    self._ready.set()
+                self._settle(error=Error(_TARGET_CLOSED_MESSAGE))
 
             self._reject_close_handler = reject_on_close
             self._target.on("close", reject_on_close)
@@ -9940,8 +10012,7 @@ class _LocalEventContextManager:
                 while not self._ready.is_set():
                     fallback = self._fallback_context_network_event()
                     if fallback is not None:
-                        self._value = fallback
-                        self._ready.set()
+                        self._settle(fallback)
                         break
                     if deadline is None:
                         step = 0.05 if self._page_log_sequences else None
@@ -9954,13 +10025,15 @@ class _LocalEventContextManager:
                 if not self._ready.is_set():
                     fallback = self._fallback_context_network_event()
                     if fallback is not None:
-                        self._value = fallback
-                        self._ready.set()
+                        self._settle(fallback)
                     else:
-                        raise TimeoutError(_event_timeout_message(self._event, timeout_display))
+                        self._settle(error=TimeoutError(_event_timeout_message(self._event, timeout_display)))
                 if self._error is not None:
                     raise self._error
         finally:
+            if self._reject_popup_handler is not None:
+                self._target.remove_listener("_popup_error", self._reject_popup_handler)
+                self._reject_popup_handler = None
             if self._handler is not None:
                 self._target.remove_listener(self._event, self._handler)
                 self._handler = None
@@ -13424,6 +13497,7 @@ class BrowserContext:
         self._slow_mo_ms = browser._slow_mo_ms if browser is not None else 0.0
         self._pages: list[Page] = []
         self._owned_by_page = False
+        self._popup_adoptions: dict[str, _api._Future] = {}
         self._init_scripts: list[str] = []
         self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
         self._routes: list[_RouteRegistration] = []
@@ -13473,12 +13547,9 @@ class BrowserContext:
         self._persistent_browser_context_id: Optional[str] = None
         self._background_pages: dict[str, Page] = {}
         self._background_page_thread: Optional[threading.Thread] = None
-        self._background_page_waiter: Any = None
         self._service_workers: dict[str, Worker] = {}
         self._emitted_service_worker_ids: set[str] = set()
         self._service_worker_thread: Optional[threading.Thread] = None
-        self._service_worker_waiter: Any = None
-        self._popup_bridge_handlers: dict[Page, Callable[..., Any]] = {}
         self._web_error_bridge_handlers: dict[Page, Callable[..., Any]] = {}
         self._page_load_bridge_handlers: dict[Page, Callable[..., Any]] = {}
         self._page_close_bridge_handlers: dict[Page, Callable[..., Any]] = {}
@@ -13592,8 +13663,7 @@ class BrowserContext:
             if target_id and target_id in known_target_ids:
                 continue
             self._remember_persistent_context_id_from_core(core)
-            page = Page(core, context=self)
-            self._adopt_popup(page)
+            self._adopt_popup(core)
             if target_id:
                 known_target_ids.add(target_id)
 
@@ -13717,7 +13787,11 @@ class BrowserContext:
                     or self._rustwright_async_close_state == "closing"
                     or self._browser_is_closing()
                 ):
+                    if method == "BrowserContext._adopt_popup":
+                        raise TargetClosedError(_TARGET_CLOSED_MESSAGE)
                     raise Error("BrowserContext is closed")
+                if method == "BrowserContext._adopt_popup" and (page.is_closed() or _owner_is_closed(page._core)):
+                    raise TargetClosedError(_TARGET_CLOSED_MESSAGE)
                 self._pages.append(page)
         finally:
             if browser_condition is not None:
@@ -13875,16 +13949,57 @@ class BrowserContext:
         )
         page._add_route_registration(registration)
 
-    def _adopt_popup(self, page: "Page") -> "Page":
-        page._context = self
-        page._request = self.request
-        if page in self._pages:
-            return page
-        target_id = getattr(page, "_target_id", None)
-        if target_id:
-            for existing in self._pages:
-                if getattr(existing, "_target_id", None) == target_id:
-                    return existing
+    def _adopt_popup(self, core: Any, *, opener: Optional["Page"] = None) -> "Page":
+        target_id = str(getattr(core, "target_id", "") or "")
+        reservation = None
+        page = None
+        try:
+            if target_id:
+                with self._rustwright_sync_close_condition:
+                    pending = self._popup_adoptions.get(target_id)
+                    if pending is None:
+                        for existing in self._pages:
+                            if existing._target_id == target_id:
+                                if opener is not None:
+                                    existing._opener = opener
+                                return existing
+                        reservation = _api._Future()
+                        self._popup_adoptions[target_id] = reservation
+                if pending is not None:
+                    adopted = pending.result()
+                    if opener is not None:
+                        adopted._opener = opener
+                    return adopted
+
+            try:
+                page = Page(core, context=self)
+                page._opener = opener
+                self._prepare_popup(page)
+                self._register_page(page, method="BrowserContext._adopt_popup")
+            except TargetClosedError as exc:
+                raise _PopupClosedDuringSetup(str(exc)) from exc
+            if reservation is not None:
+                reservation.set_result(page)
+        except BaseException as exc:
+            if reservation is not None and not reservation.done() and isinstance(exc, Exception):
+                reservation.set_exception(exc)
+            if page is not None:
+                with self._rustwright_sync_close_condition:
+                    if page in self._pages:
+                        self._pages.remove(page)
+                page._stop_event_pump()
+            raise
+        finally:
+            if reservation is not None:
+                if not reservation.done():
+                    reservation.set_exception(Error("the setup of the popup was interrupted"))
+                with self._rustwright_sync_close_condition:
+                    if self._popup_adoptions.get(target_id) is reservation:
+                        del self._popup_adoptions[target_id]
+        _emit_event(self._event_handlers, "page", page)
+        return page
+
+    def _prepare_popup(self, page: "Page") -> None:
         page._apply_options(self._options)
         page.set_default_timeout(self._default_timeout)
         if self._default_navigation_timeout is not None:
@@ -13920,29 +14035,13 @@ class BrowserContext:
             page._start_video_recording(self._record_video_dir, size=self._record_video_size)
         if self._tracing._started:
             self._tracing._attach_page(page)
-        try:
-            self._register_page(page, method="BrowserContext._adopt_popup")
-        except Error:
-            try:
-                page.close()
-            except BaseException:
-                pass
-            return page
         if self._clock._installed:
             self._clock._ensure_page(page)
         self._ensure_page_popup_bridge(page)
-        _emit_event(self._event_handlers, "page", page)
-        return page
 
     def _ensure_page_popup_bridge(self, page: "Page") -> None:
-        if page in self._popup_bridge_handlers:
-            return
-
-        def popup_handler(popup: "Page") -> None:
-            self._adopt_popup(popup)
-
-        self._popup_bridge_handlers[page] = popup_handler
-        page.on("popup", popup_handler)
+        # The popup descriptor adopts the page before dispatching the event.
+        page._ensure_popup_thread()
 
     def _ensure_page_web_error_bridge(self, page: "Page") -> None:
         if page in self._web_error_bridge_handlers:
@@ -13994,7 +14093,6 @@ class BrowserContext:
         self._background_pages.clear()
         self._service_workers.clear()
         self._emitted_service_worker_ids.clear()
-        self._popup_bridge_handlers.clear()
         self._web_error_bridge_handlers.clear()
         self._page_load_bridge_handlers.clear()
         self._page_close_bridge_handlers.clear()
@@ -14697,14 +14795,6 @@ class BrowserContext:
         _emit_event(self._event_handlers, "serviceworker", worker)
         return True
 
-    def _emit_existing_service_worker_events(self) -> None:
-        try:
-            workers = self.service_workers
-        except Error:
-            return
-        for worker in workers:
-            self._emit_service_worker_event(worker)
-
     def wait_for_event(
         self,
         event: str,
@@ -14817,52 +14907,33 @@ class BrowserContext:
         existing = self._background_page_thread
         if existing is not None and existing.is_alive():
             return
-        self._background_page_waiter = self._background_page_event_waiter()
         thread = threading.Thread(
             target=self._background_page_loop,
+            args=(self._background_page_event_waiter(),),
             daemon=True,
             name="rustwright-context-backgroundpage-listener",
         )
         self._background_page_thread = thread
         thread.start()
 
-    def _background_page_loop(self) -> None:
-        while not self._closed:
-            if not self._event_handlers.get("backgroundpage"):
-                time.sleep(0.05)
-                continue
-            try:
-                self._wait_for_background_page_event(timeout=500.0, waiter=self._background_page_waiter)
-            except TimeoutError:
-                continue
-            except Error:
-                break
+    def _background_page_loop(self, waiter: Any) -> None:
+        _listen_for_targets(self, "backgroundpage", waiter, self._wait_for_background_page_event)
 
     def _ensure_service_worker_thread(self) -> None:
         existing = self._service_worker_thread
         if existing is not None and existing.is_alive():
             return
-        self._service_worker_waiter = self._service_worker_event_waiter()
         thread = threading.Thread(
             target=self._service_worker_loop,
+            args=(self._service_worker_event_waiter(),),
             daemon=True,
             name="rustwright-context-serviceworker-listener",
         )
         self._service_worker_thread = thread
         thread.start()
 
-    def _service_worker_loop(self) -> None:
-        while not self._closed:
-            if not self._event_handlers.get("serviceworker"):
-                time.sleep(0.05)
-                continue
-            try:
-                self._wait_for_service_worker_event(timeout=500.0, waiter=self._service_worker_waiter)
-            except TimeoutError:
-                self._emit_existing_service_worker_events()
-                continue
-            except Error:
-                break
+    def _service_worker_loop(self, waiter: Any) -> None:
+        _listen_for_targets(self, "serviceworker", waiter, self._wait_for_service_worker_event)
 
 
 class Frame(_EventEmitter):
@@ -16434,7 +16505,6 @@ class Page:
         self._file_chooser_last_dispatch_key: Optional[tuple[str, int, str]] = None
         self._file_chooser_last_dispatch_at = 0.0
         self._popup_thread: Optional[threading.Thread] = None
-        self._popup_waiter: Any = None
         self._transient_popup_thread: Optional[threading.Thread] = None
         self._websocket_thread: Optional[threading.Thread] = None
         self._websocket_waiter: Any = None
@@ -17782,7 +17852,7 @@ class Page:
     def _maybe_start_transient_popup_adoption(self, expression: str) -> None:
         if "window.open" not in expression:
             return
-        if self._event_handlers.get("popup"):
+        if self._event_handlers.get("popup") or (self._popup_thread is not None and self._popup_thread.is_alive()):
             return
         if getattr(self, "_active_page_cdp_event_contexts", 0) > 0:
             return
@@ -17799,6 +17869,8 @@ class Page:
                 self._wait_for_popup_event(timeout=5_000.0, waiter=waiter, reject_on_close=False)
             except Exception:
                 return
+            finally:
+                waiter.close()
 
         thread = threading.Thread(target=adopt_popup, daemon=True, name="rustwright-evaluate-popup-adoption")
         self._transient_popup_thread = thread
@@ -22183,23 +22255,17 @@ class Page:
         existing = self._popup_thread
         if existing is not None and existing.is_alive():
             return
-        self._popup_waiter = self._popup_event_waiter()
-        thread = threading.Thread(target=self._popup_loop, daemon=True, name="rustwright-popup-listener")
+        thread = threading.Thread(
+            target=self._popup_loop,
+            args=(self._popup_event_waiter(),),
+            daemon=True,
+            name="rustwright-popup-listener",
+        )
         self._popup_thread = thread
         thread.start()
 
-    def _popup_loop(self) -> None:
-        while self._event_listeners_active():
-            if not self._event_handlers.get("popup"):
-                time.sleep(0.05)
-                continue
-            try:
-                event = self._wait_for_popup_event(timeout=500.0, waiter=self._popup_waiter)
-            except TimeoutError:
-                continue
-            except Error:
-                break
-            self._dispatch_event_handlers("popup", event)
+    def _popup_loop(self, waiter: Any) -> None:
+        _listen_for_targets(self, "popup", waiter, self._wait_for_popup_event)
 
     def _ensure_websocket_thread(self) -> None:
         existing = self._websocket_thread
