@@ -13607,10 +13607,9 @@ class BrowserContext:
                 core = _call(self._browser._core.new_page)
                 self._remember_persistent_context_id_from_core(core)
                 page = Page(core, context=self)
-                page._apply_options(self._options, method=method)
             else:
                 page = Page(_call(self._core.new_page), context=self)
-                page._apply_options(self._options, method=method)
+            page._apply_options(self._options, method=method, fresh_page=True)
             if self._core is None and self._browser is not None:
                 self._install_default_context_proxy_route(page)
             self._install_client_certificate_route(page)
@@ -16731,7 +16730,13 @@ class Page:
             },
         )
 
-    def _apply_options(self, options: Dict[str, Any], *, method: str = "BrowserContext.new_page") -> None:
+    def _apply_options(
+        self,
+        options: Dict[str, Any],
+        *,
+        method: str = "BrowserContext.new_page",
+        fresh_page: bool = False,
+    ) -> None:
         base_url = _option_value(options, "base_url", "baseURL")
         if base_url:
             self._base_url = str(base_url)
@@ -16776,7 +16781,11 @@ class Page:
             password = str(http_credentials.get("password") or "")
             origin = http_credentials.get("origin")
             self._ensure_http_auth(username, password, origin=None if origin is None else _url_origin(str(origin)))
-        self._set_context_extra_http_headers(page_headers)
+        # An adopted page may still have extra headers from another client.
+        if fresh_page and not page_headers:
+            _check_action_cancelled()
+        else:
+            self._set_context_extra_http_headers(page_headers)
         proxy = options.get("proxy")
         if isinstance(proxy, dict) and ("username" in proxy or "password" in proxy):
             self._ensure_proxy_auth(

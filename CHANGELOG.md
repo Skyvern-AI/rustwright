@@ -28,6 +28,12 @@ All notable user-facing changes to Rustwright are documented in this file.
   apply to later requests in the chain while the page still has a route.
   If your handler used to match the redirect target, update it to match
   the first URL in the chain.
+- `connect_over_cdp()` saves one browser round trip when it connects to the
+  first open page. This reduces startup time on slow connections.
+- Python: In the sync API, `new_page()` saves one browser round trip when
+  there are no extra HTTP headers to set. This also applies when the async
+  API uses the sync API to create a page, for example with a custom viewport
+  or a route on the browser context.
 
 ### Fixed
 
