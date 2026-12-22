@@ -300,7 +300,7 @@ int32_t rw_page_evaluate(RwPage *p,
  * Capture a screenshot and return caller-owned bytes.
  *
  * `options_json` may be NULL or a Node ScreenshotOptions-shaped object with
- * `path`, `fullPage`, `clip`, `timeout`, `type`, `quality`, and
+ * `path`, `fullPage`, `clip`, `scale`, `timeout`, `type`, `quality`, and
  * `omitBackground`. Free the exact returned pointer/length pair with
  * rw_bytes_free. Empty output is represented by NULL and length zero.
  */

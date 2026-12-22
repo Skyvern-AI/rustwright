@@ -3,7 +3,7 @@
 //! The hand-written `capi/include/rustwright.h` header is the public contract.
 
 use rustwright_core as rw;
-use serde::Deserialize;
+#[cfg(test)]
 use serde_json::Value;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -102,19 +102,6 @@ impl Default for RwWireLeafKind {
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ScreenshotOptions {
-    path: Option<String>,
-    full_page: Option<bool>,
-    clip: Option<Value>,
-    timeout: Option<f64>,
-    #[serde(rename = "type")]
-    image_type: Option<String>,
-    quality: Option<u32>,
-    omit_background: Option<bool>,
 }
 
 fn clear_error() {
@@ -1103,23 +1090,14 @@ pub unsafe extern "C" fn rw_page_screenshot(
         let options_json = unsafe { optional_str(options_json, "options_json")? };
         let options = match options_json {
             Some(value) if !value.trim().is_empty() => {
-                serde_json::from_str::<ScreenshotOptions>(value)
+                serde_json::from_str::<rw::ScreenshotOptions>(value)
                     .map_err(|error| error.to_string())?
             }
-            _ => ScreenshotOptions::default(),
+            _ => rw::ScreenshotOptions::default(),
         };
-        let clip_json = options.clip.map(|clip| clip.to_string());
         let bytes = page
             .inner
-            .screenshot(
-                options.path.as_deref(),
-                options.full_page,
-                clip_json.as_deref(),
-                options.timeout,
-                options.image_type.as_deref(),
-                options.quality,
-                options.omit_background,
-            )
+            .screenshot_with_options(options, None)
             .map_err(|error| error.to_string())?;
         if !bytes.is_empty() {
             let mut bytes = bytes.into_boxed_slice();
