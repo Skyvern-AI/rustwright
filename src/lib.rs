@@ -818,7 +818,6 @@ const assertionClassFor = current => {
   return current.getAttribute('class') || '';
 };
 const assertionCheckedState = current => {
-  if (!current) return { valid: false, checked: false, indeterminate: false };
   const tag = String(current.tagName || '').toUpperCase();
   const type = tag === 'INPUT' ? String(current.type || 'text').toLowerCase() : '';
   if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) {
@@ -837,7 +836,6 @@ const assertionCheckedState = current => {
   return { valid: true, checked: false, indeterminate: false };
 };
 const assertionAccessibleText = (current, kind) => {
-  if (!current) return '';
   if (kind === 'accessible_name') return accessibleName(current);
   if (kind === 'accessible_description') {
     return normalizeAssertionText(
@@ -893,15 +891,33 @@ const assertionJsPropertyEqual = (expected, actual) => {
   return false;
 };
 
-let condition = false;
-let actual = null;
-let log = '';
-if (strictFrameViolation && Number(strictFrameViolation.count || 0) > 1) {
-  const selector = String(strictFrameViolation.selector || 'iframe');
-  log = `strict mode violation: locator("${selector}") resolved to ${Number(strictFrameViolation.count || 0)} elements`;
-} else if (matcher.strict && matches.length > 1) {
-  log = `strict mode violation: locator resolved to ${matches.length} elements while trying to ${String(matcher.strict_action || 'assert')}`;
-} else if (matcher.kind === 'text') {
+const assertionTargetResult = () => {
+  let log;
+  if (strictFrameViolation && strictFrameViolation.count > 1) {
+    const selector = strictFrameViolation.selector || 'iframe';
+    log = `strict mode violation: locator("${selector}") resolved to ${strictFrameViolation.count} elements`;
+  } else if (matcher.strict && matches.length > 1) {
+    log = `strict mode violation: locator resolved to ${matches.length} elements while trying to ${matcher.strict_action || 'assert'}`;
+  } else if (!el && matcher.kind !== 'count' && !matcher.array) {
+    const { kind, expected, negated } = matcher;
+    const state = kind === 'visible' || kind === 'attached';
+    const passed = negated
+      ? kind === 'viewport' || (state && expected !== false)
+      : kind === 'hidden' || (state && expected === false);
+    return { passed, actual: null, log: passed ? '' : 'element(s) not found' };
+  } else if (matcher.kind === 'checked' && matcher.indeterminate && matcher.checked != null) {
+    log = "Can't assert indeterminate and checked at the same time";
+  } else {
+    return null;
+  }
+  return { passed: false, terminal: true, actual: null, log };
+};
+const targetResult = assertionTargetResult();
+if (targetResult) return targetResult;
+
+let condition;
+let actual;
+if (matcher.kind === 'text') {
   if (matcher.array) {
     actual = matches.map(assertionTextFor);
     if (matcher.contains) {
@@ -925,53 +941,49 @@ if (strictFrameViolation && Number(strictFrameViolation.count || 0) > 1) {
     condition = matchesAssertionValue(matcher.expected, actual, true, contains);
   }
 } else if (matcher.kind === 'visible') {
-  actual = !!el && visible(el);
+  actual = visible(el);
   condition = actual === matcher.expected;
 } else if (matcher.kind === 'hidden') {
-  actual = !!el && visible(el);
+  actual = visible(el);
   condition = !actual;
 } else if (matcher.kind === 'enabled' || matcher.kind === 'disabled') {
-  const disabled = !!el && disabledState(el);
-  actual = matcher.kind === 'enabled' ? (!!el && !disabled) : disabled;
+  const disabled = disabledState(el);
+  actual = matcher.kind === 'enabled' ? !disabled : disabled;
   condition = actual === matcher.expected;
 } else if (matcher.kind === 'editable') {
-  actual = !!el && !disabledState(el) && !el.readOnly &&
+  actual = !disabledState(el) && !el.readOnly &&
     (el.isContentEditable || /^(INPUT|TEXTAREA)$/.test(el.tagName));
   condition = actual === matcher.expected;
 } else if (matcher.kind === 'checked') {
   actual = assertionCheckedState(el);
-  if (actual.valid) {
-    condition = matcher.indeterminate
-      ? matcher.checked == null && actual.indeterminate
-      : actual.checked === matcher.checked;
-  }
+  condition = actual.valid && (matcher.indeterminate ? actual.indeterminate : actual.checked === matcher.checked);
 } else if (matcher.kind === 'attached') {
-  actual = { attached: matches.length > 0, count: matches.length };
-  condition = actual.attached === matcher.expected;
+  actual = { attached: true, count: matches.length };
+  condition = matcher.expected;
 } else if (matcher.kind === 'empty') {
-  if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+  if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
     actual = { value: el.value || '' };
     condition = actual.value === '';
-  } else if (el) {
+  } else {
     actual = { text: normalizeAssertionText(el.textContent || '') };
     condition = actual.text === '';
   }
 } else if (matcher.kind === 'focused') {
-  actual = !!el && (el.ownerDocument || document).activeElement === el;
+  actual = (el.ownerDocument || document).activeElement === el;
   condition = actual;
 } else if (matcher.kind === 'count') {
   actual = matches.length;
   condition = actual === matcher.expected;
 } else if (matcher.kind === 'value') {
-  actual = el && 'value' in el ? el.value : null;
+  actual = 'value' in el ? el.value : null;
   condition = matchesAssertionValue(matcher.expected, actual, false, false);
 } else if (matcher.kind === 'values') {
-  const valid = !!el && el.tagName === 'SELECT' && !!el.multiple;
-  actual = el ? Array.from(el.selectedOptions || []).map(option => option.value) : [];
+  const valid = el.tagName === 'SELECT' && !!el.multiple;
+  actual = Array.from(el.selectedOptions || []).map(option => option.value);
   condition = valid && actual.length === matcher.expected.length &&
     matcher.expected.every((expected, index) => matchesAssertionValue(expected, actual[index], false, false));
 } else if (matcher.kind === 'attribute') {
-  actual = el ? el.getAttribute(String(matcher.name || '')) : null;
+  actual = el.getAttribute(String(matcher.name || ''));
   condition = actual !== null && matchesAssertionValue(matcher.expected, actual, false, false);
 } else if (matcher.kind === 'class') {
   if (matcher.array) {
@@ -996,7 +1008,7 @@ if (strictFrameViolation && Number(strictFrameViolation.count || 0) > 1) {
     condition = containsTokens(matcher.expected_tokens, actual);
   }
 } else if (matcher.kind === 'role') {
-  actual = el ? locatorRoleOf(el) : null;
+  actual = locatorRoleOf(el);
   condition = matchesAssertionValue(matcher.expected, actual, false, false);
 } else if (
   matcher.kind === 'accessible_name' ||
@@ -1006,26 +1018,22 @@ if (strictFrameViolation && Number(strictFrameViolation.count || 0) > 1) {
   actual = assertionAccessibleText(el, matcher.kind);
   condition = matchesAssertionValue(matcher.expected, actual, true, false);
 } else if (matcher.kind === 'css') {
-  actual = el ? String(getComputedStyle(el).getPropertyValue(String(matcher.name || '')) ?? '').trim() : '';
+  actual = String(getComputedStyle(el).getPropertyValue(String(matcher.name || '')) ?? '').trim();
   condition = matchesAssertionValue(matcher.expected, actual, false, false);
 } else if (matcher.kind === 'js_property') {
-  actual = el ? el[String(matcher.name || '')] : undefined;
+  actual = el[String(matcher.name || '')];
   condition = assertionJsPropertyEqual(matcher.expected, actual);
 } else if (matcher.kind === 'viewport') {
-  if (el) {
-    const rect = el.getBoundingClientRect();
-    const left = Math.max(0, rect.left);
-    const top = Math.max(0, rect.top);
-    const right = Math.min(innerWidth, rect.right);
-    const bottom = Math.min(innerHeight, rect.bottom);
-    const visibleArea = Math.max(0, right - left) * Math.max(0, bottom - top);
-    actual = visibleArea / Math.max(1, rect.width * rect.height);
-  } else {
-    actual = 0;
-  }
+  const rect = el.getBoundingClientRect();
+  const left = Math.max(0, rect.left);
+  const top = Math.max(0, rect.top);
+  const right = Math.min(innerWidth, rect.right);
+  const bottom = Math.min(innerHeight, rect.bottom);
+  const visibleArea = Math.max(0, right - left) * Math.max(0, bottom - top);
+  actual = visibleArea / Math.max(1, rect.width * rect.height);
   condition = actual > 0 && actual >= matcher.ratio;
 }
-return { passed: matcher.negated ? !condition : condition, actual, log };
+return { passed: matcher.negated ? !condition : condition, actual, log: '' };
 "#;
 const LOCATOR_FILL_TEMPLATE: &str = r#"
 const info = {
@@ -2538,6 +2546,10 @@ pub enum RemoteProtocolSuspicion {
 pub enum RwError {
     #[error("{0}")]
     Message(String),
+    #[error("{0}")]
+    StrictViolation(String),
+    #[error("{0}")]
+    FrameNotReady(String),
     #[error("CDP connection failed")]
     ConnectFailed,
     #[error("{0}")]
@@ -2747,7 +2759,9 @@ fn py_err(error: RwError) -> PyErr {
         }
     }
     match error {
-        RwError::Message(message) => PyRuntimeError::new_err(message),
+        RwError::Message(message)
+        | RwError::StrictViolation(message)
+        | RwError::FrameNotReady(message) => PyRuntimeError::new_err(message),
         RwError::InvalidInput(message) => PyValueError::new_err(message),
         other => PyRuntimeError::new_err(ffi_error_message(other)),
     }
@@ -37959,7 +37973,7 @@ fn is_transient_action_resolution_error(error: &RwError) -> bool {
         return true;
     }
     let message = match error {
-        RwError::Message(message) => message.to_ascii_lowercase(),
+        RwError::Message(message) | RwError::FrameNotReady(message) => message.to_ascii_lowercase(),
         _ => return false,
     };
     [
@@ -38054,7 +38068,7 @@ async fn wait_for_actionable_locator_point(
         };
 
         if state.strict_violation {
-            return Err(RwError::Message(format!(
+            return Err(RwError::StrictViolation(format!(
                 "strict mode violation: locator resolved to {} elements while trying to {}",
                 state.count,
                 action.name(),
@@ -41145,7 +41159,7 @@ async fn resolve_next_oopif_frame(
             if owner.same_origin_accessible {
                 continue;
             }
-            return Err(RwError::Message(
+            return Err(RwError::FrameNotReady(
                 "cross-origin iframe did not expose a CDP frame id".to_string(),
             ));
         };
@@ -41192,7 +41206,7 @@ async fn resolve_next_oopif_frame(
             {
                 return Ok(Some((attached_session_id, (Some(frame_id), remaining))));
             }
-            return Err(RwError::Message(
+            return Err(RwError::FrameNotReady(
                 "iframe target attachment ended without a frame session".to_string(),
             ));
         }
@@ -41223,7 +41237,7 @@ async fn resolve_next_oopif_frame(
         {
             return Ok(Some((attached_session_id, (Some(frame_id), remaining))));
         }
-        return Err(RwError::Message(
+        return Err(RwError::FrameNotReady(
             "cross-origin iframe did not acquire an execution session".to_string(),
         ));
     }
@@ -41618,7 +41632,7 @@ async fn wait_for_frame_session(
                 !state.session_pin_still_owns_frame(frame_id, pin)
                     && !state.swap_replaces_pin(frame_id, pin)
             }) {
-                Some(Err(RwError::Message(
+                Some(Err(RwError::FrameNotReady(
                     "iframe session detached during attachment".to_string(),
                 )))
             } else if let Some(error) = state.frame_session_errors.get(frame_id) {
@@ -42774,6 +42788,8 @@ where
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct LocatorAssertionResult {
     passed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    terminal: bool,
     actual: Value,
     #[serde(default)]
     log: String,
@@ -42874,7 +42890,7 @@ async fn assert_locator_for_page(
     let deadline = OperationDeadline::new(timeout.max(Duration::from_millis(1)));
     let mut last_result: Option<LocatorAssertionResult> = None;
 
-    loop {
+    let error = loop {
         let attempt_page = Arc::clone(&page);
         let attempt_locator_json = locator_json.clone();
         let attempt_probe_body = probe_body.clone();
@@ -42890,25 +42906,44 @@ async fn assert_locator_for_page(
         .await;
 
         match current {
-            Ok(result) if result.passed => return locator_assertion_result_json(&result),
-            Ok(result) => last_result = Some(result),
-            Err(RwError::Timeout(_)) if last_result.is_some() => {
-                return locator_assertion_result_json(last_result.as_ref().unwrap());
+            Ok(result) if result.passed || result.terminal => {
+                return locator_assertion_result_json(&result);
             }
-            Err(error) => return Err(error),
+            Ok(result) => last_result = Some(result),
+            // Frame setup did not observe the target. Keep the last completed comparison.
+            Err(RwError::FrameNotReady(_)) => {}
+            Err(error) => break error,
         }
 
-        let Ok(remaining) = deadline.remaining() else {
-            return locator_assertion_result_json(last_result.as_ref().unwrap());
+        let remaining = match deadline.remaining_capped(polling_interval) {
+            Ok(remaining) => remaining,
+            Err(error) => break error,
         };
-        tokio::time::sleep(remaining.min(polling_interval)).await;
+        tokio::time::sleep(remaining).await;
         if let Some(error) = locator_wait_terminal_error(&page) {
-            return Err(error);
+            break error;
         }
-        if deadline.remaining().is_err() {
-            return locator_assertion_result_json(last_result.as_ref().unwrap());
+        if let Err(error) = deadline.remaining() {
+            break error;
         }
+    };
+
+    if let (RwError::Timeout(_), Some(result)) = (&error, &last_result) {
+        return locator_assertion_result_json(result);
     }
+    let actual = match error {
+        RwError::StrictViolation(_) => Value::Null,
+        RwError::TargetClosed(_) | RwError::Closed | RwError::Disconnected => {
+            last_result.map_or(Value::Null, |result| result.actual)
+        }
+        _ => return Err(error),
+    };
+    locator_assertion_result_json(&LocatorAssertionResult {
+        passed: false,
+        terminal: true,
+        actual,
+        log: error.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -42955,6 +42990,7 @@ mod locator_assertion_tests {
             result,
             LocatorAssertionResult {
                 passed: false,
+                terminal: false,
                 actual: json!({"count": 3, "state": "pending"}),
                 log: "last probe".to_string(),
             }
@@ -43029,7 +43065,7 @@ fn wait_for_selector_result(json: &str, timeout: Duration) -> RwResult<bool> {
         .and_then(|text| text.strip_prefix("__rustwright_strict_violation__:"))
         .and_then(|text| text.parse::<u64>().ok())
     {
-        return Err(RwError::Message(format!(
+        return Err(RwError::StrictViolation(format!(
             "strict mode violation: locator resolved to {count} elements while trying to wait_for_selector"
         )));
     }
@@ -43181,7 +43217,7 @@ fn ensure_native_action_owner_available(page: &PageInner, action: &str) -> RwRes
 }
 
 fn frame_strict_violation_error(selector: &str, count: u64) -> RwError {
-    RwError::Message(format!(
+    RwError::StrictViolation(format!(
         "strict mode violation: locator(\"{selector}\") resolved to {count} elements"
     ))
 }
@@ -43202,7 +43238,7 @@ fn strict_violation_error(info: &Value, strict: bool, action: &str) -> Option<Rw
     }
     let count = info.get("count").and_then(Value::as_u64).unwrap_or(0);
     (count > 1).then(|| {
-        RwError::Message(format!(
+        RwError::StrictViolation(format!(
             "strict mode violation: locator resolved to {count} elements while trying to {action}"
         ))
     })
@@ -44298,6 +44334,10 @@ impl PyPage {
     }
     fn is_closed(&self) -> bool {
         self.inner.target_closed.load(Ordering::SeqCst)
+    }
+
+    fn _assertion_terminal_error(&self) -> Option<String> {
+        locator_wait_terminal_error(&self.inner).map(|error| error.to_string())
     }
 
     fn background_override_active(&self) -> bool {
@@ -65129,12 +65169,18 @@ mod navigation_and_action_retry_tests {
             method: "Runtime.evaluate".to_string(),
             message: "Execution context was destroyed.".to_string(),
         }));
-        assert!(is_transient_action_resolution_error(&RwError::Message(
-            "cross-origin iframe did not expose a CDP frame id".to_string(),
-        )));
-        assert!(!is_transient_action_resolution_error(&RwError::Message(
-            "strict mode violation: locator resolved to 2 elements".to_string(),
-        )));
+        let frame =
+            RwError::FrameNotReady("cross-origin iframe did not expose a CDP frame id".to_string());
+        assert!(is_transient_action_resolution_error(&frame));
+        assert!(!is_locator_wait_context_loss(&frame));
+        let detached =
+            RwError::FrameNotReady("iframe session detached during attachment".to_string());
+        assert!(!is_transient_action_resolution_error(&detached));
+        assert!(!is_locator_wait_context_loss(&detached));
+        let strict = frame_strict_violation_error("iframe", 2);
+        assert!(matches!(strict, RwError::StrictViolation(_)));
+        assert!(!is_locator_wait_context_loss(&strict));
+        assert!(!is_transient_action_resolution_error(&strict));
         assert!(!is_transient_action_resolution_error(&RwError::Message(
             "Element is not a <select> element".to_string(),
         )));
