@@ -88,9 +88,6 @@ _SYNC_CLOSE_OPEN = "open"
 _SYNC_CLOSE_CLOSING = "closing"
 _SYNC_CLOSE_CLOSED = "closed"
 _HISTORY_EVENT_DRAIN_TIMEOUT_SECONDS = 0.02
-_CONSOLE_HISTORY_SETTLE_TIMEOUT_SECONDS = 0.001
-_CONSOLE_HISTORY_BUFFER = "__console_history__"
-_PAGE_ERROR_HISTORY_BUFFER = "__page_error_history__"
 _NAVIGATION_RESPONSE_RETENTION_COUNT = 20
 _NAVIGATION_RESPONSE_RETENTION_BYTES = 8 * 1024 * 1024
 _MULTIPART_BOUNDARY_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789AB"
@@ -1855,10 +1852,12 @@ def _is_nonserializable_evaluate_result(message: str) -> bool:
     )
 
 
-def _call_wait_with_playwright_timeout(method: str, fn, *args, **kwargs):
+def _call_wait_with_playwright_timeout(method: str, fn, *args, display_timeout_ms=None, **kwargs):
     try:
         return _call(fn, *args, **kwargs)
     except TimeoutError as exc:
+        if display_timeout_ms is not None:
+            raise _copy_wire_error_metadata(exc, _method_timeout_error(method, display_timeout_ms)) from None
         message = str(exc)
         kind = getattr(exc, _WIRE_ERROR_KIND_ATTRIBUTE, None)
         payload = getattr(exc, _WIRE_ERROR_PAYLOAD_ATTRIBUTE, None)
@@ -8383,18 +8382,6 @@ def _page_error_message_from_description(description: Any) -> str:
     return text or "Page error"
 
 
-def _page_error_timestamp_ms(value: Any) -> float:
-    try:
-        timestamp = float(value)
-    except (TypeError, ValueError):
-        return time.time() * 1000
-    if timestamp <= 0:
-        return time.time() * 1000
-    if timestamp < 10_000_000_000:
-        return timestamp * 1000
-    return timestamp
-
-
 def _page_error_from_payload(payload: dict[str, Any]) -> Error:
     details = payload.get("exceptionDetails") if isinstance(payload.get("exceptionDetails"), dict) else payload
     exception = details.get("exception") if isinstance(details.get("exception"), dict) else {}
@@ -8403,17 +8390,6 @@ def _page_error_from_payload(payload: dict[str, Any]) -> Error:
     error = Error(text)
     setattr(error, "stack", str(description))
     setattr(error, "name", str(exception.get("className") or "Error"))
-    setattr(error, "_timestamp_ms", _page_error_timestamp_ms(payload.get("timestamp") or details.get("timestamp")))
-    return error
-
-
-def _page_error_from_history_payload(payload: dict[str, Any]) -> Error:
-    message = payload.get("message") or payload.get("text") or "Page error"
-    stack = payload.get("stack") or message
-    error = Error(_page_error_message_from_description(message or stack))
-    setattr(error, "stack", str(stack))
-    setattr(error, "name", str(payload.get("name") or "Error"))
-    setattr(error, "_timestamp_ms", _page_error_timestamp_ms(payload.get("timestamp")))
     return error
 
 
@@ -8604,31 +8580,19 @@ def _network_log_values(page: "Page", state: dict[str, Any], kind: str) -> Itera
 
 
 def _page_console_waiter(page: "Page", timeout_ms: Optional[float] = None) -> Any:
-    waiter = _call(page._core.console_event_waiter, timeout_ms)
-    page._runtime_observation_enabled = True
-    return waiter
+    return _call(page._core.console_event_waiter, timeout_ms)
 
 
 def _page_console_from_payload(page: "Page", payload: dict[str, Any]) -> ConsoleMessage:
-    session_id = str(payload.get("session_id") or "")
-    worker = next(
-        (
-            candidate
-            for candidate in page._workers.values()
-            if session_id and candidate._session_id == session_id
-        ),
-        None,
-    )
-    event = ConsoleMessage(page, payload, worker=worker)
-    page._record_console_message(event)
-    return event
-
-
-
-def _page_error_from_event_payload(page: "Page", payload: dict[str, Any]) -> Error:
-    event = _page_error_from_payload(payload)
-    page._record_page_error(event)
-    return event
+    session_id = payload.get("session_id")
+    with page._worker_state_lock:
+        worker = page._closed_workers_by_session.get(session_id)
+        if worker is None:
+            worker = next(
+                (item for item in page._workers.values() if session_id and item._session_id == session_id),
+                None,
+            )
+    return ConsoleMessage(page, payload, worker=worker)
 
 
 def _page_download_payload_matches(page: "Page", payload: Any) -> bool:
@@ -8769,7 +8733,7 @@ _EVENT_WAITER_DESCRIPTORS: dict[str, _EventWaiterDescriptor] = {
         event="pageerror",
         timeout_method="Page.wait_for_event",
         waiter_factory=lambda page: page._page_error_event_waiter(),
-        payload_to_value=_page_error_from_event_payload,
+        payload_to_value=lambda _page, payload: _page_error_from_payload(payload),
         matches=lambda _page, matcher, event: _page_error_event_matches(matcher, event),
     ),
     "download": _EventWaiterDescriptor(
@@ -9338,14 +9302,11 @@ class _ListenerEventContextManager:
         kind: str,
         matcher: Any,
         timeout: Optional[float],
-        *,
-        include_existing: bool = False,
     ):
         self._page = page
         self._kind = kind
         self._matcher = matcher
         self._timeout = timeout
-        self._include_existing = include_existing
         self._value: Any = None
         self._ready = threading.Event()
         self._handler: Optional[Callable[..., Any]] = None
@@ -9408,11 +9369,6 @@ class _ListenerEventContextManager:
         self._handler = handler
         try:
             self._page.on(descriptor.event, handler)
-            if self._include_existing and self._kind == "console":
-                for value in list(self._page._console_messages):
-                    handler(value)
-                    if self._ready.is_set():
-                        break
         except BaseException:
             if self._dialog_owner_release is not None:
                 self._dialog_owner_release()
@@ -10354,7 +10310,7 @@ class ConsoleMessage(_EventEmitter):
                         str(execution_context_id),
                     )
                     if frame_id:
-                        owner_frame = page._frame_for_id(str(frame_id))
+                        owner_frame = page._known_frame_for_id(str(frame_id))
                 except (AttributeError, Error):
                     owner_frame = None
         self.args = [
@@ -10868,8 +10824,6 @@ class JSHandle(_EventEmitter):
         expression = _normalize_string_option(expression, method=method, name="expression")
         if arg is not None:
             _ensure_evaluate_argument_context(self._page, self._owner_frame, arg, method=method)
-        if hasattr(self._page, "_mark_history_events_may_arrive"):
-            self._page._mark_history_events_may_arrive()
         if not self._object_id:
             if arg is None:
                 return self._page._evaluate_with_method(
@@ -10920,8 +10874,6 @@ class JSHandle(_EventEmitter):
         expression = _normalize_string_option(expression, method=method, name="expression")
         if arg is not None:
             _ensure_evaluate_argument_context(self._page, self._owner_frame, arg, method=method)
-        if hasattr(self._page, "_mark_history_events_may_arrive"):
-            self._page._mark_history_events_may_arrive()
         if not self._object_id:
             if arg is None:
                 return self._page._evaluate_handle_with_timeout(
@@ -14987,9 +14939,29 @@ class Frame(_EventEmitter):
                     entry["name"] = str(cdp_frame.get("name") or "")
         return entries if isinstance(entries, list) else []
 
+    def _resolve_owner_chain(self) -> None:
+        # Listing live frames can run page script. Defer it until a locator needs a path.
+        if (
+            self._is_main or self._detached or not self._frame_id or self._frame_spec is not None
+            or self._frame_selector is not None or self._frame_index is not None
+        ):
+            return
+        live = self._page._frame_for_id(self._frame_id)
+        # The event lookup falls back to the main frame if the id has disappeared.
+        if live._is_main or live._detached or live._frame_id != self._frame_id or live._frame_spec is None:
+            self._mark_detached()
+            return
+        self._frame_spec = live._frame_spec
+        self._frame_selector = live._frame_selector
+        self._frame_index = live._frame_index
+        self._bound_parent = live._bound_parent
+
     def _wrap_spec(self, spec: Dict[str, Any]) -> Dict[str, Any]:
         if self._is_main:
             return spec
+        self._resolve_owner_chain()
+        if self._detached:
+            return _detached_frame_selector_spec(spec)
         if self._frame_spec is not None:
             return _frame_spec_with_inner(self._frame_spec, spec)
         payload: Dict[str, Any] = {"kind": "frame", "inner": spec}
@@ -15133,7 +15105,6 @@ class Frame(_EventEmitter):
                 method="Frame.evaluate",
             )
         self._page._mark_request_cookie_sync_required()
-        self._page._mark_history_events_may_arrive()
         if self._is_main:
             return self._page._evaluate_with_method(expression, arg, method="Frame.evaluate")
         frame_scheme = ""
@@ -15244,7 +15215,6 @@ class Frame(_EventEmitter):
                 method="Frame.evaluate_handle",
             )
         self._page._mark_request_cookie_sync_required()
-        self._page._mark_history_events_may_arrive()
         if self._is_main:
             return self._page._evaluate_handle_with_timeout(expression, arg, method="Frame.evaluate_handle")
         if arg is not None and _argument_contains_handle(arg):
@@ -16088,6 +16058,7 @@ class Frame(_EventEmitter):
     def frame_element(self) -> ElementHandle:
         if self._is_main:
             raise Error("main frame does not have a frame element")
+        self._resolve_owner_chain()
         if self.is_detached():
             raise Error("Frame.frame_element: Frame has been detached.")
         selector = self._frame_selector or "iframe,frame"
@@ -16347,20 +16318,8 @@ class Page:
         self._network_idle_condition = threading.Condition()
         self._network_idle_last_activity = time.monotonic()
         self._network_idle_tracked_events = {"request", "requestfinished", "requestfailed"}
-        self._console_messages: list[ConsoleMessage] = []
-        self._console_messages_navigation_index = 0
-        self._console_messages_condition = threading.Condition()
-        self._console_messages_generation = 0
-        self._console_messages_last_recorded_at = 0.0
-        self._console_messages_skip_wait_until = 0.0
         self._console_dispatch_condition = threading.Condition()
         self._console_dispatch_generation = 0
-        self._page_errors: list[Any] = []
-        self._page_errors_navigation_index = 0
-        self._page_errors_condition = threading.Condition()
-        self._page_errors_generation = 0
-        self._page_errors_skip_wait_until = 0.0
-        self._runtime_observation_enabled = False
         self._routes: list[_RouteRegistration] = []
         self._har_recordings: list[tuple[str | Path, Any, Optional[str], Optional[str]]] = []
         self._route_thread: Optional[threading.Thread] = None
@@ -16420,6 +16379,7 @@ class Page:
         self._worker_auto_attach_configured = False
         self._worker_waiter: Any = None
         self._workers: dict[str, Worker] = {}
+        self._closed_workers_by_session: dict[str, Worker] = {}
         self._worker_console_forwards: dict[str, tuple[Worker, Callable[[ConsoleMessage], None]]] = {}
         self._worker_state_lock = threading.RLock()
         self._worker_console_forward_lock = threading.RLock()
@@ -16653,6 +16613,16 @@ class Page:
             if str(entry.get("id") or "") == wanted:
                 return entry
         return None
+
+    def _known_frame_for_id(self, frame_id: str) -> Frame:
+        # Enumerating live frames would run script while reading console history.
+        # Chrome uses the page's target ID as its main frame ID.
+        if frame_id == self._main_frame._frame_id or frame_id == self._target_id:
+            return self._main_frame
+        for frame in list(self._frame_object_cache.values()):
+            if frame._frame_id == frame_id:
+                return frame
+        return self._frame_event_cache.get(frame_id) or Frame(self, frame_id=frame_id)
 
     def _frame_for_id(self, frame_id: str) -> Frame:
         wanted = str(frame_id)
@@ -16894,28 +16864,9 @@ class Page:
     def _navigation_timeout(self, timeout: Optional[float]) -> float:
         return _validate_timeout_value(_effective_navigation_timeout_value(self, timeout), method="Page")
 
-    def _mark_navigation_history_boundary(self, before: Optional[tuple[int, int]] = None) -> None:
-        if before is not None and self._runtime_observation_enabled:
-            self._console_messages_navigation_index = before[0]
-            self._page_errors_navigation_index = before[1]
-            return
-        self._console_messages_navigation_index = len(self._console_messages)
-        self._page_errors_navigation_index = len(self._page_errors)
-
-    def _navigation_history_boundary(self) -> tuple[int, int]:
-        return self._console_messages_navigation_index, self._page_errors_navigation_index
-
-    def _restore_navigation_history_boundary(self, boundary: tuple[int, int]) -> None:
-        self._console_messages_navigation_index, self._page_errors_navigation_index = boundary
-
-    def _mark_history_events_may_arrive(self) -> None:
-        self._console_messages_skip_wait_until = 0.0
-        self._page_errors_skip_wait_until = 0.0
-
     def _console_dispatch_marker_if_listening(self) -> Optional[int]:
         if not self._event_handlers.get("console"):
             return None
-        self._ensure_console_thread()
         with self._console_dispatch_condition:
             return self._console_dispatch_generation
 
@@ -17258,11 +17209,11 @@ class Page:
             self._request_log_generation += 1
             with self._request_log_condition:
                 self._request_log_condition.notify_all()
-        self._console_messages.clear()
-        self._page_errors.clear()
         self._frame_object_cache.clear()
         self._frame_event_cache.clear()
-        self._workers.clear()
+        with self._worker_state_lock:
+            self._workers.clear()
+            self._closed_workers_by_session.clear()
         self._worker_console_forwards.clear()
         self._owned_cdp_sessions.clear()
         self._routes.clear()
@@ -17307,39 +17258,17 @@ class Page:
             except (TypeError, ValueError):
                 continue
 
-    def _record_drained_history_payload(self, payload: Any) -> None:
-        if self._runtime_observation_enabled or not isinstance(payload, dict):
-            return
-        console_payloads = payload.get("console")
-        if isinstance(console_payloads, list):
-            for item in console_payloads:
-                if isinstance(item, dict):
-                    self._record_console_message(ConsoleMessage(self, item))
-        page_error_payloads = payload.get("page_errors")
-        if isinstance(page_error_payloads, list):
-            for item in page_error_payloads:
-                if isinstance(item, dict):
-                    self._record_page_error(_page_error_from_history_payload(item))
-
-    def _prepare_navigation(self) -> tuple[tuple[int, int], dict[str, Any]]:
-        before = (len(self._console_messages), len(self._page_errors))
+    def _prepare_navigation(self, timeout_ms: float) -> float:
         request_ids = self._navigation_response_request_ids()
+        started = time.monotonic()
         try:
-            payload = json.loads(
-                _call(
-                    self._core.prepare_navigation,
-                    _CONSOLE_HISTORY_BUFFER,
-                    _PAGE_ERROR_HISTORY_BUFFER,
-                    json.dumps(request_ids),
-                )
-            )
+            payload = json.loads(_call(self._core.prepare_navigation, json.dumps(request_ids), timeout_ms))
         except (Error, TypeError, ValueError):
             payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
         self._apply_retained_navigation_response_bodies(payload)
-        self._record_drained_history_payload(payload)
-        return before, payload
+        if timeout_ms == 0:
+            return 0
+        return max(1.0, timeout_ms - int((time.monotonic() - started) * 1000))
 
     def _uses_single_process_fallback(self) -> bool:
         browser = self._context._browser if self._context is not None else None
@@ -17412,8 +17341,7 @@ class Page:
                 if lifecycle_event is not None
                 else None
             )
-            before, _ = self._prepare_navigation()
-            self._mark_navigation_history_boundary(before)
+            remaining = self._prepare_navigation(navigation_timeout)
             response_cursor = self._network_log_cursor("response")
             try:
                 payload = json.loads(
@@ -17422,8 +17350,9 @@ class Page:
                         self._core.goto,
                         target_url,
                         normalized_state,
-                        navigation_timeout,
+                        remaining,
                         normalized_referer,
+                        display_timeout_ms=navigation_timeout,
                     )
                 )
             except Error as exc:
@@ -17515,8 +17444,7 @@ class Page:
             prior_time_origin = None
         self._mark_context_pageload_pending()
         try:
-            before, _ = self._prepare_navigation()
-            self._mark_navigation_history_boundary(before)
+            remaining = self._prepare_navigation(reload_timeout)
             self._set_content_html_document_known = None
             waiter = self._core.network_event_waiter("response")
         except BaseException:
@@ -17524,7 +17452,9 @@ class Page:
             raise
         try:
             payload = json.loads(
-                _call_wait_with_playwright_timeout("Page.reload", self._core.reload, "commit", reload_timeout)
+                _call_wait_with_playwright_timeout(
+                    "Page.reload", self._core.reload, "commit", remaining, display_timeout_ms=reload_timeout
+                )
             )
         except BaseException:
             self._clear_context_pageload_pending()
@@ -17658,9 +17588,7 @@ class Page:
         self._mark_context_pageload_pending()
         try:
             self._set_content_html_document_known = None
-            boundary = self._navigation_history_boundary()
-            before, _ = self._prepare_navigation()
-            self._mark_navigation_history_boundary(before)
+            remaining = self._prepare_navigation(navigation_timeout)
         except BaseException:
             self._clear_context_pageload_pending()
             raise
@@ -17670,17 +17598,16 @@ class Page:
                     "Page.go_back",
                     self._core.go_back,
                     normalized_state,
-                    navigation_timeout,
+                    remaining,
+                    display_timeout_ms=navigation_timeout,
                 )
             )
         except Exception:
             self._clear_context_pageload_pending()
-            self._restore_navigation_history_boundary(boundary)
             raise
         response = self._history_response(payload)
         if response is None:
             self._clear_context_pageload_pending()
-            self._restore_navigation_history_boundary(boundary)
             return None
         self._slow_mo()
         if normalized_state not in {"commit", "domcontentloaded"}:
@@ -17697,9 +17624,7 @@ class Page:
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Page.go_forward")
         self._mark_context_pageload_pending()
         try:
-            boundary = self._navigation_history_boundary()
-            before, _ = self._prepare_navigation()
-            self._mark_navigation_history_boundary(before)
+            remaining = self._prepare_navigation(navigation_timeout)
             self._set_content_html_document_known = None
         except BaseException:
             self._clear_context_pageload_pending()
@@ -17710,17 +17635,16 @@ class Page:
                     "Page.go_forward",
                     self._core.go_forward,
                     normalized_state,
-                    navigation_timeout,
+                    remaining,
+                    display_timeout_ms=navigation_timeout,
                 )
             )
         except Exception:
             self._clear_context_pageload_pending()
-            self._restore_navigation_history_boundary(boundary)
             raise
         response = self._history_response(payload)
         if response is None:
             self._clear_context_pageload_pending()
-            self._restore_navigation_history_boundary(boundary)
             return None
         self._slow_mo()
         if normalized_state not in {"commit", "domcontentloaded"}:
@@ -17888,9 +17812,7 @@ class Page:
         )
 
     def _page_error_event_waiter(self, timeout_ms: Optional[float] = None) -> Any:
-        waiter = _call(self._core.page_error_event_waiter, timeout_ms)
-        self._runtime_observation_enabled = True
-        return waiter
+        return _call(self._core.page_error_event_waiter, timeout_ms)
 
     def _wait_for_page_error_event(
         self,
@@ -18148,12 +18070,23 @@ class Page:
     def _worker_forward_key(worker: "Worker") -> str:
         return worker._target_id or worker.url or str(id(worker))
 
+    def _prune_closed_workers(self, worker: Optional["Worker"] = None) -> None:
+        sessions = getattr(self._core, "console_worker_sessions", None)
+        if sessions is None:
+            return
+        retained = set(sessions())
+        if worker is not None and worker._session_id in retained:
+            self._closed_workers_by_session[worker._session_id] = worker
+        for session_id in self._closed_workers_by_session.keys() - retained:
+            del self._closed_workers_by_session[session_id]
+
     def _remove_worker(self, worker: "Worker") -> None:
         target_id = worker._target_id
         if target_id:
             with self._worker_state_lock:
                 if self._workers.get(target_id) is worker:
                     self._workers.pop(target_id, None)
+                self._prune_closed_workers(worker)
         key = self._worker_forward_key(worker)
         with self._worker_console_forward_lock:
             forward = self._worker_console_forwards.get(key)
@@ -18246,7 +18179,6 @@ class Page:
         key = self._worker_forward_key(worker)
 
         def forward(message: ConsoleMessage) -> None:
-            self._record_console_message(message)
             self._dispatch_event_handlers(
                 "console",
                 message,
@@ -18291,53 +18223,6 @@ class Page:
                 workers = list(self._workers.values())
             for worker in workers:
                 self._drop_worker_close_cleanup(worker)
-
-    def _drain_history_buffers(
-        self,
-        *,
-        record_console: bool = True,
-        record_page_errors: bool = True,
-    ) -> None:
-        try:
-            payload = json.loads(
-                _call(
-                    self._core.prepare_navigation,
-                    _CONSOLE_HISTORY_BUFFER,
-                    _PAGE_ERROR_HISTORY_BUFFER,
-                    "[]",
-                )
-            )
-        except (Error, TypeError, ValueError):
-            return
-        if not isinstance(payload, dict):
-            return
-        if not record_console:
-            payload["console"] = []
-        if not record_page_errors:
-            payload["page_errors"] = []
-        self._record_drained_history_payload(payload)
-
-    def _record_console_message(self, message: ConsoleMessage) -> None:
-        self._console_messages_skip_wait_until = 0.0
-        with self._console_messages_condition:
-            if self._console_messages:
-                last = self._console_messages[-1]
-                if (
-                    last.type == message.type
-                    and last.text == message.text
-                    and last.timestamp == message.timestamp
-                    and last.location == message.location
-                    and last.worker is message.worker
-                ):
-                    return
-            self._console_messages.append(message)
-            self._console_messages_last_recorded_at = time.monotonic()
-            overflow = max(0, len(self._console_messages) - 200)
-            if overflow:
-                self._console_messages = self._console_messages[overflow:]
-                self._console_messages_navigation_index = max(0, self._console_messages_navigation_index - overflow)
-            self._console_messages_generation += 1
-            self._console_messages_condition.notify_all()
 
     def _attach_existing_worker_console_propagation(self) -> None:
         try:
@@ -18442,7 +18327,9 @@ class Page:
     def _snapshot_frame(self, frame: Frame, *, frame_id: Optional[str] = None, detached: bool = False) -> Frame:
         return Frame(
             self,
+            frame_selector=frame._frame_selector,
             frame_index=frame._frame_index,
+            frame_spec=frame._frame_spec,
             name=frame.name,
             url=frame._url,
             is_main=frame._is_main,
@@ -19512,7 +19399,6 @@ class Page:
         if arg is not None:
             _ensure_evaluate_argument_context(self, self._main_frame, arg, method=method)
         self._mark_request_cookie_sync_required()
-        self._mark_history_events_may_arrive()
         dialog_operation_release = self._begin_dialog_operation()
         console_marker = self._console_dispatch_marker_if_listening()
         trace_params = None
@@ -19576,7 +19462,6 @@ class Page:
         if arg is not None:
             _ensure_evaluate_argument_context(self, self._main_frame, arg, method=method)
         self._mark_request_cookie_sync_required()
-        self._mark_history_events_may_arrive()
         command_timeout = timeout_ms
         # An async caller that abandons the call must not leave this thread
         # blocked on a promise that the page never settles. The token ends the
@@ -20921,100 +20806,25 @@ class Page:
         with self._network_history_lock_for():
             return list(self._request_log)
 
-    def _console_messages_snapshot(self, filter: Optional[str]) -> list[ConsoleMessage]:
-        if filter == "all":
-            return list(self._console_messages)
-        return list(self._console_messages[self._console_messages_navigation_index :])
-
     def console_messages(self, *, filter: Optional[str] = None) -> list[ConsoleMessage]:
         if filter not in {None, "all", "since-navigation"}:
             raise Error("Page.console_messages: filter: expected one of (all|since-navigation)")
-        self._drain_history_buffers()
-        messages = self._console_messages_snapshot(filter)
-        if not self._closed:
-            if messages:
-                generation = self._console_messages_generation
-                last_recorded_at = self._console_messages_last_recorded_at
-                settle_remaining = (
-                    _CONSOLE_HISTORY_SETTLE_TIMEOUT_SECONDS - (time.monotonic() - last_recorded_at)
-                    if last_recorded_at > 0
-                    else _CONSOLE_HISTORY_SETTLE_TIMEOUT_SECONDS
-                )
-                if settle_remaining > 0:
-                    deadline = time.monotonic() + settle_remaining
-                    with self._console_messages_condition:
-                        while self._console_messages_generation == generation:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                break
-                            self._console_messages_condition.wait(timeout=remaining)
-                messages = self._console_messages_snapshot(filter)
-            elif time.monotonic() >= self._console_messages_skip_wait_until:
-                generation = self._console_messages_generation
-                deadline = time.monotonic() + _HISTORY_EVENT_DRAIN_TIMEOUT_SECONDS
-                with self._console_messages_condition:
-                    while self._console_messages_generation == generation:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        self._console_messages_condition.wait(timeout=remaining)
-                messages = self._console_messages_snapshot(filter)
-                if messages:
-                    generation = self._console_messages_generation
-                    last_recorded_at = self._console_messages_last_recorded_at
-                    settle_remaining = (
-                        _CONSOLE_HISTORY_SETTLE_TIMEOUT_SECONDS - (time.monotonic() - last_recorded_at)
-                        if last_recorded_at > 0
-                        else _CONSOLE_HISTORY_SETTLE_TIMEOUT_SECONDS
-                    )
-                    if settle_remaining > 0:
-                        deadline = time.monotonic() + settle_remaining
-                        with self._console_messages_condition:
-                            while self._console_messages_generation == generation:
-                                remaining = deadline - time.monotonic()
-                                if remaining <= 0:
-                                    break
-                                self._console_messages_condition.wait(timeout=remaining)
-                    messages = self._console_messages_snapshot(filter)
-        return messages
+        messages = json.loads(_call(self._core.console_messages, filter == "all"))
+        return [_page_console_from_payload(self, message) for message in messages]
 
     def clear_console_messages(self) -> None:
-        self._console_messages.clear()
-        self._console_messages_navigation_index = 0
-        self._console_messages_last_recorded_at = 0.0
-        self._console_messages_skip_wait_until = time.monotonic() + _HISTORY_EVENT_DRAIN_TIMEOUT_SECONDS
-        with self._console_messages_condition:
-            self._console_messages_generation += 1
-            self._console_messages_condition.notify_all()
-
-    def _page_errors_snapshot(self, filter: Optional[str]) -> list[Any]:
-        if filter == "all":
-            return list(self._page_errors)
-        return list(self._page_errors[self._page_errors_navigation_index :])
+        _call(self._core.clear_console_messages)
+        with self._worker_state_lock:
+            self._prune_closed_workers()
 
     def page_errors(self, *, filter: Optional[str] = None) -> list[Any]:
         if filter not in {None, "all", "since-navigation"}:
             raise Error("Page.page_errors: filter: expected one of (all|since-navigation)")
-        self._drain_history_buffers()
-        errors = self._page_errors_snapshot(filter)
-        if not errors and not self._closed:
-            generation = self._page_errors_generation
-            if time.monotonic() >= self._page_errors_skip_wait_until:
-                with self._page_errors_condition:
-                    if self._page_errors_generation == generation:
-                        self._page_errors_condition.wait(timeout=_HISTORY_EVENT_DRAIN_TIMEOUT_SECONDS)
-                self._drain_history_buffers()
-                errors = self._page_errors_snapshot(filter)
-        return errors
+        errors = json.loads(_call(self._core.page_errors, filter == "all"))
+        return [_page_error_from_payload(error) for error in errors]
 
     def clear_page_errors(self) -> None:
-        self._drain_history_buffers(record_page_errors=False)
-        self._page_errors.clear()
-        self._page_errors_navigation_index = 0
-        self._page_errors_skip_wait_until = time.monotonic() + _HISTORY_EVENT_DRAIN_TIMEOUT_SECONDS
-        with self._page_errors_condition:
-            self._page_errors_generation += 1
-            self._page_errors_condition.notify_all()
+        _call(self._core.clear_page_errors)
 
     def request_gc(self) -> None:
         session = CDPSession(_call(self._core.cdp_session))
@@ -22032,6 +21842,7 @@ class Page:
     def on(self, event: str, f: Callable[..., Any]) -> None:
         with self._event_dispatch_condition:
             if event == "console":
+                start_forwarding = not self._event_handlers.get("console")
                 self._set_worker_forwarding_interest(True)
             if event in {"console", "worker"}:
                 self._set_worker_event_interest(True)
@@ -22047,7 +21858,8 @@ class Page:
             self._event_handler_registrations[(event, id(f))] = _EventHandlerRegistration(event, f)
         if event == "console":
             self._ensure_worker_thread()
-            self._attach_existing_worker_console_propagation()
+            if start_forwarding:
+                self._attach_existing_worker_console_propagation()
         elif event == "download":
             self._ensure_download_thread()
         elif event == "filechooser":
@@ -22213,7 +22025,6 @@ class Page:
             payload = dict(payload)
             payload["__rustwright_cdp_event_seq"] = event_sequence
         event = ConsoleMessage(self, payload)
-        self._record_console_message(event)
         self._dispatch_console_event(event, event_sequence=event_sequence)
 
     def _dispatch_console_event(
@@ -22234,7 +22045,6 @@ class Page:
         event_sequence: Optional[int] = None,
     ) -> None:
         event = _page_error_from_payload(payload)
-        self._record_page_error(event)
         self._dispatch_page_error_event(event, event_sequence=event_sequence)
 
     def _dispatch_page_error_event(
@@ -22427,48 +22237,10 @@ class Page:
             self._prune_navigation_responses_locked()
 
     def _ensure_console_thread(self) -> None:
-        if self._runtime_observation_enabled:
-            return
         self._event_stream.enable_runtime()
-        self._runtime_observation_enabled = True
 
     def _ensure_page_error_thread(self) -> None:
-        if self._runtime_observation_enabled:
-            return
         self._event_stream.enable_runtime()
-        self._runtime_observation_enabled = True
-
-    def _page_error_duplicate(self, existing: Any, new: Error) -> bool:
-        if str(existing) != str(new):
-            return False
-        if getattr(existing, "name", "Error") != getattr(new, "name", "Error"):
-            return False
-        existing_stack = getattr(existing, "stack", "")
-        new_stack = getattr(new, "stack", "")
-        if existing_stack and new_stack and existing_stack == new_stack:
-            return True
-        existing_timestamp = getattr(existing, "_timestamp_ms", None)
-        new_timestamp = getattr(new, "_timestamp_ms", None)
-        if existing_timestamp is None or new_timestamp is None:
-            return True
-        try:
-            return abs(float(existing_timestamp) - float(new_timestamp)) <= 1000
-        except (TypeError, ValueError):
-            return True
-
-    def _record_page_error(self, error: Error) -> None:
-        self._page_errors_skip_wait_until = 0.0
-        with self._page_errors_condition:
-            for existing in reversed(self._page_errors[-5:]):
-                if self._page_error_duplicate(existing, error):
-                    return
-            self._page_errors.append(error)
-            overflow = max(0, len(self._page_errors) - 200)
-            if overflow:
-                self._page_errors = self._page_errors[overflow:]
-                self._page_errors_navigation_index = max(0, self._page_errors_navigation_index - overflow)
-            self._page_errors_generation += 1
-            self._page_errors_condition.notify_all()
 
     def _ensure_crash_thread(self) -> None:
         if self._crashed:
@@ -24616,7 +24388,6 @@ return null;
     ) -> Any:
         expression = _normalize_string_option(expression, method=method, name="expression")
         self._page._mark_request_cookie_sync_required()
-        self._page._mark_history_events_may_arrive()
         self._wait_for_single("evaluate", state="attached", timeout=timeout)
         if arg is not None and _argument_contains_handle(arg):
             receiver = self.evaluate_handle("(el) => el", timeout=timeout)
@@ -24649,7 +24420,6 @@ return __rw_fn(el, __rw_arg);
     ) -> JSHandle:
         expression = _normalize_string_option(expression, method=method, name="expression")
         self._page._mark_request_cookie_sync_required()
-        self._page._mark_history_events_may_arrive()
         self._wait_for_single("evaluate", state="attached", timeout=timeout)
         if arg is not None and _argument_contains_handle(arg):
             receiver = self.evaluate_handle("(el) => el", timeout=timeout)
@@ -24693,7 +24463,6 @@ return __rw_fn(el, __rw_arg);
             raise Error(f"{method}: expression: expected string, got undefined")
         expression = _normalize_string_option(expression, method=method, name="expression")
         self._page._mark_request_cookie_sync_required()
-        self._page._mark_history_events_may_arrive()
         if arg is not None and _argument_contains_handle(arg):
             elements = self.element_handles()
             try:

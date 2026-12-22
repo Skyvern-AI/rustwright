@@ -89,6 +89,7 @@ from .sync_api import (
     _sync_close_wait_deadline,
     _raise_close_wait_timeout,
     _update_sync_cleanup_complete,
+    _method_timeout_error,
     _navigation_timeout_for_method,
     _normalize_action_boolean,
     _normalize_lifecycle_state,
@@ -103,8 +104,6 @@ from .sync_api import (
     _response_from_payload,
     _translate_error,
     _write_har,
-    _CONSOLE_HISTORY_BUFFER,
-    _PAGE_ERROR_HISTORY_BUFFER,
     _PAUSE_CALL_LOCATION,
 )
 from .sync_api import sync_playwright as _sync_playwright
@@ -3050,8 +3049,7 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         target = self._sync._resolve_url(target)
         self._sync._mark_context_pageload_pending()
         self._sync._mark_request_cookie_sync_required()
-        before, _ = await _run_sync_call(self._sync._prepare_navigation)
-        await _run_sync_call(self._sync._mark_navigation_history_boundary, before)
+        remaining = await _run_sync_call(self._sync._prepare_navigation, navigation_timeout)
         self._sync._set_content_html_document_known = None
         download_waiter = (
             await _run_sync_call(self._sync._download_event_waiter)
@@ -3065,13 +3063,16 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
                     self._sync._core.goto_async(
                         target,
                         normalized_state,
-                        navigation_timeout,
+                        remaining,
                         normalized_referer,
                     ),
                 )
             )
         except Error as exc:
             await _run_sync_call(self._sync._clear_context_pageload_pending)
+            if isinstance(exc, TimeoutError):
+                error = _method_timeout_error("Page.goto", navigation_timeout)
+                raise _copy_wire_error_metadata(exc, error) from None
             message = str(exc).splitlines()[0]
             # See the same check in the sync `Page.goto`.
             if (
@@ -3123,7 +3124,6 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         except (TypeError, ValueError):
             return await _run_sync_call(self._sync.evaluate, expression, value)
         self._sync._mark_request_cookie_sync_required()
-        self._sync._mark_history_events_may_arrive()
         await _run_sync_call(self._sync._maybe_start_transient_popup_adoption, normalized_expression)
         result = await _await_native_method(
             "Page.evaluate",
