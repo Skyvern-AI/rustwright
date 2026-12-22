@@ -995,37 +995,12 @@ def http_server():
                   <option value="a">Alpha</option>
                   <option value="b">Beta</option>
                 </select>
-                <select id="forged-select">
+                <select id="forged-select" oninput="
+                  if (this.dataset.forged === '2000') location.href = '/json';
+                ">
                   <option value="a">Alpha</option>
                   <option value="b">Beta</option>
                 </select>
-                <script>
-                window.__forgeDispatchReceipts = () => {
-                  const binding = globalThis.__rustwright_dispatch__;
-                  if (typeof binding !== 'function') return 0;
-                  for (let index = 1; index <= 2000; index += 1) {
-                    binding(JSON.stringify({
-                      dispatchId: String(index),
-                      token: `forged-token-${index}`,
-                      result: ['forged'],
-                      commitment: null,
-                    }));
-                  }
-                  return 2000;
-                };
-                window.__startupForgedReceipts = 0;
-                const startupForger = setInterval(() => {
-                  const forged = window.__forgeDispatchReceipts();
-                  if (forged) {
-                    window.__startupForgedReceipts = forged;
-                    clearInterval(startupForger);
-                  }
-                }, 0);
-                document.querySelector('#forged-select').addEventListener('input', () => {
-                  window.__forgeDispatchReceipts();
-                  location.href = '/json';
-                });
-                </script>
                 """
                 self.send_response(200, "OK")
                 self.send_header("Cache-Control", "no-store")
@@ -9767,9 +9742,48 @@ def test_dispatch_receipt_rejects_forgery_and_survives_2000_binding_calls(
     page.goto(f"{http_server}/action-dispatch-forgery")
 
     page.locator("#binding-warmup").select_option("b")
-    assert wait_until(
-        lambda: page.evaluate("window.__startupForgedReceipts") == 2000
+    assert page.evaluate("typeof window.__rustwright_dispatch__") == "undefined"
+
+    session = page.context.new_cdp_session(page)
+    frame_id = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+    utility_context_id = session.send(
+        "Page.createIsolatedWorld",
+        {"frameId": frame_id, "worldName": "__utility_world__"},
+    )["executionContextId"]
+    forged = session.send(
+        "Runtime.evaluate",
+        {
+            "contextId": utility_context_id,
+            "expression": """(() => {
+              const binding = globalThis.__rustwright_dispatch__;
+              const stringify = JSON.stringify;
+              const forge = dispatchId => {
+                let calls = 0;
+                while (calls < 2000) {
+                  calls += 1;
+                  binding(stringify({
+                    dispatchId: dispatchId ?? String(calls),
+                    token: `forged-token-${calls}`,
+                    result: { ok: true, selected: ['forged'] },
+                    commitment: null,
+                  }));
+                }
+                return calls;
+              };
+              // The input event comes after the real receipt. Forge its ID before it goes out.
+              JSON.stringify = (value, ...args) => {
+                if (value?.dispatchId) {
+                  JSON.stringify = stringify;
+                  document.querySelector('#forged-select').dataset.forged = forge(value.dispatchId);
+                }
+                return stringify(value, ...args);
+              };
+              return forge();
+            })()""",
+        },
     )
+    assert "exceptionDetails" not in forged
+    assert forged["result"]["value"] == 2000
 
     selected = page.locator("#forged-select").select_option("b", timeout=15_000)
 
