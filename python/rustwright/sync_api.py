@@ -25324,6 +25324,11 @@ return {{ ok: true, value: __rw_fn(matches, payload.arg) }};
             delay, method="Locator.type", name="delay"
         )
         timeout_ms = _default_timeout_for_method(self._page, timeout, method="Locator.type")
+        # Native typing does not know which keys the page keyboard holds.
+        keyboard = getattr(self._page, "_keyboard", None)
+        if keyboard is not None and (keyboard._modifiers or keyboard._pressed_keys):
+            self.press_sequentially(text, delay=delay_value, timeout=timeout, no_wait_after=no_wait_after)
+            return
         deadline = None if timeout_ms <= 0 else time.monotonic() + (timeout_ms / 1000)
         self._wait_for_single("type", state="attached", timeout=timeout_ms)
         remaining_ms = 0.0 if deadline is None else max((deadline - time.monotonic()) * 1000, 1.0)
@@ -27560,7 +27565,9 @@ class Keyboard(_EventEmitter):
             )
             return
         for char in text:
-            if self._is_known_key(char):
+            if char in "\r\n":
+                self.press("Enter", delay=delay_value)
+            elif self._is_known_key(char):
                 self.press(char, delay=delay_value)
             else:
                 self.insert_text(char)
@@ -27571,7 +27578,9 @@ class Keyboard(_EventEmitter):
         text = _normalize_string_option(text, method="Keyboard.type", name="text")
         delay_value = None if delay is None else _normalize_float_option(delay, method="Keyboard.type", name="delay")
         for char in text:
-            if self._is_known_key(char):
+            if char in "\r\n":
+                self._press_without_text("Enter", delay=delay_value)
+            elif self._is_known_key(char):
                 self._press_without_text(char, delay=delay_value)
             else:
                 self._sleep_for_delay(delay_value)

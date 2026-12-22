@@ -91,6 +91,15 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Python: Cross-origin routes now work when the browser sends a preflight
   request. While a page has a route, Rustwright answers the preflight
   itself, as Playwright does. The handler gets the request that follows.
+- Typing text now presses the Enter key for each `\n` or `\r`, as Playwright
+  does. The page's Enter key handlers run at each newline. Before, Rustwright
+  inserted the newline as text and the page saw no key events.
+  A chat box that sends a message on Enter now sends one at each newline.
+  To insert a line break without pressing Enter, use `fill()` or
+  `keyboard.insert_text()`.
+- `Locator.type()`, `Page.type()`, `Frame.type()` and `ElementHandle.type()`
+  now apply the keys and modifiers you hold with `keyboard.down()`, as
+  `press_sequentially()` does.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 
