@@ -114,6 +114,7 @@ if (aria === 'mixed') return { valid: true, checked: false, indeterminate: true,
 return { valid: true, checked: false, indeterminate: false, native_input: false, native_radio: false };
 }"""
 _PICK_LOCATOR_INSTALL_SCRIPT = r"""(key) => {
+  __ANCESTORS__
   const existing = window[key];
   if (existing && existing.active) return true;
   let previous = null;
@@ -126,7 +127,7 @@ _PICK_LOCATOR_INSTALL_SCRIPT = r"""(key) => {
   const localName = (element) => String(element.localName || element.tagName || "element").toLowerCase();
   const attributeSelector = (name, value) => `[${name}=${JSON.stringify(String(value))}]`;
   const selectorFor = (node) => {
-    let element = node && node.nodeType === Node.ELEMENT_NODE ? node : node && node.parentElement;
+    let element = node && typeOf(node) === 1 ? node : node && parentOf(node);
     if (!element) return "body";
     const id = element.getAttribute("id");
     if (id) return `#${cssEscape(id)}`;
@@ -135,7 +136,7 @@ _PICK_LOCATOR_INSTALL_SCRIPT = r"""(key) => {
       if (value) return attributeSelector(attr, value);
     }
     const parts = [];
-    while (element && element.nodeType === Node.ELEMENT_NODE && element !== document.documentElement) {
+    while (element && element !== document.documentElement) {
       let part = localName(element);
       const partId = element.getAttribute("id");
       if (partId) {
@@ -147,7 +148,7 @@ _PICK_LOCATOR_INSTALL_SCRIPT = r"""(key) => {
         parts.unshift(attributeSelector("data-testid", testId));
         break;
       }
-      const parent = element.parentElement;
+      const parent = parentOf(element);
       if (parent) {
         const sameTagSiblings = Array.from(parent.children).filter((child) => localName(child) === localName(element));
         if (sameTagSiblings.length > 1) part += `:nth-of-type(${sameTagSiblings.indexOf(element) + 1})`;
@@ -823,12 +824,12 @@ let refCounter = 0;
 
 const hiddenByClosedDetails = node => {
   let current = node;
-  while (current && current.nodeType === 1) {
+  while (current && typeOf(current) === 1) {
     if (current !== node && (current.tagName || '') === 'DETAILS' && !current.open) {
       const summary = Array.from(current.children || []).find(child => (child.tagName || '') === 'SUMMARY') || null;
       if (!summary || (node !== summary && !summary.contains(node))) return true;
     }
-    current = current.parentElement;
+    current = parentOf(current);
   }
   return false;
 };
@@ -978,13 +979,13 @@ const ariaSnapshotPresentationalTableConflictRoleOf = node => {
 const ariaSnapshotFlatteningTableRoleFor = node => {
   const tag = node.tagName || '';
   if (!['THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH'].includes(tag)) return '';
-  let current = node.parentElement;
-  while (current && current.nodeType === 1) {
+  let current = parentOf(node);
+  while (current && typeOf(current) === 1) {
     if ((current.tagName || '') === 'TABLE') {
       const role = ariaSnapshotPresentationalRoleOf(current);
       return role && !ariaSnapshotPresentationalTableConflictRoleOf(current) ? role : '';
     }
-    current = current.parentElement;
+    current = parentOf(current);
   }
   return '';
 };
@@ -1009,13 +1010,13 @@ const ariaSnapshotPresentationalConflictNativeRoleOf = node => {
   return null;
 };
 const ariaSnapshotHasScopedLandmarkAncestor = node => {
-  let current = node ? node.parentElement : null;
-  while (current && current.nodeType === 1) {
+  let current = node ? parentOf(node) : null;
+  while (current && typeOf(current) === 1) {
     const tag = current.tagName || '';
     if (['ARTICLE', 'ASIDE', 'MAIN', 'NAV', 'SECTION'].includes(tag)) return true;
     const role = ariaSnapshotExplicitRoleOf(current);
     if (['article', 'complementary', 'main', 'navigation', 'region'].includes(role)) return true;
-    current = current.parentElement;
+    current = parentOf(current);
   }
   return false;
 };
@@ -1078,7 +1079,7 @@ const roleOf = node => {
   if (tag === 'TD') return 'cell';
   if (tag === 'SELECT') return node.multiple || Number(node.getAttribute('size') || 0) > 1 ? 'listbox' : 'combobox';
   if (tag === 'OPTGROUP') {
-    const parent = node.parentElement;
+    const parent = parentOf(node);
     return parent && (parent.tagName || '') === 'SELECT' && (parent.multiple || Number(parent.getAttribute('size') || 0) > 1) ? 'group' : null;
   }
   if (tag === 'OPTION') return 'option';
@@ -1360,7 +1361,7 @@ const collectGenericChildren = (node, depth) => {
     }
   }
   for (const child of ariaOwnedChildrenFor(node)) {
-    if (child.parentNode === node) continue;
+    if (parentOf(child) === node) continue;
     for (const item of snapshotNodes(child, depth)) appendSnapshotNode(result, item);
   }
   return result;
@@ -2426,7 +2427,7 @@ def _layout_selector_spec(kind: str, argument: str) -> Dict[str, Any]:
 
 
 def _text_selector_spec(body: str) -> Dict[str, Any]:
-    value = body.strip()
+    value = body.rstrip()
     if len(value) >= 2 and value[0] == "/" and value.rfind("/") > 0:
         slash = value.rfind("/")
         return {
@@ -2467,7 +2468,7 @@ def _internal_text_selector_spec(body: str) -> Dict[str, Any]:
         return {
             "kind": "text_selector",
             "text": _unquote_selector_argument(text),
-            "exact": suffix.strip() == "s",
+            "exact": suffix.strip() != "i",
             "internal": True,
         }
     return {"kind": "text_selector", "text": value, "exact": False, "internal": True}
@@ -2479,9 +2480,9 @@ def _internal_test_id_selector_spec(body: str) -> Dict[str, Any]:
     matcher_text = value
     if len(value) >= 2 and value[0] == "[" and value[-1] == "]" and "=" in value[1:-1]:
         attribute_part, matcher_part = value[1:-1].split("=", 1)
-        attribute = attribute_part.strip() or _TEST_ID_ATTRIBUTE
+        attribute = _unquote_selector_argument(attribute_part) or _TEST_ID_ATTRIBUTE
         matcher_text = matcher_part.strip()
-    matcher = _role_selector_value(matcher_text)
+    matcher, _ = _role_selector_name_value(matcher_text)
     return {"kind": "test_id", "attribute": attribute, "value": matcher}
 
 
@@ -2884,6 +2885,8 @@ def _selector_spec(selector: str) -> Dict[str, Any]:
         return spec
     if value.startswith("text="):
         return _text_selector_spec(value[5:])
+    if len(value) > 1 and value[0] in {"'", '"'} and value[-1] == value[0]:
+        return _text_selector_spec(value)
     if value.startswith("internal:text="):
         return _internal_text_selector_spec(value[len("internal:text=") :])
     if value.startswith("internal:testid="):
@@ -10940,7 +10943,7 @@ class JSHandle(_EventEmitter):
         if self._payload.get("subtype") != "node":
             return None
         try:
-            if not self.evaluate("(node) => !!node && node.nodeType === Node.ELEMENT_NODE && typeof node.tagName === 'string'"):
+            if not self.evaluate("(node) => !!node && node.nodeType === 1 && typeof node.tagName === 'string'"):
                 return None
             scope = self._owner_frame if self._owner_frame is not None else self._page
             return ElementHandle(scope.locator("*").nth(0), handle=self)
@@ -16382,7 +16385,6 @@ class Page:
         self._websocket_route_deliver_name = _page_internal_global("webSocketRouteDeliver")
         self._locator_handlers: list[dict[str, Any]] = []
         self._running_locator_handler = False
-        self._simple_role_helper_installed = False
         self._pick_locator_state_name = _page_internal_global("pickLocator")
         self._pick_locator_cancelled = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
@@ -20820,7 +20822,7 @@ class Page:
             raise TargetClosedError(f"Page.pick_locator: {_TARGET_CLOSED_MESSAGE}")
         key = self._pick_locator_state_name
         self._pick_locator_cancelled.clear()
-        self.evaluate(_PICK_LOCATOR_INSTALL_SCRIPT, key)
+        self.evaluate(_PICK_LOCATOR_INSTALL_SCRIPT.replace("__ANCESTORS__", _rustwright._LOCATOR_ANCESTORS), key)
         timeout_ms = self._default_timeout if self._default_timeout > 0 else 24 * 60 * 60 * 1000
         deadline = time.monotonic() + (timeout_ms / 1000)
         try:
@@ -22557,6 +22559,13 @@ class Locator(_EventEmitter):
         result = _call_with_method_prefix(method, *args) if method is not None else _call(*args)
         return _decode_json_result_json(result)
 
+    @staticmethod
+    def _locator_callback(expression: str, arg_json: str, *, many: bool = False) -> str:
+        # Delay creating the callback until the locator has resolved its matches.
+        guard = "" if many else "if (!el) throw new Error('No element matches locator'); "
+        target = "matches" if many else "el"
+        return f"// locator callback\n{guard}return callback()({target}, {arg_json});\n() => ({expression}\n)"
+
     def _try_immediate_aria_snapshot(self, body: str, timeout: Optional[float]) -> Any:
         if self._simple_css_indexed_read_payload() is None:
             return _MISSING
@@ -22579,55 +22588,6 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         if isinstance(value, dict) and value.get("__rustwright_aria_snapshot_missing_target") is True:
             return _MISSING
         return "" if value is None else str(value)
-
-    def _try_fast_simple_css_aria_snapshot(
-        self,
-        *,
-        depth: Optional[int],
-        mode: Optional[str],
-        timeout: Optional[float],
-    ) -> Any:
-        payload = self._simple_css_indexed_read_payload()
-        if payload is None:
-            return _MISSING
-        result = self._evaluate_simple_css_fast_path(
-            """(payload) => {
-try {
-  if (typeof window.__rustwrightAriaSnapshotHelperV1 !== 'function') {
-    return { ok: false, type: 'fallback' };
-  }
-  const matches = Array.from(document.querySelectorAll(String(payload.selector || '')));
-  if (payload.strict && matches.length > 1) return { ok: false, type: 'strict', count: matches.length };
-  let index = Number(payload.index || 0);
-  if (index < 0) index = matches.length + index;
-  const el = matches[index] || null;
-  if (!el) return { ok: false, type: 'missing' };
-  const treeWalker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT);
-  for (let current = el; current; current = treeWalker.nextNode()) {
-    if (current.shadowRoot) return { ok: false, type: 'fallback' };
-  }
-  return {
-    ok: true,
-    value: window.__rustwrightAriaSnapshotHelperV1(el, payload.depth, !!payload.aiMode)
-  };
-} catch (_) {
-  return { ok: false, type: 'fallback' };
-}
-}""",
-            {**payload, "depth": depth, "aiMode": mode == "ai"},
-            timeout=timeout,
-            method="Locator.aria_snapshot",
-        )
-        if not isinstance(result, dict):
-            return _MISSING
-        if result.get("ok"):
-            value = result.get("value")
-            return "" if value is None else str(value)
-        result_type = result.get("type")
-        if result_type == "strict":
-            count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to aria snapshot")
-        return _MISSING
 
     @staticmethod
     @functools.lru_cache(maxsize=1)
@@ -22700,9 +22660,9 @@ const disabledState = el => {
   const role = roleOf(el);
   if (!role || role === 'none' || role === 'presentation') return false;
   let current = el;
-  while (current && current.nodeType === 1) {
+  while (current && typeOf(current) === 1) {
     if (String(current.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return true;
-    current = current.parentElement;
+    current = parentOf(current);
   }
   return false;
 };
@@ -22711,7 +22671,7 @@ const disabledState = el => {
             "const maxDepth = __MAX_DEPTH__;\nconst aiMode = __AI_MODE__;\n",
             "",
         )
-        return f"(function(el, maxDepth, aiMode) {{{prelude}{body}\n}})"
+        return f"(function(el, maxDepth, aiMode) {{{_rustwright._LOCATOR_ANCESTORS}{prelude}{body}\n}})"
 
     @staticmethod
     @functools.lru_cache(maxsize=1)
@@ -22741,32 +22701,6 @@ return true;
             return False
         self._page._aria_snapshot_helper_installed = True
         return True
-
-    def _simple_css_fast_path_selector(self) -> Optional[str]:
-        if self._spec.get("kind") != "css":
-            return None
-        selector = self._spec.get("selector")
-        if not isinstance(selector, str):
-            return None
-        return selector
-
-    def _evaluate_simple_css_fast_path(
-        self,
-        expression: str,
-        payload: dict[str, Any],
-        *,
-        timeout: Optional[float],
-        method: str,
-        wait_probe: bool = False,
-    ) -> Any:
-        result = _call_with_method_prefix(
-            method,
-            self._page._core.evaluate_wait_probe if wait_probe else self._page._core.evaluate,
-            expression,
-            json_module_dumps(payload),
-            self._page._default_timeout if timeout is None else timeout,
-        )
-        return _decode_json_result_json(result)
 
     def _native_locator_fast_path(
         self,
@@ -22993,560 +22927,6 @@ return true;
             raise Error(f"strict mode violation: locator resolved to {count} elements while trying to read bounding box")
         return _MISSING
 
-    def _simple_role_fast_path_payload(self) -> Optional[dict[str, Any]]:
-        spec = self._spec
-        if (
-            self._explicit_index
-            or spec.get("kind") != "role"
-            or getattr(self._page, "_locator_handlers", None)
-        ):
-            return None
-        if any(spec.get(key) is not None for key in ("selected", "expanded", "pressed", "level")):
-            return None
-        role = spec.get("role")
-        if not isinstance(role, str):
-            return None
-        name = spec.get("name")
-        if name is not None and not (
-            isinstance(name, str) or (isinstance(name, dict) and name.get("kind") == "regex")
-        ):
-            return None
-        return {
-            "role": role,
-            "name": name,
-            "exact": bool(spec.get("exact")),
-            "checked": spec.get("checked"),
-            "disabled": spec.get("disabled"),
-            "include_hidden": bool(spec.get("include_hidden")),
-            "strict": bool(self._strict),
-            "index": int(self._index),
-        }
-
-    @staticmethod
-    @functools.lru_cache(maxsize=64)
-    def _fast_simple_role_script(action_body: str) -> str:
-        return f"""(payload) => {{
-const normalize = value => String(value ?? '').replace(/[\\u200b\\u00ad]/g, '').replace(/\\s+/g, ' ').trim();
-const includesText = (value, needle, exact) => {{
-  const raw = String(value ?? '');
-  if (needle && typeof needle === 'object' && needle.kind === 'regex') {{
-    try {{
-      return new RegExp(String(needle.pattern || ''), String(needle.flags || '')).test(raw);
-    }} catch (_) {{
-      return false;
-    }}
-  }}
-  const left = normalize(value);
-  const right = normalize(needle);
-  return exact ? left === right : left.toLowerCase().includes(right.toLowerCase());
-}};
-for (const candidate of Array.from(document.querySelectorAll('*'))) {{
-  if (candidate.shadowRoot) return {{ ok: false, type: 'fallback' }};
-}}
-const visibleForRole = el => {{
-  if (!el || !el.isConnected) return false;
-  if ((el.tagName || '') === 'OPTION') return el.parentElement ? visibleForRole(el.parentElement) : false;
-  const hiddenByClosedDetails = node => {{
-    let current = node;
-    while (current && current.nodeType === 1) {{
-      if (current !== node && (current.tagName || '') === 'DETAILS' && !current.open) {{
-        const summary = Array.from(current.children || []).find(child => (child.tagName || '') === 'SUMMARY') || null;
-        if (!summary || (node !== summary && !summary.contains(node))) return true;
-      }}
-      current = current.parentElement;
-    }}
-    return false;
-  }};
-  if (hiddenByClosedDetails(el)) return false;
-  let current = el;
-  while (current && current.nodeType === 1) {{
-    if (current.hasAttribute('hidden')) return false;
-    if (String(current.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return false;
-    const view = (current.ownerDocument && current.ownerDocument.defaultView) || window;
-    const style = view.getComputedStyle(current);
-    if (style.visibility === 'hidden' || style.display === 'none') return false;
-    current = current.parentElement;
-  }}
-  return true;
-}};
-const knownRoles = new Set([
-  'alert', 'alertdialog', 'application', 'article', 'banner', 'blockquote', 'button',
-  'caption', 'cell', 'checkbox', 'code', 'columnheader', 'combobox', 'complementary',
-  'contentinfo', 'definition', 'deletion', 'dialog', 'directory', 'document', 'emphasis',
-  'feed', 'figure', 'form', 'generic', 'grid', 'gridcell', 'group', 'heading', 'img',
-  'insertion', 'link', 'list', 'listbox', 'listitem', 'log', 'main', 'mark', 'marquee', 'math',
-  'meter', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'navigation',
-  'none', 'note', 'option', 'paragraph', 'presentation', 'progressbar', 'radio',
-  'radiogroup', 'region', 'row', 'rowgroup', 'rowheader', 'scrollbar', 'search',
-  'searchbox', 'separator', 'slider', 'spinbutton', 'status', 'strong', 'subscript',
-  'superscript', 'switch', 'tab', 'table', 'tablist', 'tabpanel', 'term', 'textbox',
-  'time', 'timer', 'toolbar', 'tooltip', 'tree', 'treegrid', 'treeitem'
-]);
-const explicitRoleOf = el => {{
-  for (const token of String(el.getAttribute('role') || '').trim().split(/\\s+/).filter(Boolean)) {{
-    if (knownRoles.has(token)) return token;
-  }}
-  return '';
-}};
-const referencedText = (el, attribute) => {{
-  const doc = el.ownerDocument || document;
-  return String(el.getAttribute(attribute) || '')
-    .split(/\\s+/)
-    .filter(Boolean)
-    .map(id => {{
-      const node = doc.getElementById(id);
-      if (!node || node.nodeType !== 1) return '';
-      const tag = node.tagName || '';
-      const type = String(node.getAttribute('type') || '').toLowerCase();
-      if (tag === 'IMG') return node.getAttribute('alt') || node.getAttribute('title') || '';
-      if (String(tag).toLowerCase() === 'svg') {{
-        const title = node.querySelector('title');
-        return title ? title.textContent || '' : node.getAttribute('title') || '';
-      }}
-      if (tag === 'INPUT' && type === 'image') return node.getAttribute('alt') || node.getAttribute('title') || node.value || '';
-      if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type)) {{
-        if (node.value) return node.value;
-        if (type === 'submit') return 'Submit';
-        if (type === 'reset') return 'Reset';
-        return '';
-      }}
-      if (tag === 'INPUT') {{
-        if (type === 'hidden') return '';
-        return node.value || '';
-      }}
-      if (tag === 'TEXTAREA') return node.value || node.textContent || '';
-      if (tag === 'SELECT') {{
-        return Array.from(node.selectedOptions || [])
-          .map(option => option.label || option.innerText || option.textContent || '')
-          .join(' ');
-      }}
-      const ariaLabel = node.getAttribute('aria-label');
-      if (ariaLabel) return ariaLabel;
-      return descendantText(node, node) || node.innerText || node.textContent || '';
-    }})
-    .join(' ');
-}};
-const hiddenForName = (node, root, style) => {{
-  if (!node || node.nodeType !== 1 || node === root) return false;
-  if (node.hasAttribute('hidden')) return true;
-  if (String(node.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
-  return style.visibility === 'hidden' || style.display === 'none';
-}};
-const descendantText = (node, root) => {{
-  if (!node) return '';
-  if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-  if (node.nodeType !== Node.ELEMENT_NODE) return '';
-  const tag = node.tagName || '';
-  const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
-  const style = node === root ? null : view.getComputedStyle(node);
-  const hidden = hiddenForName(node, root, style);
-  let text = '';
-  if (!hidden) {{
-    const type = String(node.getAttribute('type') || '').toLowerCase();
-    if (tag === 'IMG') text = node.getAttribute('alt') || node.getAttribute('title') || '';
-    else if (String(tag).toLowerCase() === 'svg') {{
-      const title = node.querySelector('title');
-      text = title ? title.textContent || '' : '';
-    }} else if (explicitRoleOf(node) === 'img') {{
-      text = node.getAttribute('aria-label') || node.getAttribute('title') || '';
-    }} else if (tag === 'INPUT' && type === 'image') {{
-      text = node.getAttribute('alt') || node.getAttribute('title') || 'Submit';
-    }} else if (tag === 'INPUT' && type === 'file') {{
-      text = 'Choose File';
-    }} else if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type)) {{
-      text = node.value || node.getAttribute('title') || (type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : '');
-    }} else {{
-      text = Array.from(node.childNodes || []).map(child => descendantText(child, root)).join('');
-    }}
-  }}
-  if (node === root) return text;
-  const display = style.display || 'inline';
-  return display !== 'inline' || tag === 'BR' ? ` ${{text}} ` : text;
-}};
-const explicitAccessibleName = el => normalize(referencedText(el, 'aria-labelledby') || el.getAttribute('aria-label') || '');
-const presentationalRoleOf = el => {{
-  const role = explicitRoleOf(el);
-  return role === 'none' || role === 'presentation' ? role : '';
-}};
-const presentationalTableConflictNativeRoleOf = el => {{
-  if ((el.tagName || '') !== 'TABLE') return '';
-  if (!presentationalRoleOf(el)) return '';
-  return el.hasAttribute('tabindex') || explicitAccessibleName(el) ? 'table' : '';
-}};
-const presentationalTableAncestorRoleOf = el => {{
-  const tag = el.tagName || '';
-  if (!['THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH'].includes(tag)) return '';
-  let current = el.parentElement;
-  while (current && current.nodeType === 1) {{
-    if ((current.tagName || '') === 'TABLE') {{
-      const role = presentationalRoleOf(current);
-      return role && !presentationalTableConflictNativeRoleOf(current) ? role : '';
-    }}
-    current = current.parentElement;
-  }}
-  return '';
-}};
-const presentationalConflictNativeRoleOf = el => {{
-  const tag = el.tagName || '';
-  const type = String(el.getAttribute('type') || 'text').toLowerCase();
-  if (tag === 'BUTTON') return 'button';
-  if (tag === 'A' && el.hasAttribute('href')) return 'link';
-  if (tag === 'IMG' || String(tag).toLowerCase() === 'svg') return el.hasAttribute('tabindex') || explicitAccessibleName(el) ? 'img' : '';
-  if (tag === 'TABLE') return presentationalTableConflictNativeRoleOf(el);
-  if (tag === 'SELECT') return el.multiple || Number(el.getAttribute('size') || 0) > 1 ? 'listbox' : 'combobox';
-  if (tag === 'TEXTAREA') return 'textbox';
-  if (tag === 'INPUT') {{
-    if (type === 'checkbox') return 'checkbox';
-    if (type === 'radio') return 'radio';
-    if (type === 'range') return 'slider';
-    if (type === 'search') return 'searchbox';
-    if (type === 'number') return 'spinbutton';
-    if (['button', 'submit', 'reset', 'image', 'file'].includes(type)) return 'button';
-    if (!['hidden', 'file', 'image'].includes(type)) return 'textbox';
-  }}
-  return '';
-}};
-const hasScopedLandmarkAncestor = el => {{
-  let current = el.parentElement;
-  while (current && current.nodeType === 1) {{
-    const tag = current.tagName || '';
-    if (['ARTICLE', 'ASIDE', 'MAIN', 'NAV', 'SECTION'].includes(tag)) return true;
-    const role = explicitRoleOf(current);
-    if (['article', 'complementary', 'main', 'navigation', 'region'].includes(role)) return true;
-    current = current.parentElement;
-  }}
-  return false;
-}};
-const locatorRoleOf = el => {{
-  if (!el || el.nodeType !== 1) return '';
-  const explicit = explicitRoleOf(el);
-  if (explicit === 'none' || explicit === 'presentation') {{
-    const nativeRole = presentationalConflictNativeRoleOf(el);
-    if (nativeRole) return nativeRole;
-    if (explicitAccessibleName(el)) return '';
-    return explicit;
-  }}
-  if (explicit) return explicit;
-  const tag = el.tagName || '';
-  const type = String(el.getAttribute('type') || 'text').toLowerCase();
-  const tablePresentationRole = presentationalTableAncestorRoleOf(el);
-  if (tablePresentationRole) return tablePresentationRole;
-  if (tag === 'HTML') return 'document';
-  if (tag === 'BUTTON') return 'button';
-  if (tag === 'A' && el.hasAttribute('href')) return 'link';
-  if (/^H[1-6]$/.test(tag)) return 'heading';
-  if (tag === 'IMG') {{
-    if (el.hasAttribute('alt') && el.getAttribute('alt') === '') {{
-      const nameSource = String(el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || el.getAttribute('title') || '').trim();
-      if (!nameSource && !el.hasAttribute('tabindex')) return '';
-    }}
-    return 'img';
-  }}
-  if (String(tag).toLowerCase() === 'svg') return 'img';
-  if (tag === 'FIGURE') return 'figure';
-  if (tag === 'DFN' || tag === 'DT') return 'term';
-  if (tag === 'DD') return 'definition';
-  if (String(tag).toLowerCase() === 'math') return 'math';
-  if (tag === 'MARK') return 'mark';
-  if (tag === 'HEADER') return hasScopedLandmarkAncestor(el) ? '' : 'banner';
-  if (tag === 'FOOTER') return hasScopedLandmarkAncestor(el) ? '' : 'contentinfo';
-  if (tag === 'ASIDE') return 'complementary';
-  if (tag === 'ARTICLE') return 'article';
-  if (tag === 'BLOCKQUOTE') return 'blockquote';
-  if (tag === 'CAPTION') return 'caption';
-  if (tag === 'CODE') return 'code';
-  if (tag === 'DEL') return 'deletion';
-  if (tag === 'EM') return 'emphasis';
-  if (tag === 'INS') return 'insertion';
-  if (tag === 'FORM') return explicitAccessibleName(el) ? 'form' : '';
-  if (tag === 'SECTION') return explicitAccessibleName(el) ? 'region' : '';
-  if (tag === 'UL' || tag === 'OL') return 'list';
-  if (tag === 'LI') return 'listitem';
-  if (tag === 'TABLE') return 'table';
-  if (['THEAD', 'TBODY', 'TFOOT'].includes(tag)) return 'rowgroup';
-  if (tag === 'TR') return 'row';
-  if (tag === 'TD') return 'cell';
-  if (tag === 'TH') {{
-    const scope = String(el.getAttribute('scope') || '').toLowerCase();
-    if (scope === 'col' || scope === 'colgroup') return 'columnheader';
-    if (scope === 'row' || scope === 'rowgroup') return 'rowheader';
-    return el.closest('thead') ? 'columnheader' : 'rowheader';
-  }}
-  if (tag === 'OPTION') return 'option';
-  if (tag === 'P') return 'paragraph';
-  if (tag === 'PROGRESS') return 'progressbar';
-  if (tag === 'METER') return 'meter';
-  if (tag === 'OUTPUT') return 'status';
-  if (tag === 'SEARCH') return 'search';
-  if (tag === 'STRONG') return 'strong';
-  if (tag === 'SUB') return 'subscript';
-  if (tag === 'SUP') return 'superscript';
-  if (tag === 'TIME') return 'time';
-  if (tag === 'HR') return 'separator';
-  if (tag === 'DETAILS' || tag === 'FIELDSET') return 'group';
-  if (tag === 'DIALOG') return 'dialog';
-  if (tag === 'NAV') return 'navigation';
-  if (tag === 'MAIN') return 'main';
-  if (tag === 'SELECT') return el.multiple || Number(el.getAttribute('size') || 0) > 1 ? 'listbox' : 'combobox';
-  if (tag === 'TEXTAREA') return 'textbox';
-  if (tag === 'INPUT') {{
-    if (type === 'checkbox') return 'checkbox';
-    if (type === 'radio') return 'radio';
-    if (type === 'range') return 'slider';
-    if (type === 'search') return 'searchbox';
-    if (type === 'number') return 'spinbutton';
-    if (['button', 'submit', 'reset', 'image', 'file'].includes(type)) return 'button';
-    if (!['hidden', 'file', 'image'].includes(type)) return 'textbox';
-  }}
-  return '';
-}};
-const disabledState = el => {{
-  if (!el || el.nodeType !== 1) return false;
-  const tag = String(el.tagName || '').toUpperCase();
-  const nativeDisableable = ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(tag);
-  if (nativeDisableable && typeof el.matches === 'function' && el.matches(':disabled')) return true;
-  const role = locatorRoleOf(el);
-  if (!role || role === 'none' || role === 'presentation') return false;
-  let current = el;
-  while (current && current.nodeType === 1) {{
-    if (String(current.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return true;
-    current = current.parentElement;
-  }}
-  return false;
-}};
-const checkedState = (el, role) => {{
-  if (!el || el.nodeType !== 1) return false;
-  const tag = String(el.tagName || '').toUpperCase();
-  const type = String(el.getAttribute('type') || '').toLowerCase();
-  if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) return !!el.checked;
-  if (role === 'option') return !!el.selected;
-  const aria = String(el.getAttribute('aria-checked') || '').toLowerCase();
-  if (aria === 'mixed') return 'mixed';
-  return aria === 'true';
-}};
-const computeAccessibleName = el => {{
-  const tag = el.tagName || '';
-  const role = locatorRoleOf(el);
-  if (role === 'term' || role === 'definition' || role === 'generic' || role === 'mark' || role === 'none' || role === 'presentation') return '';
-  if (role === 'table') {{
-    const explicit = explicitAccessibleName(el);
-    if (explicit) return explicit;
-    if (tag === 'TABLE') {{
-      const caption = el.querySelector('caption');
-      return normalize(caption ? caption.innerText || caption.textContent || '' : '');
-    }}
-    return '';
-  }}
-  if (role === 'group') {{
-    const explicit = explicitAccessibleName(el);
-    if (explicit) return explicit;
-    if (tag === 'FIELDSET') {{
-      const legend = el.querySelector('legend');
-      return normalize(legend ? legend.innerText || legend.textContent || '' : '');
-    }}
-    return '';
-  }}
-  if (['alert', 'alertdialog', 'application', 'article', 'banner', 'combobox', 'complementary', 'contentinfo', 'dialog', 'directory', 'document', 'feed', 'form', 'grid', 'list', 'listbox', 'listitem', 'log', 'main', 'marquee', 'menubar', 'menu', 'navigation', 'note', 'radiogroup', 'region', 'rowgroup', 'scrollbar', 'search', 'separator', 'status', 'tablist', 'tabpanel', 'timer', 'toolbar', 'tree', 'treegrid'].includes(role)) return explicitAccessibleName(el);
-  const explicitName = explicitAccessibleName(el) || el.getAttribute('alt') || (el.labels && Array.from(el.labels).map(label => descendantText(label, label) || label.innerText || label.textContent).join(' ')) || '';
-  if (explicitName) return normalize(explicitName);
-  if (tag === 'DETAILS') return '';
-  if (tag === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'image') return normalize(el.getAttribute('alt') || el.getAttribute('title') || 'Submit');
-  if (tag === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'file') return 'Choose File';
-  if (tag === 'INPUT') {{
-    const type = String(el.getAttribute('type') || 'text').toLowerCase();
-    if (['button', 'submit', 'reset'].includes(type)) {{
-      if (el.value) return normalize(el.value);
-      if (el.getAttribute('title')) return normalize(el.getAttribute('title') || '');
-      if (type === 'submit') return 'Submit';
-      if (type === 'reset') return 'Reset';
-      return '';
-    }}
-    if (['text', 'email', 'password', 'url', 'tel', 'search', 'color', 'date', 'datetime-local', 'month', 'time', 'week'].includes(type) || !el.hasAttribute('type')) return normalize(el.getAttribute('title') || el.getAttribute('placeholder') || '');
-    return normalize(el.getAttribute('title') || '');
-  }}
-  if (tag === 'TEXTAREA') return normalize(el.getAttribute('title') || el.getAttribute('placeholder') || '');
-  return normalize(el.value || descendantText(el, el) || el.getAttribute('title') || '');
-}};
-if (payload.direct_role) {{
-  let cssMatches;
-  try {{
-    cssMatches = Array.from(document.querySelectorAll(String(payload.selector || '')));
-  }} catch (_) {{
-    return {{ ok: false, type: 'fallback' }};
-  }}
-  if (payload.css_strict && cssMatches.length > 1) {{
-    return {{ ok: false, type: 'strict', count: cssMatches.length }};
-  }}
-  let index = Number(payload.index || 0);
-  if (index < 0) index = cssMatches.length + index;
-  const el = cssMatches[index] || null;
-  if (!el) return {{ ok: true, missing: true, role: '' }};
-  return {{ ok: true, missing: false, role: locatorRoleOf(el) }};
-}}
-const roleSelector = role => {{
-  const map = {{
-    button: 'button,input[type="button"],input[type="submit"],input[type="reset"],input[type="image"],input[type="file"],[role]',
-    link: 'a[href],[role]',
-    textbox: 'textarea,input:not([type]),input[type="text"],input[type="email"],input[type="password"],input[type="url"],input[type="tel"],input[type="color"],input[type="date"],input[type="datetime-local"],input[type="month"],input[type="time"],input[type="week"],[role]',
-    heading: 'h1,h2,h3,h4,h5,h6,[role]',
-    img: 'img,svg,[role]',
-    banner: 'header,[role]',
-    contentinfo: 'footer,[role]',
-    complementary: 'aside,[role]',
-    article: 'article,[role]',
-    form: 'form,[role]',
-    region: 'section,[role]',
-    separator: 'hr,[role]',
-    group: 'details,fieldset,[role]',
-    dialog: 'dialog,[role]',
-    alert: '[role]',
-    alertdialog: '[role]',
-    application: '[role]',
-    blockquote: 'blockquote,[role]',
-    caption: 'caption,[role]',
-    code: 'code,[role]',
-    definition: 'dd,[role]',
-    deletion: 'del,[role]',
-    directory: '[role]',
-    document: '[role]',
-    emphasis: 'em,[role]',
-    feed: '[role]',
-    figure: 'figure,[role]',
-    insertion: 'ins,[role]',
-    log: '[role]',
-    mark: 'mark,[role]',
-    marquee: '[role]',
-    math: 'math,[role]',
-    menu: '[role]',
-    menubar: '[role]',
-    note: '[role]',
-    paragraph: 'p,[role]',
-    search: 'search,[role]',
-    strong: 'strong,[role]',
-    subscript: 'sub,[role]',
-    superscript: 'sup,[role]',
-    term: 'dfn,dt,[role]',
-    time: 'time,[role]',
-    timer: '[role]',
-    toolbar: '[role]',
-    tooltip: '[role]',
-    list: 'ul,ol,[role]',
-    listitem: 'li,[role]',
-    table: 'table,[role]',
-    row: 'tr,[role]',
-    cell: 'td,[role]',
-    columnheader: 'th,[role]',
-    rowheader: 'th,[role]',
-    searchbox: 'input[type="search"],[role]',
-    spinbutton: 'input[type="number"],[role]',
-    slider: 'input[type="range"],[role]',
-    progressbar: 'progress,[role]',
-    meter: 'meter,[role]',
-    status: 'output,[role]',
-    combobox: 'select,[role]',
-    listbox: 'select[multiple],select[size],[role]',
-    option: 'option,[role]',
-    navigation: 'nav,[role]',
-    main: 'main,[role]',
-    none: '[role]',
-    presentation: '[role]'
-  }};
-  return map[role] || '';
-}};
-const selector = roleSelector(String(payload.role || ''));
-if (!selector) return {{ ok: false, type: 'fallback' }};
-const cacheKey = '__rustwrightSimpleRoleCacheV1';
-let cacheState = window[cacheKey];
-if (!cacheState || cacheState.document !== document) {{
-  cacheState = {{
-    document,
-    items: null,
-    observer: null,
-  }};
-  try {{
-    cacheState.observer = new MutationObserver(() => {{
-      cacheState.items = null;
-    }});
-    cacheState.observer.observe(document, {{
-      subtree: true,
-      childList: true,
-      attributes: true,
-      characterData: true,
-    }});
-  }} catch (_) {{}}
-  window[cacheKey] = cacheState;
-}}
-if (!cacheState.items) {{
-  cacheState.items = Array.from(document.querySelectorAll('*')).map(el => ({{
-    el,
-    role: locatorRoleOf(el),
-    visible: visibleForRole(el),
-    disabled: undefined,
-    checked: undefined,
-    name: undefined,
-  }}));
-}}
-const matches = cacheState.items.filter(item => {{
-  if (item.role !== payload.role) return false;
-  if (!payload.include_hidden && !item.visible) return false;
-  if (payload.disabled != null) {{
-    if (item.disabled === undefined) item.disabled = disabledState(item.el);
-    if (item.disabled !== payload.disabled) return false;
-  }}
-  if (payload.checked != null) {{
-    if (item.checked === undefined) item.checked = checkedState(item.el, item.role);
-    if (item.checked !== payload.checked) return false;
-  }}
-  if (payload.name != null) {{
-    if (item.name === undefined) item.name = computeAccessibleName(item.el);
-    if (!includesText(item.name, payload.name, !!payload.exact)) return false;
-  }}
-  return true;
-}}).map(item => item.el);
-{action_body}
-}}"""
-
-    @staticmethod
-    @functools.lru_cache(maxsize=64)
-    def _fast_simple_role_action_script(action_body: str) -> str:
-        return f"""(payload) => {{
-const helper = window.__rustwrightSimpleRoleHelperV3;
-if (typeof helper !== 'function') return {{ ok: false, type: 'fallback' }};
-const helperResult = helper(payload);
-if (!helperResult || !helperResult.ok) return helperResult || {{ ok: false, type: 'fallback' }};
-const matches = helperResult.matches || [];
-{action_body}
-}}"""
-
-    @staticmethod
-    @functools.lru_cache(maxsize=1)
-    def _fast_simple_role_helper_install_script() -> str:
-        helper = Locator._fast_simple_role_script("return { ok: true, matches };")
-        return f"""(() => {{
-if (typeof window.__rustwrightSimpleRoleHelperV3 === 'function') return true;
-Object.defineProperty(window, '__rustwrightSimpleRoleHelperV3', {{
-  value: {helper},
-  configurable: true
-}});
-return true;
-}})()"""
-
-    def _ensure_fast_simple_role_helper(self, *, timeout: Optional[float], method: str) -> bool:
-        if getattr(self._page, "_simple_role_helper_installed", False):
-            return True
-        try:
-            _call_with_method_prefix(
-                method,
-                self._page._core.add_init_script,
-                self._fast_simple_role_helper_install_script(),
-                self._page._default_timeout if timeout is None else timeout,
-                True,
-            )
-        except Exception:
-            return False
-        self._page._simple_role_helper_installed = True
-        return True
-
     def _try_fast_simple_role_count(self, *, timeout: Optional[float]) -> Any:
         result = self._native_locator_fast_path(
             "role_count",
@@ -23613,194 +22993,6 @@ return true;
         if isinstance(result, dict) and result.get("type") == "strict":
             count = int(result.get("count") or 0)
             raise Error(f"strict mode violation: locator resolved to {count} elements while waiting for selector")
-        return _MISSING
-
-    def _try_fast_simple_role_evaluate_all(self, expression: str, arg: Any, *, method: str) -> Any:
-        payload = self._simple_role_fast_path_payload()
-        if payload is None or _argument_contains_handle(arg):
-            return _MISSING
-        if not self._ensure_fast_simple_role_helper(timeout=self._page._default_timeout, method=method):
-            return _MISSING
-        payload = {**payload, "arg": arg}
-        result = self._evaluate_simple_css_fast_path(
-            self._fast_simple_role_action_script(
-                f"""
-const __rw_fn = ({expression});
-return {{ ok: true, value: __rw_fn(matches, payload.arg) }};
-"""
-            ),
-            payload,
-            timeout=self._page._default_timeout,
-            method=method,
-        )
-        if isinstance(result, dict) and result.get("ok"):
-            return result.get("value")
-        return _MISSING
-
-    def _try_fast_simple_test_id_evaluate_all(self, expression: str, arg: Any, *, method: str) -> Any:
-        if _argument_contains_handle(arg):
-            return _MISSING
-        spec = self._spec
-        if spec.get("kind") != "test_id":
-            return _MISSING
-        attribute = spec.get("attribute")
-        matcher = spec.get("value")
-        if not isinstance(attribute, str):
-            return _MISSING
-        payload = {
-            "attribute": attribute,
-            "matcher": matcher,
-            "arg": arg,
-            "index": self._index,
-            "explicit_index": bool(self._explicit_index),
-        }
-        result = self._evaluate_simple_css_fast_path(
-            f"""(payload) => {{
-try {{
-  const allElements = Array.from(document.querySelectorAll('*'));
-  for (const el of allElements) {{
-    if (el.shadowRoot) return {{ ok: false, type: 'fallback' }};
-  }}
-  const matcher = payload.matcher;
-  let regex = null;
-  if (matcher && typeof matcher === 'object' && matcher.kind === 'regex') {{
-    regex = new RegExp(String(matcher.pattern || ''), String(matcher.flags || ''));
-  }}
-  let matches = allElements.filter(el => {{
-    const value = el.getAttribute(String(payload.attribute || ''));
-    if (value == null) return false;
-    if (regex) return regex.test(value);
-    return value === String(matcher ?? '');
-  }});
-  if (payload.explicit_index) {{
-    let index = Number(payload.index || 0);
-    if (index < 0) index = matches.length + index;
-    matches = matches[index] ? [matches[index]] : [];
-  }}
-  const __rw_fn = ({expression});
-  return {{ ok: true, value: __rw_fn(matches, payload.arg) }};
-}} catch (_) {{
-  return {{ ok: false, type: 'fallback' }};
-}}
-}}""",
-            payload,
-            timeout=self._page._default_timeout,
-            method=method,
-        )
-        if isinstance(result, dict) and result.get("ok"):
-            return result.get("value")
-        return _MISSING
-
-    def _try_fast_simple_text_evaluate_all(self, expression: str, arg: Any, *, method: str) -> Any:
-        if _argument_contains_handle(arg):
-            return _MISSING
-        spec = self._spec
-        base_selector: Optional[str] = None
-        text_spec = spec
-        if spec.get("kind") == "descendant":
-            base = spec.get("base")
-            inner = spec.get("inner")
-            if not (isinstance(base, dict) and base.get("kind") == "css" and isinstance(inner, dict)):
-                return _MISSING
-            if any(base.get(key) is not None for key in ("visible", "has_text", "text_pseudo", "layout")):
-                return _MISSING
-            if not isinstance(base.get("selector"), str):
-                return _MISSING
-            base_selector = str(base.get("selector"))
-            text_spec = inner
-        if not isinstance(text_spec, dict) or text_spec.get("kind") != "text_selector":
-            return _MISSING
-        if text_spec.get("internal") is not True:
-            return _MISSING
-        payload = {
-            "base_selector": base_selector,
-            "text": text_spec.get("text"),
-            "exact": bool(text_spec.get("exact")),
-            "arg": arg,
-            "index": self._index,
-            "explicit_index": bool(self._explicit_index),
-        }
-        result = self._evaluate_simple_css_fast_path(
-            f"""(payload) => {{
-try {{
-  const allElements = Array.from(document.querySelectorAll('*'));
-  for (const el of allElements) {{
-    if (el.shadowRoot) return {{ ok: false, type: 'fallback' }};
-  }}
-  const normalize = value => String(value ?? '').replace(/[\\u200b\\u00ad]/g, '').replace(/\\s+/g, ' ').trim();
-  const elementText = node => {{
-    if (!node) return '';
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-    if (node.nodeType !== Node.ELEMENT_NODE) return '';
-    const tag = node.tagName || '';
-    const type = String(node.getAttribute('type') || '').toLowerCase();
-    if (tag === 'INPUT') {{
-      if (['button', 'submit', 'reset'].includes(type)) return node.value || (type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : '');
-      if (type === 'image') return node.getAttribute('alt') || node.getAttribute('title') || node.value || '';
-      return '';
-    }}
-    if (tag === 'TEXTAREA') return node.value || node.textContent || '';
-    let text = '';
-    for (const child of node.childNodes) text += elementText(child);
-    return text;
-  }};
-  const matcher = payload.text;
-  let regex = null;
-  if (matcher && typeof matcher === 'object' && matcher.kind === 'regex') {{
-    regex = new RegExp(String(matcher.pattern || ''), String(matcher.flags || ''));
-  }}
-  const matchesText = text => {{
-    if (regex) return regex.test(text);
-    const normalized = normalize(text);
-    const needle = normalize(matcher);
-    if (payload.exact) return normalized === needle;
-    return normalized.toLowerCase().includes(needle.toLowerCase());
-  }};
-  const isSmallestMatch = el => {{
-    if (!matchesText(elementText(el))) return false;
-    for (const child of Array.from(el.children || [])) {{
-      if (matchesText(elementText(child))) return false;
-    }}
-    return true;
-  }};
-  const pushUnique = (items, seen, el) => {{
-    if (!seen.has(el)) {{
-      seen.add(el);
-      items.push(el);
-    }}
-  }};
-  const selected = [];
-  const seen = new Set();
-  if (payload.base_selector) {{
-    for (const base of Array.from(document.querySelectorAll(String(payload.base_selector)))) {{
-      if (isSmallestMatch(base)) pushUnique(selected, seen, base);
-      for (const el of Array.from(base.querySelectorAll('*'))) {{
-        if (isSmallestMatch(el)) pushUnique(selected, seen, el);
-      }}
-    }}
-  }} else {{
-    for (const el of allElements) {{
-      if (isSmallestMatch(el)) selected.push(el);
-    }}
-  }}
-  let matches = selected;
-  if (payload.explicit_index) {{
-    let index = Number(payload.index || 0);
-    if (index < 0) index = matches.length + index;
-    matches = matches[index] ? [matches[index]] : [];
-  }}
-  const __rw_fn = ({expression});
-  return {{ ok: true, value: __rw_fn(matches, payload.arg) }};
-}} catch (_) {{
-  return {{ ok: false, type: 'fallback' }};
-}}
-}}""",
-            payload,
-            timeout=self._page._default_timeout,
-            method=method,
-        )
-        if isinstance(result, dict) and result.get("ok"):
-            return result.get("value")
         return _MISSING
 
     def _raise_if_frame_locator_in_composite(self, method: str) -> None:
@@ -23930,6 +23122,13 @@ return null;
         return _decode_json_result_json(result)
 
     @staticmethod
+    def _screenshot_box(info: dict[str, Any]) -> Optional[dict[str, Any]]:
+        box = info.get("rect")
+        if info.get("has_layout") and isinstance(box, dict) and box["width"] > 0 and box["height"] > 0:
+            return box
+        return None
+
+    @staticmethod
     def _state_matches(info: dict[str, Any], state: str) -> bool:
         if state == "attached":
             return bool(info.get("attached"))
@@ -24024,12 +23223,15 @@ return null;
                     f"strict mode violation: locator resolved to {count} elements while trying to {action}"
                 )
             if self._state_matches(last_info, state) and (not requires_stable or bool(last_info.get("stable"))):
-                return last_info
+                if action != "screenshot" or self._screenshot_box(last_info):
+                    return last_info
             if time.monotonic() >= deadline:
                 break
             _sleep_until_next_poll(deadline)
 
         count = int(last_info.get("count") or 0)
+        if action == "screenshot" and last_info.get("visible") and not self._screenshot_box(last_info):
+            raise TimeoutError("Node is either not visible or not an HTMLElement")
         detail = "no element matched" if count == 0 else f"last state was {last_info}"
         raise TimeoutError(
             f"timed out waiting for locator to be {state} while trying to {action}; {detail}"
@@ -24143,12 +23345,7 @@ return null;
                 receiver.dispose()
         arg_json = "undefined" if arg is None else json.dumps(arg)
         return self._eval(
-            f"""
-if (!el) throw new Error('No element matches locator');
-const __rw_fn = ({expression});
-const __rw_arg = {arg_json};
-return __rw_fn(el, __rw_arg);
-""",
+            self._locator_callback(expression, arg_json),
             timeout,
             method=method,
         )
@@ -24180,12 +23377,7 @@ return __rw_fn(el, __rw_arg);
                 self._page._core.locator_eval_handle,
                 _json(self._spec),
                 self._index,
-                f"""
-if (!el) throw new Error('No element matches locator');
-const __rw_fn = ({expression});
-const __rw_arg = {arg_json};
-return __rw_fn(el, __rw_arg);
-""",
+                self._locator_callback(expression, arg_json),
                 self._page._default_timeout if timeout is None else timeout,
             )
         )
@@ -24213,37 +23405,16 @@ return __rw_fn(el, __rw_arg);
             elements = self.element_handles()
             try:
                 return self._page._evaluate_with_method(
-                    f"""
-(payload) => {{
-  const __rw_fn = ({expression});
-  return __rw_fn(payload.elements, payload.arg);
-}}
-""",
+                    f"(fn => payload => fn(payload.elements, payload.arg))(({expression}\n))",
                     {"elements": elements, "arg": arg},
                     method=method,
                 )
             finally:
                 for element in elements:
                     element.dispose()
-        fast_result = self._try_fast_simple_role_evaluate_all(expression, arg, method=method)
-        if fast_result is not _MISSING:
-            return fast_result
-        fast_result = self._try_fast_simple_test_id_evaluate_all(expression, arg, method=method)
-        if fast_result is not _MISSING:
-            return fast_result
-        fast_result = self._try_fast_simple_text_evaluate_all(expression, arg, method=method)
-        if fast_result is not _MISSING:
-            return fast_result
-        fast_result = self._try_fast_simple_label_evaluate_all(expression, arg, method=method)
-        if fast_result is not _MISSING:
-            return fast_result
         arg_json = "undefined" if arg is None else json.dumps(arg)
         return self._eval(
-            f"""
-const __rw_fn = ({expression});
-const __rw_arg = {arg_json};
-return __rw_fn(matches, __rw_arg);
-""",
+            self._locator_callback(expression, arg_json, many=True),
             method=method,
         )
 
@@ -24797,40 +23968,6 @@ return {
 
 
 
-    def _label_fast_path_payload(self) -> Optional[dict[str, Any]]:
-        spec = self._spec
-        base_selector: Optional[str] = None
-        if spec.get("kind") == "descendant":
-            base = spec.get("base")
-            inner = spec.get("inner")
-            if not (isinstance(base, dict) and isinstance(inner, dict)):
-                return None
-            if base.get("kind") != "css" or any(
-                base.get(key) is not None for key in ("visible", "has_text", "text_pseudo", "layout")
-            ):
-                return None
-            raw_base_selector = base.get("selector")
-            if not isinstance(raw_base_selector, str):
-                return None
-            base_selector = raw_base_selector
-            spec = inner
-        if (
-            self._explicit_index
-            or spec.get("kind") != "label"
-            or getattr(self._page, "_locator_handlers", None)
-        ):
-            return None
-        value = spec.get("value")
-        if not isinstance(value, (str, dict)):
-            return None
-        return {
-            "label": value,
-            "exact": bool(spec.get("exact")),
-            "strict": bool(self._strict),
-            "index": int(self._index),
-            "base_selector": base_selector,
-        }
-
     def _placeholder_fast_path_payload(self) -> Optional[dict[str, Any]]:
         spec = self._spec
         if (
@@ -24848,85 +23985,6 @@ return {
             "strict": bool(self._strict),
             "index": int(self._index),
         }
-
-    @staticmethod
-    def _fast_label_control_script(action_body: str) -> str:
-        return f"""(payload) => {{
-const allElements = document.querySelectorAll('*');
-for (let i = 0; i < allElements.length; i++) {{
-  if (allElements[i].shadowRoot) return {{ ok: false, type: 'fallback' }};
-}}
-const normalize = value => String(value ?? '').replace(/[\\u200b\\u00ad]/g, '').replace(/\\s+/g, ' ').trim();
-const includesText = (value, needle, exact) => {{
-  const raw = String(value ?? '');
-  if (needle && typeof needle === 'object' && needle.kind === 'regex') {{
-    try {{
-      return new RegExp(String(needle.pattern || ''), String(needle.flags || '')).test(raw);
-    }} catch (_) {{
-      return false;
-    }}
-  }}
-  const left = normalize(value);
-  const right = normalize(needle);
-  return exact ? left === right : left.toLowerCase().includes(right.toLowerCase());
-}};
-const visible = el => {{
-  if (!el || !el.isConnected) return false;
-  const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-  const style = view.getComputedStyle(el);
-  if (style.visibility === 'hidden' || style.display === 'none') return false;
-  const rect = el.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0;
-}};
-const disabledState = el => {{
-  if (typeof el.matches === 'function' && el.matches(':disabled')) return true;
-  let current = el;
-  while (current && current.nodeType === 1) {{
-    if (String(current.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return true;
-    current = current.parentElement;
-  }}
-  return false;
-}};
-const referencedNodeText = node => {{
-  const tag = node && node.tagName || '';
-  const type = String(node && node.getAttribute('type') || '').toLowerCase();
-  if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type)) return node.value || '';
-  return node ? node.textContent || node.innerText || '' : '';
-}};
-const addUnique = (items, el) => {{
-  if (el && el.nodeType === 1 && !items.includes(el)) items.push(el);
-}};
-const labelledByMatches = el => {{
-  const doc = el.ownerDocument || document;
-  return String(el.getAttribute('aria-labelledby') || '')
-    .split(/\\s+/)
-    .filter(Boolean)
-    .some(id => {{
-      const node = doc.getElementById(id);
-      return node && includesText(referencedNodeText(node), payload.label, !!payload.exact);
-    }});
-}};
-const nativeLabelMatches = el => {{
-  if (!el.labels || !el.labels.length) return false;
-  return Array.from(el.labels).some(label => includesText(label.textContent || label.innerText || '', payload.label, !!payload.exact));
-}};
-const matchesLabel = el => {{
-  if (el.hasAttribute('aria-label') && includesText(el.getAttribute('aria-label'), payload.label, !!payload.exact)) return true;
-  if (el.hasAttribute('aria-labelledby') && labelledByMatches(el)) return true;
-  return nativeLabelMatches(el);
-}};
-const matches = [];
-const roots = payload.base_selector ? Array.from(document.querySelectorAll(String(payload.base_selector))) : [document];
-for (const root of roots) {{
-  for (const el of Array.from(root.querySelectorAll('*'))) {{
-    if (matchesLabel(el)) addUnique(matches, el);
-  }}
-}}
-if (payload.strict && matches.length > 1) return {{ ok: false, type: 'strict', count: matches.length }};
-const el = matches[Number(payload.index || 0)] || null;
-if (!el && payload.needs_element !== false) return {{ ok: false, type: 'fallback' }};
-{action_body}
-}}"""
 
     def _try_fast_simple_label_count(self, *, timeout: Optional[float]) -> Any:
         result = self._native_locator_fast_path(
@@ -24954,32 +24012,6 @@ if (!el && payload.needs_element !== false) return {{ ok: false, type: 'fallback
             count = int(result.get("count") or 0)
             raise Error(f"strict mode violation: locator resolved to {count} elements while trying to get attribute")
         return _MISSING
-
-    def _try_fast_simple_label_evaluate_all(self, expression: str, arg: Any, *, method: str) -> Any:
-        if _argument_contains_handle(arg):
-            return _MISSING
-        payload = self._label_fast_path_payload()
-        if payload is None:
-            return _MISSING
-        result = self._evaluate_simple_css_fast_path(
-            self._fast_label_control_script(
-                f"""
-const __rw_fn = ({expression});
-return {{ ok: true, value: __rw_fn(matches, payload.arg) }};
-"""
-            ),
-            {**payload, "arg": arg, "strict": False, "needs_element": False},
-            timeout=self._page._default_timeout,
-            method=method,
-        )
-        if isinstance(result, dict) and result.get("ok"):
-            return result.get("value")
-        return _MISSING
-
-
-
-
-
 
     def _fill(self, value: str, *, action: str, timeout: Optional[float] = None, force: Optional[bool] = None) -> None:
         self._raise_if_frame_locator_in_composite(f"Locator.{action}")
@@ -26013,7 +25045,7 @@ return { ok: false };
             raise Error(f"strict mode violation: locator resolved to {count} elements while trying to read input value")
         raise Error("Locator.input_value: Error: Node is not an <input>, <textarea> or <select> element")
 
-    def all_inner_texts(self) -> list[str]:
+    def all_inner_texts(self) -> list[Optional[str]]:
         self._raise_if_frame_missing("Locator.all_inner_texts")
         fast_texts = self._try_fast_simple_css_all_texts(
             property_name="innerText",
@@ -26021,8 +25053,8 @@ return { ok: false };
             method="Locator.all_inner_texts",
         )
         if fast_texts is not _MISSING:
-            return ["" if value is None else str(value) for value in fast_texts]
-        return self._eval("return matches.map(el => el.innerText || el.textContent || '');")
+            return fast_texts
+        return self._eval("return matches.map(el => el.innerText);")
 
     def all_text_contents(self) -> list[Optional[str]]:
         self._raise_if_frame_missing("Locator.all_text_contents")
@@ -26140,15 +25172,14 @@ return true;
             require_stable=True,
             stable_position_required=False,
         )
-        raw_box = state.get("rect")
-        box = raw_box if isinstance(raw_box, dict) else None
-        if box is None:
-            raise Error("No bounding box for locator screenshot")
+        box = self._screenshot_box(state)
+        if not box:
+            raise Error("Node is either not visible or not an HTMLElement")
         clip = {
             "x": float(box["x"]),
             "y": float(box["y"]),
-            "width": max(float(box["width"]), 1.0),
-            "height": max(float(box["height"]), 1.0),
+            "width": float(box["width"]),
+            "height": float(box["height"]),
             "scale": 1.0,
         }
         return self._page._screenshot(
@@ -26212,9 +25243,6 @@ return true;
         depth_literal = "null" if depth is None else str(max(int(depth), 0))
         ai_mode_literal = "true" if mode == "ai" else "false"
         if self._ensure_aria_snapshot_helper(timeout=timeout):
-            fast_value = self._try_fast_simple_css_aria_snapshot(depth=depth, mode=mode, timeout=timeout)
-            if fast_value is not _MISSING:
-                return fast_value
             body = f"""
 if (!el) throw new Error('No element matches locator');
 if (typeof window.__rustwrightAriaSnapshotHelperV1 !== 'function') {{
@@ -26289,22 +25317,22 @@ class ElementHandle(_EventEmitter):
         if self._handle._disposed:
             raise TargetClosedError(f"ElementHandle.{method}: {_TARGET_CLOSED_MESSAGE}")
         snapshot = self._handle.evaluate(
-            """(node) => {
-            const isElement = !!node && node.nodeType === Node.ELEMENT_NODE && typeof node.tagName === 'string';
+            "(node) => {" + _rustwright._LOCATOR_ANCESTORS + """
+            const isElement = !!node && typeOf(node) === 1 && typeof node.tagName === 'string';
             if (!isElement) return { is_element: false, attached: false, selector: null };
             const parts = [];
             let current = node;
-            while (current && current.nodeType === Node.ELEMENT_NODE) {
+            while (current && typeOf(current) === 1) {
                 const tag = current.tagName.toLowerCase();
                 let index = 1;
-                let sibling = current.previousElementSibling;
+                let sibling = preceding(current);
                 while (sibling) {
                     if (sibling.tagName === current.tagName) index += 1;
-                    sibling = sibling.previousElementSibling;
+                    sibling = preceding(sibling);
                 }
                 parts.unshift(`${tag}:nth-of-type(${index})`);
                 if (tag === 'html') break;
-                current = current.parentElement;
+                current = parentOf(current);
             }
             return { is_element: true, attached: !!node.isConnected, selector: parts.join(' > ') };
             }"""
@@ -26893,7 +25921,7 @@ class ElementHandle(_EventEmitter):
 
     def inner_text(self) -> Optional[str]:
         self._ensure_not_disposed("inner_text")
-        return self.evaluate("(el) => el.innerText")
+        return self.evaluate(f"el => {{{_rustwright._LOCATOR_INNER_TEXT}}}")
 
     def inner_html(self) -> Optional[str]:
         self._ensure_not_disposed("inner_html")
@@ -29094,7 +28122,7 @@ class _Expectation:
                 "expected": native_expected,
                 "array": is_array,
                 "contains": False,
-                "ignore_case": ignore_case is True,
+                "ignore_case": ignore_case,
                 "use_inner_text": bool(use_inner_text),
             },
             f"text {expected_arg!r}",
@@ -29131,7 +28159,7 @@ class _Expectation:
                 "expected": native_expected,
                 "array": is_array,
                 "contains": True,
-                "ignore_case": ignore_case is True,
+                "ignore_case": ignore_case,
                 "use_inner_text": bool(use_inner_text),
             },
             f"text containing {expected_arg!r}",
@@ -29311,7 +28339,7 @@ class _Expectation:
                 **self._native_matcher_base("attribute", strict_action="get attribute"),
                 "name": name,
                 "expected": self._native_text_matcher(expected),
-                "ignore_case": ignore_case is True,
+                "ignore_case": ignore_case,
             },
             f"attribute {name!r}",
             lambda actual: f"attribute {name!r} {expected!r}, got {actual!r}",
@@ -29411,7 +28439,7 @@ class _Expectation:
             {
                 **self._native_matcher_base("accessible_name", strict_action="assert accessible name"),
                 "expected": self._native_text_matcher(expected),
-                "ignore_case": ignore_case is True,
+                "ignore_case": ignore_case,
             },
             f"accessible name {expected!r}",
             lambda actual: f"accessible name {expected!r}, got {actual!r}",
@@ -29431,7 +28459,7 @@ class _Expectation:
             {
                 **self._native_matcher_base("accessible_description", strict_action="assert accessible description"),
                 "expected": self._native_text_matcher(expected),
-                "ignore_case": ignore_case is True,
+                "ignore_case": ignore_case,
             },
             f"accessible description {expected!r}",
             lambda actual: f"accessible description {expected!r}, got {actual!r}",
@@ -29451,7 +28479,7 @@ class _Expectation:
             {
                 **self._native_matcher_base("accessible_error", strict_action="assert accessible error message"),
                 "expected": self._native_text_matcher(expected),
-                "ignore_case": ignore_case is True,
+                "ignore_case": ignore_case,
             },
             f"accessible error message {expected!r}",
             lambda actual: f"accessible error message {expected!r}, got {actual!r}",

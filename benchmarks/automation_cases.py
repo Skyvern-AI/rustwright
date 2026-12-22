@@ -18250,32 +18250,35 @@ def input_button_submit_text_selectors_match_playwright(page):
     ids = "(els) => els.map(el => el.id)"
     assert page.get_by_text("Save").evaluate_all(ids) == ["button-input", "button"]
     assert page.get_by_text("Send").evaluate_all(ids) == ["submit-input"]
-    assert page.get_by_text("Clear").count() == 0
+    assert page.get_by_text("Clear").count() == 1
+    assert page.get_by_text("Clear").evaluate_all(ids) == ["reset-input"]
     assert page.get_by_text("Submit").count() == 0
     assert page.get_by_text("Reset").count() == 0
     assert page.get_by_text("Typed Text").count() == 0
     assert page.get_by_text("Area Text").evaluate_all(ids) == ["textarea"]
     assert page.locator("text=Save").evaluate_all(ids) == ["button-input", "button"]
     assert page.locator("text=Send").evaluate_all(ids) == ["submit-input"]
-    assert page.locator("text=Clear").count() == 0
+    assert page.locator("text=Clear").count() == 1
+    assert page.locator("text=Clear").evaluate_all(ids) == ["reset-input"]
     assert page.locator("text=Submit").count() == 0
     assert page.locator("text=Reset").count() == 0
     assert page.locator('input:text("Save")').evaluate_all(ids) == ["button-input"]
     assert page.locator('input:text("Send")').evaluate_all(ids) == ["submit-input"]
-    assert page.locator('input:text("Clear")').count() == 0
+    assert page.locator('input:text("Clear")').count() == 1
+    assert page.locator('input:text("Clear")').evaluate_all(ids) == ["reset-input"]
     assert page.locator('input:text("Submit")').count() == 0
     assert page.locator('input:text("Reset")').count() == 0
     assert page.locator('#container:has-text("Send")').get_attribute("id") == "container"
-    assert page.locator('#container:has-text("Clear")').count() == 0
+    assert page.locator('#container:has-text("Clear")').count() == 1
     assert page.locator("#container").filter(has_text="Send").get_attribute("id") == "container"
-    assert page.locator("#container").filter(has_not_text="Clear").get_attribute("id") == "container"
+    assert page.locator("#container").filter(has_not_text="Clear").count() == 0
     expect(page.locator("#button-input")).to_have_text("Save")
     expect(page.locator("#button-input")).to_contain_text("av")
     expect(page.locator("#submit-input")).to_have_text("Send")
     expect(page.locator("#submit-input")).to_contain_text("en")
-    expect(page.locator("#reset-input")).not_to_have_text("Clear")
-    expect(page.locator("#reset-input")).not_to_contain_text("le")
-    expect(page.locator("input")).to_have_text(["Save", "Send", "", "", "", ""])
+    expect(page.locator("#reset-input")).to_have_text("Clear")
+    expect(page.locator("#reset-input")).to_contain_text("le")
+    expect(page.locator("input")).to_have_text(["Save", "Send", "Clear", "", "", ""])
     expect(page.locator("input")).to_contain_text(["Save", "Send"])
 
 
