@@ -236,7 +236,7 @@ async def _run_sync_call(func: Callable[..., Any], /, *args: Any, **kwargs: Any)
 async def _await_native(awaitable: Any) -> Any:
     try:
         return await awaitable
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, OSError):
         raise
     except Exception as exc:
         raise _translate_error(exc) from None
@@ -937,6 +937,9 @@ class AsyncPlaywright(_AsyncPlaywrightGeneratedMixin, _AsyncWrapper):
         self._webkit = AsyncBrowserType(sync_obj.webkit)
         self._request = AsyncAPIRequest(sync_obj.request)
         self._selectors = AsyncSelectors(sync_obj.selectors)
+
+    def __getitem__(self, name: str) -> AsyncBrowserType:
+        return getattr(self, self._sync[name].name)
 
     @property
     def chromium(self) -> AsyncBrowserType:
