@@ -177,6 +177,9 @@ All notable user-facing changes to Rustwright are documented in this file.
   lost connections before each read. Negated assertions no longer pass when
   a read fails. Once the locator finds an element, `to_be_checked()` reports
   an error if you pass both `indeterminate=True` and a `checked` value.
+- In Python, invalid role names produce a single `InvalidSelectorError` prefix.
+  If no element matches, `to_have_js_property()` reports the missing element
+  even when negated.
 - `or_()` and CSS lists follow document order across open shadow roots. `and_()`
   follows its right operand. Custom selectors return each element once.
 - Visibility checks handle closed details, list boxes, `content-visibility` and
@@ -209,24 +212,52 @@ All notable user-facing changes to Rustwright are documented in this file.
   protocol events with `on("event", handler)` and set a timeout on `send()`.
   Frame sessions now attach to the frame's own target.
   Dropping a browser with an idle CDP listener no longer hangs Python.
-- Locators from console handles and navigation events target the original
-  frame, even when the page has several frames with matching elements.
-- When a request or response predicate raises an exception,
-  `context.expect_event()` reports it immediately.
-- Opening a CDP session while the browser disconnects a console history
-  reader no longer causes later reads to miss messages.
 - Element screenshots include the whole element after scrolling. Page clips
   follow the viewport and report errors for empty or invalid areas.
 - Filtered and combined locators keep their frame for actions and screenshot
   masks, including frames from another site.
+- Locators from console handles and navigation events target the original
+  frame, even when the page has several frames with matching elements.
+- When a request or response predicate raises an exception,
+  `context.expect_event()` reports it immediately.
+- You can evaluate arguments from `page.console_messages()` without a console
+  listener until the page loads a new document.
+- Opening a CDP session while the browser disconnects a console history
+  reader no longer causes later reads to miss messages.
 - Screenshot masks now cover elements in open dialogs and stay inside their
   frames when you scroll.
 - Python: `bounding_box()` measures from the main viewport and returns `None`
-  for elements without a layout box.
+  for elements without a layout box. Element handles keep their frame when
+  you locate them inside nested frames.
 - Screenshot timeouts include preparation, waiting for other captures and retries.
   If the element has no layout box, the call log explains that it is not visible.
 - Node and C: Screenshots accept `scale`. With `css`, one CSS pixel gives one pixel
   of the picture on a high-density screen.
+- Python: Frame and locator evaluations run in the document that owns the
+  element. They can use the page's JavaScript globals and pass element handles
+  between accessible frames.
+- Python: `evaluate()` preserves key order, dates, URLs, special numbers and
+  circular references. An omitted argument arrives in JavaScript as `null`.
+  It returns compatible regular expressions as `re.Pattern` and reports the
+  position of unsupported arguments.
+- Evaluation errors show line and column numbers in your JavaScript source.
+  Python reports exceptions thrown by page code as `Error`, even when the
+  message mentions a timeout or a closed session.
+- Python: An exception that page code throws during `evaluate()` no longer
+  stays in the memory of the page.
+- Page and frame reads and `wait_for_function()` retry when navigation replaces
+  the document.
+- Python: `evaluate_all()` and the other collection methods return an empty
+  list when a frame is missing.
+- Python: You can press Ctrl+C to interrupt synchronous `evaluate()` and
+  `wait_for_function()` calls.
+- Python: Locator evaluation timeouts apply to finding the element. A callback
+  can finish after that timeout. Cancelling an async evaluation stops the wait.
+- Python: Primitive handles keep their original document. A property that
+  contains a promise returns a handle without waiting for the promise.
+- Python: `dispatch_event()` accepts handles such as `DataTransfer` and
+  creates touch, pointer, focus, drag, wheel and device events. Its timeout
+  covers both finding the element and dispatching the event.
 
 ## [0.3.3] - 2026-12-20
 
