@@ -215,6 +215,18 @@ All notable user-facing changes to Rustwright are documented in this file.
   `context.expect_event()` reports it immediately.
 - Opening a CDP session while the browser disconnects a console history
   reader no longer causes later reads to miss messages.
+- Element screenshots include the whole element after scrolling. Page clips
+  follow the viewport and report errors for empty or invalid areas.
+- Filtered and combined locators keep their frame for actions and screenshot
+  masks, including frames from another site.
+- Screenshot masks now cover elements in open dialogs and stay inside their
+  frames when you scroll.
+- Python: `bounding_box()` measures from the main viewport and returns `None`
+  for elements without a layout box.
+- Screenshot timeouts include preparation, waiting for other captures and retries.
+  If the element has no layout box, the call log explains that it is not visible.
+- Node and C: Screenshots accept `scale`. With `css`, one CSS pixel gives one pixel
+  of the picture on a high-density screen.
 
 ## [0.3.3] - 2026-12-20
 
