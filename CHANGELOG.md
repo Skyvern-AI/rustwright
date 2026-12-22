@@ -100,6 +100,11 @@ All notable user-facing changes to Rustwright are documented in this file.
 - `Locator.type()`, `Page.type()`, `Frame.type()` and `ElementHandle.type()`
   now apply the keys and modifiers you hold with `keyboard.down()`, as
   `press_sequentially()` does.
+- Page scripts can no longer see or call the internal function
+  `window.__rustwright_dispatch__`. It was visible in a document after `fill()`
+  or `select_option()`, in the first document of a page (for example after
+  `set_content()`), and in a page that Rustwright attached to. A page could
+  detect Rustwright by this name.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 
