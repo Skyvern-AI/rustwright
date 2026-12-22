@@ -220,7 +220,7 @@ impl Store {
 }
 
 enum Command {
-    Attach,
+    Attach(String),
     Detach,
     Read(u64),
     ReaderDisable(u64),
@@ -348,15 +348,20 @@ fn send(client: &CdpClient, session: Option<&str>, method: &str, params: Value) 
         tracker: None,
         diagnostic_id: None,
     };
-    if client.write_tx.send(outgoing).is_err() {
-        client.mark_closed();
-        return None;
-    }
+    // The writer closes the connection. Re-entering shutdown here would
+    // take the transport gate and runtime lock that the caller already holds.
+    client.write_tx.send(outgoing).ok()?;
     client.record_sent_command(method);
     Some(id)
 }
 
 impl HistoryReaders {
+    pub(super) fn is_attaching(&self) -> bool {
+        self.pending
+            .values()
+            .any(|(_, command)| matches!(command, Command::Attach(_)))
+    }
+
     fn send_overrides(&self, reader: &str, media: Option<&str>, offline: Option<bool>) {
         let Some(client) = self.client.upgrade() else {
             return;
@@ -443,7 +448,7 @@ impl HistoryReaders {
         let success = reply.get("error").is_none();
         match command {
             Command::Detach => self.lost(&session),
-            Command::Attach => {
+            Command::Attach(_) => {
                 let reader = reply["result"]["sessionId"]
                     .as_str()
                     .filter(|id| !id.is_empty() && *id != session);
@@ -569,9 +574,13 @@ impl CdpRuntimeState {
             json!({"targetId": page.target_id, "flatten": true}),
         )?;
         history.state.lock().unwrap().attaching = true;
-        self.history_readers
-            .pending
-            .insert(id, (page.session_id.clone(), Command::Attach));
+        self.history_readers.pending.insert(
+            id,
+            (
+                page.session_id.clone(),
+                Command::Attach(page.target_id.clone()),
+            ),
+        );
         Some(())
     }
 
@@ -580,8 +589,22 @@ impl CdpRuntimeState {
             // Releases and late private replies have no pending entry.
             return id % 2 == 0 && id < super::SERIALIZER_RELEASE_ID_START;
         };
-        if matches!(command, Command::Detach) {
+        let mut payload = payload;
+        if matches!(command, Command::Attach(_)) {
+            if let Some(reader) = payload["result"]["sessionId"].as_str() {
+                if reader.is_empty()
+                    || reader == session
+                    || Some(reader) == self.target_tracking_session.as_deref()
+                    || self.session_realms.contains_key(reader)
+                    || !self.users.claim_reader(reader)
+                {
+                    payload = &Value::Null;
+                }
+            }
+            self.finish_attachment();
+        } else if matches!(command, Command::Detach) {
             self.session_realms.remove(&session);
+            self.users.reader_detached(&session);
         }
         let private = !matches!(command, Command::Enable | Command::Disable);
         self.history_readers.reply(
@@ -591,6 +614,39 @@ impl CdpRuntimeState {
             self.target_tracking_session.as_deref(),
         );
         private
+    }
+
+    // On browsers without a tracking session, a history attachment is
+    // announced on the root connection shared with fallback CDP listeners.
+    pub(super) fn history_notice(&mut self, event: &Value) -> bool {
+        let Some(child) = event["params"]["sessionId"].as_str() else {
+            return false;
+        };
+        let parent = event["sessionId"].as_str();
+        if parent.is_some() && parent != self.target_tracking_session.as_deref() {
+            return false;
+        }
+        let reader = self.history_readers.readers.contains_key(child);
+        match event["method"].as_str() {
+            Some("Target.detachedFromTarget") if reader => self.ingest_history_event(event),
+            Some("Target.detachedFromTarget") if parent.is_some() => {
+                self.users.detached_while_attaching(child)
+            }
+            Some("Target.attachedToTarget") if reader => true,
+            Some("Target.attachedToTarget") if event["params"]["waitingForDebugger"] != true => {
+                let info = &event["params"]["targetInfo"];
+                let root_reader = self.target_tracking_session.is_none()
+                    && self.history_readers.pending.values().any(|(_, command)| {
+                        matches!(command, Command::Attach(target) if info["targetId"] == target.as_str())
+                    });
+                if parent.is_some() || root_reader {
+                    self.users.quarantine(child);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn ingest_history_event(&mut self, event: &Value) -> bool {
@@ -605,6 +661,7 @@ impl CdpRuntimeState {
                 }
                 if sessions.readers.contains_key(id) {
                     sessions.lost(id);
+                    self.users.reader_detached(id);
                     self.session_realms.remove(id);
                     return true;
                 }
