@@ -4,6 +4,11 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Python: The local address behind `expose_function()`, `expose_binding()` and
+  `route_web_socket()` now contains a random secret for each page.
+
 ## [0.3.3] - 2026-12-20
 
 ### Changed
