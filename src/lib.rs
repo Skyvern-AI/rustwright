@@ -55,6 +55,7 @@ mod new_targets;
 #[cfg(any(feature = "python", test))]
 mod page_history;
 mod screenshot;
+mod selector;
 mod startup_timing;
 mod telemetry;
 #[cfg(any(feature = "python", test))]
@@ -754,7 +755,7 @@ const snapshot = () => {
   const hasLayout = attached && el.getClientRects().length > 0;
   return {
     count: matches.length,
-    frame_strict_violation: strictFrameViolation,
+    frame_strict_violation: null,
     attached,
     visible: visibleState,
     enabled: attached && !disabled,
@@ -913,10 +914,7 @@ const assertionJsPropertyEqual = (expected, actual) => {
 
 const assertionTargetResult = () => {
   let log;
-  if (strictFrameViolation && strictFrameViolation.count > 1) {
-    const selector = strictFrameViolation.selector || 'iframe';
-    log = `strict mode violation: locator("${selector}") resolved to ${strictFrameViolation.count} elements`;
-  } else if (matcher.strict && matches.length > 1) {
+  if (matcher.strict && matches.length > 1) {
     log = `strict mode violation: locator resolved to ${matches.length} elements while trying to ${matcher.strict_action || 'assert'}`;
   } else if (!el && matcher.kind !== 'count' && !matcher.array) {
     const { kind, expected, negated } = matcher;
@@ -1058,7 +1056,7 @@ return { passed: matcher.negated ? !condition : condition, actual, log: '' };
 const LOCATOR_FILL_TEMPLATE: &str = r#"
 const info = {
   count: matches.length,
-  frame_strict_violation: strictFrameViolation,
+  frame_strict_violation: null,
   attached: !!el,
 };
 const strict = __STRICT__;
@@ -1115,7 +1113,7 @@ if (pendingFillGuard && pendingFillGuard.precursorReceived) {
     };
   }
 }
-if (strict && (strictFrameViolation || matches.length > 1)) {
+if (strict && matches.length > 1) {
   return { ok: false, type: 'strict', info };
 }
 if (!el) return { ok: false, type: 'pending', info };
@@ -1824,7 +1822,7 @@ fn simple_css_fast_spec(spec: &Value) -> bool {
         _ => return false,
     };
     css.get("selector").and_then(Value::as_str).is_some()
-        && !["visible", "has_text", "text_pseudo", "layout"]
+        && !["visible", "has_text"]
             .iter()
             .any(|key| object_field_is_present(css, key))
 }
@@ -1847,9 +1845,11 @@ fn simple_role_fast_spec(spec: &Value, explicit_index: bool) -> bool {
     if explicit_index || spec.get("kind").and_then(Value::as_str) != Some("role") {
         return false;
     }
-    if ["selected", "expanded", "pressed", "level"]
-        .iter()
-        .any(|key| object_field_is_present(spec, key))
+    if [
+        "selected", "expanded", "pressed", "level", "levels", "patterns",
+    ]
+    .iter()
+    .any(|key| object_field_is_present(spec, key))
     {
         return false;
     }
@@ -8599,7 +8599,7 @@ multiline-compatible = """4.5.6"""
         }
         assert!(!SHADOW_PIERCING_QUERY_HELPER.contains(r#"/\s/"#));
         assert!(!SHADOW_PIERCING_QUERY_HELPER.contains(".trim()"));
-        assert!(SHADOW_PIERCING_QUERY_HELPER.contains("const lex = text =>"));
+        assert!(SHADOW_PIERCING_QUERY_HELPER.contains("const lex = (text, diagnose = false) =>"));
         assert!(SHADOW_PIERCING_QUERY_HELPER.contains("const parseSelectorList ="));
         assert!(SHADOW_PIERCING_QUERY_HELPER.contains("const matchesComplex ="));
         assert!(SHADOW_PIERCING_QUERY_HELPER.contains("const matchesRelative ="));
@@ -8621,6 +8621,7 @@ multiline-compatible = """4.5.6"""
         let fast = locator_script(&locator_json, 0, "return matches.length;");
         assert!(fast.contains(&expected_spec));
         assert_eq!(fast.matches("const queryAllDeep =").count(), 1);
+        assert!(!fast.contains("createCssEvaluator"));
 
         let full_json = json!({
             "kind": "filtered",
@@ -8631,6 +8632,18 @@ multiline-compatible = """4.5.6"""
         let full = locator_script(&full_json, 0, "return matches.length;");
         assert!(full.contains(&format!("const spec = {full_json};")));
         assert_eq!(full.matches("const queryAllDeep =").count(), 1);
+        assert_eq!(full.matches("const lex =").count(), 1);
+        assert_eq!(full.matches("const createCssEvaluator =").count(), 1);
+        for (selector, extended) in [
+            (r#"[data-label=":visible"]"#, false),
+            (r#"button:\74 ext("Save")"#, true),
+            ("section:has(div:has(button))", true),
+        ] {
+            let spec = selector_to_locator_json(selector).unwrap();
+            let runtime = locator_template(&spec, "return el;").runtime();
+            assert_eq!(runtime.installer.contains("createCssEvaluator"), extended);
+            assert!(!runtime.declarations.contains("createCssEvaluator"));
+        }
     }
 
     #[test]
@@ -8642,7 +8655,7 @@ multiline-compatible = """4.5.6"""
             "this",
         );
         assert!(script.contains("const locatorRoot = this;"));
-        assert!(script.contains("allIn(current, locatorRoot)"));
+        assert!(script.contains("checkedQuery(current, locatorRoot)"));
     }
 
     #[test]
@@ -9497,19 +9510,36 @@ multiline-compatible = """4.5.6"""
         );
     }
 
-    #[test]
-    fn native_frame_strict_violation_uses_raw_selector_quoting() {
-        let error = strict_violation_error(
-            &json!({
-                "frame_strict_violation": {
-                    "count": 2,
-                    "selector": "iframe[title=\"quoted\"]",
-                },
-            }),
-            true,
-            "click",
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn strict_frame_owner_count_reports_the_original_selector() {
+        let mut harness = navigation_test_harness(4);
+        warm_main_frame_cache(&harness.page);
+        let locator = json!({
+            "kind": "filtered",
+            "base": {
+                "kind": "frame",
+                "frame_selector": r#"iframe[title="quoted"]"#,
+                "frame_strict": true,
+                "inner": {"kind": "css", "selector": "button"}
+            },
+            "visible": true
+        })
+        .to_string();
+        let mut resolution = Box::pin(resolve_locator_action_session(
+            Arc::clone(&harness.page),
+            &locator,
+            OperationDeadline::new(Duration::from_secs(1)),
+        ));
+        assert!(futures_util::poll!(&mut resolution).is_pending());
+        let probe = harness.next_command("Runtime.evaluate").await;
+        assert!(probe["params"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains("if (true && candidates.length > 1) return candidates.length;"));
+        harness.reply(&probe, json!({"result": {"type": "number", "value": 2}}));
+        let error = resolution.await.err().expect("ambiguous frame owner");
+        assert!(matches!(error, RwError::StrictViolation(_)));
+        assert!(harness.try_next_command_any().is_none());
         assert_eq!(
             error.to_string(),
             "strict mode violation: locator(\"iframe[title=\"quoted\"]\") resolved to 2 elements"
@@ -9668,7 +9698,9 @@ multiline-compatible = """4.5.6"""
             .unwrap();
         let selection = strict.find("let frameIndex = -1;").unwrap();
         assert!(candidates < strict_check);
-        assert!(strict_check < selection);
+        let type_check = strict.find("<iframe> was expected").unwrap();
+        assert!(strict_check < type_check && type_check < selection);
+        assert!(!strict.contains("matches.filter"));
 
         let non_strict = frame_owner_resolution_body(0, false);
         assert!(
@@ -14839,10 +14871,9 @@ return this.dataset.mainWorldOverride === "observed";
             let action = harness.next_command("Runtime.callFunctionOn").await;
             methods.push("Runtime.callFunctionOn".to_string());
             assert_eq!(action["params"]["objectId"], "steady-main-serializer");
-            assert!(action["params"]["functionDeclaration"]
-                .as_str()
-                .unwrap()
-                .contains("const queryAllDeep ="));
+            let source = action["params"]["functionDeclaration"].as_str().unwrap();
+            assert!(source.contains("const queryAllDeep ="));
+            assert_eq!(source.matches("const createCssEvaluator =").count(), 1);
             harness.reply(
                 &action,
                 json!({"result": {"type": "boolean", "value": true}}),
@@ -14851,10 +14882,9 @@ return this.dataset.mainWorldOverride === "observed";
             let assertion = harness.next_command("Runtime.callFunctionOn").await;
             methods.push("Runtime.callFunctionOn".to_string());
             assert_eq!(assertion["params"]["objectId"], "steady-main-serializer");
-            assert!(!assertion["params"]["functionDeclaration"]
-                .as_str()
-                .unwrap()
-                .contains("const queryAllDeep ="));
+            let source = assertion["params"]["functionDeclaration"].as_str().unwrap();
+            assert!(!source.contains("const queryAllDeep ="));
+            assert!(!source.contains("createCssEvaluator"));
             let assertion_wire_value = json!({
                 "__rustwright_cdp_object__": 1,
                 "entries": {
@@ -44452,6 +44482,7 @@ fn scoped_locator(text: &str) -> RwResult<Value> {
         Some((chain, spec))
     }
     let spec: Value = serde_json::from_str(text)?;
+    // The parser puts frame boundaries outside its chain, scoped and layout steps.
     if text.contains("\"frame\"") {
         if let Some((chain, mut inner)) = split(spec.clone()) {
             for mut frame in chain.into_iter().rev() {
@@ -44496,6 +44527,10 @@ fn frame_owner_spec_for_chain(chain: &[Value]) -> Value {
 
 fn frame_owner_selector_spec(frame_spec: &Value) -> Value {
     if let Some(selector_spec) = frame_spec.get("frame_selector_spec") {
+        // Frame owners use an unchecked query, even when resolved in a separate context.
+        if selector_spec.get("light").is_some() || selector_spec.get("steps").is_some() {
+            return json!({"kind":"scoped","inner":selector_spec});
+        }
         return selector_spec.clone();
     }
     let selector = frame_spec
@@ -44509,8 +44544,10 @@ fn frame_owner_resolution_body(frame_index: i64, frame_strict: bool) -> String {
     format!(
         r#"
 const isFrameElement = el => el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME');
-const candidates = matches.filter(isFrameElement);
+const candidates = matches;
 if ({frame_strict} && candidates.length > 1) return candidates.length;
+const invalid = candidates.find(el => !isFrameElement(el));
+if (invalid) throw new Error(`Selector "${{spec.selector || 'frame'}}" resolved to ${{String(invalid.outerHTML).slice(0, 160)}}, <iframe> was expected`);
 let frameIndex = {frame_index};
 if (frameIndex < 0) frameIndex = candidates.length + frameIndex;
 const frame = candidates[frameIndex] || null;
@@ -45868,6 +45905,8 @@ struct LocatorAssertionResult {
     passed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     terminal: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    selector_error: bool,
     actual: Value,
     #[serde(default)]
     log: String,
@@ -45949,7 +45988,29 @@ async fn evaluate_locator_assertion_attempt(
     deadline: OperationDeadline,
 ) -> RwResult<LocatorAssertionResult> {
     let resolution = resolve_locator_session(Arc::clone(&page), &locator_json, deadline).await?;
-    let expression = cached_locator_script(&resolution.locator_json, index, &probe_body);
+    let template = locator_template(&resolution.locator_json, &probe_body);
+    let runtime = template.runtime();
+    let query = template.script(
+        &resolution.locator_json,
+        index,
+        &probe_body,
+        "document",
+        Some(runtime),
+    );
+    let expression = EvaluationExpression::Locator(
+        format!(
+            r#"(() => {{
+  try {{ return ({query}); }}
+  catch (error) {{
+    if (error?.name === 'StrictModeViolationError')
+      return {{ passed: false, terminal: true, actual: null, log: error.message }};
+    if (error?.name !== 'InvalidSelectorError') throw error;
+    return {{ passed: false, terminal: true, selector_error: true, actual: null, log: error.message }};
+  }}
+}})()"#
+        ),
+        runtime,
+    );
     let wire_json = evaluate_locator_resolution(
         EvaluationKind::EngineRead,
         &page,
@@ -46025,6 +46086,7 @@ async fn assert_locator_for_page(
     locator_assertion_result_json(&LocatorAssertionResult {
         passed: false,
         terminal: true,
+        selector_error: false,
         actual,
         log: error.to_string(),
     })
@@ -46075,6 +46137,7 @@ mod locator_assertion_tests {
             LocatorAssertionResult {
                 passed: false,
                 terminal: false,
+                selector_error: false,
                 actual: json!({"count": 3, "state": "pending"}),
                 log: "last probe".to_string(),
             }
@@ -46311,16 +46374,6 @@ fn frame_strict_violation_error(selector: &str, count: u64) -> RwError {
 fn strict_violation_error(info: &Value, strict: bool, action: &str) -> Option<RwError> {
     if !strict {
         return None;
-    }
-    if let Some(violation) = info.get("frame_strict_violation") {
-        let count = violation.get("count").and_then(Value::as_u64).unwrap_or(0);
-        if count > 1 {
-            let selector = violation
-                .get("selector")
-                .and_then(Value::as_str)
-                .unwrap_or("iframe");
-            return Some(frame_strict_violation_error(selector, count));
-        }
     }
     let count = info.get("count").and_then(Value::as_u64).unwrap_or(0);
     (count > 1).then(|| {
@@ -56940,83 +56993,20 @@ fn validate_navigation_wait_state(state: &str) -> RwResult<()> {
 }
 
 fn selector_to_locator_json(selector: &str) -> RwResult<String> {
-    let value = selector;
-    let spec = if let Some(text) = value.strip_prefix("text=") {
-        text_selector_spec(text)
-    } else if let Some(css) = value.strip_prefix("css=") {
-        json!({ "kind": "css", "selector": css })
-    } else if let Some(xpath) = value.strip_prefix("xpath=") {
-        json!({ "kind": "xpath", "selector": xpath })
-    } else if value.starts_with("//")
-        || value.starts_with(".//")
-        || value == ".."
-        || value.starts_with("../")
-    {
-        json!({ "kind": "xpath", "selector": value })
-    } else {
-        json!({ "kind": "css", "selector": value })
-    };
-    Ok(spec.to_string())
+    selector::parse(selector)
+        .and_then(selector::Selector::lower)
+        .map(|spec| spec.to_string())
+        .map_err(|error| RwError::Message(error.to_string()))
 }
 
-fn text_selector_spec(body: &str) -> Value {
-    let value = body.trim_end();
-    if value.len() >= 2 && value.starts_with('/') {
-        if let Some(slash) = value.rfind('/').filter(|index| *index > 0) {
-            return json!({
-                "kind": "text_selector",
-                "text": {
-                    "kind": "regex",
-                    "pattern": &value[1..slash],
-                    "flags": &value[slash + 1..],
-                },
-                "exact": false,
-            });
-        }
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _parse_selector(selector: &str, engines: HashMap<String, String>) -> String {
+    match selector::parse_with(selector, &engines).and_then(selector::Selector::lower) {
+        Ok(spec) => spec,
+        Err(error) => json!({"kind":"invalid_selector","message":error.to_string()}),
     }
-    let exact = value.len() >= 2
-        && value
-            .chars()
-            .next()
-            .zip(value.chars().last())
-            .map(|(first, last)| first == last && (first == '\'' || first == '"'))
-            .unwrap_or(false);
-    let text = if exact {
-        unquote_selector_argument(value)
-    } else {
-        value.to_string()
-    };
-    json!({ "kind": "text_selector", "text": text, "exact": exact })
-}
-
-fn unquote_selector_argument(value: &str) -> String {
-    let text = value.trim();
-    let quoted = text.len() >= 2
-        && text
-            .chars()
-            .next()
-            .zip(text.chars().last())
-            .map(|(first, last)| first == last && (first == '\'' || first == '"'))
-            .unwrap_or(false);
-    if !quoted {
-        return text.to_string();
-    }
-    let mut result = String::new();
-    let mut escaped = false;
-    for char in text[1..text.len() - 1].chars() {
-        if escaped {
-            result.push(char);
-            escaped = false;
-        } else if char == '\\' {
-            escaped = true;
-        } else {
-            result.push(char);
-        }
-    }
-    if escaped {
-        result.push('\\');
-    }
-    result
+    .to_string()
 }
 
 #[cfg(feature = "python")]
@@ -69933,7 +69923,7 @@ const Array = { from: globalThis.Array.from };
 const nameOf = getter('nodeName'), contains = Function.call.bind(nodeProto.contains);
 "#;
 
-// Keep one shadow-aware CSS lexer, AST, and matcher shared by every locator script.
+// Both CSS evaluators use the same lexer and compound selectors.
 // DOM discovery is iterative; recursive matching is bounded by selector AST depth.
 const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
   let cache;
@@ -69943,47 +69933,46 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
     return cache.get(node);
   };
   const resetObservation = () => { cache = undefined; };
-  const all = current => { resetObservation(); return allIn(current, locatorRoot); };
+  const all = current => { resetObservation(); return checkedQuery(current, locatorRoot); };
   const childrenOf = function* (el) {
     for (let c = firstElement(el); c; c = following(c)) yield c;
     const root = shadow(el);
     if (root) for (let c = firstShadow(root); c; c = following(c)) yield c;
   };
   const inDOMOrder = elements => {
-    const selected = new Set(elements), branch = new Set(), roots = [], result = [];
+    const selected = new Set(elements), branch = new Map(), roots = [], result = [];
     for (let el of selected) {
-      while (!branch.has(el)) {
-        branch.add(el);
-        const parent = parentOf(el);
-        if (!parent) { roots.push(el); break; }
-        el = parent;
+      let child;
+      while (el) {
+        const seen = branch.has(el);
+        if (!seen) branch.set(el, []);
+        if (child) branch.get(el).push(child);
+        if (seen) break;
+        child = el;
+        el = parentOf(el);
+        if (!el) roots.push(child);
       }
     }
     const stack = roots.reverse();
     while (stack.length) {
       const el = stack.pop();
       if (selected.has(el)) result.push(el);
-      const children = [];
-      for (const child of childrenOf(el)) if (branch.has(child)) children.push(child);
+      // A single branch needs no sorting and may come from inside a closed root.
+      const children = branch.get(el);
+      if (children.length > 1) {
+        children.length = 0;
+        for (const child of childrenOf(el)) if (branch.has(child)) children.push(child);
+      }
       while (children.length) stack.push(children.pop());
     }
     return result;
   };
-  const queryAllDeep = (root, selector, sort = true) => {
-    root = root || document;
-    const source = String(selector);
-
-    // Let the owner document's native selector parser validate before the
-    // shadow-piercing lexer runs, so native SyntaxError details take priority.
-    // XML documents do not create HTMLTemplateElement instances, so validate
-    // those selectors on a detached element owned by the original document.
-    const rootType = typeOf(root);
-    const ownerDocument = rootType === 9 ? root : root.ownerDocument || document;
-    const validationRoot = ownerDocument.contentType === 'text/html'
-      ? ownerDocument.implementation.createHTMLDocument('')
-      : ownerDocument.createElement('rustwright-selector-probe');
-    query(validationRoot, source);
-
+  const invalidSelector = message => {
+    const error = new Error(message);
+    error.name = 'InvalidSelectorError';
+    return error;
+  };
+  const parseCss = (source, { probe, nativeError, customPart }) => {
     const isCssWhitespace = char =>
       char === '\u0009' ||
       char === '\u000a' ||
@@ -70001,7 +69990,7 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
     const readEscape = (text, start) => {
       let end = start + 1;
       while (end < text.length && end <= start + 6 && /[0-9a-f]/i.test(text[end])) end++;
-      if (end === start + 1 && end < text.length) end++;
+      if (end === start + 1 && end < text.length) end += text.startsWith('\r\n', end) ? 2 : 1;
       else if (isCssWhitespace(text[end])) end += text.startsWith('\r\n', end) ? 2 : 1;
       return { raw: text.slice(start, end), end };
     };
@@ -70009,7 +69998,7 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
     const decodeEscape = raw => {
       if (!/[0-9a-f]/i.test(raw[1] || '')) return raw[1] || '\ufffd';
       const code = Number.parseInt(raw.slice(1), 16);
-      return !code || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)
+      return code > 0x10ffff
         ? '\ufffd' : String.fromCodePoint(code);
     };
 
@@ -70042,10 +70031,10 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
         value += char;
         index++;
       }
-      throw new Error('Invalid CSS selector: unterminated functional pseudo-class');
+      throw invalidSelector('Invalid CSS selector: unterminated functional pseudo-class');
     };
 
-    const lex = text => {
+    const lex = (text, diagnose = false) => {
       const tokens = [];
       let raw = '';
       let quote = '';
@@ -70084,7 +70073,7 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           continue;
         }
         if (char === ']') {
-          if (!bracketDepth) throw new Error('Invalid CSS selector: unexpected ]');
+          if (!bracketDepth) unexpected(char);
           bracketDepth--;
           raw += char;
           index++;
@@ -70095,11 +70084,18 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           index++;
           continue;
         }
+        if (diagnose && char === '#' && !/[-\w\u0080-\uffff\\]/.test(text[index + 1] || '')) unexpected(char);
+        if (char === '|') unexpected(char);
         if (char === ':') {
           let nameEnd = index + 1;
+          while (text.startsWith('/*', nameEnd)) {
+            const end = text.indexOf('*/', nameEnd + 2);
+            if (end < 0) unexpected(':');
+            nameEnd = end + 2;
+          }
           let rawName = '';
           while (nameEnd < text.length) {
-            if (/[-_a-zA-Z0-9]/.test(text[nameEnd])) {
+            if (/[-_a-zA-Z0-9\u0080-\uffff]/.test(text[nameEnd])) {
               rawName += text[nameEnd++];
               continue;
             }
@@ -70112,15 +70108,24 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
             break;
           }
           const name = rawName.toLowerCase();
+          if (name === 'visible' && text[nameEnd] !== '(') {
+            pushRaw();
+            tokens.push({ type: 'custom', name });
+            index = nameEnd;
+            continue;
+          }
           if (name === 'scope' && text[nameEnd] !== '(') {
             pushRaw();
-            tokens.push({ type: 'scope' });
+            tokens.push({ type: 'scope', name: 'scope' });
             index = nameEnd;
             continue;
           }
           if (name && text[nameEnd] === '(') {
             const parsed = readFunction(text, nameEnd);
-            if (['has', 'is', 'not', 'where'].includes(name)) {
+            if (/^(light|text|text-is|text-matches|has-text|nth-match|near|above|below|right-of|left-of)$/.test(name)) {
+              pushRaw();
+              tokens.push({ type: 'custom', name, args: parsed.value });
+            } else if (['has', 'is', 'not', 'where'].includes(name)) {
               pushRaw();
               tokens.push({ type: 'function', name, source: parsed.value });
             } else {
@@ -70147,17 +70152,17 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           continue;
         }
         if (char === '(' || char === ')')
-          throw new Error(`Invalid CSS selector: unexpected ${char}`);
+          throw invalidSelector(`Invalid CSS selector: unexpected ${char}`);
         raw += char;
         index++;
       }
       if (quote || bracketDepth)
-        throw new Error('Invalid CSS selector: unterminated string or attribute selector');
+        throw invalidSelector('Invalid CSS selector: unterminated string or attribute selector');
       pushRaw();
       return tokens;
     };
 
-    let hasRelative = false, hasScope = false;
+    let hasRelative = false, hasScope = false, leadingArm = false, flat = true;
     const parseSelectorList = (text, relative) => {
       if (relative) hasRelative = true;
       const tokens = lex(text);
@@ -70177,17 +70182,17 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
       const pushGroup = () => {
         pushCompound();
         if (!compounds.length || combinators.length + 1 !== compounds.length)
-          throw new Error('Invalid CSS selector: incomplete complex selector');
+          throw invalidSelector('Invalid CSS selector: incomplete complex selector');
         if (leading) {
-          compounds.unshift({ parts: [{ type: 'scope' }] });
+          compounds.unshift({ parts: [{ type: 'scope', name: 'scope' }] });
           combinators.unshift(leading);
         }
         const scoped = compounds.some(c => c.parts.some(p => p.type === 'scope'));
         hasScope ||= scoped;
+        flat &&= !combinators.length;
         const { native: css, parts: filters } = compounds.at(-1);
         const supplier = (!css || css === '*') && filters.find(p => p.type === 'scope' || p.name === 'is' || p.name === 'where');
-        const sibling = ['+', '~'].includes(combinators[0]) && compounds[0].parts.some(p => p.type === 'scope');
-        groups.push({ compounds, combinators, scoped, supplier, sibling });
+        groups.push({ compounds, combinators, scoped, supplier });
         compounds = [];
         combinators = [];
         leading = null;
@@ -70207,10 +70212,11 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           if (native || parts.length) {
             pushCompound();
             combinators.push(token.value);
-          } else if (relative && !compounds.length && leading == null) {
+          } else if (!compounds.length && leading == null) {
+            if (text === source) leadingArm = true;
             leading = token.value;
           } else {
-            throw new Error('Invalid CSS selector: misplaced combinator');
+            throw invalidSelector('Invalid CSS selector: misplaced combinator');
           }
           pendingSpace = false;
           continue;
@@ -70220,9 +70226,12 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           combinators.push(' ');
         }
         pendingSpace = false;
-        if (token.type === 'function') {
+        if (token.type === 'custom') {
+          if (!customPart) unexpected(':' + token.name);
+          parts.push(customPart(token, { lex, cssTrim, readEscape, decodeEscape, parseSelectorList, unexpected }));
+        } else if (token.type === 'function') {
           let selectors;
-          if (token.name === 'is' || token.name === 'where') {
+          if (probe && (token.name === 'is' || token.name === 'where')) {
             const arms = [];
             let start = 0;
             for (const part of lex(token.source)) {
@@ -70231,12 +70240,10 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
               start = part.index + 1;
             }
             arms.push(cssTrim(token.source.slice(start)));
-            const probe = rootType === 1 ? root :
-              ownerDocument.documentElement || ownerDocument.createElement('div');
             selectors = arms.flatMap(arm => {
               if (!arm) return [];
               try {
-                nativeMatch.call(probe, arm);
+                if (!/^[>+~]/.test(arm)) nativeMatch.call(probe, arm);
               } catch (_) {
                 return [];
               }
@@ -70256,36 +70263,67 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
       return groups;
     };
 
+    const unexpected = token => {
+      throw invalidSelector(`Unexpected token "${token}" while parsing css selector "${source}". Did you mean to CSS.escape it?`);
+    };
     const ast = parseSelectorList(source, false);
+    if (nativeError && !leadingArm) {
+      lex(source, true);
+      throw nativeError;
+    }
+    return { ast, hasScope, hasRelative, flat };
+  };
+  const queryAllDeep = (root, selector, sort = true, light = false) => {
+    root = root || document;
+    const source = String(selector);
+    const parentElement = light ? lightParent : parentOf;
+    // XML documents do not create HTMLTemplateElement instances, so validate
+    // those selectors on a detached element owned by the original document.
+    const rootType = typeOf(root);
+    const ownerDocument = rootType === 9 ? root : root.ownerDocument || document;
+    const validationRoot = ownerDocument.contentType === 'text/html'
+      ? ownerDocument.implementation.createHTMLDocument('')
+      : ownerDocument.createElement('rustwright-selector-probe');
+    if (source === ':scope') return [rootType === 9 ? root.documentElement : root].filter(Boolean);
+
+    let nativeError;
+    try { query(validationRoot, source); } catch (error) { nativeError = error; }
+    const probe = rootType === 1 ? root : ownerDocument.documentElement || ownerDocument.createElement('div');
+    const { ast, hasScope, hasRelative, flat } = parseCss(source, { probe, nativeError });
     // A list supplies candidates only when no native selector or earlier query does.
     const listOrder = groups => {
       if (groups.length !== 1) return groups.length > 1;
       const nested = groups[0].supplier?.selectors;
       return nested && listOrder(nested);
     };
-    const nativeOnly = !hasScope && (rootType === 9 && !hasRelative ||
-      ast.every(g => !g.combinators.length && !g.compounds[0].parts.length));
-    // Preserve the old recursive queryAllDeep order: a root's native qSA order
-    // comes first, followed by each open shadow root in host document order.
-    const reachesSibling = g => g.sibling || g.supplier?.selectors?.some(reachesSibling);
-    const searchRoot = rootType === 1 && ast.some(reachesSibling) ? parentOf(root) || root : root;
+    const nativeOnly = !hasScope && !hasRelative && flat;
+    const expands = g => g.scoped || g.supplier?.selectors?.some(expands);
+    const searchRoot = rootType === 1 && ast.some(expands) ? parentOf(root) || root : root;
+    const within = (node, scope) => {
+      while (node && node !== scope) node = parentElement(node);
+      return !!node;
+    };
+    // A compound without combinators can run natively in each tree.
+    const seed = !nativeOnly && ast.map(g => g.compounds.at(-1).native || '*');
+    const css = nativeOnly ? source : seed.includes('*') ? '*' : seed.join(',');
     const orderedElements = [];
     const roots = [searchRoot];
     while (roots.length) {
       const currentRoot = roots.pop();
       const descendants = query(currentRoot, '*');
       const shadowRoots = [];
-      if (currentRoot === searchRoot && rootType === 1 && shadow(searchRoot)) shadowRoots.push(shadow(searchRoot));
-      for (const element of descendants) {
+      if (!light && currentRoot === searchRoot && rootType === 1 && shadow(searchRoot)) shadowRoots.push(shadow(searchRoot));
+      if (!light) for (const element of descendants) {
         const nested = shadow(element);
         if (nested) shadowRoots.push(nested);
       }
-      if (currentRoot === root && !shadowRoots.length && nativeOnly)
+      if (currentRoot === root && !shadowRoots.length && !hasScope && !hasRelative && (flat || rootType === 9))
         return [...query(root, source)];
-      for (const element of descendants) orderedElements.push(element);
+      for (const element of css === '*' ? descendants : query(currentRoot, css)) orderedElements.push(element);
       for (let index = shadowRoots.length - 1; index >= 0; index--)
         roots.push(shadowRoots[index]);
     }
+    if (nativeOnly) return sort && listOrder(ast) ? inDOMOrder(orderedElements) : orderedElements;
     if (hasScope && rootType === 1 && searchRoot === root) orderedElements.unshift(root);
     const nativeCaches = new Map();
     const nativeMatches = (el, css) => {
@@ -70296,8 +70334,7 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
       return memo.get(el);
     };
     const matchesComplex = (el, g, scope, originalScope, query = true, outside = false) => {
-      // Preserve native :scope on document elements and detached roots only for direct query arms.
-      const parent = g.scoped && (parentOf(scope) || (scope === root && rootType === 1 && ast.includes(g) && ownerDocument));
+      const parent = g.scoped && parentOf(scope);
       if (parent) { originalScope ||= scope; scope = parent; outside = false; }
       // Only a query engine can supply the boundary itself as a candidate.
       const last = g.compounds.length - 1;
@@ -70320,7 +70357,7 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
         if (!i) return true;
         if (node === scope) return false;
         const op = g.combinators[i - 1];
-        const step = op === '+' || op === '~' ? preceding : parentOf;
+        const step = op === '+' || op === '~' ? preceding : parentElement;
         for (let p = step(node); p && p !== scope; p = step(p)) {
           if (matchAt(p, i - 1)) return true;
           if (op === '>' || op === '+') break;
@@ -70331,61 +70368,62 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
     };
     const matchesRelative = (scope, g, originalScope) => {
       if (originalScope && g.supplier && matchesComplex(originalScope, g, scope, originalScope, true, true)) return true;
-      const siblings = reachesSibling(g);
-      for (let start = g.sibling && !originalScope ? following(scope) : scope; start; start = siblings && following(start)) {
-        const stack = [start];
-        while (stack.length) {
-          const node = stack.pop();
-          if (matchesComplex(node, g, scope, originalScope, true, start !== scope)) return true;
-          for (const child of childrenOf(node)) stack.push(child);
-        }
-        if (start !== scope && g.combinators.length === 1 && g.combinators[0] === '+') break;
+      // A relative :has arm can refer to an earlier scope, outside this candidate.
+      const parent = expands(g) && parentOf(scope);
+      const stack = [parent || scope];
+      const css = g.compounds.at(-1).native;
+      while (stack.length) {
+        const node = stack.pop();
+        if (nativeMatches(node, css) && matchesComplex(node, g, scope, originalScope, true,
+            parent && !g.scoped && !within(node, scope))) return true;
+        for (const child of childrenOf(node)) if (!light || parentNode(child) === node) stack.push(child);
       }
       return false;
     };
     const result = orderedElements.filter(el => {
-      let p = el;
-      if (searchRoot !== root) while (p && p !== root) p = parentOf(p);
-      return ast.some(g => matchesComplex(el, g, root, null, true, !p));
+      const outside = searchRoot !== root && !within(el, root);
+      return ast.some(g => (!outside || expands(g)) && matchesComplex(el, g, root, null, true, outside));
     });
     return sort && listOrder(ast) ? inDOMOrder(result) : result;
   };
 "#;
 
 const CSS_VISIBLE: &str = r#"
-  // Only descend into nodes whose result depends on their children.
-  const collect = (root, key, read, combine, rect, extra) => {
+  const textBox = child => {
+    const doc = child.ownerDocument;
+    if (!ranges.has(doc)) ranges.set(doc, doc.createRange());
+    const range = ranges.get(doc);
+    range.selectNode(child);
+    const box = range.getBoundingClientRect();
+    range.setStart(doc, 0);
+    range.collapse(true);
+    return box.width > 0 && box.height > 0;
+  };
+  const hasContents = (root, key, read, rect) => {
     const entry = data(root);
     if (!rect && entry[key] !== undefined) return entry[key];
     const single = read(root, rect);
     if (single !== undefined) return entry[key] = single;
-    const parents = [root];
-    const add = el => {
-      if ((data(el)[key] ??= read(el)) === undefined) parents.push(el);
-    };
-    for (const el of parents) {
-      for (let n = first(el); n; n = next(n)) if (typeOf(n) === 1) add(n);
-      const nested = extra?.(el);
-      if (nested) add(nested);
-    }
-    while (parents.length) {
-      const el = parents.pop();
-      data(el)[key] = combine(el, key);
-    }
-    return entry[key];
-  };
-  const hasContents = (el, key) => {
-    for (let child = first(el); child; child = next(child)) {
-      if (typeOf(child) === 1 && data(child)[key]) return true;
-      if (typeOf(child) !== 3) continue;
-      const doc = child.ownerDocument;
-      if (!ranges.has(doc)) ranges.set(doc, doc.createRange());
-      const range = ranges.get(doc);
-      range.selectNode(child);
-      const box = range.getBoundingClientRect();
-      range.setStart(doc, 0);
-      range.collapse(true);
-      if (box.width > 0 && box.height > 0) return true;
+    // Walk display:contents depth first and stop at the first visible child.
+    const path = [root];
+    let child = first(root);
+    while (path.length) {
+      if (!child) {
+        const parent = path.pop();
+        data(parent)[key] = false;
+        child = next(parent);
+        continue;
+      }
+      const type = typeOf(child);
+      const hit = type === 1 ? (data(child)[key] ??= read(child)) : type === 3 && textBox(child);
+      if (hit) {
+        for (const parent of path) data(parent)[key] = true;
+        return true;
+      }
+      if (hit === undefined) {
+        path.push(child);
+        child = first(child);
+      } else child = next(child);
     }
     return false;
   };
@@ -70397,7 +70435,8 @@ const CSS_VISIBLE: &str = r#"
     rect ??= el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
-  const visible = (el, rect) => !!el?.isConnected && collect(el, 'visible', boxVisible, hasContents, rect);
+  const visible = (el, rect) => !!el && (el.ownerDocument?.defaultView === null ||
+    el.isConnected && hasContents(el, 'visible', boxVisible, rect));
   const observe = MutationObserver;
 "#;
 
@@ -70419,6 +70458,17 @@ const CSS_ROLE_ATTRIBUTES: &str = r#"
   };
 "#;
 
+// Only input buttons take their name from a value. A button element uses its contents.
+const INPUT_BUTTON_NAME: &str = r#"
+  const inputButtonName = (node, type) => {
+    if (type === 'image') return node.getAttribute('alt') || node.getAttribute('title') || 'Submit';
+    if (type === 'file') return 'Choose File';
+    if (type === 'button' || type === 'submit' || type === 'reset')
+      return node.value || node.getAttribute('title') || (type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : '');
+    return null;
+  };
+"#;
+
 const CSS_ACCESSIBILITY: &str = r#"
   const knownRoles = new Set([
     'alert', 'alertdialog', 'application', 'article', 'banner', 'blockquote', 'button',
@@ -70433,6 +70483,7 @@ const CSS_ACCESSIBILITY: &str = r#"
     'superscript', 'switch', 'tab', 'table', 'tablist', 'tabpanel', 'term', 'textbox',
     'time', 'timer', 'toolbar', 'tooltip', 'tree', 'treegrid', 'treeitem'
   ]);
+  const roleTag = el => typeof el.tagName === 'string' ? el.tagName.toUpperCase() : 'FORM';
   const explicitRoleOf = el => {
     for (const token of String(el.getAttribute('role') || '').trim().split(/\s+/).filter(Boolean)) {
       if (knownRoles.has(token)) return token;
@@ -70450,7 +70501,7 @@ const CSS_ACCESSIBILITY: &str = r#"
     if (!node || node === control) return '';
     if (typeOf(node) === 3) return node.nodeValue || '';
     if (typeOf(node) !== 1) return '';
-    const tag = node.tagName || '';
+    const tag = roleTag(node);
     const style = node === root ? null : getComputedStyle(node);
     let text = '';
     if (show || !hiddenForName(node, root, style)) {
@@ -70462,12 +70513,8 @@ const CSS_ACCESSIBILITY: &str = r#"
         text = title ? title.textContent || '' : node.getAttribute('title') || '';
       } else if (explicitRoleOf(node) === 'img') {
         text = node.getAttribute('aria-label') || node.getAttribute('title') || '';
-      } else if (tag === 'INPUT' && type === 'image') {
-        text = node.getAttribute('alt') || node.getAttribute('title') || 'Submit';
-      } else if (tag === 'INPUT' && type === 'file') {
-        text = 'Choose File';
-      } else if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type)) {
-        text = node.value || node.getAttribute('title') || (type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : '');
+      } else if (tag === 'INPUT') {
+        text = inputButtonName(node, type) ?? '';
       } else {
         const assigned = tag === 'SLOT' ? node.assignedNodes?.() : null;
         if (assigned?.length) {
@@ -70538,16 +70585,16 @@ const CSS_ROLE: &str = r#"
     return role === 'none' || role === 'presentation' ? role : '';
   };
   const presentationalTableConflictNativeRoleOf = el => {
-    if ((el.tagName || '') !== 'TABLE') return '';
+    if (roleTag(el) !== 'TABLE') return '';
     if (!presentationalRoleOf(el)) return '';
     return el.hasAttribute('tabindex') || explicitAccessibleName(el) ? 'table' : '';
   };
   const presentationalTableAncestorRoleOf = el => {
-    const tag = el.tagName || '';
+    const tag = roleTag(el);
     if (!['THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH'].includes(tag)) return '';
     let current = parentOf(el);
     while (current) {
-      if ((current.tagName || '') === 'TABLE') {
+      if (roleTag(current) === 'TABLE') {
         const role = presentationalRoleOf(current);
         return role && !presentationalTableConflictNativeRoleOf(current) ? role : '';
       }
@@ -70556,7 +70603,7 @@ const CSS_ROLE: &str = r#"
     return '';
   };
   const presentationalConflictNativeRoleOf = el => {
-    const tag = el.tagName || '';
+    const tag = roleTag(el);
     const type = String(el.getAttribute('type') || 'text').toLowerCase();
     if (tag === 'BUTTON') return 'button';
     if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) return 'link';
@@ -70578,7 +70625,7 @@ const CSS_ROLE: &str = r#"
   const hasScopedLandmarkAncestor = el => {
     let current = parentOf(el);
     while (current) {
-      const tag = current.tagName || '';
+      const tag = roleTag(current);
       if (['ARTICLE', 'ASIDE', 'MAIN', 'NAV', 'SECTION'].includes(tag)) return true;
       const role = explicitRoleOf(current);
       if (['article', 'complementary', 'main', 'navigation', 'region'].includes(role)) return true;
@@ -70595,7 +70642,7 @@ const CSS_ROLE: &str = r#"
       return explicit;
     }
     if (explicit) return explicit;
-    const tag = el.tagName || '';
+    const tag = roleTag(el);
     const type = String(el.getAttribute('type') || 'text').toLowerCase();
     const tablePresentationRole = presentationalTableAncestorRoleOf(el);
     if (tablePresentationRole) return tablePresentationRole;
@@ -70708,18 +70755,18 @@ const CSS_VISIBLE_FOR_ROLE: &str = r#"
     return (tag === 'SLOT' || (tag === 'OPTION' && el.closest('select')) || hasBox(el, style)) &&
       !ariaExcluded(el);
   };
-  const visibleForRole = el => collect(el, 'aria', roleBox, hasContents);
+  const visibleForRole = el => hasContents(el, 'aria', roleBox);
 "#;
 
 const CSS_LOCATOR: &str = r#"
-  const allIn = (current, root) => {
+  const checkedQuery = (current, root) => {
     root = root || document;
     if (!current || current.kind === 'css') {
       const elements = queryAllDeep(root, current ? current.selector : '*');
       return current?.visible == null ? elements : elements.filter(el => visible(el) === current.visible);
     }
     if (current.kind === 'nth') {
-      const elements = current.base ? allIn(current.base, root) : [root];
+      const elements = current.base ? checkedQuery(current.base, root) : [root];
       if (!Number.isInteger(current.index)) return [];
       const nth = current.index < 0 ? elements.length + current.index : current.index;
       const element = elements[nth] || null;
@@ -70767,9 +70814,8 @@ const FULL_LOCATOR_START: &str = r#"
     if (needle && typeof needle === 'object' && needle.kind === 'regex') {
       return includesText(value, needle, exact);
     }
-    const left = String(value ?? '');
-    const right = String(needle ?? '');
-    return exact ? left === right : left.toLowerCase().includes(right.toLowerCase());
+    if (exact) return value === needle;
+    return String(value ?? '').toLowerCase().includes(String(needle ?? '').toLowerCase());
   };
 "#;
 
@@ -70817,7 +70863,7 @@ const FULL_LOCATOR_END: &str = r#"
     return entry.labels.get(el) || [];
   };
   const computeAccessibleName = (el, includeHidden) => {
-    const tag = el.tagName || '';
+    const tag = roleTag(el);
     const role = locatorRoleOf(el);
     if (role === 'term' || role === 'definition' || role === 'generic' || role === 'mark' || role === 'none' || role === 'presentation') return '';
     const includeReference = node => includeHidden || !visibleForRole(node);
@@ -70864,21 +70910,10 @@ const FULL_LOCATOR_END: &str = r#"
       return normalize(legend ? legend.innerText || legend.textContent || '' : '');
     }
     if (tag === 'DETAILS') return '';
-    if (tag === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'image') {
-      return normalize(el.getAttribute('alt') || el.getAttribute('title') || 'Submit');
-    }
-    if (tag === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'file') {
-      return 'Choose File';
-    }
     if (tag === 'INPUT') {
       const type = String(el.getAttribute('type') || 'text').toLowerCase();
-      if (['button', 'submit', 'reset'].includes(type)) {
-        if (el.value) return normalize(el.value);
-        if (el.getAttribute('title')) return normalize(el.getAttribute('title') || '');
-        if (type === 'submit') return 'Submit';
-        if (type === 'reset') return 'Reset';
-        return '';
-      }
+      const button = inputButtonName(el, type);
+      if (button !== null) return normalize(button);
       if (['text', 'email', 'password', 'url', 'tel', 'search', 'color', 'date', 'datetime-local', 'month', 'time', 'week'].includes(type) || !el.hasAttribute('type')) {
         return normalize(el.getAttribute('title') || el.getAttribute('placeholder') || '');
       }
@@ -70887,7 +70922,7 @@ const FULL_LOCATOR_END: &str = r#"
     if (tag === 'TEXTAREA') {
       return normalize(el.getAttribute('title') || el.getAttribute('placeholder') || '');
     }
-    return normalize(el.value || descendantText(el, el, null, includeHidden) || el.getAttribute('title') || '');
+    return normalize(descendantText(el, el, null, includeHidden) || el.getAttribute('title') || '');
   };
   const accessibleName = (el, includeHidden = false) => el && typeOf(el) === 1
     ? (data(el)[includeHidden ? 'hiddenName' : 'name'] ??= computeAccessibleName(el, includeHidden)) : '';
@@ -70975,6 +71010,14 @@ const FULL_LOCATOR_END: &str = r#"
     return null;
   };
   const roleLevelValue = current => {
+    if (current.levels) {
+      let level;
+      for (const raw of current.levels) {
+        level = Number(raw);
+        if (Number.isNaN(level)) throw new Error('"level" attribute must be compared to a number');
+      }
+      return level;
+    }
     const value = current.level;
     if (value == null) return null;
     if (value && typeof value === 'object' && value.kind === 'invalid_role_level') {
@@ -70982,9 +71025,7 @@ const FULL_LOCATOR_END: &str = r#"
       const symbol = String(value.symbol || '');
       const searchFrom = selector.indexOf('[level=') + '[level='.length;
       const position = selector.indexOf(symbol, searchFrom >= '[level='.length ? searchFrom : 0);
-      const invalid = new Error(`Error while parsing selector \`${selector}\` - unexpected symbol "${symbol}" at position ${position} during parsing attribute value`);
-      invalid.name = 'InvalidSelectorError';
-      throw invalid;
+      throw invalidSelector(`Error while parsing selector \`${selector}\` - unexpected symbol "${symbol}" at position ${position} during parsing attribute value`);
     }
     if (typeof value === 'boolean') throw new Error('"level" attribute must be compared to a number');
     if (typeof value === 'number') {
@@ -71032,7 +71073,230 @@ const FULL_LOCATOR_END: &str = r#"
     return { full, immediate, shared: shared?.full.length === full.length ? shared : null };
   };
   const textShadow = el => typeOf(el) === 1 && shadow(el);
-  const selectorText = node => collect(node, 'text', leafText, joinText, null, textShadow);
+  const selectorText = root => {
+    const entry = data(root);
+    if ((entry.text ??= leafText(root)) !== undefined) return entry.text;
+    const parents = [root];
+    const add = el => {
+      if ((data(el).text ??= leafText(el)) === undefined) parents.push(el);
+    };
+    for (const el of parents) {
+      for (let n = first(el); n; n = next(n)) if (typeOf(n) === 1) add(n);
+      const nested = textShadow(el);
+      if (nested) add(nested);
+    }
+    while (parents.length) {
+      const el = parents.pop();
+      data(el).text = joinText(el);
+    }
+    return entry.text;
+  };
+  // Contexts and their caches live for one observation, including nested queries.
+  const createCssEvaluator = () => {
+    const parsed = new Map();
+    const customPart = ({ name, args = '' }, { lex, cssTrim, readEscape, decodeEscape, parseSelectorList, unexpected }) => {
+      if (name === 'visible') return { name };
+      if (name === 'light') return { name, selectors: parseSelectorList(args, false) };
+      const commas = lex(args).filter(t => t.type === 'comma');
+      const comma = commas.at(-1)?.index;
+      const tail = comma == null ? '' : cssTrim(args.slice(comma + 1));
+      const head = comma == null ? args : args.slice(0, comma);
+      if (name.includes('text')) {
+        const regex = name === 'text-matches';
+        const quoted = value => /^['"]/.test(cssTrim(value));
+        if (!quoted(head) || (commas.length && (!regex || commas.length > 1 || !quoted(tail))))
+          return { name, error: regex ? 'a regexp body and optional regexp flags' : 'a single string' };
+        const unquote = value => {
+          const text = cssTrim(value);
+          let out = '';
+          for (let i = 1; i < text.length - 1;) {
+            if (text[i] === text[0]) unexpected(cssTrim(text.slice(i + 1)));
+            if (/[\r\n\f]/.test(text[i])) unexpected(text);
+            if (text[i] !== '\\') { out += text[i++]; continue; }
+            const escape = readEscape(text, i);
+            if (!/[\r\n\f]/.test(escape.raw[1])) out += decodeEscape(escape.raw);
+            i = escape.end;
+          }
+          return out;
+        };
+        const text = regex ? { kind: 'regex', pattern: unquote(head), flags: unquote(tail) } : unquote(args);
+        return { name, text, exact: name === 'text-is' };
+      }
+      const distance = /^[+-]?(?:\d*\.)?\d+(?:[eE][+-]?\d+)?$/.test(tail) ? Number(tail) : null;
+      if (distance == null && /^[+-]?\.?\d/.test(tail)) unexpected(tail);
+      if (name === 'nth-match') {
+        return { name, selectors: comma == null ? null : parseSelectorList(head, false), index: distance };
+      }
+      return { name, selectors: parseSelectorList(distance == null ? args : head, false), distance };
+    };
+    const context = (scope, originalScope, pierceShadow) => {
+      const key = pierceShadow ? 'deepContexts' : 'lightContexts';
+      const contexts = data(scope)[key] ??= new Map();
+      if (!contexts.has(originalScope)) contexts.set(originalScope, {
+        scope, originalScope, pierceShadow, results: new Map(), tests: new Map(), parents: new Map(),
+      });
+      return contexts.get(originalScope);
+    };
+    const expanded = (ctx, group) => {
+      const parent = group.scoped && typeOf(ctx.scope) === 1 && parentOf(ctx.scope);
+      return parent ? context(parent, ctx.originalScope || ctx.scope, ctx.pierceShadow) : ctx;
+    };
+    const scopeElement = ctx => {
+      const scope = ctx.originalScope || ctx.scope;
+      return typeOf(scope) === 9 ? scope.documentElement : typeOf(scope) === 1 ? scope : null;
+    };
+    const light = ctx => context(ctx.scope, ctx.originalScope, false);
+    const memo = (ctx, key, compute) => {
+      if (!ctx.results.has(key)) ctx.results.set(key, compute());
+      return ctx.results.get(key);
+    };
+    const cachedTest = (cache, key, el, test) => {
+      if (!cache.has(key)) cache.set(key, new WeakMap());
+      const results = cache.get(key);
+      if (!results.has(el)) results.set(el, test());
+      return results.get(el);
+    };
+    // Keep each root's native order, then visit its open shadow roots in host order.
+    const nativeQuery = (ctx, css) => memo(ctx, css, () => {
+      const result = [], roots = [ctx.scope];
+      while (roots.length) {
+        const root = roots.pop();
+        const candidates = query(root, css);
+        for (const el of candidates) result.push(el);
+        if (!ctx.pierceShadow) continue;
+        const children = css === '*' ? candidates : query(root, '*');
+        for (let i = children.length - 1; i >= 0; --i) {
+          const nested = shadow(children[i]);
+          if (nested) roots.push(nested);
+        }
+        if (typeOf(root) === 1 && shadow(root)) roots.push(shadow(root));
+      }
+      return result;
+    });
+    const union = {
+      query: (part, ctx) => select(part.selectors, ctx),
+      matches: (part, ctx, el, scores) => matchesAny(part.selectors, ctx, el, scores),
+    };
+    const text = {
+      matches: (part, ctx, el) => (part.filter ??= textFilter(part))(el),
+    };
+    const layout = {
+      matches: (part, ctx, el, scores) => {
+        const score = memo(ctx, part, () => layoutMatcher(
+          select(part.selectors, ctx), part.name.replace('-', '_'), part.distance));
+        const value = score(el);
+        if (value == null) return false;
+        scores.set(el, value);
+        return true;
+      },
+    };
+    const engines = {
+      is: union, where: union,
+      not: { matches: (part, ctx, el, scores) => !matchesAny(part.selectors, ctx, el, scores) },
+      has: { matches: (part, ctx, el) =>
+        select(part.selectors, context(el, ctx.originalScope, ctx.pierceShadow)).length > 0 },
+      scope: {
+        query: (_, ctx) => scopeElement(ctx) ? [scopeElement(ctx)] : [],
+        matches: (_, ctx, el) => el === scopeElement(ctx),
+      },
+      light: {
+        query: (part, ctx) => select(part.selectors, light(ctx)),
+        matches: (part, ctx, el, scores) => matchesAny(part.selectors, light(ctx), el, scores),
+      },
+      visible: { matches: (_, ctx, el) => visible(el) },
+      text, 'text-is': text, 'text-matches': text,
+      'has-text': { matches: (part, ctx, el) => !skipText(el) && includesText(selectorText(el), part.text, false) },
+      'nth-match': { query: (part, ctx) => {
+        if (!part.selectors) throw invalidSelector('"nth-match" engine expects non-empty selector list and an index argument');
+        if (!(part.index >= 1)) throw invalidSelector('"nth-match" engine expects a one-based index as the last argument');
+        const el = select(part.selectors, ctx)[part.index - 1];
+        return el ? [el] : [];
+      } },
+      near: layout, above: layout, below: layout, 'left-of': layout, 'right-of': layout,
+    };
+    const supplied = (part, ctx) => memo(ctx, part, () => engines[part.name].query(part, ctx));
+    const test = (part, ctx, el, scores) => cachedTest(ctx.tests, part, el, () => {
+      if (part.error) throw invalidSelector(`"${part.name}" engine expects ${part.error}`);
+      const engine = engines[part.name];
+      return engine.matches ? engine.matches(part, ctx, el, scores) : supplied(part, ctx).includes(el);
+    });
+    const matchesCompound = (compound, ctx, el, scores) => cachedTest(ctx.tests, compound, el, () =>
+      el !== ctx.scope && (!compound.native || nativeMatch.call(el, compound.native)) &&
+        compound.parts.every(part => test(part, ctx, el, scores)));
+    const parents = (group, i, ctx, el, scores) => {
+      if (i < 0) return true;
+      const compound = group.compounds[i];
+      // Each parsed compound identifies a single position in its group.
+      return cachedTest(ctx.parents, compound, el, () => {
+        const op = group.combinators[i];
+        const step = op === '+' || op === '~' ? preceding : ctx.pierceShadow ? parentOf : lightParent;
+        let node = el;
+        while (node !== ctx.scope && (node = step(node))) {
+          if (matchesCompound(compound, ctx, node, scores)) {
+            if (parents(group, i - 1, ctx, node, scores)) return true;
+            // A second descendant or sibling search would only revisit the same nodes.
+            if (group.combinators[i - 1] === op) break;
+          }
+          if (op === '>' || op === '+') break;
+        }
+        return false;
+      });
+    };
+    const matchesAny = (groups, ctx, el, scores) => groups.some(group => {
+      const local = expanded(ctx, group);
+      return matchesCompound(group.compounds.at(-1), local, el, scores) &&
+        parents(group, group.compounds.length - 2, local, el, scores);
+    });
+    const candidates = ({ native, parts }, ctx, scores) => {
+      // Native CSS has priority. Otherwise the first query engine supplies the order.
+      const source = (!native || native === '*') && parts.find(part => engines[part.name].query);
+      let list = source ? supplied(source, ctx) : nativeQuery(ctx, native || '*');
+      // Run predicates before membership checks against other query results.
+      for (const predicates of [true, false]) {
+        for (const part of parts) {
+          if (part === source || !!engines[part.name].matches !== predicates) continue;
+          list = list.filter(el => test(part, ctx, el, scores));
+        }
+      }
+      return list;
+    };
+    const selectGroup = (group, ctx) => memo(ctx, group, () => {
+      const local = expanded(ctx, group), scores = new Map();
+      const list = candidates(group.compounds.at(-1), local, scores);
+      const result = list.filter(el => parents(group, group.compounds.length - 2, local, el, scores));
+      if (scores.size) result.sort((a, b) => {
+        const left = scores.get(a), right = scores.get(b);
+        return left === right ? 0 : (left ?? Infinity) - (right ?? Infinity);
+      });
+      return result;
+    });
+    const select = (groups, ctx) => memo(ctx, groups, () => groups.length === 1
+      ? selectGroup(groups[0], ctx) : inDOMOrder(groups.flatMap(group => selectGroup(group, ctx))));
+    return (root, source, lightOnly) => {
+      if (!parsed.has(source)) parsed.set(source, parseCss(source, { customPart }).ast);
+      return select(parsed.get(source), context(root, null, !lightOnly));
+    };
+  };
+  const roleMatcher = (spec, key) => {
+    const needle = spec[key];
+    if (needle == null) return null;
+    if (needle.kind === 'regex') {
+      const re = regexFor(needle);
+      return actual => { re.lastIndex = 0; return re.test(normalize(actual)); };
+    }
+    const exact = spec[key + '_exact'] ?? spec.exact;
+    const op = spec[key + '_op'] ?? (exact ? '=' : '*=');
+    const clean = s => exact ? normalize(s) : normalize(s).toUpperCase();
+    const expected = clean(needle);
+    return actual => {
+      const value = clean(actual);
+      if (op === '^=') return value.startsWith(expected);
+      if (op === '$=') return value.endsWith(expected);
+      if (op === '*=') return value.includes(expected);
+      if (op === '~=') return value.split(' ').includes(expected);
+      return value === expected || (op === '|=' && value.startsWith(expected + '-'));
+    };
+  };
   const textFilter = ({ text, exact, internal }, prune = false) => {
     const re = text?.kind === 'regex';
     if (re) regexFor(text);
@@ -71069,50 +71333,88 @@ const FULL_LOCATOR_END: &str = r#"
       ? Math.max(0, a.top - b.top) + Math.max(0, b.bottom - a.bottom)
       : Math.max(0, a.left - b.left) + Math.max(0, b.right - a.right));
   };
-  const applyLayoutSelectors = (elements, layout, root) => {
-    if (!layout || !layout.length) return elements;
-    let scored = elements.map(element => ({ element }));
-    for (const condition of layout) {
-      const kind = String(condition.kind || '');
-      const defaultDistance = kind === 'near' ? 50 : Number.POSITIVE_INFINITY;
-      const maxDistance = condition.distance == null ? defaultDistance : Number(condition.distance);
-      const anchors = allIn(condition.selector, root)
-        .map(element => ({ element, rect: element.getBoundingClientRect() }));
-      scored = scored.filter(item => {
-        const element = item.element;
-        const candidate = element.getBoundingClientRect();
-        let best = null;
-        for (const anchor of anchors) {
-          if (anchor.element === element) continue;
-          const score = layoutScore(candidate, anchor.rect, kind, maxDistance);
-          if (score == null) continue;
-          if (best == null || score < best) best = score;
-          if (best === 0) break;
-        }
-        item.score = best;
-        return best != null;
-      });
-    }
-    return scored.sort((a, b) => a.score - b.score).map(item => item.element);
+  const layoutMatcher = (elements, kind, distance) => {
+    const limit = distance ?? (kind === 'near' ? 50 : Infinity);
+    const anchors = new Map();
+    return el => {
+      const box = el.getBoundingClientRect();
+      let best = null;
+      for (const anchor of elements) {
+        if (el === anchor) continue;
+        if (!anchors.has(anchor)) anchors.set(anchor, anchor.getBoundingClientRect());
+        const score = layoutScore(box, anchors.get(anchor), kind, limit);
+        if (score != null && (best == null || score < best)) best = score;
+      }
+      return best;
+    };
   };
-  const allIn = (current, root) => {
+  const checkedQuery = (current, root) => {
+    const matches = allIn(current, root);
+    const deprecated = current?.steps?.find(step => step.light && step.light !== 'css:light')?.light ?? current?.light;
+    if (matches.length && deprecated && deprecated !== 'css:light')
+      throw new Error(`"${deprecated}" selector is not supported: resolved to ${matches.length} element(s). Use css:light instead.`);
+    return matches;
+  };
+  const allIn = (current, root, prefix) => {
     root = root || document;
-    for (const value of [current?.name, current?.value, current?.has_text, current?.has_not_text]) {
+    if (!current) return [root];
+    if (current.kind === 'chain') {
+      // Only a standalone :scope can return a ShadowRoot.
+      if (typeOf(root) === 11 && current.steps[0].kind === 'css' && current.steps[0].selector === ':scope') return [];
+      let matches = [root];
+      for (const step of current.steps) {
+        if (['and', 'or', 'layout', 'nth'].includes(step.kind)) {
+          matches = allIn(step, root, matches);
+        } else {
+          const next = new Set();
+          for (const parent of matches) for (const el of allIn(step, parent)) next.add(el);
+          matches = [...next];
+        }
+      }
+      return matches;
+    }
+    if (current.kind === 'scoped') return allIn(current.inner, root);
+    if (current.patterns && !data(current).validated) {
+      try {
+        for (const pattern of current.patterns) {
+          const re = regexFor(pattern);
+          // JSON gives the effective operand and its validation entry different identities.
+          for (const value of [current.name, current.description, current.value]) {
+            if (value?.kind === 'regex' && value.pattern === pattern.pattern && value.flags === pattern.flags)
+              regexCache.set(value, re);
+          }
+        }
+        data(current).validated = true;
+      } catch (error) {
+        throw invalidSelector('Error while parsing selector `' + current.attribute_source + '`: ' + error.message);
+      }
+    }
+    if (current.kind === 'css_ext') {
+      const evaluate = data(locatorRoot).cssEvaluator ??= createCssEvaluator();
+      return evaluate(root, current.selector, current.light);
+    }
+    if (current.kind === 'layout') {
+      const { selector, kind, distance } = current.condition;
+      const score = layoutMatcher(allIn(selector, root), kind, distance);
+      return (prefix || [root]).map(el => [el, score(el)]).filter(pair => pair[1] != null)
+        .sort((a, b) => a[1] - b[1]).map(pair => pair[0]);
+    }
+    if (current.kind === 'return-empty') return [];
+    if (current.kind === 'describe' || current.kind === 'component') {
+      if (typeOf(root) !== 1) return [];
+      const child = firstElement(root);
+      return [current.kind === 'component' && child && !following(child) ? child : root];
+    }
+    for (const value of [current.value, current.has_text, current.has_not_text]) {
       if (value?.kind === 'regex') regexFor(value);
     }
-    if (!current || current.kind === 'css') {
-      let elements = queryAllDeep(root, current.selector);
-      if (current && current.has_text != null) {
+    if (current.kind === 'css') {
+      let elements = queryAllDeep(root, current.selector, true, current.light);
+      if (current.has_text != null) {
         elements = elements.filter(el => !skipText(el) && includesText(selectorText(el), current.has_text, false));
       }
-      if (elements.length && current && current.text_pseudo != null) {
-        elements = elements.filter(textFilter(current.text_pseudo));
-      }
-      if (current && current.visible != null) {
+      if (current.visible != null) {
         elements = elements.filter(el => visible(el) === current.visible);
-      }
-      if (current && current.layout != null) {
-        elements = applyLayoutSelectors(elements, current.layout, root);
       }
       return elements;
     }
@@ -71133,23 +71435,28 @@ const FULL_LOCATOR_END: &str = r#"
         frameDocument = null;
       }
       if (!frameDocument) return [];
-      return allIn(current.inner || { kind: 'css', selector: '*' }, frameDocument);
+      return checkedQuery(current.inner || { kind: 'css', selector: '*' }, frameDocument);
     }
     if (current.kind === 'text' || current.kind === 'text_selector') {
       const matches = textFilter({ ...current, internal: current.kind === 'text' || current.internal }, true);
-      const elements = queryAllDeep(root, '*');
+      const elements = queryAllDeep(root, '*', true, current.light);
       if (typeOf(root) === 1) elements.unshift(root);
       return elements.filter(matches);
     }
-    if (current.kind === 'invalid_role') {
+    if (current.kind === 'invalid_role' || current.kind === 'invalid_selector') {
       throw new Error(String(current.message || 'Role must not be empty'));
     }
     if (current.kind === 'role') {
-      const expectedLevel = roleLevelValue(current);
+      const { name, description, expectedLevel } = data(current).roleMatchers ??= {
+        name: roleMatcher(current, 'name'), description: roleMatcher(current, 'description'),
+        expectedLevel: roleLevelValue(current),
+      };
       return queryAllDeep(root, roleSelector(current.role), false).filter(el => {
         if (locatorRoleOf(el) !== current.role) return false;
         if (!current.include_hidden && !visibleForRole(el)) return false;
-        if (current.name != null && !includesText(accessibleName(el, current.include_hidden), current.name, current.exact)) return false;
+        if (name && !name(accessibleName(el, current.include_hidden))) return false;
+        if (description && !description(el.hasAttribute('aria-describedby') ? referencedText(el, 'aria-describedby')
+          : el.getAttribute('aria-description') ?? el.getAttribute('title') ?? '')) return false;
         if (current.checked != null) {
           const checked = checkedStateForRoleFilter(el);
           if (current.checked === true && checked !== true) return false;
@@ -71182,25 +71489,18 @@ const FULL_LOCATOR_END: &str = r#"
       const selector = names.map(name => `[${CSS.escape(name)}]`).join(',');
       return queryAllDeep(root, selector, false).filter(el => names.some(name => {
         const value = el.getAttribute(name);
-        return value !== null && includesRawText(value, current.value, true);
+        return value !== null && includesRawText(value, current.value, current.exact ?? true);
       }));
     }
     if (current.kind === 'attribute') {
       const attr = current.attribute || '';
-      return queryAllDeep(root, `[${attr}]`).filter(el => el.getAttribute(attr) === current.value);
+      return queryAllDeep(root, `[${CSS.escape(attr)}]`, true, current.light).filter(el =>
+        includesRawText(el.getAttribute(attr), current.value, current.exact ?? true));
     }
     if (current.kind === 'nth') {
-      const elements = current.base ? allIn(current.base, root) : [root];
-      if (!Number.isInteger(current.index)) return [];
-      const index = current.index < 0 ? elements.length + current.index : current.index;
-      const element = elements[index] || null;
-      return element ? [element] : [];
-    }
-    if (current.kind === 'nth_match') {
-      const elements = allIn(current.selector, root);
-      const index = Number(current.index || 0) - 1;
-      const element = index >= 0 ? elements[index] : null;
-      return element ? [element] : [];
+      const elements = prefix || allIn(current.base, root);
+      const n = Number(current.index);
+      return n === -1 ? elements.slice(-1) : elements.slice(n, n + 1);
     }
     if (current.kind === 'placeholder') {
       return queryAllDeep(root, '[placeholder]').filter(el => includesRawText(el.getAttribute('placeholder'), current.value, current.exact));
@@ -71228,57 +71528,37 @@ const FULL_LOCATOR_END: &str = r#"
       return [...result];
     }
     if (current.kind === 'filtered') {
-      return allIn(current.base, root).filter(el => {
-        if (current.has != null && allIn(current.has, el).length === 0) return false;
-        if (current.has_not != null && allIn(current.has_not, el).length > 0) return false;
-        if (current.has_text && !includesText(selectorText(el), current.has_text, false)) return false;
-        if (current.has_not_text && includesText(selectorText(el), current.has_not_text, false)) return false;
+      const hasText = (el, m) => includesText(selectorText(el), m.kind === 'matcher' ? m.text : m, !!m.exact);
+      return (current.base ? allIn(current.base, root) : [root]).filter(el => {
+        if (typeOf(el) !== 1) return false;
+        if (current.has != null && checkedQuery(current.has, el).length === 0) return false;
+        if (current.has_not != null && checkedQuery(current.has_not, el).length > 0) return false;
+        if (current.has_text && !hasText(el, current.has_text)) return false;
+        if (current.has_not_text && hasText(el, current.has_not_text)) return false;
         if (current.visible != null && visible(el) !== current.visible) return false;
         return true;
       });
     }
     if (current.kind === 'and') {
-      const left = new Set(allIn(current.left, root));
+      const left = new Set(prefix || allIn(current.left, root));
       return allIn(current.right, root).filter(el => left.has(el));
     }
     if (current.kind === 'or') {
-      return inDOMOrder([...allIn(current.left, root), ...allIn(current.right, root)]);
+      return inDOMOrder([...(prefix || allIn(current.left, root)), ...allIn(current.right, root)]);
     }
     throw new Error(`Unsupported locator kind: ${current.kind}`);
   };
   const frameElementsFor = (current, root) => {
-    const isFrameElement = el => el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME');
-    if (current.frame_selector_spec != null) {
-      return allIn(current.frame_selector_spec, root).filter(isFrameElement);
+    const selector = current.frame_selector || 'iframe,frame';
+    const frames = current.frame_selector_spec ? allIn(current.frame_selector_spec, root) : queryAllDeep(root, selector);
+    if (current.frame_strict && frames.length > 1) {
+      const error = new Error(`strict mode violation: locator("${selector}") resolved to ${frames.length} elements`);
+      error.name = 'StrictModeViolationError';
+      throw error;
     }
-    const selector = current.frame_selector != null ? String(current.frame_selector) : 'iframe,frame';
-    return queryAllDeep(root, selector).filter(isFrameElement);
-  };
-  const findStrictFrameViolation = (current, root) => {
-    if (!current || typeof current !== 'object') return null;
-    if (current.kind === 'frame') {
-      const selector = current.frame_selector != null ? String(current.frame_selector) : 'iframe,frame';
-      const frames = frameElementsFor(current, root);
-      if (current.frame_strict && frames.length > 1) return { selector, count: frames.length };
-      const frameIndex = Number.isInteger(current.frame_index) ? current.frame_index : 0;
-      const frame = frames[frameIndex] || null;
-      if (!frame) return null;
-      let frameDocument = null;
-      try {
-        frameDocument = frame.contentDocument || (frame.contentWindow && frame.contentWindow.document);
-      } catch (error) {
-        frameDocument = null;
-      }
-      if (!frameDocument) return null;
-      return findStrictFrameViolation(current.inner || { kind: 'css', selector: '*' }, frameDocument);
-    }
-    for (const key of ['base', 'inner', 'has', 'has_not', 'left', 'right', 'selector']) {
-      if (current[key] && typeof current[key] === 'object') {
-        const violation = findStrictFrameViolation(current[key], root);
-        if (violation) return violation;
-      }
-    }
-    return null;
+    const invalid = frames.find(el => el.tagName !== 'IFRAME' && el.tagName !== 'FRAME');
+    if (invalid) throw new Error(`Selector "${selector}" resolved to ${String(invalid.outerHTML).slice(0, 160)}, <iframe> was expected`);
+    return frames;
   };
 "#;
 
@@ -71301,6 +71581,7 @@ fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
                 SHADOW_PIERCING_QUERY_HELPER,
                 CSS_VISIBLE,
                 CSS_VISIBLE_FOR_ROLE,
+                INPUT_BUTTON_NAME,
                 CSS_ACCESSIBILITY,
                 CSS_ROLE,
                 CSS_ROLE_ATTRIBUTES,
@@ -71324,6 +71605,7 @@ fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
         helpers.push(CSS_VISIBLE);
     }
     if common || role {
+        helpers.push(INPUT_BUTTON_NAME);
         helpers.push(CSS_ACCESSIBILITY);
     }
     if common {
@@ -71379,7 +71661,7 @@ impl LocatorTemplate {
                 (FULL_LOCATOR_START, ",regexFor"),
                 (
                     FULL_LOCATOR_END,
-                    ",accessibleName,selectorText,findStrictFrameViolation,frameElementsFor",
+                    ",accessibleName,selectorText",
                 ),
             ] {
                 if self.helpers.contains(&helper) {
@@ -71425,20 +71707,16 @@ impl LocatorTemplate {
         let mut script = format!(
             "\n(() => {{\n  const spec = {locator_json};\n  const index = {index};\n  const locatorRoot = {locator_root};\n"
         );
-        let strict_frame = if self.kind == FULL_LOCATOR_KIND {
-            "findStrictFrameViolation(spec, locatorRoot)"
-        } else {
-            // The inline CSS template has five optional helper slots.
+        if self.kind != FULL_LOCATOR_KIND {
             script.push_str("\n\n\n\n\n");
-            "null"
-        };
+        }
         if let Some(runtime) = runtime {
             script.push_str(&runtime.declarations);
         } else {
             script.push_str(&self.runtime().inline);
         }
         script.push_str(&format!(
-            "  const strictFrameViolation = {strict_frame};\n  const matches = all(spec);\n  const el = matches[index] || null;\n  {body}\n}})()\n"
+            "  const matches = all(spec);\n  const el = matches[index] || null;\n  {body}\n}})()\n"
         ));
         script
     }
@@ -71498,6 +71776,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyWorkerCloseEventWaiter>()?;
     module.add_class::<PyServiceWorkerEventWaiter>()?;
     module.add_class::<PyBackgroundPageEventWaiter>()?;
+    module.add_function(wrap_pyfunction!(_parse_selector, module)?)?;
     module.add_function(wrap_pyfunction!(_decode_wire_value, module)?)?;
     module.add_function(wrap_pyfunction!(_screenshot_options, module)?)?;
     module.add_function(wrap_pyfunction!(clean_evaluation_stack, module)?)?;
@@ -71521,6 +71800,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
         LOCATOR_TARGET_STATE_TEMPLATE,
     )?;
     module.add("_LOCATOR_ANCESTORS", LOCATOR_ANCESTORS)?;
+    module.add("_INPUT_BUTTON_NAME", INPUT_BUTTON_NAME)?;
     module.add("_LOCATOR_FILL_TEMPLATE", LOCATOR_FILL_TEMPLATE)?;
     module.add("_LOCATOR_INNER_TEXT", LOCATOR_INNER_TEXT)?;
     module.add("_DISPATCH_EVENT", DISPATCH_EVENT)?;

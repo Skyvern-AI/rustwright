@@ -1041,13 +1041,14 @@ const ariaSnapshotHasScopedLandmarkAncestor = node => {
   }
   return false;
 };
-const elementText = node => textValue(node.innerText || node.textContent || node.value || node.getAttribute('title') || '');
+const elementText = node => textValue(node.innerText || node.textContent ||
+  (node.localName !== 'button' && node.value) || node.getAttribute('title') || '');
 const roleOf = node => {
   if (!node || node.nodeType !== 1) return null;
   if (ariaSnapshotFlatteningTableRoleFor(node)) return null;
   const explicit = ariaSnapshotExplicitRoleOf(node);
   if (explicit) return ['none', 'presentation'].includes(explicit) ? ariaSnapshotPresentationalConflictNativeRoleOf(node) : explicit;
-  const tag = node.tagName || '';
+  const tag = String(node.tagName || '').toUpperCase();
   const type = String(node.getAttribute('type') || '').toLowerCase();
   if (tag === 'HTML') return 'document';
   if (tag === 'MAIN') return 'main';
@@ -1152,16 +1153,9 @@ const nameFor = (node, role) => {
   if (role === 'img') return textValue(node.getAttribute('alt') || node.getAttribute('title') || '');
   if (role === 'link' && (node.tagName || '') === 'AREA') return textValue(node.getAttribute('alt') || node.getAttribute('title') || '');
   if (role === 'textbox' || role === 'searchbox') return textValue(node.getAttribute('title') || node.getAttribute('placeholder') || '');
-  if (role === 'button' && (node.tagName || '') === 'INPUT' && String(node.getAttribute('type') || '').toLowerCase() === 'image') {
-    return textValue(node.getAttribute('alt') || node.getAttribute('title') || 'Submit');
-  }
-  if (role === 'button' && (node.tagName || '') === 'INPUT' && String(node.getAttribute('type') || '').toLowerCase() === 'file') {
-    return textValue('Choose File');
-  }
-  if (role === 'button' && (node.tagName || '') === 'INPUT') {
-    const type = String(node.getAttribute('type') || '').toLowerCase();
-    if (type === 'submit') return textValue(node.value || node.getAttribute('title') || 'Submit');
-    if (type === 'reset') return textValue(node.value || node.getAttribute('title') || 'Reset');
+  if (role === 'button' && String(node.tagName || '').toUpperCase() === 'INPUT') {
+    const button = inputButtonName(node, String(node.getAttribute('type') || '').toLowerCase());
+    if (button !== null) return textValue(button);
   }
   if (role === 'group' && (node.tagName || '') === 'FIELDSET') {
     const legend = node.querySelector('legend');
@@ -1863,7 +1857,9 @@ def _call_native_key(method: str, key: str, fn, *args, **kwargs):
         raise
 
 
-def _call_with_method_prefix(method: str, fn, *args, **kwargs):
+def _call_with_method_prefix(method: Optional[str], fn, *args, **kwargs):
+    if not method:
+        return _call(fn, *args, **kwargs)
     try:
         return _call(fn, *args, **kwargs)
     except Error as exc:
@@ -1871,6 +1867,8 @@ def _call_with_method_prefix(method: str, fn, *args, **kwargs):
         javascript = getattr(exc, _WIRE_ERROR_KIND_ATTRIBUTE, None) == "javascript"
         if not javascript and message.startswith(f"{method}:"):
             raise
+        if not javascript and method.startswith(("Page.", "Frame.", "ElementHandle.")):
+            message = message.removeprefix(f"Locator.{method.split('.')[-1]}: ")
         if javascript:
             error_type = Error
         elif isinstance(exc, TargetClosedError) or _is_target_closed_message(message):
@@ -1901,6 +1899,10 @@ def _call_wait_with_playwright_timeout(method: str, fn, *args, display_timeout_m
         if message.startswith(f"{method}:"):
             raise
         raise TimeoutError(f"{method}: {message}") from None
+    except Error as exc:
+        if method.endswith((".wait_for_selector", ".wait_for")) and not str(exc).startswith(f"{method}:"):
+            raise _copy_wire_error_metadata(exc, type(exc)(f"{method}: {exc}")) from None
+        raise
 
 
 def _is_ignorable_close_error(error: Error) -> bool:
@@ -2293,267 +2295,6 @@ def _raise_first_route_handler_error(method: str, registrations: Iterable["_Rout
             _raise_route_handler_error(method, exc)
 
 
-def _unquote_selector_argument(value: str) -> str:
-    text = value.strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
-        result: list[str] = []
-        escaped = False
-        for char in text[1:-1]:
-            if escaped:
-                result.append(char)
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            else:
-                result.append(char)
-        if escaped:
-            result.append("\\")
-        return "".join(result)
-    return text
-
-
-def _split_has_text_suffix(selector: str) -> tuple[str, Optional[str]]:
-    match = re.match(r"(?s)^(.*):has-text\((.*)\)$", selector)
-    if not match:
-        return selector, None
-    base = match.group(1) or "*"
-    return base, _unquote_selector_argument(match.group(2))
-
-
-def _split_selector_arguments(value: str) -> list[str]:
-    parts: list[str] = []
-    start = 0
-    quote: Optional[str] = None
-    escaped = False
-    depth = 0
-    for index, char in enumerate(value):
-        if escaped:
-            escaped = False
-            continue
-        if char == "\\" and quote is not None:
-            escaped = True
-            continue
-        if quote is not None:
-            if char == quote:
-                quote = None
-            continue
-        if char in {"'", '"'}:
-            quote = char
-            continue
-        if char == "(":
-            depth += 1
-            continue
-        if char == ")" and depth > 0:
-            depth -= 1
-            continue
-        if char == "," and depth == 0:
-            parts.append(value[start:index].strip())
-            start = index + 1
-    parts.append(value[start:].strip())
-    return parts
-
-
-def _trailing_css_function_pseudo(selector: str, names: set[str]) -> Optional[tuple[str, str, str]]:
-    if not selector.endswith(")"):
-        return None
-    quote: Optional[str] = None
-    escaped = False
-    depth = 0
-    active: Optional[tuple[int, str, int]] = None
-    trailing: Optional[tuple[int, str, int, int]] = None
-    index = 0
-    while index < len(selector):
-        char = selector[index]
-        if escaped:
-            escaped = False
-            index += 1
-            continue
-        if char == "\\" and quote is not None:
-            escaped = True
-            index += 1
-            continue
-        if quote is not None:
-            if char == quote:
-                quote = None
-            index += 1
-            continue
-        if char in {"'", '"'}:
-            quote = char
-            index += 1
-            continue
-        if depth == 0 and char == ":":
-            for name in sorted(names, key=len, reverse=True):
-                prefix = f"{name}("
-                start = index + 1
-                end = start + len(prefix)
-                if selector[start:end] == prefix:
-                    active = (index, name, end)
-                    depth = 1
-                    index = end
-                    break
-            else:
-                index += 1
-            continue
-        if char == "(":
-            depth += 1
-            index += 1
-            continue
-        if char == ")" and depth > 0:
-            depth -= 1
-            if depth == 0 and active is not None:
-                trailing = (active[0], active[1], active[2], index)
-                active = None
-            index += 1
-            continue
-        index += 1
-    if trailing is None or trailing[3] != len(selector) - 1:
-        return None
-    start, name, argument_start, argument_end = trailing
-    return selector[:start] or "*", name, selector[argument_start:argument_end]
-
-
-def _css_text_pseudo_spec(kind: str, argument: str) -> Dict[str, Any]:
-    if kind == "has-text":
-        return {"kind": "has_text", "text": _unquote_selector_argument(argument)}
-    if kind == "text-matches":
-        parts = _split_selector_arguments(argument)
-        pattern = _unquote_selector_argument(parts[0]) if parts else ""
-        flags = _unquote_selector_argument(parts[1]) if len(parts) > 1 else ""
-        return {"kind": "text_matches", "text": {"kind": "regex", "pattern": pattern, "flags": flags}, "exact": False}
-    return {"kind": kind, "text": _unquote_selector_argument(argument), "exact": kind == "text-is"}
-
-
-def _split_css_text_suffix(selector: str) -> tuple[str, Optional[Dict[str, Any]]]:
-    match = re.match(r"(?s)^(.*):(has-text|text|text-is|text-matches)\((.*)\)$", selector)
-    if not match:
-        return selector, None
-    base = match.group(1) or "*"
-    kind = match.group(2)
-    argument = match.group(3)
-    return base, _css_text_pseudo_spec(kind, argument)
-
-
-def _layout_selector_spec(kind: str, argument: str) -> Dict[str, Any]:
-    parts = _split_selector_arguments(argument)
-    selector_text = argument.strip()
-    distance: Optional[float] = None
-    if len(parts) >= 2:
-        try:
-            distance = float(_unquote_selector_argument(parts[-1]))
-        except ValueError:
-            distance = None
-        else:
-            selector_text = ",".join(parts[:-1]).strip()
-    if not selector_text:
-        raise Error(f":{kind}() requires an anchor selector")
-    if distance is not None and distance < 0:
-        raise Error(f":{kind}() distance must be non-negative")
-    spec = {"kind": kind.replace("-", "_"), "selector": _selector_spec(selector_text)}
-    if distance is not None:
-        spec["distance"] = distance
-    return spec
-
-
-def _text_selector_spec(body: str) -> Dict[str, Any]:
-    value = body.rstrip()
-    if len(value) >= 2 and value[0] == "/" and value.rfind("/") > 0:
-        slash = value.rfind("/")
-        return {
-            "kind": "text_selector",
-            "text": {"kind": "regex", "pattern": value[1:slash], "flags": value[slash + 1 :]},
-            "exact": False,
-        }
-    exact = len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}
-    return {"kind": "text_selector", "text": _unquote_selector_argument(value) if exact else value, "exact": exact}
-
-
-def _quoted_selector_prefix(value: str) -> Optional[tuple[str, str]]:
-    if not value or value[0] not in {"'", '"'}:
-        return None
-    quote = value[0]
-    escaped = False
-    for index, char in enumerate(value[1:], start=1):
-        if escaped:
-            escaped = False
-            continue
-        if char == "\\":
-            escaped = True
-            continue
-        if char == quote:
-            return value[: index + 1], value[index + 1 :]
-    return None
-
-
-def _internal_text_selector_spec(body: str) -> Dict[str, Any]:
-    value = body.strip()
-    if len(value) >= 2 and value[0] == "/" and value.rfind("/") > 0:
-        spec = _text_selector_spec(value)
-        spec["internal"] = True
-        return spec
-    quoted = _quoted_selector_prefix(value)
-    if quoted is not None:
-        text, suffix = quoted
-        return {
-            "kind": "text_selector",
-            "text": _unquote_selector_argument(text),
-            "exact": suffix.strip() != "i",
-            "internal": True,
-        }
-    return {"kind": "text_selector", "text": value, "exact": False, "internal": True}
-
-
-def _internal_test_id_selector_spec(body: str) -> Dict[str, Any]:
-    value = body.strip()
-    attribute = _TEST_ID_ATTRIBUTE
-    matcher_text = value
-    if len(value) >= 2 and value[0] == "[" and value[-1] == "]" and "=" in value[1:-1]:
-        attribute_part, matcher_part = value[1:-1].split("=", 1)
-        attribute = _unquote_selector_argument(attribute_part) or _TEST_ID_ATTRIBUTE
-        matcher_text = matcher_part.strip()
-    matcher, _ = _role_selector_name_value(matcher_text)
-    return {"kind": "test_id", "attribute": attribute, "value": matcher}
-
-
-def _nth_match_spec(body: str) -> Dict[str, Any]:
-    parts = _split_selector_arguments(body)
-    if len(parts) != 2:
-        raise Error('"nth-match" engine expects a selector and a one-based index')
-    try:
-        numeric_index = float(parts[1])
-    except ValueError:
-        raise Error('"nth-match" engine expects a one-based index as the last argument') from None
-    if not math.isfinite(numeric_index) or numeric_index <= 0 or not numeric_index.is_integer():
-        raise Error('"nth-match" engine expects a one-based index as the last argument')
-    index = int(numeric_index)
-    return {"kind": "nth_match", "selector": _selector_spec(parts[0]), "index": index}
-
-
-def _role_selector_value(value: str) -> Any:
-    text = value.strip()
-    if len(text) >= 2 and text[0] == "/" and text.rfind("/") > 0:
-        slash = text.rfind("/")
-        return {"kind": "regex", "pattern": text[1:slash], "flags": text[slash + 1 :]}
-    return _unquote_selector_argument(text)
-
-
-def _role_selector_name_value(value: str) -> tuple[Any, bool]:
-    text = value.strip()
-    if len(text) >= 2 and text[0] == "/" and text.rfind("/") > 0:
-        slash = text.rfind("/")
-        return {"kind": "regex", "pattern": text[1:slash], "flags": text[slash + 1 :]}, False
-    quoted = _quoted_selector_prefix(text)
-    if quoted is not None:
-        quoted_text, suffix = quoted
-        matcher = _unquote_selector_argument(quoted_text)
-        flag = suffix.strip()
-        if flag == "i":
-            return matcher, False
-        if flag == "s" or flag == "":
-            return matcher, True
-    matcher = _unquote_selector_argument(text)
-    return matcher, True
-
-
 def _role_selector_parse_error(role: Any) -> Optional[str]:
     text = str(role)
     if text == "":
@@ -2615,24 +2356,7 @@ _ROLE_EXPANDED_SUPPORTED_TEXT = (
 
 
 def _invalid_role_message(message: str) -> Dict[str, Any]:
-    return {"kind": "invalid_role", "message": message}
-
-
-def _role_selector_invalid_symbol(
-    body: str,
-    symbol: str,
-    position: int,
-    *,
-    property_path: bool = False,
-    attribute_value: bool = False,
-) -> Dict[str, Any]:
-    suffix = " during parsing property path" if property_path else ""
-    if attribute_value:
-        suffix = " during parsing attribute value"
-    return {
-        "kind": "invalid_selector",
-        "message": f'InvalidSelectorError: Error while parsing selector `{body}` - unexpected symbol "{symbol}" at position {position}{suffix}',
-    }
+    return {"kind": "invalid_selector", "message": f"Error: {message}"}
 
 
 def _role_attribute_unsupported(role: Any, attr: str) -> Optional[str]:
@@ -2650,310 +2374,45 @@ def _role_attribute_unsupported(role: Any, attr: str) -> Optional[str]:
     return None
 
 
-def _role_boolean_attribute_value(attr: str, raw: Optional[str]) -> Any:
-    if raw is None:
-        return True
-    normalized = raw.strip()
-    if normalized == "true":
-        return True
-    if normalized == "false":
-        return False
-    if attr in {"checked", "pressed"} and normalized == "mixed":
-        return "mixed"
-    expected = 'true, false, "mixed"' if attr in {"checked", "pressed"} else "true, false"
-    return {"kind": "invalid_role", "message": f'"{attr}" must be one of {expected}'}
+class _UnknownEngine(Exception):
+    pass
 
 
-def _role_selector_attribute_end(suffix: str, start: int) -> int:
-    quote: Optional[str] = None
-    escaped = False
-    in_regex = False
-    saw_equals = False
-    value_started = False
-    index = start + 1
-    while index < len(suffix):
-        char = suffix[index]
-        if escaped:
-            escaped = False
-            index += 1
-            continue
-        if char == "\\" and (quote is not None or in_regex):
-            escaped = True
-            index += 1
-            continue
-        if quote is not None:
-            if char == quote:
-                quote = None
-            index += 1
-            continue
-        if in_regex:
-            if char == "/":
-                in_regex = False
-            index += 1
-            continue
-        if char in {"'", '"'}:
-            quote = char
-            value_started = True
-            index += 1
-            continue
-        if char == "=" and not saw_equals:
-            saw_equals = True
-            value_started = False
-            index += 1
-            continue
-        if saw_equals and not value_started:
-            if char.isspace():
-                index += 1
-                continue
-            value_started = True
-            if char == "/":
-                in_regex = True
-                index += 1
-                continue
-        if char == "]":
-            return index
-        index += 1
-    return -1
-
-
-def _role_selector_spec(body: str) -> Dict[str, Any]:
-    if not body or body.startswith("["):
-        return {"kind": "invalid_selector", "message": _role_selector_parse_error(body)}
-    first_attr = body.find("[")
-    role = body if first_attr < 0 else body[:first_attr]
-    suffix = "" if first_attr < 0 else body[first_attr:]
-    role = role.strip()
-    if not role:
-        return _invalid_role_message("Role must not be empty")
-    role_error = _role_selector_parse_error(role)
-    if role_error is not None:
-        return {"kind": "invalid_selector", "message": role_error}
-    options: Dict[str, Any] = {}
-    invalid_level = re.search(r"\[level=([\[\{])", suffix)
-    if invalid_level:
-        return _role_spec(role, level=_invalid_role_level(role, invalid_level.group(1), selector=f"{role}{suffix}"))
-    index = 0
-    allowed = {"checked", "disabled", "expanded", "include-hidden", "level", "name", "pressed", "selected"}
-    while index < len(suffix):
-        if suffix[index] != "[":
-            return _role_selector_invalid_symbol(body, suffix[index], len(role) + index)
-        end = _role_selector_attribute_end(suffix, index)
-        if end < 0:
-            return _role_selector_invalid_symbol(body, "[", len(role) + index)
-        inner = suffix[index + 1 : end].strip()
-        if not inner:
-            return _role_selector_invalid_symbol(body, "]", len(role) + index + 1, property_path=True)
-        if inner.startswith("="):
-            return _role_selector_invalid_symbol(body, "=", len(role) + index + 1, property_path=True)
-        if end + 1 < len(suffix) and suffix[end + 1] != "[":
-            return _role_selector_invalid_symbol(body, suffix[end + 1], len(role) + end + 1)
-        if "=" in inner:
-            attr, raw = inner.split("=", 1)
-            attr = attr.strip()
-            raw = raw.strip()
-        else:
-            attr = inner.strip()
-            raw = None
-        if attr not in allowed:
-            return _invalid_role_message(
-                f'Unknown attribute "{attr}", must be one of "checked", "disabled", "expanded", '
-                '"include-hidden", "level", "name", "pressed", "selected".'
-            )
-        if attr == "name":
-            if raw is None:
-                return _invalid_role_message('"name" attribute must have a value')
-            if raw.startswith(("{", "[")):
-                return _role_selector_invalid_symbol(body, raw[0], body.index(raw), attribute_value=True)
-            options["name"], options["exact"] = _role_selector_name_value(raw)
-        elif attr == "level":
-            unsupported = _role_attribute_unsupported(role, attr)
-            if unsupported is not None:
-                return _invalid_role_message(unsupported)
-            if raw is None:
-                return _invalid_role_message('"level" attribute must be compared to a number')
-            options["level"] = _unquote_selector_argument(raw)
-        else:
-            unsupported = _role_attribute_unsupported(role, attr)
-            if unsupported is not None:
-                return _invalid_role_message(unsupported)
-            value = _role_boolean_attribute_value(attr, raw)
-            if isinstance(value, dict) and value.get("kind") == "invalid_role":
-                return value
-            options[attr.replace("-", "_")] = value
-        index = end + 1
-    exact = bool(options.pop("exact", False))
-    name = options.pop("name", None)
-    return _role_spec(
-        role,
-        name=name,
-        exact=exact,
-        allow_name_matcher_dict=True,
-        allow_state_matcher_values=True,
-        **options,
-    )
-
-
-def _split_selector_chain(selector: str) -> list[str]:
-    value = str(selector)
-    if ">>" not in value:
-        return [value]
-    parts: list[str] = []
-    start = 0
-    quote: Optional[str] = None
-    escaped = False
-    regex = False
-    depth = 0
-    bracket_depth = 0
-    split_found = False
-    index = 0
-    while index < len(value):
-        char = value[index]
-        if escaped:
-            escaped = False
-            index += 1
-            continue
-        if char == "\\" and (quote is not None or regex):
-            escaped = True
-            index += 1
-            continue
-        if quote is not None:
-            if char == quote:
-                quote = None
-            index += 1
-            continue
-        if regex:
-            if char == "/":
-                regex = False
-            index += 1
-            continue
-        if char in {"'", '"'}:
-            quote = char
-            index += 1
-            continue
-        if char == "/" and value[start:index].strip() == "text=":
-            regex = True
-            index += 1
-            continue
-        if char == "(":
-            depth += 1
-            index += 1
-            continue
-        if char == ")" and depth > 0:
-            depth -= 1
-            index += 1
-            continue
-        if char == "[":
-            bracket_depth += 1
-            index += 1
-            continue
-        if char == "]" and bracket_depth > 0:
-            bracket_depth -= 1
-            index += 1
-            continue
-        if char == ">" and index + 1 < len(value) and value[index + 1] == ">" and depth == 0 and bracket_depth == 0:
-            parts.append(value[start:index].strip())
-            split_found = True
-            start = index + 2
-            index += 2
-            continue
-        index += 1
-    if not split_found:
-        return [value]
-    parts.append(value[start:].strip())
-    return parts
-
-
-def _css(selector: str) -> Dict[str, Any]:
-    value = str(selector)
-    visible = False
-    text_pseudo: Optional[Dict[str, Any]] = None
-    layout: list[Dict[str, Any]] = []
-    while True:
-        if value == ":visible":
-            value = "*"
-            visible = True
-            continue
-        if value.endswith(":visible"):
-            value = value[: -len(":visible")] or "*"
-            visible = True
-            continue
-        text_suffix = _trailing_css_function_pseudo(value, {"has-text", "text", "text-is", "text-matches"})
-        if text_suffix is not None:
-            value, kind, argument = text_suffix
-            text_pseudo = _css_text_pseudo_spec(kind, argument)
-            continue
-        layout_suffix = _trailing_css_function_pseudo(value, {"right-of", "left-of", "above", "below", "near"})
-        if layout_suffix is not None:
-            value, kind, argument = layout_suffix
-            layout.append(_layout_selector_spec(kind, argument))
-            continue
-        break
-    spec: Dict[str, Any] = {"kind": "css", "selector": value}
-    if visible:
-        spec["visible"] = True
-    if text_pseudo is not None:
-        if text_pseudo["kind"] == "has_text":
-            spec["has_text"] = text_pseudo["text"]
-        else:
-            spec["text_pseudo"] = text_pseudo
-    if layout:
-        layout.reverse()
-        spec["layout"] = layout
+@functools.lru_cache(maxsize=256)
+def _cached_selector_spec(selector: str, generation: int) -> Dict[str, Any]:
+    if not selector.isascii() and re.search(r"[\ud800-\udfff]", selector):
+        return {"kind": "invalid_selector", "message": "Selector contains an unpaired Unicode surrogate"}
+    spec = json.loads(_rustwright._parse_selector(selector, _CUSTOM_SELECTOR_ENGINES))
+    if spec["kind"] == "invalid_selector" and spec["message"].startswith("Unknown engine "):
+        raise _UnknownEngine(spec["message"])
     return spec
 
 
 def _selector_spec(selector: str) -> Dict[str, Any]:
     if not isinstance(selector, str):
         return {"kind": "invalid_selector_argument", "type": _playwright_type_name(selector)}
-    value = str(selector)
-    chain = _split_selector_chain(value)
-    if len(chain) > 1:
-        spec = _selector_spec(chain[0])
-        for part in chain[1:]:
-            spec = _within_spec(spec, _selector_spec(part))
+    selector = str(selector)
+    # Registration only adds engines. A miss from an older generation cannot replace a new entry.
+    generation = len(_CUSTOM_SELECTOR_ENGINES)
+    try:
+        if len(selector) > 4096:
+            return _cached_selector_spec.__wrapped__(selector, generation)
+        spec = _cached_selector_spec(selector, generation)
+    except _UnknownEngine as exc:
+        return {"kind": "invalid_selector", "message": str(exc), "retry": selector, "generation": generation}
+    return spec.copy() if spec["kind"] == "css" else copy.deepcopy(spec)
+
+
+def _non_strict_frames(spec: Dict[str, Any]) -> Dict[str, Any]:
+    if spec.get("kind") in {"css", "chain"}:
         return spec
-    if value.startswith("text="):
-        return _text_selector_spec(value[5:])
-    if len(value) > 1 and value[0] in {"'", '"'} and value[-1] == value[0]:
-        return _text_selector_spec(value)
-    if value.startswith("internal:text="):
-        return _internal_text_selector_spec(value[len("internal:text=") :])
-    if value.startswith("internal:testid="):
-        return _internal_test_id_selector_spec(value[len("internal:testid=") :])
-    if value.startswith("internal:role="):
-        return _role_selector_spec(value[len("internal:role=") :])
-    if value.startswith("role="):
-        return _role_selector_spec(value[5:])
-    if value.startswith(":nth-match(") and value.endswith(")"):
-        return _nth_match_spec(value[len(":nth-match(") : -1])
-    if value.startswith("nth="):
-        return {"kind": "nth", "index": _normalize_nth_index(value[4:])}
-    for engine_name, attribute in (
-        ("id", "id"),
-        ("data-testid", "data-testid"),
-        ("data-test-id", "data-test-id"),
-        ("data-test", "data-test"),
-    ):
-        prefix = f"{engine_name}="
-        if value.startswith(prefix):
-            return {"kind": "attribute", "attribute": attribute, "value": value[len(prefix) :]}
-    if value.startswith("css="):
-        return _css(value[4:])
-    if value.startswith("xpath="):
-        return {"kind": "xpath", "selector": value[6:]}
-    if "=" in value:
-        engine_name, engine_selector = value.split("=", 1)
-        engine_source = _CUSTOM_SELECTOR_ENGINES.get(engine_name)
-        if engine_source is not None:
-            return {
-                "kind": "custom",
-                "engine": engine_name,
-                "selector": engine_selector,
-                "source": engine_source,
-            }
-    if value.startswith("//") or value.startswith(".//") or value == ".." or value.startswith("../"):
-        return {"kind": "xpath", "selector": value}
-    return _css(value)
+    result = dict(spec)
+    if result.get("frame_strict"):
+        result["frame_strict"] = False
+    for key in ("base", "inner", "left", "right", "frame_selector_spec"):
+        if isinstance(result.get(key), dict):
+            result[key] = _non_strict_frames(result[key])
+    return result
 
 
 def _invalid_selector_argument_type(spec: Any) -> Optional[str]:
@@ -2975,33 +2434,28 @@ def _detached_frame_selector_spec(inner: Dict[str, Any]) -> Dict[str, Any]:
 def _selector_error(spec: Any) -> Optional[str]:
     if not isinstance(spec, dict):
         return None
+    if "retry" in spec and spec["generation"] != len(_CUSTOM_SELECTOR_ENGINES):
+        resolved = _selector_spec(spec["retry"])
+        spec.clear()
+        spec.update(resolved)
     if spec.get("kind") == "invalid_selector":
         return spec["message"]
     if spec.get("kind") == "detached_frame":
         return "Frame was detached"
-    for key in ("base", "inner", "has", "has_not", "left", "right", "selector"):
+    for key in ("base", "inner", "has", "has_not", "left", "right", "selector", "frame_selector_spec"):
         message = _selector_error(spec.get(key))
         if message is not None:
             return message
+    if spec.get("kind") == "nth" and spec.get("base", {}).get("capture"):
+        return "Can't query n-th element in a request with the capture."
+    if spec.get("kind") == "frame" and spec.get("frame_selector_spec", {}).get("capture"):
+        return "Can not capture the selector before diving into the frame. Only use * after the last frame has been selected"
     return None
 
 
 def _within_spec(base: Dict[str, Any], inner: Dict[str, Any]) -> Dict[str, Any]:
-    if inner.get("kind") == "nth":
-        return {"kind": "nth", "base": base, "index": inner.get("index")}
-    if (
-        base.get("kind") == "css"
-        and inner.get("kind") == "css"
-        and not base.get("visible")
-        and not inner.get("visible")
-        and base.get("has_text") is None
-        and inner.get("has_text") is None
-        and base.get("text_pseudo") is None
-        and inner.get("text_pseudo") is None
-        and base.get("layout") is None
-        and inner.get("layout") is None
-    ):
-        return _css(f"{base['selector']} {inner['selector']}")
+    if inner.get("kind") in ("nth", "filtered") and "base" not in inner:
+        return {**inner, "base": base}
     return {"kind": "descendant", "base": base, "inner": inner}
 
 
@@ -3364,6 +2818,13 @@ _LOCATOR_ACTION_METHODS = {
     "press sequentially": "Locator.press_sequentially",
     "read bounding box": "Locator.bounding_box",
     "read inner HTML": "Locator.inner_html",
+    "read inner text": "Locator.inner_text",
+    "read text content": "Locator.text_content",
+    "read input value": "Locator.input_value",
+    "check visibility": "Locator.is_visible",
+    "check enabled state": "Locator.is_enabled",
+    "check checked state": "Locator.is_checked",
+    "check editable state": "Locator.is_editable",
     "resolve element handle": "Locator.element_handle",
     "screenshot": "Locator.screenshot",
     "scroll into view": "Locator.scroll_into_view_if_needed",
@@ -3956,17 +3417,9 @@ def _role_spec(
     *,
     name: Any = None,
     exact: bool = False,
-    allow_name_matcher_dict: bool = False,
-    allow_state_matcher_values: bool = False,
     **options: Any,
 ) -> Dict[str, Any]:
-    if isinstance(name, dict):
-        if allow_name_matcher_dict:
-            name_matcher = name
-        else:
-            name_matcher = _attribute_text_matcher(name)
-    else:
-        name_matcher = None if name is None else _attribute_text_matcher(name)
+    name_matcher = None if name is None else _attribute_text_matcher(name)
     role_error = _role_selector_parse_error(role)
     if role_error is not None:
         return {"kind": "invalid_selector", "message": role_error}
@@ -3981,8 +3434,7 @@ def _role_spec(
             unsupported = _role_attribute_unsupported(role, option_name)
             if unsupported is not None:
                 return _invalid_role_message(unsupported)
-            value = options[option_name]
-            spec[option_name] = value if allow_state_matcher_values and value == "mixed" else bool(value)
+            spec[option_name] = bool(options[option_name])
     include_hidden = _option_value(options, "include_hidden", "includeHidden")
     if include_hidden is not None:
         spec["include_hidden"] = bool(include_hidden)
@@ -4472,7 +3924,7 @@ def _selector_frame_scope_key(value: Any) -> Optional[tuple[tuple[str, str, int]
     if kind == "frame":
         key = (
             str(value.get("frame_selector") or "iframe,frame"),
-            json.dumps(value.get("frame_selector_spec"), sort_keys=True),
+            json.dumps(_frame_selector_spec(value), sort_keys=True),
             int(value.get("frame_index") or 0),
         )
         inner_scope = _selector_frame_scope_key(value.get("inner"))
@@ -4580,6 +4032,8 @@ def _frame_owner_specs_for_point_translation(
         return []
 
     owner_spec = _frame_selector_spec(current)
+    if "light" in owner_spec or "steps" in owner_spec:
+        owner_spec = {"kind": "scoped", "inner": owner_spec}
     if parent_scope is not None:
         owner_spec = _frame_spec_with_inner(parent_scope, owner_spec)
     owner_index = int(current.get("frame_index") or 0)
@@ -11661,7 +11115,7 @@ class Selectors(_EventEmitter):
         engine_name = str(name)
         if not re.match(r"^[A-Za-z0-9_-]+$", engine_name):
             raise Error("Selectors.register: Selector engine name may only contain [a-zA-Z0-9_] characters")
-        if engine_name in {"css", "xpath", "text", "id", "data-testid", "data-test-id", "data-test", "role", "nth"}:
+        if engine_name in {"css", "xpath", "text", "id", "data-testid", "data-test-id", "data-test", "role", "nth", "visible"}:
             raise Error(f'Selectors.register: "{engine_name}" is a predefined selector engine')
         if engine_name in _CUSTOM_SELECTOR_ENGINES:
             raise Error(f'Selectors.register: "{engine_name}" selector engine has been already registered')
@@ -11675,6 +11129,7 @@ class Selectors(_EventEmitter):
             path=str(path) if path is not None else None,
             missing_message="Either source or path should be specified",
         )
+        _cached_selector_spec.cache_clear()
 
 
 _cdp_owners = threading.RLock()
@@ -15139,16 +14594,13 @@ class Frame(_EventEmitter):
 
     def _selector_locator(self, selector: str, options: Optional[dict[str, Any]] = None) -> "Locator":
         locator = self.locator(selector)
-        if options and options.get("strict") is not None and "strict_method" not in options:
-            caller = inspect.currentframe().f_back
-            method = caller.f_code.co_name if caller is not None else "locator"
-            options = {**options, "strict_method": f"Frame.{method}"}
-        return locator if _selector_strict(self._page, options) else locator._without_strict()
+        return locator._for_lookup("Frame", options)
 
     def frame_locator(self, selector: str) -> "FrameLocator":
         frame_spec = {
             "kind": "frame",
             "frame_selector": selector,
+            "frame_selector_spec": _selector_spec(selector),
             "frame_index": 0,
             "frame_strict": True,
             "inner": {"kind": "css", "selector": "*"},
@@ -15216,8 +14668,7 @@ class Frame(_EventEmitter):
 
     def query_selector_all(self, selector: str) -> list["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="Frame.query_selector_all")
-        locator = self.locator(selector)
-        return [_element_handle_from_locator(locator.nth(index)) for index in range(locator.count())]
+        return self._selector_locator(selector, {"strict": False}).element_handles()
 
     def wait_for_selector(
         self,
@@ -15231,6 +14682,7 @@ class Frame(_EventEmitter):
         state = _normalize_wait_for_selector_state(state, method="Frame.wait_for_selector")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.wait_for_selector")
         locator = self._selector_locator(selector, {"strict": strict})
+        locator._validate_selector("Frame.wait_for_selector")
         attached = _call_wait_with_playwright_timeout(
             "Frame.wait_for_selector",
             self._page._core.wait_for_selector,
@@ -16098,6 +15550,7 @@ class FrameLocator(_EventEmitter):
         frame_spec = {
             "kind": "frame",
             "frame_selector": selector,
+            "frame_selector_spec": _selector_spec(selector),
             "frame_index": 0,
             "frame_strict": True,
             "inner": {"kind": "css", "selector": "*"},
@@ -16705,6 +16158,7 @@ class Page(_CDPSessionOwner):
             {
                 "kind": "frame",
                 "frame_selector": selector,
+                "frame_selector_spec": _selector_spec(selector),
                 "frame_index": 0,
                 "frame_strict": True,
                 "inner": {"kind": "css", "selector": "*"},
@@ -19214,11 +18668,7 @@ class Page(_CDPSessionOwner):
 
     def _selector_locator(self, selector: str, options: Optional[dict[str, Any]] = None) -> "Locator":
         locator = self.locator(selector)
-        if options and options.get("strict") is not None and "strict_method" not in options:
-            caller = inspect.currentframe().f_back
-            method = caller.f_code.co_name if caller is not None else "locator"
-            options = {**options, "strict_method": f"Page.{method}"}
-        return locator if _selector_strict(self, options) else locator._without_strict()
+        return locator._for_lookup("Page", options)
 
     def eval_on_selector(self, selector: str, expression: str, arg: Any = None, *, strict: Optional[bool] = None) -> Any:
         selector = _normalize_selector_option(selector, method="Page.eval_on_selector")
@@ -19304,8 +18754,7 @@ class Page(_CDPSessionOwner):
 
     def query_selector_all(self, selector: str) -> list["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="Page.query_selector_all")
-        locator = self.locator(selector)
-        return [_element_handle_from_locator(locator.nth(index)) for index in range(locator.count())]
+        return self._selector_locator(selector, {"strict": False}).element_handles()
 
     def wait_for_selector(
         self,
@@ -21980,10 +21429,27 @@ class Locator(_EventEmitter):
     def last(self) -> "Locator":
         return self.nth(-1)
 
+    @property
+    def visible(self) -> "Locator":
+        return self.filter(visible=True)
+
+    def within(self, locator: "Locator") -> "Locator":
+        return locator.locator(self)
+
+    _lookup_method: Optional[str] = None
+
+    def _for_lookup(self, owner: str, options: Optional[dict[str, Any]]) -> "Locator":
+        method = (options or {}).get("strict_method") or f"{owner}.{sys._getframe(2).f_code.co_name}"
+        strict = _selector_strict(self._page, {**(options or {}), "strict_method": method})
+        locator = self if strict else self._without_strict()
+        locator._validate_selector(method)
+        locator._lookup_method = method
+        return locator
+
     def _without_strict(self) -> "Locator":
         return Locator(
             self._page,
-            self._spec,
+            _non_strict_frames(self._spec),
             self._index,
             _explicit_index=self._explicit_index,
             _strict=False,
@@ -22001,12 +21467,12 @@ class Locator(_EventEmitter):
     def _ensure_single(self, action: str) -> None:
         if not self._strict or self._explicit_index:
             return
-        info = self._target_state()
-        self._raise_frame_strict_violation(info.get("frame_strict_violation"))
+        method = self._lookup_method or _locator_method_for_action(action)
+        info = self._target_state(method=method)
         count = int(info.get("count") or 0)
         if count > 1:
             raise Error(
-                f"strict mode violation: locator resolved to {count} elements while trying to {action}"
+                f"{method}: strict mode violation: locator resolved to {count} elements while trying to {action}"
             )
 
     def filter(
@@ -22075,7 +21541,7 @@ class Locator(_EventEmitter):
         if isinstance(selector_or_locator, Locator):
             if selector_or_locator._page is not self._page:
                 raise Error("locator() requires locators from the same page")
-            inner = selector_or_locator._spec
+            inner = _strip_matching_frame_scope(self._spec, selector_or_locator._spec)
         else:
             if not isinstance(selector_or_locator, str):
                 getattr(selector_or_locator, "_frame")
@@ -22099,10 +21565,7 @@ class Locator(_EventEmitter):
             "frame_strict": True,
             "inner": {"kind": "css", "selector": "*"},
         }
-        if self._spec.get("kind") == "css" and frame_inner.get("kind") == "css":
-            frame_spec["frame_selector"] = f"{self._css_selector()} {frame_selector}"
-        else:
-            frame_spec["frame_selector_spec"] = _within_spec(self._spec, frame_inner)
+        frame_spec["frame_selector_spec"] = _within_spec(self._spec, frame_inner)
         return FrameLocator(
             self._page,
             frame_spec,
@@ -22202,18 +21665,21 @@ class Locator(_EventEmitter):
     def normalize(self) -> "Locator":
         return self
 
-    def _css_selector(self) -> str:
-        if self._spec.get("kind") != "css":
-            raise Error("nested locator() is currently supported only for CSS locators")
-        return str(self._spec["selector"])
+    # Locator operations build new specs. Only a failed lookup can need a retry after registration.
+    _selector_validated = False
 
-    def _raise_if_invalid_selector_argument(self, method: str) -> None:
+    def _validate_selector(self, method: str) -> None:
+        if self._selector_validated:
+            return
         invalid_type = _invalid_selector_argument_type(self._spec)
         if invalid_type is not None:
             raise Error(f"{method}: selector: expected string, got {invalid_type}")
         message = _selector_error(self._spec)
         if message is not None:
             raise Error(f"{method}: {message}")
+        if _selector_spec_has_frame_in_composite(self._spec):
+            raise Error(f"{method}: Frame locators are not allowed inside composite locators")
+        self._selector_validated = True
 
     def _eval_write(self, body: str, timeout: Optional[float] = None, *, method: Optional[str] = None) -> Any:
         return self._eval(body, timeout, method=method, write=True)
@@ -22221,8 +21687,8 @@ class Locator(_EventEmitter):
     def _eval(
         self, body: str, timeout: Optional[float] = None, *, method: Optional[str] = None, write: bool = False,
     ) -> Any:
-        self._raise_if_invalid_selector_argument(method or "Locator")
-        self._raise_if_frame_locator_in_composite(method or "Locator")
+        method = self._lookup_method or method
+        self._validate_selector(method or "Locator")
         args = (
             self._page._core.locator_eval,
             _json(self._spec),
@@ -22239,15 +21705,8 @@ class Locator(_EventEmitter):
             return _MISSING
         strict_single = "true" if self._strict and not self._explicit_index else "false"
         guarded_body = f"""
-const __rwStrictSingle = {strict_single};
-if (__rwStrictSingle) {{
-  if (strictFrameViolation && Number(strictFrameViolation.count || 0) > 1) {{
-    const selector = String(strictFrameViolation.selector || 'iframe');
-    throw new Error(`strict mode violation: locator("${{selector}}") resolved to ${{Number(strictFrameViolation.count || 0)}} elements`);
-  }}
-  if (matches.length > 1) {{
-    throw new Error(`strict mode violation: locator resolved to ${{matches.length}} elements while trying to aria snapshot`);
-  }}
+if ({strict_single} && matches.length > 1) {{
+  throw new Error(`strict mode violation: locator resolved to ${{matches.length}} elements while trying to aria snapshot`);
 }}
 if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
 {body}
@@ -22335,7 +21794,7 @@ const disabledState = el => {
   return false;
 };
 """
-        body = _ARIA_SNAPSHOT_BODY.replace(
+        body = _rustwright._INPUT_BUTTON_NAME + _ARIA_SNAPSHOT_BODY.replace(
             "const maxDepth = __MAX_DEPTH__;\nconst aiMode = __AI_MODE__;\n",
             "",
         )
@@ -22378,6 +21837,9 @@ return true;
         method: str,
         args: Optional[dict[str, Any]] = None,
     ) -> Any:
+        method = self._lookup_method or method
+        if not self._selector_validated and self._spec.get("kind") != "css":
+            self._validate_selector(method)
         payload = {
             "strict": bool(self._strict and not self._explicit_index),
             "explicit_index": bool(self._explicit_index),
@@ -22403,13 +21865,13 @@ return true;
         index: Any = self._index
         explicit_index = self._explicit_index
         if spec.get("kind") == "css":
-            if any(spec.get(key) is not None for key in ("visible", "has_text", "text_pseudo", "layout")):
+            if len(spec) != 2:
                 return None
             selector = spec.get("selector")
         elif spec.get("kind") == "nth":
             base = spec.get("base")
             if isinstance(base, dict) and base.get("kind") == "css":
-                if any(base.get(key) is not None for key in ("visible", "has_text", "text_pseudo", "layout")):
+                if len(base) != 2:
                     return None
                 selector = base.get("selector")
                 index = spec.get("index")
@@ -22650,6 +22112,7 @@ return true;
         return _MISSING
 
     def _try_fast_simple_css_immediate_hidden_or_detached(self, state: str, *, timeout: Optional[float], method: str) -> Any:
+        self._validate_selector(method)
         if state not in {"hidden", "detached"}:
             return _MISSING
         result = self._native_locator_fast_path(
@@ -22665,14 +22128,11 @@ return true;
             raise Error(f"strict mode violation: locator resolved to {count} elements while waiting for selector")
         return _MISSING
 
-    def _raise_if_frame_locator_in_composite(self, method: str) -> None:
-        if _selector_spec_has_frame_in_composite(self._spec):
-            raise Error(f"{method}: Frame locators are not allowed inside composite locators")
-
     def _target_state(
         self,
         timeout: Optional[float] = None,
         *,
+        method: Optional[str] = None,
         scroll: bool = False,
         stable: bool = False,
         receives_events: bool = False,
@@ -22680,8 +22140,8 @@ return true;
         stable_position_required: bool = True,
         action_position: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        self._raise_if_invalid_selector_argument("Locator")
-        self._raise_if_frame_locator_in_composite("Locator")
+        method = self._lookup_method or method
+        self._validate_selector(method or "Locator")
         options = {
             "scroll": bool(scroll),
             "stable": bool(stable),
@@ -22696,7 +22156,8 @@ return true;
         }
         if project_rect:
             options["project_rect"] = True
-        result = _call(
+        result = _call_with_method_prefix(
+            method,
             self._page._core.locator_probe_state,
             _json(self._spec),
             self._index,
@@ -22773,16 +22234,6 @@ return true;
             )
         return bool(info.get("attached"))
 
-    @staticmethod
-    def _raise_frame_strict_violation(violation: Any) -> None:
-        if not isinstance(violation, dict):
-            return
-        count = int(violation.get("count") or 0)
-        if count <= 1:
-            return
-        selector = str(violation.get("selector") or "iframe")
-        raise Error(f'strict mode violation: locator("{selector}") resolved to {count} elements')
-
     def _wait_for_single(
         self,
         action: str,
@@ -22796,8 +22247,8 @@ return true;
         action_position: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         _check_action_cancelled()
-        self._raise_if_frame_locator_in_composite(f"Locator.{action}")
-        method = _locator_method_for_action(action)
+        method = self._lookup_method or _locator_method_for_action(action)
+        self._validate_selector(method)
         _raise_if_owner_unavailable(self._page, method=method)
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
         timeout_disabled = timeout_ms <= 0
@@ -22814,6 +22265,7 @@ return true;
             try:
                 last_info = self._target_state(
                     command_timeout,
+                    method=method,
                     scroll=scroll or state in {"actionable", "scrollable"},
                     project_rect=action in {"screenshot", "read bounding box"},
                     stable=requires_stable,
@@ -22836,12 +22288,10 @@ return true;
                 _sleep_until_next_poll(deadline)
                 continue
             _check_action_cancelled()
-            if self._strict and not self._explicit_index:
-                self._raise_frame_strict_violation(last_info.get("frame_strict_violation"))
             count = int(last_info.get("count") or 0)
             if self._strict and not self._explicit_index and count > 1:
                 raise Error(
-                    f"strict mode violation: locator resolved to {count} elements while trying to {action}"
+                    f"{method}: strict mode violation: locator resolved to {count} elements while trying to {action}"
                 )
             if self._state_matches(last_info, state) and (not requires_stable or bool(last_info.get("stable"))):
                 if action != "screenshot" or self._screenshot_box(last_info):
@@ -22894,8 +22344,8 @@ return true;
         )
 
     def _wait_for_fill_ready(self, action: str, *, timeout: Optional[float] = None) -> None:
-        self._raise_if_frame_locator_in_composite(f"Locator.{action}")
-        method = _locator_method_for_action(action)
+        method = self._lookup_method or _locator_method_for_action(action)
+        self._validate_selector(method)
         _raise_if_owner_unavailable(self._page, method=method)
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
         deadline = time.monotonic() + max(timeout_ms, 0.0) / 1000
@@ -22920,12 +22370,10 @@ return true;
                     break
                 _sleep_until_next_poll(deadline)
                 continue
-            if self._strict and not self._explicit_index:
-                self._raise_frame_strict_violation(last_info.get("frame_strict_violation"))
             count = int(last_info.get("count") or 0)
             if self._strict and not self._explicit_index and count > 1:
                 raise Error(
-                    f"strict mode violation: locator resolved to {count} elements while trying to {action}"
+                    f"{method}: strict mode violation: locator resolved to {count} elements while trying to {action}"
                 )
             if last_info.get("attached") and last_info.get("visible") and last_info.get("enabled"):
                 if last_info.get("non_fillable_input") or last_info.get("is_select"):
@@ -22963,8 +22411,7 @@ return true;
     ) -> Any:
         expression = _normalize_string_option(expression, method=method, name="expression")
         self._page._mark_request_cookie_sync_required()
-        self._raise_if_invalid_selector_argument(method)
-        self._raise_if_frame_locator_in_composite(method)
+        self._validate_selector(method)
         return _evaluate_value(
             self._page, self._owner_frame(), expression, arg, method, locator=self, by_value=True, kind=kind,
             lookup_selector=lookup_selector, report_miss=report_miss,
@@ -22984,8 +22431,7 @@ return true;
     ) -> JSHandle:
         expression = _normalize_string_option(expression, method=method, name="expression")
         self._page._mark_request_cookie_sync_required()
-        self._raise_if_invalid_selector_argument(method)
-        self._raise_if_frame_locator_in_composite(method)
+        self._validate_selector(method)
         return _evaluate_value(
             self._page, self._owner_frame(), expression, arg, method, locator=self, by_value=False,
             timeout=self._page._default_timeout if timeout is None else timeout,
@@ -23010,8 +22456,7 @@ return true;
         expression = _normalize_string_option(expression, method=method, name="expression")
         if kind == "user":
             self._page._mark_request_cookie_sync_required()
-        self._raise_if_invalid_selector_argument(method)
-        self._raise_if_frame_locator_in_composite(method)
+        self._validate_selector(method)
         return _evaluate_value(
             self._page, self._owner_frame(), expression, arg, method, locator=self, all_matches=True, kind=kind,
             timeout=self._page._default_timeout if kind == "engine_read" else None,
@@ -23021,10 +22466,9 @@ return true;
         self, expression: str, arg: Any, *, method: str, timeout: float,
         remember_frame: Callable[[str], None],
     ) -> None:
-        self._raise_if_invalid_selector_argument(method)
-        self._raise_if_frame_locator_in_composite(method)
+        self._validate_selector(method)
         body = f"return ({expression}\n)(matches, {json.dumps(arg)});"
-        _call(self._page._core.prepare_screenshot, _json(self._spec), body, timeout, remember_frame)
+        _call(self._page._core.prepare_screenshot, _json(_non_strict_frames(self._spec)), body, timeout, remember_frame)
 
     def evaluate_all(self, expression: str, arg: Any = None) -> Any:
         return self._evaluate_all_with_method(
@@ -23035,8 +22479,7 @@ return true;
         )
 
     def count(self) -> int:
-        self._raise_if_invalid_selector_argument("Locator.count")
-        self._raise_if_frame_locator_in_composite("Locator.count")
+        self._validate_selector("Locator.count")
         fast_count = self._try_fast_simple_css_count(timeout=self._page._default_timeout)
         if fast_count is not _MISSING:
             return int(fast_count)
@@ -23046,7 +22489,10 @@ return true;
         fast_count = self._try_fast_simple_label_count(timeout=self._page._default_timeout)
         if fast_count is not _MISSING:
             return int(fast_count)
-        return int(_call_with_method_prefix("Locator.count", self._page._core.count, _json(self._spec), self._page._default_timeout))
+        return int(_call_with_method_prefix(
+            self._lookup_method or "Locator.count", self._page._core.count,
+            _json(_non_strict_frames(self._spec)), self._page._default_timeout,
+        ))
 
     def click(
         self,
@@ -23605,14 +23051,15 @@ return {
         return _MISSING
 
     def _fill(self, value: str, *, action: str, timeout: Optional[float] = None, force: Optional[bool] = None) -> None:
-        self._raise_if_frame_locator_in_composite(f"Locator.{action}")
+        self._validate_selector(f"Locator.{action}")
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=_locator_method_for_action(action))
         on_poll = (
             self._page._run_locator_handlers_for_remaining
             if getattr(self._page, "_locator_handlers", None)
             else None
         )
-        _call(
+        _call_with_method_prefix(
+            self._lookup_method,
             self._page._core.locator_fill_actionable,
             _json(self._spec),
             self._index,
@@ -24435,9 +23882,6 @@ return true;
             try:
                 return self._eval(
                     f"""
-if (strictFrameViolation) {{
-  throw new Error(`strict mode violation: locator("${{strictFrameViolation.selector || 'iframe'}}") resolved to ${{strictFrameViolation.count || 0}} elements`);
-}}
 if ({strict_single} && matches.length > 1) {{
   throw new Error(`strict mode violation: locator resolved to ${{matches.length}} elements while trying to get attribute`);
 }}
@@ -24516,7 +23960,8 @@ return el.getAttribute({json.dumps(str(name))});
             return bool(fast_value)
         self._ensure_single("check visibility")
         return bool(
-            _call(
+            _call_with_method_prefix(
+                self._lookup_method or "Locator.is_visible",
                 self._page._core.is_visible,
                 _json(self._spec),
                 self._index,
@@ -24525,7 +23970,9 @@ return el.getAttribute({json.dumps(str(name))});
         )
 
     def is_hidden(self, *, timeout: Optional[float] = None) -> bool:
-        return not self.is_visible(timeout=timeout)
+        lookup = copy.copy(self)
+        lookup._lookup_method = self._lookup_method or "Locator.is_hidden"
+        return not lookup.is_visible(timeout=timeout)
 
     def _wait_for_attached_with_method(self, method: str, timeout_ms: float) -> None:
         try:
@@ -24664,7 +24111,7 @@ return { ok: false };
         return [self.nth(index) for index in range(self.count())]
 
     def element_handles(self) -> list["ElementHandle"]:
-        return [_element_handle_from_locator(locator) for locator in self.all()]
+        return [_element_handle_from_locator(locator._without_strict()) for locator in self.all()]
 
     def bounding_box(self, *, timeout: Optional[float] = None) -> Optional[dict[str, float]]:
         fast_box = self._try_fast_simple_css_bounding_box(timeout=timeout)
@@ -24776,7 +24223,7 @@ return true;
             "frame_index": self._index,
             "inner": {"kind": "css", "selector": "*"},
         }
-        if self._spec.get("kind") == "css":
+        if self._spec.get("kind") == "css" and len(self._spec) == 2:
             frame_spec["frame_selector"] = str(self._spec["selector"])
         else:
             frame_spec["frame_selector"] = "iframe,frame"
@@ -24820,8 +24267,8 @@ return window.__rustwrightAriaSnapshotHelperV1(el, {depth_literal}, {ai_mode_lit
 """
         else:
             body = (
-                _ARIA_SNAPSHOT_BODY
-                .replace("__MAX_DEPTH__", depth_literal)
+                _rustwright._INPUT_BUTTON_NAME
+                + _ARIA_SNAPSHOT_BODY.replace("__MAX_DEPTH__", depth_literal)
                 .replace("__AI_MODE__", ai_mode_literal)
             )
         immediate_value = self._try_immediate_aria_snapshot(body, timeout)
@@ -24842,7 +24289,7 @@ return window.__rustwrightAriaSnapshotHelperV1(el, {depth_literal}, {ai_mode_lit
         if self._try_fast_simple_css_immediate_hidden_or_detached(state, timeout=timeout_ms, method="Locator.wait_for") is True:
             return None
         _call_wait_with_playwright_timeout(
-            "Locator.wait_for",
+            self._lookup_method or "Locator.wait_for",
             self._page._core.wait_for_selector,
             _json(self._spec),
             self._index,
@@ -24858,6 +24305,10 @@ return window.__rustwrightAriaSnapshotHelperV1(el, {depth_literal}, {ai_mode_lit
 
 
 def _element_handle_from_locator(locator: Locator) -> "ElementHandle":
+    # Handle enumeration indexes the results after the captured query completes.
+    spec = locator._spec
+    if spec.get("kind") == "nth" and spec["base"].get("capture"):
+        locator = Locator(locator._page, spec["base"], spec["index"], _explicit_index=True)
     return ElementHandle(locator, handle=locator.evaluate_handle("(element) => element"))
 
 
@@ -25161,11 +24612,7 @@ class ElementHandle(_EventEmitter):
         root = self._live_locator("eval_on_selector") if self._handle is not None else self._locator
         assert root is not None
         locator = root.locator(selector)
-        if options and options.get("strict") is not None and "strict_method" not in options:
-            caller = inspect.currentframe().f_back
-            method = caller.f_code.co_name if caller is not None else "locator"
-            options = {**options, "strict_method": f"ElementHandle.{method}"}
-        return locator if _selector_strict(locator._page, options) else locator._without_strict()
+        return locator._for_lookup("ElementHandle", options)
 
     def _relative_locator(self, method: str, selector: str) -> Locator:
         if self._handle is None:
@@ -25188,7 +24635,7 @@ class ElementHandle(_EventEmitter):
                 f"ElementHandle.{method}",
                 self._locator._page._core.element_handle_query_selector,
                 object_id,
-                _json(_selector_spec(selector)),
+                _json(_non_strict_frames(_selector_spec(selector))),
                 all_matches,
                 self._locator._page._default_timeout,
                 *self._handle._session_args(),
@@ -25319,7 +24766,7 @@ class ElementHandle(_EventEmitter):
                     "ElementHandle.wait_for_selector",
                     self._locator._page._core.element_handle_wait_for_selector,
                     object_id,
-                    _json(_selector_spec(selector)),
+                    _json(_selector_spec(selector) if strict else _non_strict_frames(_selector_spec(selector))),
                     0,
                     normalized_state,
                     timeout,
@@ -25835,7 +25282,8 @@ def _evaluation_options(page, prepared, method, frame=None, receiver=None, locat
     if receiver is not None:
         options["receiver"] = receiver._payload
     if locator is not None:
-        options.update(locator=_json(locator._spec), index=locator._index, all=all_matches, report_miss=report_miss,
+        spec = _non_strict_frames(locator._spec) if all_matches else locator._spec
+        options.update(locator=_json(spec), index=locator._index, all=all_matches, report_miss=report_miss,
                        strict=locator._strict and not locator._explicit_index)
     elif frame is not None and not frame._is_main and receiver is None:
         if frame._detached:
@@ -27554,8 +27002,7 @@ class _Expectation:
             raise AssertionError("native locator polling requires a Locator")
         timeout_ms = self._timeout_ms(timeout, api_method)
         try:
-            self.actual._raise_if_invalid_selector_argument(api_method)
-            self.actual._raise_if_frame_locator_in_composite(api_method)
+            self.actual._validate_selector(api_method)
         except Error as exc:
             raise AssertionError(str(exc)) from None
         payload = dict(matcher)
@@ -27564,7 +27011,7 @@ class _Expectation:
             result_json = _call_with_method_prefix(
                 api_method,
                 self.actual._page._core.assert_locator,
-                _json(self.actual._spec),
+                _json(self.actual._spec if matcher.get("strict") else _non_strict_frames(self.actual._spec)),
                 self.actual._index,
                 json.dumps(payload, separators=(",", ":")),
                 timeout_ms,
@@ -27583,6 +27030,13 @@ class _Expectation:
                 raise Error(f"{api_method}: native assertion returned an invalid result")
             result = decoded
 
+        if result.get("selector_error"):
+            detail = result["log"]
+            name = api_method.split(".")[-1]
+            raise AssertionError(
+                f"Locator expected {name.replace('_', ' ')}\nActual value: None\nError: {detail} \n"
+                f'Call log:\n  - Expect "{name}" {self.actual._spec.get("selector", "")}'
+            ) from None
         if bool(result.get("passed")):
             return
         if timeout_message is not None and not result.get("terminal"):

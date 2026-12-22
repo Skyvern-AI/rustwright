@@ -18414,7 +18414,7 @@ def role_selector_attribute_validation_matches_playwright(page):
     expect_error(
         lambda: page.locator("role=button[unknown=true]").evaluate_all(ids),
         prefix
-        + 'Error: Unknown attribute "unknown", must be one of "checked", "disabled", "expanded", '
+        + 'Error: Unknown attribute "unknown", must be one of "checked", "description", "disabled", "expanded", '
         '"include-hidden", "level", "name", "pressed", "selected".',
     )
     expect_error(

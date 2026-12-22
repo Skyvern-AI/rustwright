@@ -1039,7 +1039,7 @@ impl Page {
             .drag_and_drop_with_cancel(start_selector, end_selector, options.timeout, cancel)
     }
 
-    /// Click an element inside the first frame matching `frame_selector`.
+    /// Click an element inside the unique frame matching `frame_selector`.
     pub fn click_in_frame(
         &self,
         frame_selector: &str,
@@ -1057,23 +1057,9 @@ impl Page {
         options: ActionOptions,
         cancel: Option<&CancelToken>,
     ) -> Result<()> {
-        let locator = serde_json::json!({
-            "kind": "frame",
-            "frame_selector": frame_selector,
-            "frame_index": 0,
-            "frame_strict": true,
-            "inner": {
-                "kind": "css",
-                "selector": selector,
-            },
-        });
-        self.inner.click_locator_json_with_cancel(
-            &locator.to_string(),
-            0,
-            options.timeout,
-            true,
-            cancel,
-        )
+        let target = format!("{frame_selector} >> internal:control=enter-frame >> {selector}");
+        self.inner
+            .click_with_cancel(&target, options.timeout, cancel)
     }
 
     /// Fill the first element matching `selector`.
