@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import warnings
+from contextlib import contextmanager as _contextmanager
 from datetime import datetime, timezone
 from dataclasses import InitVar, dataclass, field
 from http import HTTPStatus
@@ -41,13 +42,10 @@ _LAZY_IMPORTS = {
     "subprocess": ("subprocess", None),
     "zipfile": ("zipfile", None),
     "url_request": ("urllib.request", None),
-    "CookieJarCookie": ("http.cookiejar", "Cookie"),
-    "CookieJar": ("http.cookiejar", "CookieJar"),
     "escape": ("html", "escape"),
     "_BindingServer": ("._binding_server", "_BindingServer"),
     "_DEVICE_DESCRIPTORS": ("._devices", "DEVICE_DESCRIPTORS"),
-    "_NoRedirectHandler": ("._redirects", "_NoRedirectHandler"),
-    "_LimitedRedirectHandler": ("._redirects", "_LimitedRedirectHandler"),
+    "_parse_set_cookies": ("._set_cookies", "_parse_set_cookies"),
 }
 _LAZY_LOADED: dict[str, Any] = {}
 
@@ -2149,19 +2147,6 @@ def _normalize_api_proxy_option(proxy: Any, *, method: str) -> Optional[dict[str
     return normalized
 
 
-def _proxy_url_with_credentials(proxy: dict[str, str]) -> str:
-    server = proxy["server"]
-    username = proxy.get("username")
-    password = proxy.get("password")
-    if username is None and password is None:
-        return server
-    parsed = url_parse.urlparse(server)
-    if not parsed.scheme or not parsed.netloc or "@" in parsed.netloc:
-        return server
-    userinfo = f"{url_parse.quote(username or '', safe='')}:{url_parse.quote(password or '', safe='')}"
-    return url_parse.urlunparse(parsed._replace(netloc=f"{userinfo}@{parsed.netloc}"))
-
-
 def _proxy_bypasses_url(proxy: dict[str, str], target_url: str) -> bool:
     bypass = proxy.get("bypass")
     if not bypass:
@@ -2197,48 +2182,6 @@ def _proxy_bypasses_url(proxy: dict[str, str], target_url: str) -> bool:
         if host == entry or host.endswith(f".{entry}"):
             return True
     return False
-
-
-def _fetch_request_via_proxy(request: "Request", proxy: dict[str, str], timeout_ms: float) -> APIResponse:
-    request_headers = {str(key): str(value) for key, value in (request.headers or {}).items()}
-    _drop_header(request_headers, "host")
-    _drop_header(request_headers, "content-length")
-    timeout_seconds = None if timeout_ms == 0 else max(0.001, timeout_ms / 1000)
-    url_request = _api.url_request
-    HTTPError = url_request.HTTPError
-    opener = url_request.build_opener(
-        url_request.ProxyHandler(
-            {
-                "http": _proxy_url_with_credentials(proxy),
-                "https": _proxy_url_with_credentials(proxy),
-            }
-        )
-    )
-    upstream_request = url_request.Request(
-        request.url,
-        data=request.post_data_buffer,
-        headers=request_headers,
-        method=(request.method or "GET").upper(),
-    )
-    try:
-        with opener.open(upstream_request, timeout=timeout_seconds) as response:
-            return APIResponse(
-                url=response.geturl(),
-                status=int(response.status),
-                status_text=getattr(response, "reason", "") or "",
-                headers=dict(response.headers.items()),
-                _body=response.read(),
-                _headers_array_raw=_headers_array_from_http_message(response.headers),
-            )
-    except HTTPError as response:
-        return APIResponse(
-            url=response.geturl(),
-            status=int(response.code),
-            status_text=getattr(response, "reason", "") or "",
-            headers=dict(response.headers.items()),
-            _body=response.read(),
-            _headers_array_raw=_headers_array_from_http_message(response.headers),
-        )
 
 
 def _browser_context_core_options(options: Dict[str, Any], *, method: str) -> Dict[str, Any]:
@@ -3841,22 +3784,6 @@ def _headers_size(headers: Optional[dict[str, str]]) -> int:
     if not headers:
         return -1
     return sum(len(f"{key}: {value}\r\n".encode("utf-8")) for key, value in headers.items()) + 2
-
-
-def _set_header(headers: dict[str, str], name: str, value: str) -> None:
-    wanted = name.lower()
-    for key in list(headers):
-        if key.lower() == wanted:
-            headers[key] = str(value)
-            return
-    headers[name] = str(value)
-
-
-def _drop_header(headers: dict[str, str], name: str) -> None:
-    wanted = name.lower()
-    for key in list(headers):
-        if key.lower() == wanted:
-            headers.pop(key, None)
 
 
 def _option_value(options: Dict[str, Any], snake_name: str, camel_name: str) -> Any:
@@ -7102,8 +7029,8 @@ class APIRequestContext(_EventEmitter):
         self._fail_on_status_code = bool(fail_on_status_code)
         self._max_redirects = max_redirects
         self._client_certificates = list(client_certificates or [])
-        self._cookies: Optional[_api.CookieJar] = None
-        self._cookie_jar_lock = threading.Lock()
+        self._cookies: list[dict[str, Any]] = []
+        self._cookie_lock = threading.Lock()
         self._browser_context = browser_context
         self._closed = False
         self._closed_reason: Optional[str] = None
@@ -7111,20 +7038,10 @@ class APIRequestContext(_EventEmitter):
         if storage_state is not None:
             self._load_storage_state(storage_state)
 
-    @property
-    def _cookie_jar(self) -> _api.CookieJar:
-        # Browser contexts also create a request context, even without HTTP requests.
-        if self._cookies is None:
-            cookie_jar_type = _api.CookieJar
-            with self._cookie_jar_lock:
-                if self._cookies is None:
-                    self._cookies = cookie_jar_type()
-        return self._cookies
-
     def _client_certificate_for_url(self, url: str) -> Optional[dict[str, Any]]:
-        origin = _url_origin(url)
+        origin = _http_origin(url)
         for certificate in self._client_certificates:
-            if _url_origin(str(certificate.get("origin") or "")) == origin:
+            if _http_origin(certificate["origin"]) == origin:
                 return certificate
         return None
 
@@ -7193,93 +7110,113 @@ class APIRequestContext(_EventEmitter):
             resolved = url_parse.urljoin(self._base_url, url)
         return _append_query_params(resolved, params)
 
-    def _response_or_raise(self, api_method: str, response: APIResponse, fail_on_status_code: bool) -> APIResponse:
-        if fail_on_status_code and response.status >= 400:
-            raise Error(f"{api_method}: {response.status} {response.status_text}".rstrip())
-        return response
+    def _add_request_cookies(self, request: Any) -> None:
+        if request.has_header("Cookie"):
+            return
+        context = self._browser_context
+        if context is not None and not context._can_skip_request_cookie_sync():
+            available, header = _context_cookie_header_for_url(context, request.full_url)
+            if available:
+                if header:
+                    request.add_unredirected_header("Cookie", header)
+                return
+        if self._cookies:
+            with self._cookie_lock:
+                header = _cookie_header(c for c in self._cookies if _cookie_matches_url(c, request.full_url))
+            if header:
+                request.add_unredirected_header("Cookie", header)
 
-    def _sync_from_browser_context(self, url: Optional[str] = None) -> None:
-        if self._browser_context is None or self._browser_context.is_closed():
-            return
-        if self._browser_context._can_skip_request_cookie_sync():
-            return
-        try:
-            cookie_urls = [url] if isinstance(url, str) and url else None
-            for cookie in self._browser_context.cookies(cookie_urls):
-                if isinstance(cookie, dict):
-                    self._cookie_jar.set_cookie(_cookie_from_storage_state(cookie))
-        except Error:
-            return
-
-    def _sync_to_browser_context(self) -> None:
-        if self._browser_context is None or self._browser_context.is_closed():
-            return
-        cookies = [_cookie_to_storage_state(cookie) for cookie in self._cookie_jar]
+    def _store_response_cookies(self, url: str, headers: list[str]) -> None:
+        cookies = _api._parse_set_cookies(url, headers)
         if not cookies:
             return
-        try:
-            self._browser_context.add_cookies(cookies)
-        except Error:
+        context = self._browser_context
+        if context is None or context.is_closed():
+            with self._cookie_lock:
+                self._cookies = _merge_cookies(self._cookies, cookies)
             return
+        try:
+            context.add_cookies(cookies)
+        except Error:
+            for cookie in cookies:
+                try:
+                    context.add_cookies([cookie])
+                except Error:
+                    pass
 
-    def _raw_http_get(
+    @_contextmanager
+    def _send_one(
         self,
         api_method: str,
-        target_url: str,
-        request_headers: dict[str, str],
-        timeout_seconds: Optional[float],
-        fail_on_status_code: bool,
-    ) -> APIResponse:
-        current_url = target_url
-        redirects_remaining = 20
-
-        class _CookieResponse:
-            def __init__(self, headers: Any):
-                self._headers = headers
-
-            def info(self) -> Any:
-                return self._headers
-
-        while True:
-            parsed = url_parse.urlsplit(current_url)
-            path = url_parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
-            headers_for_request = dict(request_headers)
-            cookie_request = _api.url_request.Request(current_url, headers=headers_for_request, method="GET")
-            self._cookie_jar.add_cookie_header(cookie_request)
-            headers_for_request = {str(name): str(value) for name, value in cookie_request.header_items()}
-            connection = _api.http_client.HTTPConnection(
-                parsed.hostname,
-                parsed.port,
-                timeout=timeout_seconds,
-            )
+        request: Any,
+        remaining_time: Callable[[], Optional[float]],
+        ignore_https_errors: bool,
+    ) -> collections.abc.Iterator[Any]:
+        url = request.full_url
+        parsed = url_parse.urlsplit(url)
+        if (
+            parsed.scheme == "http"
+            and request.get_method() == "GET"
+            and request.data is None
+            and not self._http_credentials
+            and not self._proxy
+        ):
+            port = parsed.port if parsed.port is not None else 80
+            connection = _api.http_client.HTTPConnection(parsed.hostname, port, timeout=remaining_time())
             try:
-                connection.request("GET", path, headers=headers_for_request)
-                response = connection.getresponse()
-                body = response.read()
-                headers_array = [{"name": str(name), "value": str(value)} for name, value in response.getheaders()]
-                self._cookie_jar.extract_cookies(_CookieResponse(response.msg), cookie_request)
-                if response.status in {301, 302, 303, 307, 308}:
-                    location = response.getheader("Location")
-                    if location:
-                        if redirects_remaining <= 0:
-                            raise _MaxRedirectsExceeded()
-                        redirects_remaining -= 1
-                        current_url = url_parse.urljoin(current_url, location)
-                        continue
-                api_response = APIResponse(
-                    url=current_url,
-                    status=int(response.status),
-                    status_text=response.reason or "",
-                    headers=None,
-                    _body=body,
-                    _headers_array_raw=headers_array,
-                )
-                self._sync_to_browser_context()
-                return self._response_or_raise(api_method, api_response, fail_on_status_code)
+                path = url_parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+                connection.request("GET", path, headers=dict(request.header_items()))
+                with connection.getresponse() as response:
+                    yield response
             finally:
                 connection.close()
+            return
 
-    def _send(
+        url_request = _api.url_request
+        if self._proxy and not _proxy_bypasses_url(self._proxy, url):
+            # An explicit proxy uses the context's bypass list, even on loopback.
+            proxy = url_parse.urlsplit(_normalize_proxy_server(self._proxy["server"], method=api_method))
+            if not request.has_header("Host"):
+                request.add_unredirected_header("Host", request.host)
+            if proxy.username is not None:
+                username = url_parse.unquote(proxy.username)
+                password = url_parse.unquote(proxy.password or "")
+            else:
+                username, password = self._proxy.get("username"), self._proxy.get("password", "")
+            if username is not None:
+                request.add_unredirected_header("Proxy-Authorization", _basic_auth_header(username, password))
+            request.set_proxy(proxy.netloc.rsplit("@", 1)[-1], proxy.scheme)
+
+        certificate = self._client_certificate_for_url(url) if parsed.scheme == "https" else None
+        custom_tls = parsed.scheme == "https" and (ignore_https_errors or certificate is not None)
+        opener = self._default_opener
+        if opener is None or custom_tls:
+            class _NoRedirectHandler(url_request.HTTPErrorProcessor):
+                # Pass every HTTP status to the request loop.
+                def http_response(self, request: Any, response: Any) -> Any:
+                    return response
+
+                https_response = http_response
+
+            handlers = [_NoRedirectHandler()]
+            if self._proxy:
+                handlers.append(url_request.ProxyHandler({}))
+            if custom_tls:
+                ssl = _api.ssl
+                context = ssl._create_unverified_context() if ignore_https_errors else ssl.create_default_context()
+                if certificate is not None:
+                    try:
+                        self._load_client_certificate(context, certificate)
+                    except Exception as exc:
+                        raise Error(f"{api_method}: {exc}") from exc
+                handlers.append(url_request.HTTPSHandler(context=context))
+            opener = url_request.build_opener(*handlers)
+            if not custom_tls:
+                self._default_opener = opener
+        with opener.open(request, timeout=remaining_time()) as response:
+            yield response
+
+    def _request(
         self,
         method: str,
         url: str,
@@ -7288,7 +7225,6 @@ class APIRequestContext(_EventEmitter):
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
         form: Optional[dict[str, Any]] = None,
-        json_payload: Any = None,
         multipart: Optional[dict[str, Any]] = None,
         params: Any = None,
         timeout: Optional[float] = None,
@@ -7325,218 +7261,164 @@ class APIRequestContext(_EventEmitter):
                 method=api_method,
                 name="ignore_https_errors",
             )
-        per_call_max_redirects = max_redirects is not None
-        max_redirects = self._max_redirects if max_redirects is None else max_redirects
-        if max_redirects is not None:
-            max_redirects = _normalize_integer_option(max_redirects, method=api_method, name="max_redirects")
-        if max_retries is not None:
-            max_retries = _normalize_integer_option(max_retries, method=api_method, name="max_retries")
-        timeout_value = self._timeout if timeout is None else timeout
-        timeout_ms: Optional[float] = None
-        timeout_display: Optional[str] = None
-        timeout_expired_immediately = False
-        if timeout_value is not None:
-            timeout_ms, timeout_display = _normalize_timeout_option(
-                timeout_value,
-                default=30_000.0,
-                method=api_method,
-            )
-            timeout_expired_immediately = float(timeout_value) < 0
-        retry_count = int(max_retries or 0)
-        if retry_count < 0:
-            raise AssertionError("'max_retries' must be greater than or equal to '0'")
-        request_headers = {str(key): str(value) for key, value in self._extra_http_headers.items()}
-        request_headers.update({str(key): str(value) for key, value in (headers or {}).items()})
-        if self._user_agent and not any(key.lower() == "user-agent" for key in request_headers):
-            request_headers["User-Agent"] = self._user_agent
+        request_headers = _api_request_headers(api_method, self._extra_http_headers, headers)
+        if self._user_agent:
+            request_headers.setdefault("user-agent", self._user_agent)
         target_url = self._resolve_url(url, params)
-        self._sync_from_browser_context(target_url)
-        auth_origin = self._http_credentials.get("origin")
-        auth_origin_matches = auth_origin is None or _url_origin(str(auth_origin)) == _url_origin(target_url)
-        send_credentials = str(self._http_credentials.get("send") or "unauthorized")
-        if (
-            self._http_credentials
-            and auth_origin_matches
-            and send_credentials == "always"
-            and not any(key.lower() == "authorization" for key in request_headers)
-        ):
-            username = str(self._http_credentials.get("username") or "")
-            password = str(self._http_credentials.get("password") or "")
-            token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
-            request_headers["Authorization"] = f"Basic {token}"
         body: bytes | None = None
-        body_options = [bool(value) for value in (data, form, json_payload, multipart)]
-        if sum(body_options) > 1:
+        if sum(bool(value) for value in (data, form, multipart)) > 1:
             raise AssertionError("Only one of 'data', 'form' or 'multipart' can be specified")
-        if json_payload is not None:
-            body = json.dumps(json_payload).encode("utf-8")
-            _setdefault_request_header(request_headers, "Content-Type", "application/json")
-        elif data is not None:
-            if isinstance(data, str):
-                if _is_json_content_type(_request_header_value(request_headers, "content-type")):
-                    encoded = data if _is_json_parsable(data) else json.dumps(data)
-                    body = encoded.encode("utf-8")
-                    _setdefault_request_header(request_headers, "Content-Type", "application/json")
-                else:
-                    body = data.encode("utf-8")
-                    if body:
-                        _setdefault_request_header(request_headers, "Content-Type", "application/octet-stream")
-            elif isinstance(data, (dict, list, int, bool)):
-                body = json.dumps(data).encode("utf-8")
-                _setdefault_request_header(request_headers, "Content-Type", "application/json")
-            elif isinstance(data, (bytes, bytearray)):
-                body = bytes(data)
-                if body:
-                    _setdefault_request_header(request_headers, "Content-Type", "application/octet-stream")
-            else:
-                raise Error(f"Unsupported 'data' type: {type(data)}")
+        if data is not None:
+            body = _encode_request_data(data, request_headers, name="data")
         elif form:
             form.items()
             body = url_parse.urlencode(form).encode("utf-8")
-            _setdefault_request_header(request_headers, "Content-Type", "application/x-www-form-urlencoded")
+            request_headers.setdefault("content-type", "application/x-www-form-urlencoded")
         elif multipart:
             boundary, body = _encode_multipart(multipart)
-            _setdefault_request_header(request_headers, "Content-Type", f"multipart/form-data; boundary={boundary}")
-        if body == b"":
-            body = None
-        parsed_target = url_parse.urlsplit(target_url)
-        if parsed_target.scheme not in {"http", "https"}:
-            if parsed_target.scheme:
-                raise Error(
-                    f'{api_method}: Protocol "{parsed_target.scheme}:" not supported. Expected "http:"'
-                )
-            raise Error(f"{api_method}: Invalid URL")
-        if not parsed_target.netloc:
-            raise Error(f"{api_method}: Invalid URL")
-        if timeout_expired_immediately:
-            raise TimeoutError(f"{api_method}: Timeout {timeout_display}ms exceeded.")
-        client_certificate = self._client_certificate_for_url(target_url)
-        timeout_seconds = None if timeout_ms is None or timeout_ms == 0 else max(0.001, timeout_ms / 1000)
-        http_client, socket = _api.http_client, _api.socket
-        url_request, ssl = _api.url_request, _api.ssl
-        HTTPError, URLError = url_request.HTTPError, url_request.URLError
-        if max_redirects is not None:
-            _NoRedirectHandler, _LimitedRedirectHandler = _api._NoRedirectHandler, _api._LimitedRedirectHandler
-        if (
-            method == "GET"
-            and body is None
-            and parsed_target.scheme == "http"
-            and not self._http_credentials
-            and not self._proxy
-            and not ignore_https_errors
-            and client_certificate is None
-            and max_redirects is None
-            and max_retries is None
-        ):
-            try:
-                return self._raw_http_get(
-                    api_method,
-                    target_url,
-                    request_headers,
-                    timeout_seconds,
-                    fail_on_status_code,
-                )
-            except _MaxRedirectsExceeded as exc:
-                raise Error(f"{api_method}: Max redirect count exceeded") from exc
-            except (http_client.HTTPException, OSError) as exc:
-                reason = getattr(exc, "reason", None)
-                if timeout_display is not None and (
-                    isinstance(reason, socket.timeout) or "timed out" in str(exc).lower()
-                ):
-                    raise TimeoutError(f"{api_method}: Timeout {timeout_display}ms exceeded.") from None
-                raise Error(f"{api_method}: {exc}") from exc
-        request = url_request.Request(
-            target_url,
-            data=body,
-            headers=request_headers,
-            method=method,
+            request_headers.setdefault("content-type", f"multipart/form-data; boundary={boundary}")
+        return self._send(
+            api_method, method, target_url, request_headers, body or None,
+            timeout=timeout,
+            max_redirects=max_redirects,
+            max_retries=max_retries,
+            ignore_https_errors=ignore_https_errors,
+            fail_on_status_code=fail_on_status_code,
         )
-        ssl_context: Optional[ssl.SSLContext] = None
-        use_default_opener = (
-            not self._http_credentials
-            and not self._proxy
-            and not ignore_https_errors
-            and client_certificate is None
-            and max_redirects is None
-        )
-        if use_default_opener:
-            if self._default_opener is None:
-                self._default_opener = url_request.build_opener(url_request.HTTPCookieProcessor(self._cookie_jar))
-            opener = self._default_opener
+
+    def _send(
+        self,
+        api_method: str,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: Optional[bytes],
+        *,
+        timeout: Optional[float],
+        max_redirects: Optional[int],
+        max_retries: Optional[int],
+        ignore_https_errors: bool,
+        fail_on_status_code: bool = False,
+    ) -> APIResponse:
+        assertion_prefix = "Route.fetch: " if api_method == "Route.fetch" else ""
+        if max_redirects is None:
+            max_redirects = 20 if self._max_redirects is None else max(0, self._max_redirects)
         else:
-            handlers: list[Any] = [url_request.HTTPCookieProcessor(self._cookie_jar)]
-            if self._http_credentials and auth_origin_matches and send_credentials != "always":
-                password_mgr = url_request.HTTPPasswordMgrWithDefaultRealm()
-                password_mgr.add_password(
-                    None,
-                    _url_origin(target_url),
-                    str(self._http_credentials.get("username") or ""),
-                    str(self._http_credentials.get("password") or ""),
-                )
-                handlers.append(url_request.HTTPBasicAuthHandler(password_mgr))
-            if ignore_https_errors:
-                ssl_context = ssl._create_unverified_context()
-            elif client_certificate is not None:
-                ssl_context = ssl.create_default_context()
-            if client_certificate is not None:
-                if ssl_context is None:
-                    ssl_context = ssl.create_default_context()
-                try:
-                    self._load_client_certificate(ssl_context, client_certificate)
-                except Exception as exc:
-                    raise Error(f"{api_method}: {exc}") from exc
-            if ssl_context is not None:
-                handlers.append(url_request.HTTPSHandler(context=ssl_context))
-            if self._proxy and not _proxy_bypasses_url(self._proxy, target_url):
-                proxy_url = _proxy_url_with_credentials(self._proxy)
-                handlers.append(url_request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-            if max_redirects is not None:
-                redirect_count = int(max_redirects)
-                if redirect_count < 0:
-                    if per_call_max_redirects:
-                        raise AssertionError("'max_redirects' must be greater than or equal to '0'")
-                    redirect_count = 0
-                redirect_handler = _NoRedirectHandler() if redirect_count == 0 else _LimitedRedirectHandler(redirect_count)
-                handlers.append(redirect_handler)
-            opener = url_request.build_opener(*handlers)
-        attempts = 0
+            max_redirects = _normalize_integer_option(max_redirects, method=api_method, name="max_redirects")
+            if max_redirects < 0:
+                raise AssertionError(f"{assertion_prefix}'max_redirects' must be greater than or equal to '0'")
+        retries = 0 if max_retries is None else _normalize_integer_option(
+            max_retries, method=api_method, name="max_retries"
+        )
+        if retries < 0:
+            raise AssertionError(f"{assertion_prefix}'max_retries' must be greater than or equal to '0'")
+        if timeout is None:
+            timeout = self._timeout
+        if timeout is None:
+            timeout = getattr(self._browser_context, "_default_timeout", 30_000)
+        timeout_ms = _validate_timeout_value(timeout, method=api_method)
+        deadline = time.monotonic() + timeout_ms / 1000 if timeout_ms else None
+
+        def timeout_error() -> TimeoutError:
+            return TimeoutError(f"{api_method}: Timeout {_format_timeout_value(timeout_ms)}ms exceeded.")
+
+        def remaining_time() -> Optional[float]:
+            if deadline is None:
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise timeout_error()
+            return remaining
+
+        credentials = self._http_credentials
+        auth_origin = credentials.get("origin")
+        auth_header = None
+        if credentials:
+            auth_header = _basic_auth_header(credentials["username"], credentials["password"])
+            if credentials.get("send") == "always" and (
+                auth_origin is None or _http_origin(auth_origin) == _http_origin(url)
+            ):
+                headers["authorization"] = auth_header
+
+        if body is not None:
+            headers["content-length"] = str(len(body))
+
+        def send_attempt(method: str, url: str, headers: dict[str, str], body: Optional[bytes]) -> APIResponse:
+            redirects = 0
+            while True:
+                parsed = url_parse.urlsplit(url)
+                if parsed.scheme and parsed.scheme not in {"http", "https"}:
+                    raise Error(f'{api_method}: Protocol "{parsed.scheme}:" not supported. Expected "http:"')
+                if not parsed.scheme or not parsed.hostname:
+                    raise Error(f"{api_method}: Invalid URL")
+                remaining_time()
+                request = _api.url_request.Request(url, data=body, headers=headers, method=method)
+                self._add_request_cookies(request)
+                with self._send_one(api_method, request, remaining_time, ignore_https_errors) as response:
+                    remaining_time()
+                    if cookies := response.headers.get_all("Set-Cookie"):
+                        self._store_response_cookies(url, cookies)
+                    status = response.status
+                    if (
+                        status == 401
+                        and auth_header is not None
+                        and "authorization" not in headers
+                        and (auth_origin is None or _http_origin(auth_origin) == _http_origin(url))
+                        and any(
+                            re.match(r"Basic(?:\s|$)", value, re.I)
+                            for value in response.headers.get_all("WWW-Authenticate", [])
+                        )
+                    ):
+                        headers["authorization"] = auth_header
+                        continue
+                    location = response.headers.get("Location")
+                    if not max_redirects or status not in {301, 302, 303, 307, 308} or not location:
+                        response_body = _read_api_body(response, remaining_time)
+                        if fail_on_status_code and status >= 400:
+                            raise Error(f"{api_method}: {status} {response.reason or ''}".rstrip())
+                        return APIResponse(
+                            url=url,
+                            status=status,
+                            status_text=response.reason or "",
+                            _body=response_body,
+                            _headers_array_raw=_headers_array_from_http_message(response.headers),
+                        )
+
+                if redirects >= max_redirects:
+                    name = "route.fetch" if api_method == "Route.fetch" else api_method
+                    raise Error(f"{name}: Max redirect count exceeded")
+                redirects += 1
+                if (status in {301, 302} and method == "POST") or (status == 303 and method not in {"GET", "HEAD"}):
+                    method, body = "GET", None
+                    for name in ("content-encoding", "content-language", "content-length", "content-location", "content-type"):
+                        headers.pop(name, None)
+                next_url = _redirect_url(api_method, url, location)
+                headers.pop("cookie", None)
+                headers.pop("host", None)
+                if _http_origin(url) != _http_origin(next_url):
+                    headers.pop("authorization", None)
+                url = next_url
+
+        attempt = 1
+        delay = 0.25
         while True:
             try:
-                with opener.open(request, timeout=timeout_seconds) as response:
-                    response_body = response.read()
-                    api_response = APIResponse(
-                        url=response.geturl(),
-                        status=int(response.status),
-                        status_text=getattr(response, "reason", "") or "",
-                        headers=dict(response.headers.items()),
-                        _body=response_body,
-                        _headers_array_raw=_headers_array_from_http_message(response.headers),
-                    )
-                    self._sync_to_browser_context()
-                    return self._response_or_raise(api_method, api_response, fail_on_status_code)
-            except _MaxRedirectsExceeded as exc:
-                raise Error(f"{api_method}: Max redirect count exceeded") from exc
-            except HTTPError as response:
-                api_response = APIResponse(
-                    url=response.geturl(),
-                    status=int(response.code),
-                    status_text=getattr(response, "reason", "") or "",
-                    headers=dict(response.headers.items()),
-                    _body=response.read(),
-                    _headers_array_raw=_headers_array_from_http_message(response.headers),
-                )
-                self._sync_to_browser_context()
-                return self._response_or_raise(api_method, api_response, fail_on_status_code)
-            except (URLError, http_client.RemoteDisconnected, ConnectionResetError, OSError) as exc:
-                reason = getattr(exc, "reason", None)
-                if timeout_display is not None and (
-                    isinstance(reason, socket.timeout) or "timed out" in str(exc).lower()
-                ):
-                    raise TimeoutError(f"{api_method}: Timeout {timeout_display}ms exceeded.") from None
-                if attempts < retry_count:
-                    attempts += 1
-                    continue
-                raise Error(f"{api_method}: {exc}") from exc
+                return send_attempt(method, url, headers.copy() if retries else headers, body)
+            except (_api.http_client.HTTPException, OSError) as exc:
+                reason = getattr(exc, "reason", exc)
+                if deadline is not None and (isinstance(reason, _api.socket.timeout) or "timed out" in str(exc).lower()):
+                    raise timeout_error() from None
+                if retries and attempt > retries:
+                    raise Error(f"{api_method}: Failed after {attempt} attempt(s): {exc}") from exc
+                if not retries or not isinstance(reason, ConnectionResetError):
+                    if api_method == "Route.fetch":
+                        raise Error(f"route.fetch() failed: {exc}") from None
+                    raise Error(f"{api_method}: {exc}") from exc
+                remaining = remaining_time()
+                time.sleep(delay if remaining is None else min(delay, remaining))
+                remaining_time()
+                delay *= 2
+                attempt += 1
 
     def fetch(
         self,
@@ -7567,7 +7449,7 @@ class APIRequestContext(_EventEmitter):
             and multipart is None
         ):
             data = source_request.post_data_buffer
-        return self._send(
+        return self._request(
             resolved_method,
             url,
             api_name="fetch",
@@ -7598,7 +7480,7 @@ class APIRequestContext(_EventEmitter):
         max_redirects: Optional[int] = None,
         max_retries: Optional[int] = None,
     ) -> APIResponse:
-        return self._send(
+        return self._request(
             "GET",
             url,
             params=params,
@@ -7629,7 +7511,7 @@ class APIRequestContext(_EventEmitter):
         max_redirects: Optional[int] = None,
         max_retries: Optional[int] = None,
     ) -> APIResponse:
-        return self._send(
+        return self._request(
             "POST",
             url,
             params=params,
@@ -7660,7 +7542,7 @@ class APIRequestContext(_EventEmitter):
         max_redirects: Optional[int] = None,
         max_retries: Optional[int] = None,
     ) -> APIResponse:
-        return self._send(
+        return self._request(
             "PUT",
             url,
             params=params,
@@ -7691,7 +7573,7 @@ class APIRequestContext(_EventEmitter):
         max_redirects: Optional[int] = None,
         max_retries: Optional[int] = None,
     ) -> APIResponse:
-        return self._send(
+        return self._request(
             "PATCH",
             url,
             params=params,
@@ -7722,7 +7604,7 @@ class APIRequestContext(_EventEmitter):
         max_redirects: Optional[int] = None,
         max_retries: Optional[int] = None,
     ) -> APIResponse:
-        return self._send(
+        return self._request(
             "DELETE",
             url,
             params=params,
@@ -7753,7 +7635,7 @@ class APIRequestContext(_EventEmitter):
         max_redirects: Optional[int] = None,
         max_retries: Optional[int] = None,
     ) -> APIResponse:
-        return self._send(
+        return self._request(
             "HEAD",
             url,
             params=params,
@@ -7774,9 +7656,9 @@ class APIRequestContext(_EventEmitter):
             storage_state,
             method="APIRequest.new_context",
         )
-        for cookie in storage_state.get("cookies") or []:
-            if isinstance(cookie, dict):
-                self._cookie_jar.set_cookie(_cookie_from_storage_state(cookie))
+        defaults = {"expires": -1, "httpOnly": False, "secure": False, "sameSite": "Lax"}
+        cookies = [dict(defaults, **cookie) for cookie in storage_state.get("cookies") or []]
+        self._cookies = _merge_cookies([], cookies)
 
     def storage_state(self, *, path: Optional[str] = None, indexed_db: Optional[bool] = None) -> dict[str, Any]:
         if self._closed:
@@ -7787,11 +7669,15 @@ class APIRequestContext(_EventEmitter):
                 method="APIRequestContext.storage_state",
                 name="indexed_db",
             )
-        self._sync_from_browser_context()
-        state = {
-            "cookies": [_cookie_to_storage_state(cookie) for cookie in self._cookie_jar],
-            "origins": [],
-        }
+        with self._cookie_lock:
+            cookies = [cookie.copy() for cookie in self._cookies]
+        context = self._browser_context
+        if context is not None and not context.is_closed() and not context._can_skip_request_cookie_sync():
+            try:
+                cookies = context.cookies()
+            except Error:
+                pass
+        state = {"cookies": cookies, "origins": []}
         if path:
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump(state, handle)
@@ -7818,8 +7704,68 @@ class APIRequestContext(_EventEmitter):
             self._closed_reason = reason
 
 
-class _MaxRedirectsExceeded(Exception):
-    pass
+def _api_request_headers(api_method: str, *sources: Optional[dict[str, str]]) -> dict[str, str]:
+    headers = {}
+    for source in sources:
+        for name, value in (source or {}).items():
+            if not re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+", name):
+                raise Error(f"{api_method}: Header name must be a valid HTTP token: {name!r}")
+            headers[name.lower()] = value
+    return headers
+
+
+def _read_api_body(response: Any, remaining_time: Callable[[], Optional[float]]) -> bytes:
+    chunks = []
+    # HTTPResponse wraps the socket in a buffered reader.
+    sock = getattr(getattr(response.fp, "raw", None), "_sock", None)
+    remaining = remaining_time()
+    while response.length != 0:
+        if remaining is not None and sock is not None:
+            sock.settimeout(remaining)
+        chunk = response.read1(64 * 1024)
+        remaining = remaining_time()
+        if not chunk:
+            if response.length:
+                raise _api.http_client.IncompleteRead(b"".join(chunks), response.length)
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _redirect_url(api_method: str, url: str, location: str) -> str:
+    location = location.encode("latin-1").decode("utf-8", "replace")
+    try:
+        if re.match(r"^(?:https?:)?//", location, re.I) and not url_parse.urlsplit(location).hostname:
+            raise ValueError
+        target = url_parse.urlsplit(url_parse.urljoin(url, location))
+        port = target.port
+        if target.scheme not in {"http", "https"}:
+            return target.geturl()
+        host = target.hostname
+        if not host or re.search(r"[\x00-\x20\x7f\\]", host):
+            raise ValueError
+        host = f"[{host}]" if ":" in host else host.encode("idna").decode("ascii")
+        userinfo, sep, _ = target.netloc.rpartition("@")
+        port_suffix = f":{port}" if port is not None else ""
+        safe = "/%:@!$&'()*+,;=[]"
+        return target._replace(
+            netloc=f"{userinfo}{sep}{host}{port_suffix}",
+            path=url_parse.quote(target.path or "/", safe=safe),
+            query=url_parse.quote(target.query, safe=safe + "?"),
+        ).geturl()
+    except ValueError:
+        raise Error(f"{api_method}: uri requested responds with an invalid redirect URL: {location}") from None
+
+
+def _http_origin(url: str) -> tuple[str, Optional[str], int]:
+    parsed = url_parse.urlsplit(url)
+    default_port = 443 if parsed.scheme == "https" else 80
+    return parsed.scheme, parsed.hostname, parsed.port if parsed.port is not None else default_port
+
+
+def _basic_auth_header(username: str, password: str) -> str:
+    token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+    return f"Basic {token}"
 
 
 def _append_query_params(url: str, params: Any = None) -> str:
@@ -7854,9 +7800,11 @@ def _request_header_value(headers: dict[str, str], name: str) -> Optional[str]:
     return None
 
 
-def _setdefault_request_header(headers: dict[str, str], name: str, value: str) -> None:
-    if _request_header_value(headers, name) is None:
-        headers[name] = value
+def _cookie_header(cookies: Iterable[dict[str, Any]]) -> str:
+    return "; ".join(
+        f"{c['name']}={c['value']}" if c["name"] else c["value"]
+        for c in cookies if isinstance(c, dict) and c.get("name") is not None and c.get("value") is not None
+    )
 
 
 def _context_cookie_header_for_url(context: Any, url: str) -> tuple[bool, Optional[str]]:
@@ -7866,12 +7814,7 @@ def _context_cookie_header_for_url(context: Any, url: str) -> tuple[bool, Option
         cookies = context.cookies([url])
     except Error:
         return False, None
-    parts = [
-        f"{cookie.get('name')}={cookie.get('value')}"
-        for cookie in cookies
-        if cookie.get("name") is not None and cookie.get("value") is not None
-    ]
-    return True, "; ".join(parts) if parts else None
+    return True, _cookie_header(cookies) or None
 
 
 def _route_cookie_header_for_url(page: Any, request: "Request", url: str) -> tuple[bool, Optional[str]]:
@@ -7890,14 +7833,7 @@ def _route_cookie_header_for_url(page: Any, request: "Request", url: str) -> tup
     try:
         payload = session.send("Network.getCookies", {"urls": [url]})
         cookies = payload.get("cookies", []) if isinstance(payload, dict) else []
-        parts = [
-            f"{cookie.get('name')}={cookie.get('value')}"
-            for cookie in cookies
-            if isinstance(cookie, dict)
-            and cookie.get("name") is not None
-            and cookie.get("value") is not None
-        ]
-        return True, "; ".join(parts) if parts else None
+        return True, _cookie_header(cookies) or None
     except Error:
         return _context_cookie_header_for_url(context, url)
     finally:
@@ -7945,27 +7881,21 @@ def _encode_route_override_post_data(value: Any) -> Optional[bytes]:
     return json.dumps(value).encode("utf-8")
 
 
-def _encode_route_fetch_post_data(value: Any, headers: dict[str, str]) -> Optional[bytes]:
-    if value is None:
-        return None
+def _encode_request_data(value: Any, headers: dict[str, str], *, name: str) -> Optional[bytes]:
     if isinstance(value, str):
-        if _is_json_content_type(_request_header_value(headers, "content-type")):
-            encoded = value if _is_json_parsable(value) else json.dumps(value)
-            body = encoded.encode("utf-8")
-        else:
-            body = value.encode("utf-8")
-            if body:
-                _setdefault_request_header(headers, "Content-Type", "application/octet-stream")
-        return body or None
-    if isinstance(value, (bytes, bytearray)):
+        if _is_json_content_type(headers.get("content-type")) and not _is_json_parsable(value):
+            value = json.dumps(value)
+        body = value.encode("utf-8")
+    elif isinstance(value, (bytes, bytearray)):
         body = bytes(value)
-        if body:
-            _setdefault_request_header(headers, "Content-Type", "application/octet-stream")
-        return body or None
-    if isinstance(value, (dict, list, int, bool)):
-        _setdefault_request_header(headers, "Content-Type", "application/json")
+    elif isinstance(value, (dict, list, int, bool)):
+        headers.setdefault("content-type", "application/json")
         return json.dumps(value).encode("utf-8")
-    raise Error(f"Unsupported 'post_data' type: {type(value)}")
+    else:
+        raise Error(f"Unsupported '{name}' type: {type(value)}")
+    if body:
+        headers.setdefault("content-type", "application/octet-stream")
+    return body or None
 
 
 _INDEXED_DB_SNAPSHOT_SCRIPT = """async () => {
@@ -8139,61 +8069,13 @@ def _encode_multipart(multipart: dict[str, Any]) -> tuple[str, bytes]:
     return boundary, b"".join(chunks)
 
 
-def _cookie_from_storage_state(payload: dict[str, Any]) -> _api.CookieJarCookie:
-    domain = str(payload.get("domain") or "")
-    path = str(payload.get("path") or "/")
-    expires = payload.get("expires")
-    expires_value = int(expires) if isinstance(expires, (int, float)) and expires > 0 else None
-    rest: dict[str, Any] = {}
-    if payload.get("httpOnly"):
-        rest["HttpOnly"] = True
-    if payload.get("sameSite"):
-        rest["SameSite"] = str(payload.get("sameSite"))
-    return _api.CookieJarCookie(
-        version=0,
-        name=str(payload.get("name") or ""),
-        value=str(payload.get("value") or ""),
-        port=None,
-        port_specified=False,
-        domain=domain,
-        domain_specified=bool(domain),
-        domain_initial_dot=domain.startswith("."),
-        path=path,
-        path_specified=True,
-        secure=bool(payload.get("secure")),
-        expires=expires_value,
-        discard=expires_value is None,
-        comment=None,
-        comment_url=None,
-        rest=rest,
-        rfc2109=False,
-    )
-
-
-def _cookie_to_storage_state(cookie: _api.CookieJarCookie) -> dict[str, Any]:
-    same_site = cookie._rest.get("SameSite") if hasattr(cookie, "_rest") else None
-    return {
-        "name": cookie.name,
-        "value": cookie.value,
-        "domain": cookie.domain,
-        "path": cookie.path,
-        "expires": -1 if cookie.expires is None else cookie.expires,
-        "httpOnly": bool(cookie._rest.get("HttpOnly")) if hasattr(cookie, "_rest") else False,
-        "secure": bool(cookie.secure),
-        "sameSite": same_site or "Lax",
-    }
-
-
-def _sync_cookie_jar_to_browser_context(context: Any, cookie_jar: _api.CookieJar) -> None:
-    if context is None or context.is_closed():
-        return
-    cookies = [_cookie_to_storage_state(cookie) for cookie in cookie_jar]
-    if not cookies:
-        return
-    try:
-        context.add_cookies(cookies)
-    except Error:
-        return
+def _merge_cookies(current: list[dict[str, Any]], updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_key = {}
+    for cookie in (*current, *updates):
+        key = (cookie["name"], _cookie_domain(cookie).lower(), cookie.get("path") or "/")
+        by_key[key] = cookie
+    now = time.time()
+    return [c for c in by_key.values() if c.get("expires", -1) == -1 or c["expires"] > now]
 
 
 def _normalize_cookie_urls(urls: Any, *, method: str = "BrowserContext.cookies") -> list[str]:
@@ -8224,9 +8106,11 @@ def _cookie_domain(cookie: dict[str, Any]) -> str:
 def _domain_matches_cookie(domain: str, host: str) -> bool:
     if not domain or not host:
         return False
-    normalized_domain = domain.lower().lstrip(".")
-    normalized_host = host.lower()
-    return normalized_host == normalized_domain or normalized_host.endswith(f".{normalized_domain}")
+    domain = domain.lower()
+    host = host.lower()
+    if ":" in host:
+        return domain == host or domain == f"[{host}]"
+    return host == domain or (domain.startswith(".") and ("." + host).endswith(domain))
 
 
 def _path_matches_cookie(cookie_path: str, request_path: str) -> bool:
@@ -8238,12 +8122,17 @@ def _path_matches_cookie(cookie_path: str, request_path: str) -> bool:
 
 
 def _cookie_matches_url(cookie: dict[str, Any], url: str) -> bool:
-    parsed = url_parse.urlparse(url)
+    parsed = url_parse.urlsplit(url)
     if parsed.scheme not in {"http", "https", "ws", "wss"}:
         return False
-    if cookie.get("secure") and parsed.scheme not in {"https", "wss"}:
+    expires = cookie.get("expires", -1)
+    if expires != -1 and expires <= time.time():
         return False
     host = parsed.hostname or ""
+    if cookie.get("secure") and parsed.scheme not in {"https", "wss"}:
+        local = host in {"localhost", "::1"} or host.endswith(".localhost")
+        if not local and not re.fullmatch(r"127(?:\.[0-9]+){3}", host):
+            return False
     if not _domain_matches_cookie(_cookie_domain(cookie), host):
         return False
     return _path_matches_cookie(str(cookie.get("path") or "/"), parsed.path or "/")
@@ -8285,7 +8174,7 @@ def _cookie_to_set_cookie_param(cookie: dict[str, Any]) -> dict[str, Any]:
         if key in cookie and cookie[key] is not None
     }
     expires = cookie.get("expires")
-    if isinstance(expires, (int, float)) and expires > 0:
+    if isinstance(expires, (int, float)) and expires >= 0:
         param["expires"] = expires
     return param
 
@@ -10183,169 +10072,41 @@ class Route(_EventEmitter):
             target_url = _normalize_string_option(url, method="Route.fetch", name="url")
         else:
             target_url = self._request.url
-        context_options = getattr(self._page.context, "_options", {}) if self._page.context is not None else {}
-        base_url = _option_value(context_options, "base_url", "baseURL")
-        if base_url and not url_parse.urlparse(target_url).scheme:
-            target_url = url_parse.urljoin(str(base_url), target_url)
-        parsed_target = url_parse.urlsplit(target_url)
-        if parsed_target.scheme not in {"http", "https"}:
-            if parsed_target.scheme:
-                raise Error(
-                    f'Route.fetch: Protocol "{parsed_target.scheme}:" not supported. Expected "http:"'
-                )
-            raise Error("Route.fetch: Invalid URL")
-        if not parsed_target.netloc:
-            raise Error("Route.fetch: Invalid URL")
+        context = self._page.context.request if self._page.context is not None else APIRequestContext()
+        target_url = context._resolve_url(target_url)
         if method is not None:
             method = _normalize_string_option(method, method="Route.fetch", name="method")
         request_method = (method or self._request.method or "GET").upper()
-        headers_replace_original = False
-        explicit_cookie_header = False
+        headers_replace_original = bool(headers)
         if headers is not None:
-            headers_were_empty = not headers
             headers = _normalize_set_extra_http_headers(headers, method="Route.fetch")
-            explicit_cookie_header = _request_header_value(headers, "cookie") is not None
-            if headers_were_empty:
-                request_headers = {str(key): str(value) for key, value in (self._request.headers or {}).items()}
-                _drop_header(request_headers, "host")
-                _drop_header(request_headers, "content-length")
-            else:
-                headers_replace_original = True
-                request_headers = {}
-                original_user_agent = _request_header_value(self._request.headers or {}, "user-agent")
-                if original_user_agent is not None and not any(key.lower() == "user-agent" for key in headers):
-                    request_headers["User-Agent"] = original_user_agent
+        if headers_replace_original:
+            request_headers = _api_request_headers("Route.fetch", headers)
+            original_user_agent = _request_header_value(self._request.headers or {}, "user-agent")
+            if original_user_agent is not None:
+                request_headers.setdefault("user-agent", original_user_agent)
+            if "cookie" not in request_headers:
+                _, cookie = _route_cookie_header_for_url(self._page, self._request, target_url)
+                if cookie is not None:
+                    request_headers["cookie"] = cookie
         else:
-            request_headers = {str(key): str(value) for key, value in (self._request.headers or {}).items()}
-            _drop_header(request_headers, "host")
-            _drop_header(request_headers, "content-length")
-        for key, value in (headers or {}).items():
-            request_headers[str(key)] = str(value)
-        if headers_replace_original and not explicit_cookie_header:
-            cookies_available, cookie_header = _route_cookie_header_for_url(self._page, self._request, target_url)
-            if cookies_available:
-                if cookie_header is None:
-                    _drop_header(request_headers, "cookie")
-                else:
-                    _set_header(request_headers, "Cookie", cookie_header)
-        url_request, ssl = _api.url_request, _api.ssl
-        HTTPError, URLError = url_request.HTTPError, url_request.URLError
-        http_credentials = _option_value(context_options, "http_credentials", "httpCredentials")
-        auth_handlers: list[Any] = []
-        if isinstance(http_credentials, dict):
-            auth_origin = http_credentials.get("origin")
-            auth_origin_matches = auth_origin is None or _url_origin(str(auth_origin)) == _url_origin(target_url)
-            send_credentials = str(http_credentials.get("send") or "unauthorized")
-            if http_credentials and auth_origin_matches:
-                username = str(http_credentials.get("username") or "")
-                password = str(http_credentials.get("password") or "")
-                if send_credentials == "always":
-                    if not any(key.lower() == "authorization" for key in request_headers):
-                        token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
-                        request_headers["Authorization"] = f"Basic {token}"
-                else:
-                    password_mgr = url_request.HTTPPasswordMgrWithDefaultRealm()
-                    password_mgr.add_password(None, _url_origin(target_url), username, password)
-                    auth_handlers.append(url_request.HTTPBasicAuthHandler(password_mgr))
+            request_headers = _api_request_headers("Route.fetch", self._request.headers)
+            request_headers.pop("host", None)
+            request_headers.pop("content-length", None)
         body: bytes | None
         if post_data is None:
             body = self._request.post_data_buffer
             if body and headers_replace_original:
-                _setdefault_request_header(request_headers, "Content-Type", "application/octet-stream")
+                request_headers.setdefault("content-type", "application/octet-stream")
         else:
-            body = _encode_route_fetch_post_data(post_data, request_headers)
-        timeout_ms = self._page._default_timeout if timeout is None else _normalize_float_option(
-            timeout,
-            method="Route.fetch",
-            name="timeout",
+            body = _encode_request_data(post_data, request_headers, name="post_data")
+        return context._send(
+            "Route.fetch", request_method, target_url, request_headers, body,
+            timeout=self._page._default_timeout if timeout is None else timeout,
+            max_retries=max_retries,
+            max_redirects=max_redirects,
+            ignore_https_errors=context._ignore_https_errors,
         )
-        if timeout_ms < 0:
-            raise TimeoutError(f"Route.fetch: Timeout {_format_timeout_value(timeout_ms)}ms exceeded.")
-        timeout_seconds = None if timeout_ms == 0 else max(0.001, timeout_ms / 1000)
-        request = url_request.Request(target_url, data=body, headers=request_headers, method=request_method)
-        retry_count = 0 if max_retries is None else _normalize_integer_option(
-            max_retries,
-            method="Route.fetch",
-            name="max_retries",
-        )
-        if retry_count < 0:
-            raise AssertionError("Route.fetch: 'max_retries' must be greater than or equal to '0'")
-        attempts = 1 + retry_count
-        redirect_handlers: list[Any] = []
-        if max_redirects is not None:
-            redirect_count = _normalize_integer_option(
-                max_redirects,
-                method="Route.fetch",
-                name="max_redirects",
-            )
-            if redirect_count < 0:
-                raise AssertionError("Route.fetch: 'max_redirects' must be greater than or equal to '0'")
-            _NoRedirectHandler, _LimitedRedirectHandler = _api._NoRedirectHandler, _api._LimitedRedirectHandler
-            redirect_handlers.append(
-                _NoRedirectHandler() if redirect_count == 0 else _LimitedRedirectHandler(redirect_count)
-            )
-        CookieJar = _api.CookieJar
-        cookie_jar = CookieJar()
-        opener_handlers: list[Any] = [url_request.HTTPCookieProcessor(cookie_jar)]
-        ignore_https_errors = bool(_option_value(context_options, "ignore_https_errors", "ignoreHTTPSErrors"))
-        request_context = self._page.context.request if self._page.context is not None else None
-        client_certificate = (
-            request_context._client_certificate_for_url(target_url)
-            if request_context is not None
-            else None
-        )
-        ssl_context: Optional[ssl.SSLContext] = None
-        if ignore_https_errors:
-            ssl_context = ssl._create_unverified_context()
-        elif client_certificate is not None:
-            ssl_context = ssl.create_default_context()
-        if client_certificate is not None and request_context is not None:
-            if ssl_context is None:
-                ssl_context = ssl.create_default_context()
-            try:
-                request_context._load_client_certificate(ssl_context, client_certificate)
-            except Exception as exc:
-                raise Error(f"Route.fetch: {exc}") from exc
-        if ssl_context is not None:
-            opener_handlers.append(url_request.HTTPSHandler(context=ssl_context))
-        opener_handlers.extend(auth_handlers)
-        proxy = _option_value(context_options, "proxy", "proxy")
-        if isinstance(proxy, dict) and not _proxy_bypasses_url(proxy, target_url):
-            proxy_url = _proxy_url_with_credentials(proxy)
-            opener_handlers.append(url_request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-        opener_handlers.extend(redirect_handlers)
-        opener = url_request.build_opener(*opener_handlers)
-        for attempt in range(attempts):
-            try:
-                with opener.open(request, timeout=timeout_seconds) as response:
-                    api_response = APIResponse(
-                        url=response.geturl(),
-                        status=int(response.status),
-                        status_text=getattr(response, "reason", "") or "",
-                        headers=dict(response.headers.items()),
-                        _body=response.read(),
-                        _headers_array_raw=_headers_array_from_http_message(response.headers),
-                    )
-                    _sync_cookie_jar_to_browser_context(self._page.context, cookie_jar)
-                    return api_response
-            except HTTPError as response:
-                api_response = APIResponse(
-                    url=response.geturl(),
-                    status=int(response.code),
-                    status_text=getattr(response, "reason", "") or "",
-                    headers=dict(response.headers.items()),
-                    _body=response.read(),
-                    _headers_array_raw=_headers_array_from_http_message(response.headers),
-                )
-                _sync_cookie_jar_to_browser_context(self._page.context, cookie_jar)
-                return api_response
-            except _MaxRedirectsExceeded as exc:
-                raise Error("route.fetch: Max redirect count exceeded") from exc
-            except URLError as exc:
-                if attempt + 1 >= attempts:
-                    raise Error(f"route.fetch() failed: {exc}") from None
-                time.sleep(0.05)
-        raise Error("route.fetch() failed")
 
     def abort(self, error_code: Optional[str] = "failed") -> None:
         self._raise_if_handled()
@@ -11619,7 +11380,6 @@ class BrowserType(_EventEmitter):
                 "contrast": contrast,
                 "accept_downloads": accept_downloads,
                 "downloads_path": _normalize_path_like_option(downloads_path) if downloads_path is not None else None,
-                "proxy": proxy,
                 "record_har_path": record_har_path,
                 "record_har_omit_content": record_har_omit_content,
                 "record_video_dir": _normalize_path_like_option(record_video_dir) if record_video_dir is not None else None,
@@ -11648,6 +11408,9 @@ class BrowserType(_EventEmitter):
         # context. An empty `user_data_dir` does not change that.
         launch_options["persistent"] = True
         browser = self._launch_with_normalized_options(launch_options, browser_launch_options)
+        if browser._launch_proxy is not None:
+            context_options["proxy"] = browser._launch_proxy
+            context_options["_proxy_from_launch"] = True
         context = BrowserContext(None, browser=browser, owns_browser=True, options=context_options)
         browser._contexts.append(context)
         try:
@@ -13971,7 +13734,7 @@ class BrowserContext:
                 route.fallback()
                 return
             try:
-                response = _fetch_request_via_proxy(request, proxy, page._default_timeout)
+                response = route.fetch()
             except Exception:
                 route.abort("failed")
                 return
@@ -14612,7 +14375,6 @@ class BrowserContext:
             method="BrowserContext.add_cookies",
         )
         self._mark_request_cookie_sync_required()
-        self._options.setdefault("cookies", []).extend(normalized)
         if self._core is not None:
             _call(self._core.add_cookies, json.dumps(normalized), 30_000.0)
         elif self._browser is not None:
@@ -14620,6 +14382,7 @@ class BrowserContext:
                 "Storage.setCookies",
                 {"cookies": self._default_context_cookie_params(normalized)},
             )
+        self._options["cookies"] = _merge_cookies(self._options.get("cookies", []), normalized)
 
     def clear_cookies(self, *, name: Any = None, domain: Any = None, path: Any = None) -> None:
         filters = {"name": name, "domain": domain, "path": path}
@@ -14654,7 +14417,7 @@ class BrowserContext:
             param = _cookie_to_set_cookie_param(cookie)
             if not param.get("domain"):
                 param.pop("domain", None)
-            if "url" not in param:
+            if "url" not in param and not param.get("domain", "").startswith("."):
                 if base_url and _cookie_matches_url(cookie, str(base_url)):
                     param["url"] = str(base_url)
                     param.pop("domain", None)
