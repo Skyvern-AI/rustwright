@@ -4,6 +4,18 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Python: `page.console_messages()` returns up to the last 200 messages and
+  `page.page_errors()` returns up to the last 200 errors. Without a listener,
+  Chrome keeps at most 1,000 messages and errors combined per document.
+  `console.clear()` clears Chrome's copy. Register a listener before navigation
+  to receive every message.
+- The default `filter="since-navigation"` shows messages and errors from the
+  current main document. It resets when the page loads a new document, even
+  when a script starts the navigation. A navigation that leaves the current
+  document in place keeps its history.
+
 ### Fixed
 
 - Python: The local address behind `expose_function()`, `expose_binding()` and
@@ -37,6 +49,10 @@ All notable user-facing changes to Rustwright are documented in this file.
 - In Python, waits for the load state no longer time out on an offscreen
   lazy-loaded image or a stylesheet link without an address. `set_content()`
   now waits for slow frames to load.
+- Page scripts can no longer detect Rustwright's console and error history
+  through a replaced `console.log` or extra property names on `window`.
+- Locators from console handles and navigation events target the original
+  frame, even when the page has several frames with matching elements.
 
 ## [0.3.3] - 2026-12-20
 
