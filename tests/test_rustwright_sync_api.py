@@ -30845,6 +30845,11 @@ def test_screenshot_scale_and_clip_match_playwright(browser):
         assert png_size(scrolled) == (40, 30)
         assert png_pixel(scrolled, 0, 0) == (0, 255, 0)
 
+        with pytest.raises(Error, match=r"^Page\.screenshot: Expected options\.clip\.width to be greater than 0"):
+            page.screenshot(clip={"x": 0, "y": 0, "width": -1, "height": 10})
+        with pytest.raises(Error, match=r"^Page\.screenshot: Clipped area is either empty or outside"):
+            page.screenshot(clip={"x": 40, "y": 0, "width": 10, "height": 10})
+
         with pytest.raises(Error) as exc_info:
             page.screenshot(scale="bad")
         assert str(exc_info.value).splitlines()[0] == "Page.screenshot: scale: expected one of (css|device)"
@@ -30917,6 +30922,54 @@ def test_screenshot_mask_and_mask_color_match_playwright(page):
     assert png_pixel(locator_masked, 10, 10)[:3] == (0, 0, 255)
     assert secret.evaluate("(el) => getComputedStyle(el).backgroundColor") == "rgb(255, 0, 0)"
 
+    page.set_viewport_size({"width": 200, "height": 150})
+    page.set_content(
+        """
+        <style>
+          html { color-scheme: dark }
+          div { display: none !important }
+          dialog { position:fixed; inset:20px auto auto 20px; margin:0; border:0; padding:0 }
+          #secret { display:block; width:40px; height:30px; background:red }
+        </style>
+        <dialog><span id="secret"></span></dialog>
+        <script>document.querySelector("dialog").showModal()</script>
+        """
+    )
+    handle = page.query_selector("#secret")
+    assert handle is not None
+    assert png_pixel(page.screenshot(mask=[handle]), 30, 30)[:3] == (255, 0, 255)
+    assert png_pixel(page.screenshot(), 30, 30)[:3] == (255, 0, 0)
+
+    page.set_content(
+        """
+        <style>
+          html { position:relative; left:40px }
+          body { margin:0; height:600px; background:white }
+          #secret { position:absolute; left:10px; top:300px; width:20px; height:20px; background:red }
+        </style>
+        <span id="secret"></span>
+        """
+    )
+    page.evaluate("window.scrollTo(0, 260)")
+    assert page.evaluate("window.scrollY") > 0
+    shifted = page.screenshot(full_page=True, mask=[secret])
+    assert png_pixel(shifted, 60, 310)[:3] == (255, 0, 255)
+    assert png_pixel(shifted, 100, 310)[:3] == (255, 255, 255)
+
+    child = '<body style="margin:0;height:300px"><div style="height:40px;background:red"></div></body>'
+    page.set_content(
+        '<style>body { margin:0; background:white }</style>'
+        f'<iframe style="position:absolute;left:20px;top:40px;width:120px;height:80px;border:0" srcdoc="{escape(child)}"></iframe>'
+    )
+    page.evaluate("document.querySelector('iframe').contentWindow.scrollTo(0, 20)")
+    child_mask = page.frame_locator("iframe").locator("div")
+    clipped = page.screenshot(mask=[child_mask])
+    assert png_pixel(clipped, 30, 30)[:3] == (255, 255, 255)
+    assert png_pixel(clipped, 30, 50)[:3] == (255, 0, 255)
+    assert png_pixel(page.screenshot(), 30, 50)[:3] == (255, 0, 0)
+    missing = page.frame_locator("#gone").locator("div")
+    assert png_pixel(page.screenshot(mask=[missing]), 30, 50)[:3] == (255, 0, 0)
+
 
 def test_screenshot_animation_and_caret_options_match_playwright(page):
     page.set_viewport_size({"width": 40, "height": 40})
@@ -30956,22 +31009,72 @@ def test_screenshot_animation_and_caret_options_match_playwright(page):
 
 def test_locator_screenshot_captures_element_clip(page, tmp_path: Path):
     path = tmp_path / "shots" / "element.png"
+    page.set_viewport_size({"width": 300, "height": 200})
     page.set_content(
         """
         <style>
-        body { margin: 0; }
+        body { margin: 0; background: blue; }
+        #spacer { height: 1500px; }
         #target { width: 80px; height: 40px; background: rgb(255, 0, 0); }
         #outside { width: 180px; height: 120px; background: rgb(0, 255, 0); }
         </style>
+        <div id="spacer"></div>
         <div id="target"></div>
         <div id="outside"></div>
         """
     )
 
-    data = page.locator("#target").screenshot(path=str(path))
+    target = page.locator("#target")
+    data = target.screenshot(path=str(path))
 
     assert png_size(data) == (80, 40)
     assert png_size(path.read_bytes()) == (80, 40)
+    assert png_pixel(data, 0, 0)[:3] == (255, 0, 0)
+    assert png_pixel(data, 79, 39)[:3] == (255, 0, 0)
+
+    assert page.evaluate("window.scrollY") > 0
+    box = target.bounding_box()
+    assert box is not None
+    clip = page.screenshot(clip={"x": box["x"] + 5, "y": box["y"] + 5, "width": 20, "height": 10})
+    assert png_size(clip) == (20, 10)
+    assert png_pixel(clip, 10, 5)[:3] == (255, 0, 0)
+
+    inner = '<div style="position:absolute;left:10px;top:6px;width:32px;height:16px;background:red"></div>'
+    outer = (
+        '<iframe id="inner" sandbox="allow-scripts" style="position:absolute;left:20px;top:15px;'
+        f'border:2px solid;width:130px;height:80px" srcdoc="{escape(inner)}"></iframe>'
+    )
+    page.set_content(
+        '<div id="hidden" style="display:none"></div>'
+        '<iframe id="outer" style="position:absolute;left:40px;top:1500px;border:3px solid;'
+        f'width:210px;height:140px" srcdoc="{escape(outer)}"></iframe>'
+    )
+    page.evaluate("window.scrollTo(0, 0)")
+    frame_element = page.evaluate_handle("document.querySelector('#outer')").as_element()
+    assert frame_element is not None and frame_element.content_frame() is not None
+    nested = page.frame_locator("#outer").frame_locator("#inner").locator("div")
+    expected = {"x": 75, "y": 1526, "width": 32, "height": 16}
+    assert nested.bounding_box() == expected
+    handle = nested.element_handle()
+    assert handle is not None
+    assert handle.bounding_box() == expected
+    assert page.evaluate("window.scrollY") == 0
+
+    image = nested.screenshot()
+    assert png_size(image) == (32, 16)
+    assert png_pixel(image, 0, 0)[:3] == (255, 0, 0)
+    assert png_pixel(image, 31, 15)[:3] == (255, 0, 0)
+    scroll_y = page.evaluate("window.scrollY")
+    assert scroll_y > 0
+    masked = page.screenshot(mask=[nested], mask_color="#00ff00")
+    assert png_pixel(masked, 91, int(1534 - scroll_y))[:3] == (0, 255, 0)
+
+    hidden = page.locator("#hidden")
+    assert hidden.bounding_box() is None
+    with pytest.raises(TimeoutError) as exc_info:
+        hidden.screenshot(timeout=500)
+    assert str(exc_info.value).splitlines()[0] == "Locator.screenshot: Timeout 500ms exceeded."
+    assert "element is not visible" in str(exc_info.value)
 
 
 def test_page_screencast_streams_frames_and_writes_latest_frame(page, tmp_path: Path):
