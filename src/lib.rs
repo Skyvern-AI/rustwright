@@ -13,7 +13,7 @@ use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 #[cfg(feature = "test-support")]
 use std::sync::LazyLock;
 #[cfg(feature = "python")]
@@ -43,6 +43,8 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue, Uri};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream};
 
+mod document_state;
+use document_state::{Documents, LoadState, NavigationKind, PageDocuments};
 #[cfg(any(feature = "python", test))]
 mod interception;
 #[cfg(any(feature = "python", test))]
@@ -460,6 +462,7 @@ struct PendingCommandGuard {
 }
 
 struct QueuedCdpCommand {
+    cursor: u64,
     method: String,
     timeout: Duration,
     response: oneshot::Receiver<RwResult<Value>>,
@@ -3671,7 +3674,7 @@ mod tests {
                 registry_generation: 0,
                 session_id: "test-session".to_string(),
                 context_id: None,
-                main_frame_id: Mutex::new(None),
+                main_frame_id: Arc::new(Mutex::new(None)),
                 navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
                 frame_state: Mutex::new(PageFrameState::new("test-session".to_string())),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
@@ -4215,6 +4218,8 @@ multiline-compatible = """4.5.6"""
         write_state.finish(true);
         traffic_log.push(
             CdpOutstandingCommand {
+                tree_cursor: 0,
+                reply_cursor: None,
                 id: 7,
                 method: "Input.insertText".to_string(),
                 session_id: Some("session-1".to_string()),
@@ -5951,7 +5956,7 @@ multiline-compatible = """4.5.6"""
                 registry_generation: 0,
                 session_id: "test-session".to_string(),
                 context_id: None,
-                main_frame_id: Mutex::new(None),
+                main_frame_id: Arc::new(Mutex::new(None)),
                 navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
                 frame_state: Mutex::new(PageFrameState::new("test-session".to_string())),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
@@ -6111,7 +6116,7 @@ multiline-compatible = """4.5.6"""
                 registry_generation: 0,
                 session_id: "test-session".to_string(),
                 context_id: None,
-                main_frame_id: Mutex::new(None),
+                main_frame_id: Arc::new(Mutex::new(None)),
                 navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
                 frame_state: Mutex::new(PageFrameState::new("test-session".to_string())),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
@@ -6802,7 +6807,7 @@ multiline-compatible = """4.5.6"""
                 registry_generation: 0,
                 session_id: "test-session".to_string(),
                 context_id: None,
-                main_frame_id: Mutex::new(None),
+                main_frame_id: Arc::new(Mutex::new(None)),
                 navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
                 frame_state: Mutex::new(PageFrameState::new("test-session".to_string())),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
@@ -9932,7 +9937,7 @@ multiline-compatible = """4.5.6"""
             registry_generation: 1,
             session_id: "root-session".to_string(),
             context_id: None,
-            main_frame_id: Mutex::new(None),
+            main_frame_id: Arc::new(Mutex::new(None)),
             navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
             frame_state: Mutex::new(frame_state),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
@@ -10759,7 +10764,7 @@ multiline-compatible = """4.5.6"""
                 registry_generation: generation,
                 session_id: format!("session-{generation}"),
                 context_id: None,
-                main_frame_id: Mutex::new(None),
+                main_frame_id: Arc::new(Mutex::new(None)),
                 navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
                 frame_state: Mutex::new(PageFrameState::new(format!("session-{generation}"))),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
@@ -12246,7 +12251,7 @@ multiline-compatible = """4.5.6"""
 
     #[tokio::test]
     async fn console_capture_provisional_cutoff_blocks_ordered_pump_during_setup() {
-        let mut harness = navigation_test_harness(16);
+        let mut harness = navigation_harness_with_root(16, "main-frame");
         let page = Arc::clone(&harness.page);
         let event_log = Arc::clone(&harness.event_log);
         let mut events = harness.events.subscribe();
@@ -12362,7 +12367,7 @@ multiline-compatible = """4.5.6"""
 
     #[tokio::test]
     async fn console_capture_failure_releases_ordered_replay_cutoff() {
-        let mut harness = navigation_test_harness(16);
+        let mut harness = navigation_harness_with_root(16, "main-frame");
         let page = Arc::clone(&harness.page);
         let event_log = Arc::clone(&harness.event_log);
         let mut events = harness.events.subscribe();
@@ -12496,6 +12501,7 @@ multiline-compatible = """4.5.6"""
         let mut harness = navigation_test_harness(16);
         let page = Arc::clone(&harness.page);
         let event_log = Arc::clone(&harness.event_log);
+        let mut targets = page.browser.client.attached_targets();
         page.frame_state
             .lock()
             .unwrap()
@@ -12520,6 +12526,13 @@ multiline-compatible = """4.5.6"""
             .1
             .clone();
         handle_page_oopif_event(Arc::clone(&page), attached.clone()).await;
+        settle_attached_target(
+            page.browser.client.clone(),
+            targets.recv().await.unwrap(),
+            false,
+        )
+        .await;
+        assert!(harness.try_next_command_any().is_none());
         assert!(page
             .frame_state
             .lock()
@@ -12536,6 +12549,7 @@ multiline-compatible = """4.5.6"""
             resume_worker_after_claim(&first_resume_page, "worker-session", Duration::from_secs(1))
                 .await
         });
+        harness.reply_next("Network.enable", json!({})).await;
         let first_command = harness
             .next_command("Runtime.runIfWaitingForDebugger")
             .await;
@@ -12612,11 +12626,39 @@ multiline-compatible = """4.5.6"""
             )
             .await
         });
+        harness.reply_next("Network.enable", json!({})).await;
         let second_command = harness
             .next_command("Runtime.runIfWaitingForDebugger")
             .await;
         harness.reply(&second_command, json!({}));
         assert!(second_resume.await.unwrap().is_ok());
+        // The second attachment was already resumed by the page.
+        settle_attached_target(
+            page.browser.client.clone(),
+            targets.recv().await.unwrap(),
+            false,
+        )
+        .await;
+        assert!(harness.try_next_command_any().is_none());
+        harness.emit(
+            json!({"sessionId":"page-session","method":"Target.attachedToTarget",
+            "params":{"sessionId":"orphan","targetInfo":{"type":"worker","targetId":"w"}}}),
+        );
+        let mut declined = event_log.lock().unwrap().entries_since(0).pop().unwrap().1;
+        declined["sessionId"] = json!("missing-parent-session");
+        handle_page_oopif_event(page.clone(), declined).await;
+        let fallback = settle_attached_target(
+            page.browser.client.clone(),
+            targets.recv().await.unwrap(),
+            false,
+        );
+        tokio::pin!(fallback);
+        for method in ["Network.enable", "Runtime.runIfWaitingForDebugger"] {
+            let command = command_during_wait(&mut harness, &mut fallback, method).await;
+            assert_eq!(command["sessionId"], "orphan");
+            harness.reply(&command, json!({}));
+        }
+        fallback.await;
     }
 
     #[tokio::test]
@@ -12648,6 +12690,7 @@ multiline-compatible = """4.5.6"""
             .1
             .clone();
         handle_page_oopif_event(Arc::clone(&page), attached).await;
+        assert!(harness.try_next_command_any().is_none());
         assert!(page
             .frame_state
             .lock()
@@ -12831,6 +12874,14 @@ multiline-compatible = """4.5.6"""
         assert_eq!(batch[0]["payload"]["frameId"], "frame-1");
     }
 
+    const SESSION_SETUP_COMMANDS: [&str; 5] = [
+        "Page.enable",
+        "Page.getFrameTree",
+        "Page.setLifecycleEventsEnabled",
+        "DOM.enable",
+        "Network.enable",
+    ];
+
     struct NavigationTestHarness {
         page: Arc<PageInner>,
         write_rx: mpsc::UnboundedReceiver<CdpOutgoing>,
@@ -12916,35 +12967,47 @@ multiline-compatible = """4.5.6"""
         }
 
         fn reply(&self, command: &Value, result: Value) {
-            dispatch_cdp_payload(
+            dispatch_cdp_payload_with_diagnostics(
                 json!({ "id": command["id"], "result": result }),
                 Arc::clone(&self.pending),
+                self.page.browser.client.outstanding.clone(),
                 self.events.clone(),
                 Arc::clone(&self.event_log),
+                self.page.browser.client.traffic_log.clone(),
+                self.page.browser.client.runtime_state.clone(),
+                None,
             );
         }
 
         fn reply_error(&self, command: &Value, message: &str) {
-            dispatch_cdp_payload(
+            dispatch_cdp_payload_with_diagnostics(
                 json!({
                     "id": command["id"],
                     "error": { "code": -32000, "message": message }
                 }),
                 Arc::clone(&self.pending),
+                self.page.browser.client.outstanding.clone(),
                 self.events.clone(),
                 Arc::clone(&self.event_log),
+                self.page.browser.client.traffic_log.clone(),
+                self.page.browser.client.runtime_state.clone(),
+                None,
             );
         }
 
         fn reply_error_with_code(&self, command: &Value, code: i64, message: &str) {
-            dispatch_cdp_payload(
+            dispatch_cdp_payload_with_diagnostics(
                 json!({
                     "id": command["id"],
                     "error": { "code": code, "message": message },
                 }),
                 Arc::clone(&self.pending),
+                self.page.browser.client.outstanding.clone(),
                 self.events.clone(),
                 Arc::clone(&self.event_log),
+                self.page.browser.client.traffic_log.clone(),
+                self.page.browser.client.runtime_state.clone(),
+                None,
             );
         }
 
@@ -13008,6 +13071,21 @@ multiline-compatible = """4.5.6"""
                 self.events.clone(),
                 Arc::clone(&self.event_log),
             );
+        }
+
+        fn listen_for_frame_swaps(&self) {
+            self.event_log
+                .lock()
+                .unwrap()
+                .documents
+                .root("page-session", "root-frame", 0);
+            self.listen_for_oopif_events();
+        }
+
+        async fn parent_barrier(&mut self) -> Value {
+            let command = self.next_command("Page.enable").await;
+            assert_eq!(command["sessionId"], "page-session");
+            command
         }
 
         fn listen_for_oopif_events(&self) {
@@ -13312,6 +13390,10 @@ multiline-compatible = """4.5.6"""
     }
 
     fn navigation_test_harness(event_capacity: usize) -> NavigationTestHarness {
+        navigation_harness_with_root(event_capacity, "main")
+    }
+
+    fn navigation_harness_with_root(event_capacity: usize, root: &str) -> NavigationTestHarness {
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(event_capacity);
@@ -13354,7 +13436,7 @@ multiline-compatible = """4.5.6"""
             registry_generation: 0,
             session_id: "page-session".to_string(),
             context_id: None,
-            main_frame_id: Mutex::new(None),
+            main_frame_id: Arc::new(Mutex::new(None)),
             navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
             frame_state: Mutex::new(PageFrameState::new("page-session".to_string())),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
@@ -13375,6 +13457,15 @@ multiline-compatible = """4.5.6"""
             crashed: AtomicBool::new(false),
             close_target_on_drop: AtomicBool::new(false),
         });
+        {
+            let mut log = event_log.lock().unwrap();
+            log.documents.register(&page.session_id, &page.target_id);
+            let tree = json!({"frame":{"id":root,"loaderId":"initial","url":"about:blank"}});
+            log.documents.tree(&page.session_id, &tree, 0, 0);
+            log.documents.take_attachments(&page.session_id);
+            log.documents.page(&page.session_id).unwrap().root_id =
+                Some(page.main_frame_id.clone());
+        }
         NavigationTestHarness {
             page,
             write_rx,
@@ -13385,6 +13476,13 @@ multiline-compatible = """4.5.6"""
     }
 
     fn warm_main_frame_cache(page: &Arc<PageInner>) {
+        page.browser
+            .client
+            .event_log
+            .lock()
+            .unwrap()
+            .documents
+            .root(&page.session_id, "main-frame", 0);
         *page.main_frame_id.lock().unwrap() = Some("main-frame".to_string());
         let mut state = page.frame_state.lock().unwrap();
         state.mark_frame_event_listener_registered();
@@ -14786,9 +14884,11 @@ return this.dataset.mainWorldOverride === "observed";
         }
 
         let first_population_page = Arc::clone(&harness.page);
-        let first_population = ensure_frame_tree_session(
+        reconcile_frame_cache_invalidations(&first_population_page);
+        let first_population = ensure_frame_tree_session_after_reconcile(
             &first_population_page,
             "session-b",
+            OperationDeadline::new(Duration::from_millis(25)),
             Duration::from_millis(25),
         );
         let consume_first_command = async {
@@ -14877,7 +14977,7 @@ return this.dataset.mainWorldOverride === "observed";
             assert_eq!(auto_attach["sessionId"], "session-a");
             harness.reply(&auto_attach, json!({}));
             let mut commands = Vec::new();
-            for _ in DEFAULT_ATTACHED_SESSION_DOMAINS {
+            for _ in SESSION_SETUP_COMMANDS {
                 let command = harness.next_command_any().await;
                 assert_eq!(command["sessionId"], "session-a");
                 commands.push(command);
@@ -15096,7 +15196,18 @@ return this.dataset.mainWorldOverride === "observed";
         .await
         .expect("same-document refresh interleaving must finish");
         refresh_result.expect("stale response is rejected without surfacing an error");
-
+        assert_eq!(
+            navigation_watch(&harness, None).current_url(),
+            "https://example.test/#new"
+        );
+        assert!(harness
+            .event_log
+            .lock()
+            .unwrap()
+            .documents
+            .page("page-session")
+            .unwrap()
+            .detached("stale-child"));
         let state = harness.page.frame_state.lock().unwrap();
         assert_eq!(state.frames["main-frame"].url, "https://example.test/#new");
         assert!(!state.frames.contains_key("stale-child"));
@@ -15389,21 +15500,24 @@ return this.dataset.mainWorldOverride === "observed";
             assert_eq!(retry_prearm["sessionId"], "session-b");
             harness.reply(&retry_prearm, json!({}));
 
-            let mut domain_methods = HashSet::new();
-            for _ in DEFAULT_ATTACHED_SESSION_DOMAINS {
-                let command = harness.next_command_any().await;
+            for method in SESSION_SETUP_COMMANDS {
+                let command = harness.next_command(method).await;
                 assert_eq!(command["sessionId"], "session-b");
-                domain_methods.insert(command["method"].as_str().unwrap().to_string());
-                harness.reply(&command, json!({}));
+                let answer = if method == "Page.getFrameTree" {
+                    json!({
+                        "frameTree": {
+                            "frame": {
+                                "id": "outer-frame",
+                                "parentId": "main-frame",
+                                "url": "https://b.test/"
+                            }
+                        }
+                    })
+                } else {
+                    json!({})
+                };
+                harness.reply(&command, answer);
             }
-            assert_eq!(
-                domain_methods,
-                HashSet::from([
-                    "Page.enable".to_string(),
-                    "DOM.enable".to_string(),
-                    "Network.enable".to_string(),
-                ])
-            );
             harness.reply_action_dispatch_binding("session-b").await;
             let focus = harness
                 .next_command("Emulation.setFocusEmulationEnabled")
@@ -15428,20 +15542,6 @@ return this.dataset.mainWorldOverride === "observed";
                 ])
             );
 
-            let child_refresh = harness.next_command("Page.getFrameTree").await;
-            assert_eq!(child_refresh["sessionId"], "session-b");
-            harness.reply(
-                &child_refresh,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "outer-frame",
-                            "parentId": "main-frame",
-                            "url": "https://b.test/"
-                        }
-                    }
-                }),
-            );
             let parent_refresh = harness.next_command("Page.getFrameTree").await;
             assert_eq!(parent_refresh["sessionId"], "page-session");
             harness.reply(
@@ -15982,6 +16082,27 @@ return this.dataset.mainWorldOverride === "observed";
     async fn sequence_gate_live_iframe_attachments_without_parent_mapping_are_noops() {
         let mut harness = navigation_test_harness(16);
         warm_main_frame_cache(&harness.page);
+        harness.emit(json!({"method":"Target.attachedToTarget","sessionId":"page-session","params":{
+            "sessionId":"invalid","targetInfo":{"type":"iframe","targetId":"orphan","parentFrameId":"unknown"}}}));
+        let event = harness
+            .event_log
+            .lock()
+            .unwrap()
+            .entries_since(0)
+            .pop()
+            .unwrap()
+            .1;
+        handle_page_oopif_event(harness.page.clone(), event).await;
+        assert!(!register_page_owned_iframes_from_event_log(&harness.page).await);
+        reconcile_frame_cache_invalidations(&harness.page);
+        assert!(!harness
+            .page
+            .frame_state
+            .lock()
+            .unwrap()
+            .frames
+            .contains_key("orphan"));
+        assert!(harness.try_next_command_any().is_none());
         harness.page.frame_state.lock().unwrap().record_frame(
             "removed-parent".to_string(),
             Some("main-frame".to_string()),
@@ -17913,21 +18034,24 @@ return this.dataset.mainWorldOverride === "observed";
             assert_eq!(prearm["sessionId"], "session-b");
             harness.reply(&prearm, json!({}));
 
-            let mut domain_methods = HashSet::new();
-            for _ in DEFAULT_ATTACHED_SESSION_DOMAINS {
-                let command = harness.next_command_any().await;
+            for method in SESSION_SETUP_COMMANDS {
+                let command = harness.next_command(method).await;
                 assert_eq!(command["sessionId"], "session-b");
-                domain_methods.insert(command["method"].as_str().unwrap().to_string());
-                harness.reply(&command, json!({}));
+                let answer = if method == "Page.getFrameTree" {
+                    json!({
+                        "frameTree": {
+                            "frame": {
+                                "id": "outer-frame",
+                                "parentId": "main-frame",
+                                "url": "https://b.test/"
+                            }
+                        }
+                    })
+                } else {
+                    json!({})
+                };
+                harness.reply(&command, answer);
             }
-            assert_eq!(
-                domain_methods,
-                HashSet::from([
-                    "Page.enable".to_string(),
-                    "DOM.enable".to_string(),
-                    "Network.enable".to_string(),
-                ])
-            );
             harness.reply_action_dispatch_binding("session-b").await;
             let focus = harness
                 .next_command("Emulation.setFocusEmulationEnabled")
@@ -17952,20 +18076,6 @@ return this.dataset.mainWorldOverride === "observed";
                 ])
             );
 
-            let child_refresh = harness.next_command("Page.getFrameTree").await;
-            assert_eq!(child_refresh["sessionId"], "session-b");
-            harness.reply(
-                &child_refresh,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "outer-frame",
-                            "parentId": "main-frame",
-                            "url": "https://b.test/"
-                        }
-                    }
-                }),
-            );
             let parent_refresh = harness.next_command("Page.getFrameTree").await;
             assert_eq!(parent_refresh["sessionId"], "page-session");
             harness.reply(
@@ -18044,15 +18154,14 @@ return this.dataset.mainWorldOverride === "observed";
             reconciliation.recovered_sessions.pop().unwrap()
         };
 
-        handle_page_oopif_event(
-            Arc::clone(&harness.page),
-            json!({
-                "sessionId": "page-session",
-                "method": "Target.detachedFromTarget",
-                "params": {"sessionId": "session-b"}
-            }),
-        )
-        .await;
+        let local = json!({"sessionId":"page-session","method":"Page.frameAttached",
+            "params":{"frameId":"outer-frame","parentFrameId":"main-frame"}});
+        harness.emit(local.clone());
+        handle_page_oopif_event(harness.page.clone(), local).await;
+        let detached = json!({"sessionId":"page-session","method":"Target.detachedFromTarget",
+            "params":{"sessionId":"session-b"}});
+        harness.emit(detached.clone());
+        handle_page_oopif_event(harness.page.clone(), detached).await;
         assert!(
             !arm_recovered_attached_iframe_session(
                 &harness.page,
@@ -18176,21 +18285,24 @@ return this.dataset.mainWorldOverride === "observed";
         let prearm = harness.next_command("Target.setAutoAttach").await;
         assert_eq!(prearm["sessionId"], "session-c");
         harness.reply(&prearm, json!({}));
-        let mut domain_methods = HashSet::new();
-        for _ in DEFAULT_ATTACHED_SESSION_DOMAINS {
-            let command = harness.next_command_any().await;
+        for method in SESSION_SETUP_COMMANDS {
+            let command = harness.next_command(method).await;
             assert_eq!(command["sessionId"], "session-c");
-            domain_methods.insert(command["method"].as_str().unwrap().to_string());
-            harness.reply(&command, json!({}));
+            let answer = if method == "Page.getFrameTree" {
+                json!({
+                    "frameTree": {
+                        "frame": {
+                            "id": "outer-frame",
+                            "parentId": "main-frame",
+                            "url": "https://c.test/"
+                        }
+                    }
+                })
+            } else {
+                json!({})
+            };
+            harness.reply(&command, answer);
         }
-        assert_eq!(
-            domain_methods,
-            HashSet::from([
-                "Page.enable".to_string(),
-                "DOM.enable".to_string(),
-                "Network.enable".to_string(),
-            ])
-        );
         harness.reply_action_dispatch_binding("session-c").await;
         let focus = harness
             .next_command("Emulation.setFocusEmulationEnabled")
@@ -18216,20 +18328,7 @@ return this.dataset.mainWorldOverride === "observed";
                 "Runtime.evaluate".to_string(),
             ])
         );
-        let child_refresh = harness.next_command("Page.getFrameTree").await;
-        assert_eq!(child_refresh["sessionId"], "session-c");
-        harness.reply(
-            &child_refresh,
-            json!({
-                "frameTree": {
-                    "frame": {
-                        "id": "outer-frame",
-                        "parentId": "main-frame",
-                        "url": "https://c.test/"
-                    }
-                }
-            }),
-        );
+
         tokio::task::yield_now().await;
         let state = harness.page.frame_state.lock().unwrap();
         assert_eq!(state.frame_sessions["outer-frame"], "session-c");
@@ -18675,7 +18774,7 @@ return this.dataset.mainWorldOverride === "observed";
         harness.reply_next("Target.setAutoAttach", json!({})).await;
 
         let mut withheld_domain_reply = None;
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], session_id);
             if command["method"] == "Network.enable" {
@@ -18804,7 +18903,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn attached_page_session_initialization_enables_focus_emulation_best_effort_oopif() {
-        let mut harness = navigation_test_harness(8);
+        let mut harness = navigation_harness_with_root(8, "root-frame");
         let page = Arc::clone(&harness.page);
         let locator_json = json!({
             "kind": "frame", "frame_selector": "iframe",
@@ -18856,15 +18955,23 @@ return this.dataset.mainWorldOverride === "observed";
         }
 
         let mut domain_methods = Vec::new();
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "child-session");
-            assert_eq!(command["params"], json!({}));
+            if command["method"] == "Page.setLifecycleEventsEnabled" {
+                assert_eq!(command["params"], json!({"enabled": true}));
+            } else {
+                assert_eq!(command["params"], json!({}));
+            }
             domain_methods.push(command["method"].as_str().unwrap().to_string());
-            harness.reply(&command, json!({}));
+            if command["method"] == "Page.setLifecycleEventsEnabled" {
+                harness.reply_error(&command, "unsupported");
+            } else {
+                harness.reply(&command, json!({}));
+            }
         }
         domain_methods.sort();
-        let mut expected_domain_methods = DEFAULT_ATTACHED_SESSION_DOMAINS
+        let mut expected_domain_methods = SESSION_SETUP_COMMANDS
             .into_iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
@@ -18901,7 +19008,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn manual_oopif_resolution_does_not_wait_for_background_session_setup() {
-        let mut harness = navigation_test_harness(8);
+        let mut harness = navigation_harness_with_root(8, "root-frame");
         let page = Arc::clone(&harness.page);
         let locator_json = json!({
             "kind": "frame", "frame_selector": "iframe",
@@ -18952,7 +19059,7 @@ return this.dataset.mainWorldOverride === "observed";
             harness.reply_next(method, result).await;
         }
 
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "manual-child-session");
             harness.reply(&command, json!({}));
@@ -18992,7 +19099,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn manual_oopif_attachment_does_not_repopulate_released_page() {
-        let mut harness = navigation_test_harness(8);
+        let mut harness = navigation_harness_with_root(8, "root-frame");
         let page = Arc::clone(&harness.page);
         let target_info = json!({
             "type": "iframe",
@@ -19114,7 +19221,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn auto_attached_oopif_resolution_returns_at_routable_before_setup_replies() {
-        let mut harness = navigation_test_harness(16);
+        let mut harness = navigation_harness_with_root(16, "root-frame");
         harness.listen_for_oopif_events();
         let page = Arc::clone(&harness.page);
         let locator_json = json!({
@@ -19164,7 +19271,7 @@ return this.dataset.mainWorldOverride === "observed";
             },
         }));
         harness.reply_next("Target.setAutoAttach", json!({})).await;
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "auto-child-session");
             harness.reply(&command, json!({}));
@@ -19209,7 +19316,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn manual_race_resolution_ignores_delayed_failed_losing_session_detach() {
-        let mut harness = navigation_test_harness(32);
+        let mut harness = navigation_harness_with_root(32, "root-frame");
         harness.listen_for_oopif_events();
         let page = Arc::clone(&harness.page);
         let locator_json = json!({
@@ -19293,7 +19400,7 @@ return this.dataset.mainWorldOverride === "observed";
         );
         harness.reply(&auto_attach, json!({}));
 
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "auto-winner-session");
             harness.reply(&command, json!({}));
@@ -19332,7 +19439,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn response_first_manual_auto_same_generation_has_one_setup_task() {
-        let mut harness = navigation_test_harness(32);
+        let mut harness = navigation_harness_with_root(32, "root-frame");
         harness.listen_for_oopif_events();
         let page = Arc::clone(&harness.page);
         let resolver_page = Arc::clone(&page);
@@ -19416,7 +19523,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn oopif_lifecycle_consumer_does_not_block_on_sibling_initialization() {
-        let mut harness = navigation_test_harness(16);
+        let mut harness = navigation_harness_with_root(16, "root-frame");
         harness.listen_for_oopif_events();
         harness.emit(json!({
             "sessionId": "page-session",
@@ -19486,7 +19593,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn lagged_oopif_receiver_replays_attach_and_detach_lifecycle() {
-        let mut harness = navigation_test_harness(1);
+        let mut harness = navigation_harness_with_root(1, "root-frame");
         let client = Arc::clone(&harness.page.browser.client);
         let (mut receiver, mut event_cursor) = client.subscribe_with_cursor();
         for event in [
@@ -19544,7 +19651,7 @@ return this.dataset.mainWorldOverride === "observed";
     }
     #[tokio::test]
     async fn oopif_listener_replays_attach_emitted_before_subscription() {
-        let mut harness = navigation_test_harness(8);
+        let mut harness = navigation_harness_with_root(8, "root-frame");
         harness.emit(json!({
             "sessionId": "page-session",
             "method": "Target.attachedToTarget",
@@ -19661,7 +19768,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn oopif_listener_recovers_after_overflow_reconciliation_failures() {
-        let mut harness = navigation_test_harness(1);
+        let mut harness = navigation_harness_with_root(1, "root-frame");
         let genuine_setup_error = "post-routability iframe setup failed";
         {
             let mut state = harness.page.frame_state.lock().unwrap();
@@ -19840,7 +19947,7 @@ return this.dataset.mainWorldOverride === "observed";
             },
         }));
         harness.reply_next("Target.setAutoAttach", json!({})).await;
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "recovered-session");
             harness.reply(&command, json!({}));
@@ -20077,7 +20184,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn already_attached_oopif_resolution_returns_at_routable_before_stealth_reply() {
-        let mut harness = navigation_test_harness(16);
+        let mut harness = navigation_harness_with_root(16, "root-frame");
         harness.listen_for_oopif_events();
         harness.emit(json!({
             "sessionId": "page-session",
@@ -20092,7 +20199,7 @@ return this.dataset.mainWorldOverride === "observed";
             },
         }));
         harness.reply_next("Target.setAutoAttach", json!({})).await;
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "existing-child-session");
             harness.reply(&command, json!({}));
@@ -20163,7 +20270,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn routable_publication_orders_focus_write_before_resolver_input() {
-        let mut harness = navigation_test_harness(16);
+        let mut harness = navigation_harness_with_root(16, "root-frame");
         harness.listen_for_oopif_events();
         harness.emit(json!({
             "sessionId": "page-session",
@@ -20207,7 +20314,7 @@ return this.dataset.mainWorldOverride === "observed";
                 .await
         });
 
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "ordered-child-session");
             harness.reply(&command, json!({}));
@@ -20255,7 +20362,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn frame_locator_click_dispatch_skips_setup_pending_oopif_refresh() {
-        let mut harness = navigation_test_harness(32);
+        let mut harness = navigation_harness_with_root(32, "root-frame");
         harness.listen_for_oopif_events();
         harness.emit(json!({
             "sessionId": "page-session",
@@ -20270,7 +20377,7 @@ return this.dataset.mainWorldOverride === "observed";
             },
         }));
         harness.reply_next("Target.setAutoAttach", json!({})).await;
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "click-child-session");
             harness.reply(&command, json!({}));
@@ -20517,7 +20624,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn frame_locator_fill_resolution_uses_routable_attachment_frame_id() {
-        let mut harness = navigation_test_harness(32);
+        let mut harness = navigation_harness_with_root(32, "root-frame");
         harness.listen_for_oopif_events();
         harness.emit(json!({
             "sessionId": "page-session",
@@ -20532,7 +20639,7 @@ return this.dataset.mainWorldOverride === "observed";
             },
         }));
         harness.reply_next("Target.setAutoAttach", json!({})).await;
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "fill-child-session");
             harness.reply(&command, json!({}));
@@ -20634,7 +20741,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn routable_attachment_seeds_frame_lookup_metadata_until_navigation() {
-        let mut harness = navigation_test_harness(16);
+        let mut harness = navigation_harness_with_root(16, "root-frame");
         harness.listen_for_oopif_events();
         *harness.page.main_frame_id.lock().unwrap() = Some("root-frame".to_string());
         {
@@ -20669,7 +20776,7 @@ return this.dataset.mainWorldOverride === "observed";
             },
         }));
         harness.reply_next("Target.setAutoAttach", json!({})).await;
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             harness.reply(&command, json!({}));
         }
@@ -20829,7 +20936,7 @@ return this.dataset.mainWorldOverride === "observed";
         let stale_pin = registration.await.unwrap();
 
         let mut withheld_setup_reply = None;
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             if command["method"] == "Network.enable" {
                 withheld_setup_reply = Some(command);
@@ -20897,7 +21004,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn parent_swap_after_child_adoption_preserves_setup_and_focus_command() {
-        let mut harness = navigation_test_harness(16);
+        let mut harness = navigation_harness_with_root(16, "root-frame");
         harness.listen_for_oopif_events();
         harness.emit(json!({
             "sessionId": "page-session",
@@ -20913,10 +21020,10 @@ return this.dataset.mainWorldOverride === "observed";
         }));
         harness.reply_next("Target.setAutoAttach", json!({})).await;
 
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "child-session");
-            assert!(DEFAULT_ATTACHED_SESSION_DOMAINS
+            assert!(SESSION_SETUP_COMMANDS
                 .contains(&command["method"].as_str().expect("domain method")));
             harness.reply(&command, json!({}));
         }
@@ -21021,7 +21128,7 @@ return this.dataset.mainWorldOverride === "observed";
     #[tokio::test]
     async fn adopted_child_later_genuine_swap_starts_fresh_lineage() {
         let mut harness = navigation_test_harness(32);
-        harness.listen_for_oopif_events();
+        harness.listen_for_frame_swaps();
         let adopted_pin = attach_iframe_and_wait_for_ready(
             &mut harness,
             "child-frame",
@@ -21111,6 +21218,7 @@ return this.dataset.mainWorldOverride === "observed";
             "params": { "sessionId": "adopted-session" },
         }));
         wait_for_target_detach(&harness, "child-frame").await;
+        let barrier = harness.parent_barrier().await;
         attach_iframe_and_wait_for_ready(
             &mut harness,
             "child-frame",
@@ -21118,6 +21226,7 @@ return this.dataset.mainWorldOverride === "observed";
             "successor-session",
         )
         .await;
+        harness.reply(&barrier, json!({}));
         assert_eq!(
             tokio::time::timeout(Duration::from_millis(100), waiter)
                 .await
@@ -21133,7 +21242,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn sequence_gate_merge_fix_round1_swap_mid_init_aborts_loser_and_follows_successor() {
-        let mut harness = navigation_test_harness(16);
+        let mut harness = navigation_harness_with_root(16, "root-frame");
         harness.listen_for_oopif_events();
         let old_page = Arc::clone(&harness.page);
         let old_registration = tokio::spawn(async move {
@@ -21152,7 +21261,7 @@ return this.dataset.mainWorldOverride === "observed";
         let old_generation = old_pin.generation;
 
         let mut old_setup_reply = None;
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             if command["method"] == "Network.enable" {
                 old_setup_reply = Some(command);
@@ -21310,14 +21419,14 @@ return this.dataset.mainWorldOverride === "observed";
         harness.reply_next("Target.setAutoAttach", json!({})).await;
 
         let mut domain_methods = Vec::new();
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "new-session");
             domain_methods.push(command["method"].as_str().unwrap().to_string());
             harness.reply(&command, json!({}));
         }
         domain_methods.sort();
-        let mut expected_domain_methods = DEFAULT_ATTACHED_SESSION_DOMAINS
+        let mut expected_domain_methods = SESSION_SETUP_COMMANDS
             .into_iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
@@ -21503,7 +21612,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn same_id_successor_detach_after_loser_detach_is_terminal() {
-        let mut harness = navigation_test_harness(16);
+        let mut harness = navigation_harness_with_root(16, "root-frame");
         harness.listen_for_oopif_events();
         let old_pin = {
             let mut state = harness.page.frame_state.lock().unwrap();
@@ -21573,7 +21682,7 @@ return this.dataset.mainWorldOverride === "observed";
         }));
         harness.reply_next("Target.setAutoAttach", json!({})).await;
         let mut successor_setup = Vec::new();
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             successor_setup.push(harness.next_command_any().await);
         }
         assert!(harness
@@ -21608,6 +21717,8 @@ return this.dataset.mainWorldOverride === "observed";
             assert!(!state.iframe_setup_started.contains("shared-session"));
             assert!(state.frames["child-frame"].session_id.is_none());
         }
+        let barrier = harness.parent_barrier().await;
+        harness.reply(&barrier, json!({}));
         for command in successor_setup {
             harness.reply_error(&command, "detached");
         }
@@ -21616,7 +21727,14 @@ return this.dataset.mainWorldOverride === "observed";
     #[tokio::test]
     async fn swap_while_pending_preserves_waiter_lineage_through_third_session() {
         let mut harness = navigation_test_harness(32);
-        harness.listen_for_oopif_events();
+        harness.listen_for_frame_swaps();
+        harness.event_log.lock().unwrap().documents.attach(
+            "page-session",
+            "session-a",
+            "child-frame",
+            false,
+            Some("root-frame"),
+        );
         let generation_one = {
             let mut state = harness.page.frame_state.lock().unwrap();
             let pin = state.record_session_for_frame("child-frame", "session-a");
@@ -21673,6 +21791,7 @@ return this.dataset.mainWorldOverride === "observed";
         .await
         .expect("A detach must open the unattached swap window");
 
+        let barrier = harness.parent_barrier().await;
         harness.emit(json!({
             "sessionId": "page-session",
             "method": "Target.attachedToTarget",
@@ -21685,9 +21804,10 @@ return this.dataset.mainWorldOverride === "observed";
                 },
             },
         }));
+        harness.reply(&barrier, json!({}));
         harness.reply_next("Target.setAutoAttach", json!({})).await;
         let mut session_b_setup = Vec::new();
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             session_b_setup.push(harness.next_command_any().await);
         }
         harness.emit(json!({
@@ -21733,6 +21853,7 @@ return this.dataset.mainWorldOverride === "observed";
         .await
         .expect("B detach must open the next unattached swap window");
 
+        let barrier = harness.parent_barrier().await;
         harness.emit(json!({
             "sessionId": "page-session",
             "method": "Target.attachedToTarget",
@@ -21745,8 +21866,9 @@ return this.dataset.mainWorldOverride === "observed";
                 },
             },
         }));
+        harness.reply(&barrier, json!({}));
         harness.reply_next("Target.setAutoAttach", json!({})).await;
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "session-c");
             harness.reply(&command, json!({}));
@@ -21786,7 +21908,7 @@ return this.dataset.mainWorldOverride === "observed";
     #[tokio::test]
     async fn ready_successor_reswap_extends_lineage_before_ancestor_waiter_polls() {
         let mut harness = navigation_test_harness(16);
-        harness.listen_for_oopif_events();
+        harness.listen_for_frame_swaps();
         let initial = attach_iframe_with_pending_setup(
             &mut harness,
             "child-frame",
@@ -21836,8 +21958,10 @@ return this.dataset.mainWorldOverride === "observed";
         }));
         wait_for_target_detach(&harness, "child-frame").await;
 
+        let barrier = harness.parent_barrier().await;
         attach_iframe_and_wait_for_ready(&mut harness, "child-frame", "root-frame", "session-b")
             .await;
+        harness.reply(&barrier, json!({}));
         {
             let state = harness.page.frame_state.lock().unwrap();
             assert!(state.frame_swaps["child-frame"].successor_ready);
@@ -21859,8 +21983,10 @@ return this.dataset.mainWorldOverride === "observed";
             "params": { "sessionId": "session-b" },
         }));
         wait_for_target_detach(&harness, "child-frame").await;
+        let barrier = harness.parent_barrier().await;
         attach_iframe_and_wait_for_ready(&mut harness, "child-frame", "root-frame", "session-c")
             .await;
+        harness.reply(&barrier, json!({}));
 
         assert_eq!(
             tokio::time::timeout(Duration::from_millis(100), waiter)
@@ -21879,7 +22005,7 @@ return this.dataset.mainWorldOverride === "observed";
     #[tokio::test]
     async fn completed_swap_waiters_retire_all_lineage_bookkeeping_under_churn() {
         let mut harness = navigation_test_harness(16);
-        harness.listen_for_oopif_events();
+        harness.listen_for_frame_swaps();
         let initial = attach_iframe_with_pending_setup(
             &mut harness,
             "child-frame",
@@ -21942,6 +22068,7 @@ return this.dataset.mainWorldOverride === "observed";
             }));
             wait_for_target_detach(&harness, "child-frame").await;
             let successor_session = format!("session-{successor_index}");
+            let barrier = harness.parent_barrier().await;
             attach_iframe_and_wait_for_ready(
                 &mut harness,
                 "child-frame",
@@ -21949,6 +22076,7 @@ return this.dataset.mainWorldOverride === "observed";
                 &successor_session,
             )
             .await;
+            harness.reply(&barrier, json!({}));
             assert_eq!(
                 tokio::time::timeout(Duration::from_millis(100), waiter)
                     .await
@@ -21967,7 +22095,7 @@ return this.dataset.mainWorldOverride === "observed";
     #[tokio::test]
     async fn waiter_arriving_after_lineage_retirement_uses_current_attachment() {
         let mut harness = navigation_test_harness(16);
-        harness.listen_for_oopif_events();
+        harness.listen_for_frame_swaps();
         let initial = attach_iframe_with_pending_setup(
             &mut harness,
             "child-frame",
@@ -21987,8 +22115,10 @@ return this.dataset.mainWorldOverride === "observed";
             "params": { "sessionId": "session-a" },
         }));
         wait_for_target_detach(&harness, "child-frame").await;
+        let barrier = harness.parent_barrier().await;
         attach_iframe_and_wait_for_ready(&mut harness, "child-frame", "root-frame", "session-b")
             .await;
+        harness.reply(&barrier, json!({}));
         {
             let state = harness.page.frame_state.lock().unwrap();
             assert!(state.frame_swaps.is_empty());
@@ -22017,7 +22147,7 @@ return this.dataset.mainWorldOverride === "observed";
     #[tokio::test]
     async fn concurrent_frame_waiters_ignore_unrelated_swap_updates() {
         let mut harness = navigation_test_harness(32);
-        harness.listen_for_oopif_events();
+        harness.listen_for_frame_swaps();
         let pending_a =
             attach_iframe_with_pending_setup(&mut harness, "frame-a", "root-frame", "session-a")
                 .await;
@@ -22097,7 +22227,9 @@ return this.dataset.mainWorldOverride === "observed";
         })
         .await
         .expect("frame A must reach its unattached window");
+        let barrier = harness.parent_barrier().await;
         attach_iframe_and_wait_for_ready(&mut harness, "frame-a", "root-frame", "session-a2").await;
+        harness.reply(&barrier, json!({}));
         assert_eq!(
             tokio::time::timeout(Duration::from_millis(100), waiter_a)
                 .await
@@ -22141,7 +22273,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn same_session_id_replacement_setup_wins_over_stale_registration() {
-        let mut harness = navigation_test_harness(8);
+        let mut harness = navigation_harness_with_root(8, "root-frame");
         harness.listen_for_oopif_events();
         let stale_page = Arc::clone(&harness.page);
         let stale_registration = tokio::spawn(async move {
@@ -22203,15 +22335,19 @@ return this.dataset.mainWorldOverride === "observed";
         let replacement_generation = replacement_pin.generation;
 
         let mut domain_methods = Vec::new();
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             assert_eq!(command["sessionId"], "child-session");
-            assert_eq!(command["params"], json!({}));
+            if command["method"] == "Page.setLifecycleEventsEnabled" {
+                assert_eq!(command["params"], json!({"enabled": true}));
+            } else {
+                assert_eq!(command["params"], json!({}));
+            }
             domain_methods.push(command["method"].as_str().unwrap().to_string());
             harness.reply(&command, json!({}));
         }
         domain_methods.sort();
-        let mut expected_domain_methods = DEFAULT_ATTACHED_SESSION_DOMAINS
+        let mut expected_domain_methods = SESSION_SETUP_COMMANDS
             .into_iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
@@ -22277,7 +22413,7 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn oopif_resolution_returns_promptly_when_manual_attachment_detaches() {
-        let mut harness = navigation_test_harness(8);
+        let mut harness = navigation_harness_with_root(8, "root-frame");
         harness.listen_for_oopif_events();
         let page = Arc::clone(&harness.page);
         let locator_json = json!({
@@ -22330,7 +22466,7 @@ return this.dataset.mainWorldOverride === "observed";
         }
 
         let mut withheld_setup_reply = None;
-        for _ in 0..DEFAULT_ATTACHED_SESSION_DOMAINS.len() {
+        for _ in 0..SESSION_SETUP_COMMANDS.len() {
             let command = harness.next_command_any().await;
             if command["method"] == "Network.enable" {
                 withheld_setup_reply = Some(command);
@@ -22715,6 +22851,17 @@ return this.dataset.mainWorldOverride === "observed";
             page.wait_for_load_state("loaded", Duration::from_secs(1)),
             Err(RwError::InvalidInput(_))
         ));
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            page.wait_for_load_state_with_cancel("commit", Duration::from_secs(1), Some(&cancel)),
+            Err(RwError::Cancelled)
+        ));
+        harness.page.target_closed.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            page.wait_for_load_state("commit", Duration::from_secs(1)),
+            Err(RwError::TargetClosed(_))
+        ));
         assert!(harness.try_next_command_any().is_none());
     }
 
@@ -22902,12 +23049,16 @@ return this.dataset.mainWorldOverride === "observed";
             Duration::from_secs(1),
             None,
         );
-        let responder = async move {
-            harness
-                .reply_next("Page.navigate", json!({ "frameId": "frame-1" }))
-                .await;
-        };
-        let (observation, ()) = tokio::join!(navigation, responder);
+        tokio::pin!(navigation);
+        let command = command_during_wait(&mut harness, &mut navigation, "Page.navigate").await;
+        harness.reply(&command, json!({"frameId":"main"}));
+        harness.emit(
+            json!({"sessionId":"page-session","method":"Page.navigatedWithinDocument",
+            "params":{"frameId":"main","url":"https://example.test/observed#same"}}),
+        );
+        assert!(futures_util::poll!(&mut navigation).is_pending());
+        harness.emit(goto_load_event());
+        let observation = navigation.await;
         assert_eq!(
             observation.unwrap(),
             NavigationObservation {
@@ -22928,23 +23079,16 @@ return this.dataset.mainWorldOverride === "observed";
             Duration::from_secs(1),
             None,
         );
-        let responder = async move {
-            harness
-                .reply_next(
-                    "Page.navigate",
-                    json!({ "frameId": "frame-1", "loaderId": "loader-1" }),
-                )
-                .await;
-            harness.emit(json!({
-                "sessionId": "page-session",
-                "method": "Page.navigatedWithinDocument",
-                "params": {
-                    "frameId": "frame-1",
-                    "url": "https://example.test/app#next"
-                }
-            }));
-        };
-        let (observation, ()) = tokio::join!(navigation, responder);
+        tokio::pin!(navigation);
+        let command = command_during_wait(&mut harness, &mut navigation, "Page.navigate").await;
+        harness.reply(&command, json!({"frameId":"main","loaderId":"loader-1"}));
+        harness.emit(
+            json!({"sessionId":"page-session","method":"Page.navigatedWithinDocument",
+            "params":{"frameId":"main","url":"https://example.test/app#next"}}),
+        );
+        assert!(futures_util::poll!(&mut navigation).is_pending());
+        harness.emit(goto_load_event());
+        let observation = navigation.await;
         assert_eq!(
             observation.unwrap(),
             NavigationObservation {
@@ -23080,20 +23224,21 @@ return this.dataset.mainWorldOverride === "observed";
             Duration::from_secs(1),
         );
         let responder = async move {
-            harness
-                .reply_next(
-                    "Page.getFrameTree",
-                    json!({ "frameTree": { "frame": { "id": "frame-main", "url": "https://example.test/reload" } } }),
-                )
-                .await;
             harness.reply_next("Page.reload", json!({})).await;
+            harness.emit(goto_document_request("loader-reload"));
+            harness.emit(goto_frame_navigated(
+                "loader-reload",
+                "https://example.test/reload",
+            ));
+            harness.emit(goto_load_event());
+            tokio::task::yield_now().await;
             harness.emit(json!({
                 "sessionId": "page-session",
                 "method": "Network.responseReceived",
                 "params": {
-                    "requestId": "request-reload",
+                    "requestId": "loader-reload",
                     "loaderId": "loader-reload",
-                    "frameId": "frame-main",
+                    "frameId": "main",
                     "type": "Document",
                     "response": {
                         "url": "https://example.test/reload",
@@ -23116,11 +23261,6 @@ return this.dataset.mainWorldOverride === "observed";
                         "headers": {}
                     }
                 }
-            }));
-            harness.emit(json!({
-                "sessionId": "page-session",
-                "method": "Page.loadEventFired",
-                "params": {}
             }));
         };
         let (observation, ()) = tokio::join!(navigation, responder);
@@ -23156,32 +23296,16 @@ return this.dataset.mainWorldOverride === "observed";
             futures_util::poll!(&mut operation),
             std::task::Poll::Pending
         ));
-        harness
-            .reply_next(
-                "Page.getFrameTree",
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "frame-main",
-                            "url": "https://example.test/reload"
-                        }
-                    }
-                }),
-            )
-            .await;
-        assert!(matches!(
-            futures_util::poll!(&mut operation),
-            std::task::Poll::Pending
-        ));
         harness.reply_next("Page.reload", json!({})).await;
+        harness.emit(goto_document_request("loader-reload"));
 
         harness.emit(json!({
             "sessionId": "page-session",
             "method": "Network.responseReceived",
             "params": {
-                "requestId": "request-reload",
+                "requestId": "loader-reload",
                 "loaderId": "loader-reload",
-                "frameId": "frame-main",
+                "frameId": "main",
                 "type": "Document",
                 "response": {
                     "url": "https://example.test/reload",
@@ -23195,7 +23319,8 @@ return this.dataset.mainWorldOverride === "observed";
             "method": "Page.frameNavigated",
             "params": {
                 "frame": {
-                    "id": "frame-main",
+                    "id": "main",
+                    "loaderId": "loader-reload",
                     "url": "https://example.test/reload"
                 }
             }
@@ -23256,55 +23381,81 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
-    async fn observed_reload_and_history_require_resolved_main_frame() {
-        let mut reload_harness = navigation_test_harness(4);
-        let reload = page_reload_observed_async(
-            Arc::clone(&reload_harness.page),
-            Arc::clone(&reload_harness.page.browser.client),
-            "page-session".to_owned(),
-            "commit".to_owned(),
-            Duration::from_secs(1),
-        );
-        let reload_responder = async move {
-            reload_harness
-                .reply_next("Page.getFrameTree", json!({ "frameTree": {} }))
-                .await;
-        };
-        let (reload, ()) = tokio::join!(reload, reload_responder);
-        assert!(
-            matches!(reload, Err(RwError::Message(message)) if message.contains("main frame id"))
-        );
-
-        let mut history_harness = navigation_test_harness(4);
-        let history = page_history_observed_async(
-            Arc::clone(&history_harness.page),
-            Arc::clone(&history_harness.page.browser.client),
-            "page-session".to_owned(),
-            -1,
-            "commit".to_owned(),
-            Duration::from_secs(1),
-        );
-        let history_responder = async move {
-            history_harness
-                .reply_next(
-                    "Page.getNavigationHistory",
-                    json!({
-                        "currentIndex": 1,
-                        "entries": [
-                            { "id": 1, "url": "https://example.test/same" },
-                            { "id": 2, "url": "https://example.test/current" }
-                        ]
-                    }),
-                )
-                .await;
-            history_harness
-                .reply_next("Page.getFrameTree", json!({ "frameTree": {} }))
-                .await;
-        };
-        let (history, ()) = tokio::join!(history, history_responder);
-        assert!(
-            matches!(history, Err(RwError::Message(message)) if message.contains("main frame id"))
-        );
+    async fn observed_reload_and_history_require_a_live_page_registration() {
+        for malformed in [true, false] {
+            for method in ["Page.reload", "Page.go_back"] {
+                let mut harness = navigation_test_harness(4);
+                harness
+                    .event_log
+                    .lock()
+                    .unwrap()
+                    .documents
+                    .remove("page-session");
+                if malformed {
+                    harness
+                        .event_log
+                        .lock()
+                        .unwrap()
+                        .documents
+                        .register("page-session", "main");
+                    let tree = harness
+                        .page
+                        .browser
+                        .client
+                        .enqueue(
+                            "Page.getFrameTree",
+                            json!({}),
+                            Some("page-session"),
+                            Duration::from_secs(1),
+                        )
+                        .unwrap();
+                    harness
+                        .reply_next("Page.getFrameTree", json!({"frameTree":{}}))
+                        .await;
+                    tree.wait().await.unwrap();
+                }
+                let page = harness.page.clone();
+                let timeout = Duration::from_secs(1);
+                let result = if method == "Page.reload" {
+                    page_reload_observed_async(
+                        page.clone(),
+                        page.browser.client.clone(),
+                        page.session_id.clone(),
+                        "commit".into(),
+                        timeout,
+                    )
+                    .await
+                    .map(|_| ())
+                } else {
+                    page_history_observed_async(
+                        page.clone(),
+                        page.browser.client.clone(),
+                        page.session_id.clone(),
+                        -1,
+                        "commit".into(),
+                        timeout,
+                    )
+                    .await
+                    .map(|_| ())
+                };
+                if malformed {
+                    assert!(
+                        matches!(result, Err(RwError::Message(message)) if message.contains("main frame id"))
+                    );
+                } else {
+                    assert!(matches!(result, Err(RwError::TargetClosed(_))));
+                }
+                if malformed {
+                    let watch = navigation_watch(&harness, None);
+                    harness.emit(goto_frame_navigated("recovery", GOTO_TEST_URL));
+                    assert_eq!(
+                        watch.select(SelectNavigation::Next, 0).await.unwrap(),
+                        GOTO_TEST_URL
+                    );
+                }
+                assert!(harness.try_next_command_any().is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -23318,13 +23469,8 @@ return this.dataset.mainWorldOverride === "observed";
             Duration::from_secs(1),
         );
         let reload_responder = async move {
-            reload_harness
-                .reply_next(
-                    "Page.getFrameTree",
-                    json!({ "frameTree": { "frame": { "id": "main" } } }),
-                )
-                .await;
             reload_harness.reply_next("Page.reload", json!({})).await;
+            reload_harness.emit(goto_document_request("main"));
             for (request_id, frame_id, status) in [("iframe", "child", 418), ("main", "main", 205)]
             {
                 reload_harness.emit(json!({
@@ -23343,6 +23489,7 @@ return this.dataset.mainWorldOverride === "observed";
                     }
                 }));
             }
+            reload_harness.emit(goto_frame_navigated("main", "https://example.test/same"));
         };
         let (reload, ()) = tokio::join!(reload, reload_responder);
         assert_eq!(reload.unwrap().main_status, Some(205));
@@ -23370,14 +23517,9 @@ return this.dataset.mainWorldOverride === "observed";
                 )
                 .await;
             history_harness
-                .reply_next(
-                    "Page.getFrameTree",
-                    json!({ "frameTree": { "frame": { "id": "main" } } }),
-                )
-                .await;
-            history_harness
                 .reply_next("Page.navigateToHistoryEntry", json!({}))
                 .await;
+            history_harness.emit(goto_document_request("main"));
             for (request_id, frame_id, status) in [("iframe", "child", 419), ("main", "main", 206)]
             {
                 history_harness.emit(json!({
@@ -23396,6 +23538,7 @@ return this.dataset.mainWorldOverride === "observed";
                     }
                 }));
             }
+            history_harness.emit(goto_frame_navigated("main", "https://example.test/same"));
         };
         let (history, ()) = tokio::join!(history, history_responder);
         assert_eq!(history.unwrap().navigation.main_status, Some(206));
@@ -23426,18 +23569,12 @@ return this.dataset.mainWorldOverride === "observed";
                 )
                 .await;
             harness
-                .reply_next(
-                    "Page.getFrameTree",
-                    json!({ "frameTree": { "frame": { "id": "frame-1" } } }),
-                )
-                .await;
-            harness
                 .reply_next("Page.navigateToHistoryEntry", json!({}))
                 .await;
             harness.emit(json!({
                 "sessionId": "page-session",
                 "method": "Page.navigatedWithinDocument",
-                "params": { "frameId": "frame-1", "url": "https://example.test/a" }
+                "params": { "frameId": "main", "url": "https://example.test/a" }
             }));
         };
         let (back, ()) = tokio::join!(navigation, responder);
@@ -23469,21 +23606,16 @@ return this.dataset.mainWorldOverride === "observed";
                 )
                 .await;
             harness
-                .reply_next(
-                    "Page.getFrameTree",
-                    json!({ "frameTree": { "frame": { "id": "frame-main" } } }),
-                )
-                .await;
-            harness
                 .reply_next("Page.navigateToHistoryEntry", json!({}))
                 .await;
+            harness.emit(goto_document_request("loader-forward"));
             harness.emit(json!({
                 "sessionId": "page-session",
                 "method": "Network.responseReceived",
                 "params": {
-                    "requestId": "request-forward",
+                    "requestId": "loader-forward",
                     "loaderId": "loader-forward",
-                    "frameId": "frame-main",
+                    "frameId": "main",
                     "type": "Document",
                     "response": {
                         "url": "https://example.test/b",
@@ -23507,23 +23639,11 @@ return this.dataset.mainWorldOverride === "observed";
                     }
                 }
             }));
-            harness.emit(json!({
-                "sessionId": "page-session",
-                "method": "Page.loadEventFired",
-                "params": {}
-            }));
-            harness
-                .reply_next(
-                    "Runtime.evaluate",
-                    json!({ "result": { "type": "string", "value": "complete" } }),
-                )
-                .await;
-            harness
-                .reply_next(
-                    "Page.getFrameTree",
-                    json!({ "frameTree": { "frame": { "id": "frame-main" } } }),
-                )
-                .await;
+            harness.emit(goto_frame_navigated(
+                "loader-forward",
+                "https://example.test/b",
+            ));
+            harness.emit(goto_load_event());
         };
         let (forward, ()) = tokio::join!(navigation, responder);
         let forward = forward.unwrap();
@@ -23635,6 +23755,7 @@ return this.dataset.mainWorldOverride === "observed";
         let handle = harness.page.browser.runtime.handle().clone();
         handle.spawn(async move {
             harness.reply_next("Page.reload", json!({})).await;
+            harness.emit(goto_frame_navigated("new", GOTO_TEST_URL));
             harness.emit(json!({
                 "sessionId": "page-session",
                 "method": "Page.loadEventFired",
@@ -23648,7 +23769,7 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[test]
-    fn legacy_history_accepts_base_event_ordering_with_stale_or_absent_frame_ids() {
+    fn legacy_history_ignores_stale_or_absent_frame_ids() {
         let mut harness = navigation_test_harness(16);
         *harness.page.main_frame_id.lock().unwrap() = Some("stale-frame".to_owned());
         let page = RustwrightPage {
@@ -23693,17 +23814,22 @@ return this.dataset.mainWorldOverride === "observed";
                     "url": "https://example.test/a"
                 }
             }));
+            harness.emit(goto_document_request("owned"));
+            harness.emit(goto_document_response("owned"));
+            harness.emit(goto_frame_navigated("owned", GOTO_TEST_URL));
         });
         let response = page
             .go_back_with_cancel(Some("commit"), Duration::from_secs(1), None)
             .unwrap();
         let response: Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(response["status"], 203);
-        assert_eq!(response["url"], "https://example.test/a");
+        assert_eq!(response["status"], 200);
+        assert_eq!(response["url"], GOTO_TEST_URL);
+        assert_eq!(response["resource_type"], "Document");
+        assert_eq!(response["request_id"], "owned");
     }
 
     #[test]
-    fn legacy_history_accepts_first_document_even_when_url_differs() {
+    fn legacy_history_ignores_an_unowned_document() {
         let mut harness = navigation_test_harness(8);
         let page = RustwrightPage {
             inner: Arc::clone(&harness.page),
@@ -23738,17 +23864,22 @@ return this.dataset.mainWorldOverride === "observed";
                     }
                 }
             }));
+            harness.emit(goto_document_request("owned"));
+            harness.emit(goto_document_response("owned"));
+            harness.emit(goto_frame_navigated("owned", GOTO_TEST_URL));
         });
         let response = page
             .go_back_with_cancel(Some("commit"), Duration::from_secs(1), None)
             .unwrap();
         let response: Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(response["url"], "https://example.test/b");
-        assert_eq!(response["status"], 218);
+        assert_eq!(response["status"], 200);
+        assert_eq!(response["url"], GOTO_TEST_URL);
+        assert_eq!(response["resource_type"], "Document");
+        assert_eq!(response["request_id"], "owned");
     }
 
     #[test]
-    fn legacy_history_accepts_matching_non_document_response() {
+    fn legacy_history_ignores_a_matching_non_document_response() {
         let mut harness = navigation_test_harness(8);
         let page = RustwrightPage {
             inner: Arc::clone(&harness.page),
@@ -23783,13 +23914,18 @@ return this.dataset.mainWorldOverride === "observed";
                     }
                 }
             }));
+            harness.emit(goto_document_request("owned"));
+            harness.emit(goto_document_response("owned"));
+            harness.emit(goto_frame_navigated("owned", GOTO_TEST_URL));
         });
         let response = page
             .go_back_with_cancel(Some("commit"), Duration::from_secs(1), None)
             .unwrap();
         let response: Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(response["resource_type"], "Script");
-        assert_eq!(response["status"], 219);
+        assert_eq!(response["status"], 200);
+        assert_eq!(response["url"], GOTO_TEST_URL);
+        assert_eq!(response["resource_type"], "Document");
+        assert_eq!(response["request_id"], "owned");
     }
 
     #[test]
@@ -23815,12 +23951,17 @@ return this.dataset.mainWorldOverride === "observed";
             harness
                 .reply_next("Page.navigateToHistoryEntry", json!({}))
                 .await;
+            let mut request = goto_document_request("back-loader");
+            request["params"]["request"]["url"] = json!("https://example.test/a");
+            request["params"]["documentURL"] = json!("https://example.test/a");
+            harness.emit(request);
             harness.emit(json!({
                 "sessionId": "page-session",
                 "method": "Network.responseReceived",
                 "params": {
-                    "requestId": "back-main",
+                    "requestId": "back-loader",
                     "loaderId": "back-loader",
+                    "frameId": "main",
                     "type": "Document",
                     "response": {
                         "url": "https://example.test/a",
@@ -23829,16 +23970,25 @@ return this.dataset.mainWorldOverride === "observed";
                     }
                 }
             }));
+            harness.emit(goto_frame_navigated(
+                "back-loader",
+                "https://example.test/a",
+            ));
         });
         let response = page
             .go_back_with_cancel(Some("commit"), Duration::from_secs(1), None)
             .unwrap();
+        let mut expected_request =
+            request_from_event(&goto_document_request("back-loader"), None).unwrap();
+        expected_request["url"] = json!("https://example.test/a");
         assert_eq!(
             response,
             json!({
-                "request_id": "back-main",
+                "request_id": "back-loader",
                 "loader_id": "back-loader",
-                "frame_id": null,
+                "request": expected_request,
+                "redirect_hop": 0,
+                "frame_id": "main",
                 "resource_type": "Document",
                 "url": "https://example.test/a",
                 "status": 207,
@@ -23879,12 +24029,17 @@ return this.dataset.mainWorldOverride === "observed";
             harness
                 .reply_next("Page.navigateToHistoryEntry", json!({}))
                 .await;
+            let mut request = goto_document_request("forward-loader");
+            request["params"]["request"]["url"] = json!("https://example.test/b");
+            request["params"]["documentURL"] = json!("https://example.test/b");
+            harness.emit(request);
             harness.emit(json!({
                 "sessionId": "page-session",
                 "method": "Network.responseReceived",
                 "params": {
-                    "requestId": "forward-main",
+                    "requestId": "forward-loader",
                     "loaderId": "forward-loader",
+                    "frameId": "main",
                     "type": "Document",
                     "response": {
                         "url": "https://example.test/b",
@@ -23893,16 +24048,25 @@ return this.dataset.mainWorldOverride === "observed";
                     }
                 }
             }));
+            harness.emit(goto_frame_navigated(
+                "forward-loader",
+                "https://example.test/b",
+            ));
         });
         let response = page
             .go_forward_with_cancel(Some("commit"), Duration::from_secs(1), None)
             .unwrap();
+        let mut expected_request =
+            request_from_event(&goto_document_request("forward-loader"), None).unwrap();
+        expected_request["url"] = json!("https://example.test/b");
         assert_eq!(
             response,
             json!({
-                "request_id": "forward-main",
+                "request_id": "forward-loader",
                 "loader_id": "forward-loader",
-                "frame_id": null,
+                "request": expected_request,
+                "redirect_hop": 0,
+                "frame_id": "main",
                 "resource_type": "Document",
                 "url": "https://example.test/b",
                 "status": 208,
@@ -25227,587 +25391,805 @@ return this.dataset.mainWorldOverride === "observed";
         ));
     }
 
-    #[tokio::test]
-    async fn navigation_wait_completes_on_expected_same_document_url() {
-        let harness = navigation_test_harness(4);
-        let client = Arc::clone(&harness.page.browser.client);
-        let (mut receiver, event_cursor) = client.subscribe_with_cursor();
-        let events = harness.events;
-        events
-            .send(json!({
-                "sessionId": "page-session",
-                "method": "Page.navigatedWithinDocument",
-                "params": {
-                    "frameId": "frame-1",
-                    "url": "https://example.test/app#second"
-                }
-            }))
-            .expect("queue same-document navigation");
-
-        let response = wait_for_navigation(
-            &client,
-            &mut receiver,
-            event_cursor,
-            None,
-            "page-session",
-            "load",
-            Some("frame-1"),
-            None,
-            Some("https://example.test/app#second"),
-            Some("https://example.test/app#second"),
+    fn navigation_watch(
+        harness: &NavigationTestHarness,
+        frame: Option<&str>,
+    ) -> RustwrightDocumentWatch {
+        RustwrightDocumentWatch::new(
+            &harness.page,
+            frame,
             false,
-            "Page.go_forward",
-            OperationDeadline::new(Duration::from_millis(100)),
+            OperationDeadline::new(Duration::from_secs(3)),
         )
-        .await
-        .expect("same-document navigation should complete");
-
-        assert!(response.response.is_none());
-        assert!(response.same_document);
+        .unwrap()
     }
 
     #[tokio::test]
-    async fn history_wait_completes_on_back_forward_cache_restore_without_response() {
-        let mut harness = navigation_test_harness(4);
-        let client = Arc::clone(&harness.page.browser.client);
-        let (mut receiver, event_cursor) = client.subscribe_with_cursor();
-        let navigate =
-            send_history_entry_navigation(&client, 1, "page-session", Duration::from_millis(100));
-        let reply = async {
-            harness
-                .reply_next("Page.navigateToHistoryEntry", json!({}))
-                .await;
-        };
-        let (navigate_result, ()) = tokio::join!(navigate, reply);
-        let restore_initiation_cursor = navigate_result.expect("history command should complete");
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Page.frameNavigated",
-            "params": {
-                "frame": {
-                    "id": "frame-1",
-                    "url": "https://example.test/restored"
-                },
-                "type": "BackForwardCacheRestore"
-            }
-        }));
-
-        let response = wait_for_navigation(
-            &client,
-            &mut receiver,
-            event_cursor,
-            Some(restore_initiation_cursor),
-            "page-session",
-            "load",
-            Some("frame-1"),
-            None,
-            Some("https://example.test/restored"),
-            Some("https://example.test/restored"),
-            false,
-            "Page.go_back",
-            OperationDeadline::new(Duration::from_millis(100)),
-        )
-        .await
-        .expect("back-forward cache restoration should complete without a network response");
-
-        assert!(response.response.is_none());
-        assert!(!response.same_document);
-    }
-
-    #[tokio::test]
-    async fn history_wait_accepts_back_forward_cache_restore_logged_between_send_and_response() {
-        let mut harness = navigation_test_harness(4);
-        let client = Arc::clone(&harness.page.browser.client);
-        let (mut receiver, event_cursor) = client.subscribe_with_cursor();
-        let navigate =
-            send_history_entry_navigation(&client, 1, "page-session", Duration::from_millis(100));
-        let restore_before_response = async {
-            let command = harness.next_command("Page.navigateToHistoryEntry").await;
-            harness.emit(json!({
-                "sessionId": "page-session",
-                "method": "Page.frameNavigated",
-                "params": {
-                    "frame": {
-                        "id": "frame-1",
-                        "url": "https://example.test/restored"
-                    },
-                    "type": "BackForwardCacheRestore"
-                }
-            }));
-            harness.reply(&command, json!({}));
-        };
-        let (navigate_result, ()) = tokio::join!(navigate, restore_before_response);
-        let restore_initiation_cursor =
-            navigate_result.expect("history command should complete after restore");
-
-        let response = wait_for_navigation(
-            &client,
-            &mut receiver,
-            event_cursor,
-            Some(restore_initiation_cursor),
-            "page-session",
-            "load",
-            Some("frame-1"),
-            None,
-            Some("https://example.test/restored"),
-            Some("https://example.test/restored"),
-            false,
-            "Page.go_back",
-            OperationDeadline::new(Duration::from_millis(100)),
-        )
-        .await
-        .expect("restore logged before the command response should complete traversal");
-
-        assert!(response.response.is_none());
-        assert!(!response.same_document);
-    }
-
-    #[tokio::test]
-    async fn history_wait_rejects_back_forward_cache_restore_before_initiation() {
-        for replay_pre_send_event in [false, true] {
-            let mut harness = navigation_test_harness(if replay_pre_send_event { 1 } else { 4 });
-            let client = Arc::clone(&harness.page.browser.client);
-            let (mut receiver, event_cursor) = client.subscribe_with_cursor();
-            harness.emit(json!({
-                "sessionId": "page-session",
-                "method": "Page.frameNavigated",
-                "params": {
-                    "frame": {
-                        "id": "frame-1",
-                        "url": "https://example.test/restored"
-                    },
-                    "type": "BackForwardCacheRestore"
-                }
-            }));
-            if replay_pre_send_event {
-                for sequence in 0..2 {
-                    harness.emit(json!({
-                        "sessionId": "other-session",
-                        "method": "Page.loadEventFired",
-                        "params": { "sequence": sequence }
-                    }));
-                }
-            }
-
-            let navigate = send_history_entry_navigation(
-                &client,
-                1,
-                "page-session",
-                Duration::from_millis(100),
-            );
-            let reply = async {
-                harness
-                    .reply_next("Page.navigateToHistoryEntry", json!({}))
-                    .await;
+    async fn history_restores_only_after_dispatch_and_restarts_idle() {
+        for (before_reply, loaderless) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let mut h = navigation_test_harness(4);
+            let page = Arc::clone(&h.page);
+            let mut restore = if loaderless {
+                json!({"sessionId":"page-session","method":"Page.frameNavigated","params":{"frame":{"id":"frame-1","url":"https://example.test/restored"}}})
+            } else {
+                goto_frame_navigated("saved", GOTO_TEST_URL)
             };
-            let (navigate_result, ()) = tokio::join!(navigate, reply);
-            let restore_initiation_cursor =
-                navigate_result.expect("history command should complete");
-
-            let result = wait_for_navigation(
-                &client,
-                &mut receiver,
-                event_cursor,
-                Some(restore_initiation_cursor),
-                "page-session",
-                "commit",
-                Some("frame-1"),
-                None,
-                Some("https://example.test/restored"),
-                Some("https://example.test/restored"),
-                false,
-                "Page.go_back",
-                OperationDeadline::new(Duration::from_millis(30)),
-            )
-            .await;
-            assert!(matches!(result, Err(RwError::Timeout(_))));
-        }
-    }
-
-    #[tokio::test]
-    async fn history_navigation_resolves_missing_main_frame_before_matching_events() {
-        let mut harness = navigation_test_harness(8);
-        assert!(harness.page.main_frame_id.lock().unwrap().is_none());
-        let page = Arc::clone(&harness.page);
-        let client = Arc::clone(&page.browser.client);
-        let resolve_frame = page.main_frame_id(&client, "page-session", Duration::from_millis(100));
-        let respond_to_frame_tree = async {
-            harness
-                .reply_next(
-                    "Page.getFrameTree",
-                    json!({ "frameTree": { "frame": { "id": "main" } } }),
-                )
-                .await;
-        };
-        let (frame_id, ()) = tokio::join!(resolve_frame, respond_to_frame_tree);
-        let frame_id = frame_id.expect("history navigation should resolve the main frame");
-        assert_eq!(frame_id, "main");
-
-        let (mut receiver, event_cursor) = client.subscribe_with_cursor();
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Page.navigatedWithinDocument",
-            "params": {
-                "frameId": "child",
-                "url": "https://example.test/saved"
+            restore["params"]["type"] = json!("BackForwardCacheRestore");
+            let operation = page_history_observed_impl(
+                page.clone(),
+                page.browser.client.clone(),
+                page.session_id.clone(),
+                -1,
+                "load".into(),
+                Duration::from_secs(2),
+            );
+            tokio::pin!(operation);
+            let command =
+                command_during_wait(&mut h, &mut operation, "Page.getNavigationHistory").await;
+            h.emit(restore.clone());
+            h.emit(goto_frame_navigated("between", "about:blank"));
+            h.reply(
+                &command,
+                json!({"currentIndex":1,"entries":[{"id":1,"url":GOTO_TEST_URL},{"id":2}]}),
+            );
+            let command =
+                command_during_wait(&mut h, &mut operation, "Page.navigateToHistoryEntry").await;
+            if before_reply {
+                h.emit(restore.clone());
             }
-        }));
-        let navigation = wait_for_navigation(
-            &client,
-            &mut receiver,
-            event_cursor,
-            None,
-            "page-session",
-            "load",
-            Some(&frame_id),
-            None,
-            Some("https://example.test/saved"),
-            Some("https://example.test/saved"),
-            false,
-            "Page.go_back",
-            OperationDeadline::new(Duration::from_millis(200)),
-        );
-        tokio::pin!(navigation);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), &mut navigation)
+            h.reply(&command, json!({}));
+            if !before_reply {
+                assert!(futures_util::poll!(&mut operation).is_pending());
+                h.emit(restore);
+            }
+            let result = operation.await.unwrap();
+            assert!(result.had_entry);
+            assert!(!result.navigation.same_document);
+            assert_eq!(result.navigation.response_json, "null");
+            let watch = navigation_watch(&h, None);
+            watch
+                .finish(LoadState::DomContentLoaded, false)
                 .await
-                .is_err(),
-            "a matching child-frame URL must not complete main-frame history traversal"
-        );
-
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Page.navigatedWithinDocument",
-            "params": {
-                "frameId": "main",
-                "url": "https://example.test/saved"
-            }
-        }));
-        let result = tokio::time::timeout(Duration::from_millis(100), &mut navigation)
-            .await
-            .expect("main-frame event should complete promptly")
-            .expect("main-frame event should complete history navigation");
-        assert!(result.same_document);
+                .unwrap();
+            assert!(
+                futures_util::poll!(Box::pin(watch.finish(LoadState::NetworkIdle, false)))
+                    .is_pending()
+            );
+        }
     }
 
     #[tokio::test]
     async fn history_wait_ignores_concurrent_chain_with_expected_url_only_in_ancestry() {
-        let harness = navigation_test_harness(8);
-        let client = Arc::clone(&harness.page.browser.client);
-        let (mut receiver, event_cursor) = client.subscribe_with_cursor();
-        for (url, redirected) in [
-            ("https://example.test/other", false),
-            ("https://example.test/saved", true),
-            ("https://example.test/blocked", true),
+        let mut h = navigation_test_harness(8);
+        let target = "https://example.test/saved";
+        let page = &h.page;
+        let op = page_history_observed_impl(
+            page.clone(),
+            page.browser.client.clone(),
+            page.session_id.clone(),
+            -1,
+            "load".into(),
+            Duration::from_secs(1),
+        );
+        tokio::pin!(op);
+        let history = command_during_wait(&mut h, &mut op, "Page.getNavigationHistory").await;
+        h.reply(
+            &history,
+            json!({"currentIndex":1,"entries":[{"id":1,"url":target},{"id":2}]}),
+        );
+        let go = command_during_wait(&mut h, &mut op, "Page.navigateToHistoryEntry").await;
+        h.reply(&go, json!({}));
+        for url in [
+            "https://example.test/other",
+            target,
+            "https://example.test/blocked",
         ] {
-            let mut params = json!({
-                "requestId": "concurrent-chain",
-                "loaderId": "",
-                "frameId": "main",
-                "type": "Document",
-                "documentURL": url,
-                "request": {
-                    "url": url,
-                    "method": "GET",
-                    "headers": {},
-                },
-            });
-            if redirected {
-                params["redirectResponse"] = json!({ "status": 302 });
+            let mut request = goto_document_request("chain");
+            let p = &mut request["params"];
+            p["loaderId"] = json!("");
+            p["request"]["url"] = json!(url);
+            p["documentURL"] = json!(url);
+            if !url.ends_with("/other") {
+                p["redirectResponse"] = json!({"status":302});
             }
-            harness.emit(json!({
-                "sessionId": "page-session",
-                "method": "Network.requestWillBeSent",
-                "params": params,
-            }));
+            h.emit(request);
         }
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Network.loadingFailed",
-            "params": {
-                "requestId": "concurrent-chain",
-                "type": "Document",
-                "errorText": "net::ERR_FAILED",
-            },
-        }));
-
-        let navigation = wait_for_navigation(
-            &client,
-            &mut receiver,
-            event_cursor,
-            None,
-            "page-session",
-            "load",
-            Some("main"),
-            None,
-            Some("https://example.test/saved"),
-            Some("https://example.test/saved"),
-            false,
-            "Page.go_back",
-            OperationDeadline::new(Duration::from_millis(250)),
+        h.emit(
+            json!({"sessionId":"page-session","method":"Network.loadingFailed",
+            "params":{"requestId":"chain","type":"Document","errorText":"net::ERR_FAILED"}}),
         );
-        tokio::pin!(navigation);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), &mut navigation)
-                .await
-                .is_err(),
-            "a concurrent chain that merely passes through the expected URL must not fail history"
-        );
-
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Page.navigatedWithinDocument",
-            "params": {
-                "frameId": "main",
-                "url": "https://example.test/saved",
-            },
-        }));
-        let result = tokio::time::timeout(Duration::from_millis(100), &mut navigation)
+        h.emit(goto_load_event());
+        assert!(tokio::time::timeout(Duration::from_millis(25), &mut op)
             .await
-            .expect("owned main-frame event should complete promptly")
-            .expect("concurrent failure must not own history navigation");
-        assert!(result.same_document);
+            .is_err());
+        h.emit(
+            json!({"sessionId":"page-session","method":"Page.navigatedWithinDocument",
+            "params":{"frameId":"main","url":target}}),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), op)
+                .await
+                .unwrap()
+                .unwrap()
+                .navigation
+                .same_document
+        );
     }
 
     #[tokio::test]
-    async fn history_wait_ignores_concurrent_document_response_and_load() {
-        let harness = navigation_test_harness(16);
-        let client = Arc::clone(&harness.page.browser.client);
-        let (mut receiver, event_cursor) = client.subscribe_with_cursor();
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": "child",
-                "loaderId": "",
-                "frameId": "child",
-                "type": "Document",
-                "documentURL": "https://example.test/saved",
-                "request": {
-                    "url": "https://example.test/saved",
-                    "method": "GET",
-                    "headers": {},
-                },
-            },
-        }));
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Network.responseReceived",
-            "params": {
-                "requestId": "child",
-                "loaderId": "",
-                "frameId": "child",
-                "type": "Document",
-                "response": {
-                    "url": "https://example.test/saved",
-                    "status": 200,
-                    "statusText": "OK",
-                    "headers": {},
-                },
-            },
-        }));
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Page.loadEventFired",
-            "params": {},
-        }));
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": "concurrent",
-                "loaderId": "",
-                "frameId": "main",
-                "type": "Document",
-                "documentURL": "https://example.test/other",
-                "request": {
-                    "url": "https://example.test/other",
-                    "method": "GET",
-                    "headers": {},
-                },
-            },
-        }));
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Network.responseReceived",
-            "params": {
-                "requestId": "concurrent",
-                "loaderId": "",
-                "frameId": "main",
-                "type": "Document",
-                "response": {
-                    "url": "https://example.test/other",
-                    "status": 200,
-                    "statusText": "OK",
-                    "headers": {},
-                },
-            },
-        }));
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Page.loadEventFired",
-            "params": {},
-        }));
-
-        let navigation = wait_for_navigation(
-            &client,
-            &mut receiver,
-            event_cursor,
-            None,
-            "page-session",
-            "load",
-            Some("main"),
-            None,
-            Some("https://example.test/saved"),
-            Some("https://example.test/saved"),
-            false,
-            "Page.go_back",
-            OperationDeadline::new(Duration::from_millis(300)),
+    async fn command_ends_on_detach_and_crash_even_before_a_reply() {
+        let mut h = navigation_test_harness(8);
+        let client = h.page.browser.client.clone();
+        for answer in [false, true] {
+            h.emit(json!({"sessionId":"page-session","method":"Page.frameAttached","params":{"frameId":"child","parentFrameId":"main"}}));
+            let watch = navigation_watch(&h, Some("child"));
+            let nav = watch.command(client.send(
+                "Page.navigate",
+                json!({}),
+                Some("page-session"),
+                Duration::from_secs(30),
+            ));
+            tokio::pin!(nav);
+            let command = command_during_wait(&mut h, &mut nav, "Page.navigate").await;
+            h.emit(json!({"sessionId":"page-session","method":"Page.frameDetached","params":{"frameId":"child","reason":"remove"}}));
+            if answer {
+                h.reply(&command, json!({}));
+            }
+            assert_eq!(nav.await.unwrap_err().to_string(), "Frame was detached");
+        }
+        let watch = navigation_watch(&h, None);
+        let race: RwResult<()> = watch.command(async {
+            h.emit(json!({"sessionId":"page-session","method":"Inspector.targetCrashed","params":{}}));
+            Ok(())
+        }).await;
+        assert!(matches!(race, Err(RwError::PageCrashed)));
+        h.emit(goto_frame_navigated("first-recovery", GOTO_TEST_URL));
+        let reload = page_reload_observed_impl(
+            h.page.clone(),
+            client.clone(),
+            "page-session".into(),
+            "load".into(),
+            Duration::from_secs(30),
         );
-        tokio::pin!(navigation);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), &mut navigation)
-                .await
-                .is_err(),
-            "child-frame and concurrent chains must not complete owned history"
+        tokio::pin!(reload);
+        let _command = command_during_wait(&mut h, &mut reload, "Page.reload").await;
+        h.emit(json!({"sessionId":"page-session","method":"Inspector.targetCrashed","params":{}}));
+        h.emit(goto_frame_navigated("recovered", GOTO_TEST_URL));
+        assert!(matches!(reload.await, Err(RwError::PageCrashed)));
+        let history = page_history_observed_impl(
+            h.page.clone(),
+            client.clone(),
+            "page-session".into(),
+            -1,
+            "load".into(),
+            Duration::from_secs(1),
         );
-
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": "owned",
-                "loaderId": "",
-                "frameId": "main",
-                "type": "Document",
-                "documentURL": "https://example.test/saved",
-                "request": {
-                    "url": "https://example.test/saved",
-                    "method": "GET",
-                    "headers": {},
-                },
-            },
-        }));
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Network.responseReceived",
-            "params": {
-                "requestId": "owned",
-                "loaderId": "",
-                "frameId": "main",
-                "type": "Document",
-                "response": {
-                    "url": "https://example.test/saved",
-                    "status": 200,
-                    "statusText": "OK",
-                    "headers": {},
-                },
-            },
-        }));
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Page.loadEventFired",
-            "params": {},
-        }));
-
-        let result = tokio::time::timeout(Duration::from_millis(100), &mut navigation)
-            .await
-            .expect("owned response and load should complete promptly")
-            .expect("owned response and load should complete history navigation");
-        assert_eq!(
-            result
-                .response
-                .as_ref()
-                .and_then(|response| response.get("url"))
-                .and_then(Value::as_str),
-            Some("https://example.test/saved")
-        );
-        assert!(!result.same_document);
+        tokio::pin!(history);
+        let command = command_during_wait(&mut h, &mut history, "Page.getNavigationHistory").await;
+        h.emit(json!({"sessionId":"page-session","method":"Inspector.detached","params":{}}));
+        h.reply(&command, json!({"currentIndex":0,"entries":[]}));
+        assert!(matches!(history.await, Err(RwError::TargetClosed(_))));
     }
 
     #[tokio::test]
-    async fn lagged_history_replay_preserves_event_order() {
-        let harness = navigation_test_harness(2);
-        let client = Arc::clone(&harness.page.browser.client);
-        let (mut receiver, event_cursor) = client.subscribe_with_cursor();
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Page.loadEventFired",
-            "params": {},
-        }));
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": "owned",
-                "loaderId": "",
-                "frameId": "main",
-                "type": "Document",
-                "documentURL": "https://example.test/saved",
-                "request": {
-                    "url": "https://example.test/saved",
-                    "method": "GET",
-                    "headers": {},
-                },
-            },
-        }));
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Network.responseReceived",
-            "params": {
-                "requestId": "owned",
-                "loaderId": "",
-                "frameId": "main",
-                "type": "Document",
-                "response": {
-                    "url": "https://example.test/saved",
-                    "status": 200,
-                    "statusText": "OK",
-                    "headers": {},
-                },
-            },
-        }));
+    async fn a_failed_parent_barrier_removes_a_child_without_a_successor() {
+        let mut h = navigation_test_harness(4);
+        h.emit(json!({"sessionId":"page-session","method":"Target.attachedToTarget",
+            "params":{"sessionId":"remote","targetInfo":{"type":"iframe","targetId":"child","parentFrameId":"main"}}}));
+        h.emit(json!({"method":"Target.detachedFromTarget","params":{"sessionId":"remote"}}));
+        let (session, parent) = h
+            .event_log
+            .lock()
+            .unwrap()
+            .documents
+            .page("page-session")
+            .unwrap()
+            .decisions
+            .remove("child")
+            .unwrap();
+        let decision = decide_frame_detach(h.page.clone(), "child".into(), session, parent);
+        tokio::pin!(decision);
+        let barrier = command_during_wait(&mut h, &mut decision, "Page.enable").await;
+        assert_eq!(barrier["sessionId"], "page-session");
+        h.reply_error(&barrier, "parent busy");
+        decision.await;
+        assert!(h
+            .event_log
+            .lock()
+            .unwrap()
+            .documents
+            .page("page-session")
+            .unwrap()
+            .detached("child"));
+    }
 
-        let navigation = wait_for_navigation(
-            &client,
-            &mut receiver,
-            event_cursor,
-            None,
-            "page-session",
+    #[tokio::test]
+    async fn root_tree_reply_renames_the_live_main_frame() {
+        let mut h = navigation_test_harness(4);
+        let watch = navigation_watch(&h, None);
+        let client = h.page.browser.client.clone();
+        let (domains, tree, _replay) =
+            queue_session_domains(&client, "page-session", Duration::from_secs(1));
+        h.emit(json!({"sessionId":"unrelated","method":"Page.loadEventFired","params":{}}));
+        let after_send = h.event_log.lock().unwrap().cursor();
+        for method in SESSION_SETUP_COMMANDS {
+            let command = h.next_command(method).await;
+            if method == "Page.setLifecycleEventsEnabled" {
+                for (frame, loader) in [("activated", "b"), ("existing", "child")] {
+                    for name in ["commit", "DOMContentLoaded", "load"] {
+                        h.emit(json!({"sessionId":"page-session","method":"Page.lifecycleEvent","params":{"frameId":frame,"name":name,"loaderId":loader}}));
+                    }
+                }
+            }
+            let answer = if method == "Page.getFrameTree" {
+                json!({"frameTree":{"frame":{"id":"activated","url":GOTO_TEST_URL,"loaderId":"b"},
+                    "childFrames":[{"frame":{"id":"existing","parentId":"activated","loaderId":"child","url":"about:blank"}}]}})
+            } else {
+                json!({})
+            };
+            h.reply(&command, answer);
+        }
+        for command in domains {
+            command.unwrap().wait().await.unwrap();
+        }
+        install_initial_tree(&h.page, "page-session", tree.unwrap())
+            .await
+            .unwrap();
+        navigation_watch(&h, Some("existing"))
+            .finish(LoadState::Load, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.page.main_frame_id.lock().unwrap().as_deref(),
+            Some("activated")
+        );
+        assert_eq!(
+            watch
+                .select(SelectNavigation::Next, after_send)
+                .await
+                .unwrap(),
+            GOTO_TEST_URL
+        );
+        h.emit(json!({"sessionId":"page-session","method":"Page.lifecycleEvent","params":{"frameId":"activated","name":"load","loaderId":"b"}}));
+        watch.finish(LoadState::Load, false).await.unwrap();
+        for mut event in [goto_document_request("b"), goto_document_response("b")] {
+            event["params"]["frameId"] = json!("activated");
+            h.emit(event);
+        }
+        let restored = navigation_watch(&h, None);
+        h.emit(json!({"sessionId":"page-session","method":"Page.frameNavigated","params":{
+            "type":"BackForwardCacheRestore","frame":{"id":"activated","url":GOTO_TEST_URL,"loaderId":"b"}}}));
+        let result = watch.finish(LoadState::Load, true).await.unwrap();
+        assert_eq!(result.response.unwrap()["status"], 200);
+        let _still_attached = navigation_watch(&h, Some("existing"));
+        assert!(
+            futures_util::poll!(Box::pin(restored.select(SelectNavigation::Next, 0))).is_pending()
+        );
+        h.emit(goto_frame_navigated("other", "about:blank"));
+        restored.select(SelectNavigation::Next, 0).await.unwrap();
+        let mut back = goto_frame_navigated("b", GOTO_TEST_URL);
+        back["params"]["type"] = json!("BackForwardCacheRestore");
+        h.emit(back);
+        assert!(restored
+            .navigate(SelectNavigation::Next, 0, "load")
+            .await
+            .unwrap()
+            .response
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn traversal_ignores_unowned_responses_and_uncommitted_loads() {
+        let mut h = navigation_test_harness(2);
+        let op = page_history_observed_impl(
+            h.page.clone(),
+            h.page.browser.client.clone(),
+            h.page.session_id.clone(),
+            -1,
+            "load".into(),
+            Duration::from_secs(1),
+        );
+        tokio::pin!(op);
+        let history = command_during_wait(&mut h, &mut op, "Page.getNavigationHistory").await;
+        h.reply(
+            &history,
+            json!({"currentIndex":1,"entries":[{"id":1,"url":GOTO_TEST_URL},{"id":2}]}),
+        );
+        let go = command_during_wait(&mut h, &mut op, "Page.navigateToHistoryEntry").await;
+        h.reply(&go, json!({}));
+        for mut event in [
+            goto_document_request("child"),
+            goto_document_response("child"),
+        ] {
+            event["params"]["frameId"] = json!("child");
+            h.emit(event);
+        }
+        h.emit(
+            json!({"sessionId":"page-session","method":"Page.navigatedWithinDocument",
+            "params":{"frameId":"other","url":GOTO_TEST_URL}}),
+        );
+        h.emit(goto_load_event());
+        h.emit(goto_document_request("same-address"));
+        h.emit(goto_document_response("same-address"));
+        h.emit(goto_load_event());
+        assert!(futures_util::poll!(&mut op).is_pending());
+        let mut foreign = goto_document_request("foreign");
+        foreign["params"]["request"]["url"] = json!("https://example.test/other");
+        h.emit(foreign);
+        let mut response = goto_document_response("foreign");
+        response["params"]["response"]["url"] = json!("https://example.test/other");
+        h.emit(response);
+        h.emit(goto_load_event());
+        assert!(futures_util::poll!(&mut op).is_pending());
+        h.emit(goto_document_request("owned"));
+        h.emit(goto_document_response("owned"));
+        h.emit(goto_frame_navigated("owned", GOTO_TEST_URL));
+        assert!(futures_util::poll!(&mut op).is_pending());
+        h.emit(goto_load_event());
+        let result = tokio::time::timeout(Duration::from_millis(100), op)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!result.navigation.same_document);
+        let response: Value = serde_json::from_str(&result.navigation.response_json).unwrap();
+        assert_eq!(response["request_id"], "owned");
+        assert_eq!(response["url"], GOTO_TEST_URL);
+    }
+
+    #[tokio::test]
+    async fn watched_navigation_survives_log_overflow_and_replacement() {
+        let h = navigation_test_harness(2);
+        let watch = navigation_watch(&h, None);
+        h.emit(goto_document_request("owned"));
+        for _ in 0..=CDP_EVENT_LOG_LIMIT {
+            h.emit(json!({"sessionId":"another","method":"Page.loadEventFired"}));
+        }
+        assert!(h.event_log.lock().unwrap().oldest_seq() > 0);
+        h.emit(goto_frame_navigated("owned", GOTO_TEST_URL));
+        h.emit(goto_load_event());
+        watch.select(SelectNavigation::Reload, 0).await.unwrap();
+        let idle = watch.finish(LoadState::NetworkIdle, false);
+        tokio::pin!(idle);
+        assert!(futures_util::poll!(&mut idle).is_pending());
+        h.emit(goto_frame_navigated("later", "about:blank"));
+        h.emit(goto_document_response("owned"));
+        let result = watch.finish(LoadState::Load, true).await.unwrap();
+        assert_eq!(result.response.unwrap()["status"], 200);
+        idle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn goto_ignores_push_state_and_rejects_an_intervening_document() {
+        let h = navigation_test_harness(4);
+        h.emit(goto_load_event());
+        let watch = navigation_watch(&h, None);
+        h.emit(
+            json!({"sessionId":"page-session","method":"Page.navigatedWithinDocument",
+            "params":{"frameId":"main","url":"about:blank#old"}}),
+        );
+        let goto = SelectNavigation::Goto(Some("b"), GOTO_TEST_URL);
+        let op = watch.navigate(goto, 0, "load");
+        tokio::pin!(op);
+        assert!(futures_util::poll!(&mut op).is_pending());
+        h.emit(goto_frame_navigated("b", GOTO_TEST_URL));
+        assert!(futures_util::poll!(&mut op).is_pending());
+        h.emit(goto_load_event());
+        op.await.unwrap();
+        let watch = navigation_watch(&h, None);
+        h.emit(goto_frame_navigated("c", "about:blank"));
+        assert!(watch
+            .select(goto, 0)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted by another navigation"));
+    }
+
+    #[tokio::test]
+    async fn failed_pending_document_ends_all_navigation_watches() {
+        for method in ["Network.loadingFinished", "Network.loadingFailed"] {
+            let h = navigation_test_harness(4);
+            let watch = navigation_watch(&h, None);
+            h.emit(goto_document_request("b"));
+            h.emit(goto_frame_navigated("b", GOTO_TEST_URL));
+            h.emit(json!({"sessionId":"page-session","method":method,"params":{"requestId":"b"}}));
+            let result = watch.navigate(SelectNavigation::Next, 0, "commit");
+            assert!(
+                matches!(futures_util::poll!(Box::pin(result)), std::task::Poll::Ready(Ok(result)) if result.response.is_none())
+            );
+        }
+        let h = navigation_test_harness(4);
+        let watches = [
+            SelectNavigation::Next,
+            SelectNavigation::Reload,
+            SelectNavigation::History("Page.go_back"),
+            SelectNavigation::Goto(Some("no-content"), GOTO_TEST_URL),
+        ]
+        .map(|kind| (navigation_watch(&h, None), kind));
+        h.emit(goto_document_request("no-content"));
+        let mut response = goto_document_response("no-content");
+        response["params"]["response"]["status"] = json!(204);
+        h.emit(response);
+        h.emit(
+            json!({"sessionId":"page-session","method":"Network.loadingFailed",
+            "params":{"requestId":"no-content","type":"Document","errorText":"net::ERR_ABORTED"}}),
+        );
+        for (watch, kind) in watches {
+            let error = watch.select(kind, 0).await.unwrap_err().to_string();
+            match kind {
+                SelectNavigation::Next => {
+                    assert_eq!(error, "net::ERR_ABORTED; maybe frame was detached?")
+                }
+                SelectNavigation::Goto(..) => assert_eq!(
+                    error,
+                    format!("Frame.goto: net::ERR_ABORTED at {GOTO_TEST_URL}")
+                ),
+                _ => assert!(error.contains("net::ERR_ABORTED")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn detach_preserves_an_earlier_success_but_ends_unanswered_requests() {
+        for answered in [true, false] {
+            let h = navigation_test_harness(4);
+            h.emit(
+                json!({"sessionId":"page-session","method":"Page.frameAttached",
+                "params":{"frameId":"child","parentFrameId":"main"}}),
+            );
+            let watch = navigation_watch(&h, Some("child"));
+            let mut request = goto_document_request("b");
+            request["params"]["frameId"] = json!("child");
+            h.emit(request);
+            let mut commit = goto_frame_navigated("b", GOTO_TEST_URL);
+            commit["params"]["frame"]["id"] = json!("child");
+            h.emit(commit);
+            let op = watch.navigate(SelectNavigation::Next, 0, "commit");
+            tokio::pin!(op);
+            assert!(futures_util::poll!(&mut op).is_pending());
+            if answered {
+                let mut response = goto_document_response("b");
+                response["params"]["frameId"] = json!("child");
+                h.emit(response);
+            }
+            h.emit(goto_frame_navigated("c", "about:blank"));
+            match op.await {
+                Ok(result) => assert!(answered && result.response.is_some()),
+                Err(RwError::Message(error)) if !answered => {
+                    assert_eq!(error, "Frame was detached")
+                }
+                _ => panic!("wrong result after removal"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn iframe_takeover_rejects_stale_owners_and_cleans_up_requests() {
+        let mut h = navigation_test_harness(8);
+        h.emit(
+            json!({"sessionId":"page-session","method":"Page.frameAttached",
+            "params":{"frameId":"child","parentFrameId":"main"}}),
+        );
+        h.emit(json!({"sessionId":"page-session","method":"Page.frameStoppedLoading","params":{"frameId":"child"}}));
+        let armed = navigation_watch(&h, Some("child"));
+        let mut request = goto_document_request("new");
+        request["params"]["frameId"] = json!("child");
+        h.emit(request);
+        h.emit(json!({"sessionId":"page-session","method":"Target.attachedToTarget",
+            "params":{"sessionId":"remote","targetInfo":{"type":"iframe","targetId":"child","parentFrameId":"main"}}}));
+        h.emit(json!({"sessionId":"remote","method":"Target.attachedToTarget","params":{
+            "sessionId":"grandchild","targetInfo":{"type":"iframe","targetId":"g","parentFrameId":"local"}}}));
+        assert!(h.event_log.lock().unwrap().documents.ended("grandchild"));
+        let tree = h
+            .page
+            .browser
+            .client
+            .enqueue(
+                "Page.getFrameTree",
+                json!({}),
+                Some("remote"),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        h.reply_next("Page.getFrameTree",json!({"frameTree":{"frame":{"id":"child","loaderId":"empty","url":":"},
+            "childFrames":[{"frame":{"id":"local","parentId":"child","loaderId":"h","url":"about:blank"}}]}})).await;
+        tree.wait().await.unwrap();
+        assert!(!h.event_log.lock().unwrap().documents.ended("grandchild"));
+        for name in ["commit", "DOMContentLoaded", "load"] {
+            h.emit(json!({"sessionId":"remote","method":"Page.lifecycleEvent","params":{"frameId":"child","loaderId":"empty","name":name}}));
+        }
+        assert_eq!(
+            h.event_log
+                .lock()
+                .unwrap()
+                .documents
+                .page("page-session")
+                .unwrap()
+                .get(armed.key)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+        let life = |name| {
+            json!({"sessionId":"remote","method":"Page.lifecycleEvent",
+            "params":{"frameId":"child","loaderId":"new","name":name}})
+        };
+        h.emit(life("commit"));
+        let child = navigation_watch(&h, Some("child"));
+        let load = child.finish(LoadState::Load, false);
+        tokio::pin!(load);
+        assert!(futures_util::poll!(&mut load).is_pending());
+        let mut stale = goto_frame_navigated("old", "about:blank");
+        stale["params"]["frame"]["id"] = json!("child");
+        h.emit(stale);
+        h.emit(life("load"));
+        load.await.unwrap();
+        let mut response = goto_document_response("new");
+        response["params"]["frameId"] = json!("child");
+        h.emit(response);
+        h.emit(json!({"sessionId":"remote","method":"Network.loadingFinished","params":{"requestId":"new"}}));
+        h.emit(json!({"sessionId":"remote","method":"Page.frameAttached","params":{"frameId":"nested","parentFrameId":"child"}}));
+        let navigation = armed.navigate(
+            SelectNavigation::Goto(Some("new"), GOTO_TEST_URL),
+            0,
             "load",
-            Some("main"),
-            None,
-            Some("https://example.test/saved"),
-            Some("https://example.test/saved"),
-            false,
-            "Page.go_back",
-            OperationDeadline::new(Duration::from_millis(500)),
         );
         tokio::pin!(navigation);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(40), &mut navigation)
-                .await
-                .is_err(),
-            "a replayed bare load before the owned response must stay pending"
+        assert_eq!(navigation.await.unwrap().response.unwrap()["status"], 200);
+        h.emit(json!({"sessionId":"remote","method":"Page.navigatedWithinDocument","params":{"frameId":"child","url":"about:blank#next"}}));
+        let frame = json!({"id":"child","loaderId":"new","url":GOTO_TEST_URL,"name":"named"});
+        let tree = h
+            .page
+            .browser
+            .client
+            .enqueue(
+                "Page.getFrameTree",
+                json!({}),
+                Some("remote"),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        h.reply_next("Page.getFrameTree", json!({"frameTree":{"frame":frame}}))
+            .await;
+        tree.wait().await.unwrap();
+        h.emit(
+            json!({"sessionId":"remote","method":"Page.frameNavigated","params":{"frame":frame}}),
         );
-
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Page.loadEventFired",
-            "params": {},
-        }));
-        let result = tokio::time::timeout(Duration::from_millis(100), &mut navigation)
-            .await
-            .expect("owned response followed by load should complete promptly")
-            .expect("owned response followed by load should complete history navigation");
+        let _nested = navigation_watch(&h, Some("nested"));
         assert_eq!(
-            result
-                .response
-                .as_ref()
-                .and_then(|response| response.get("url"))
-                .and_then(Value::as_str),
-            Some("https://example.test/saved")
+            child.select(SelectNavigation::Next, 0).await.unwrap(),
+            "about:blank#next"
         );
+        h.emit(
+            json!({"sessionId":"remote","method":"Network.requestWillBeSent",
+            "params":{"frameId":"child","requestId":"held"}}),
+        );
+        let pending = child.select(SelectNavigation::Next, 0);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let detach = json!({"method":"Target.detachedFromTarget","params":{"sessionId":"remote"}});
+        h.emit(detach);
+        {
+            let mut log = h.event_log.lock().unwrap();
+            let boundary = log.cursor();
+            for _ in 0..=CDP_EVENT_LOG_LIMIT {
+                log.push(json!({"sessionId":"another","method":"Page.loadEventFired"}));
+            }
+            assert!(log.oldest_seq() >= boundary);
+        }
+        reconcile_frame_cache_invalidations_after_lag(&h.page);
+        let barrier = h.next_command("Page.enable").await;
+        assert_eq!(barrier["sessionId"], "page-session");
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        h.reply(&barrier, json!({}));
+        assert_eq!(pending.await.unwrap_err().to_string(), "Frame was detached");
+        navigation_watch(&h, None)
+            .finish(LoadState::NetworkIdle, false)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn initial_load_and_return_to_parent_use_only_the_authoritative_document() {
+        let mut h = navigation_test_harness(8);
+        h.event_log
+            .lock()
+            .unwrap()
+            .documents
+            .register("page-session", "main");
+        let tree = h
+            .page
+            .browser
+            .client
+            .enqueue(
+                "Page.getFrameTree",
+                json!({}),
+                Some("page-session"),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        let command = h.next_command("Page.getFrameTree").await;
+        h.reply_error(&command, "tree unavailable");
+        assert!(tree.wait().await.is_err());
+        let watch = navigation_watch(&h, None);
+        let loading = watch.finish(LoadState::Load, false);
+        tokio::pin!(loading);
+        assert!(futures_util::poll!(&mut loading).is_pending());
+        h.emit(goto_frame_navigated("a", GOTO_TEST_URL));
+        assert_eq!(
+            watch.select(SelectNavigation::Next, 0).await.unwrap(),
+            GOTO_TEST_URL
+        );
+        let original = navigation_watch(&h, None);
+        h.emit(goto_load_event());
+        h.emit(goto_frame_navigated("b", "about:blank"));
+        loading.await.unwrap();
+        assert_eq!(original.current_url(), GOTO_TEST_URL);
+        original.finish(LoadState::Load, false).await.unwrap();
+        let attach = json!({"sessionId":"page-session","method":"Page.frameAttached",
+            "params":{"frameId":"child","parentFrameId":"main"}});
+        h.emit(attach.clone());
+        h.emit(
+            json!({"sessionId":"page-session","method":"Target.attachedToTarget",
+            "params":{"sessionId":"remote","targetInfo":{"type":"iframe","targetId":"child"}}}),
+        );
+        let tree = json!({"frame":{"id":"child","loaderId":"remote-doc","url":GOTO_TEST_URL}});
+        let cursor = h.event_log.lock().unwrap().cursor();
+        let cmd = h
+            .page
+            .browser
+            .client
+            .enqueue(
+                "Page.getFrameTree",
+                json!({}),
+                Some("remote"),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        h.reply_next("Page.getFrameTree", json!({"frameTree":tree}))
+            .await;
+        cmd.wait().await.unwrap();
+        h.emit(json!({"sessionId":"remote","method":"Page.lifecycleEvent",
+            "params":{"frameId":"child","name":"load","loaderId":"remote-doc"}}));
+        navigation_watch(&h, Some("child"))
+            .finish(LoadState::Load, false)
+            .await
+            .unwrap();
+        let mut abandoned = goto_document_request("abandoned");
+        abandoned["sessionId"] = json!("remote");
+        abandoned["params"]["frameId"] = json!("child");
+        h.emit(abandoned);
+        h.emit(json!({"method":"Target.detachedFromTarget","params":{"sessionId":"remote"}}));
+        h.emit(attach);
+        h.emit(
+            json!({"sessionId":"page-session","method":"Page.frameNavigated",
+            "params":{"frame":{"id":"child","loaderId":"local","url":"about:blank"}}}),
+        );
+        {
+            let mut log = h.event_log.lock().unwrap();
+            log.documents.tree(
+                "page-session",
+                &goto_frame_tree("a")["frameTree"],
+                0,
+                cursor,
+            );
+            log.documents.tree("remote", &tree, cursor, cursor);
+        }
+        h.event_log
+            .lock()
+            .unwrap()
+            .documents
+            .page("page-session")
+            .unwrap()
+            .advance(tokio::time::Instant::now() + Duration::from_millis(500));
+        let idle = navigation_watch(&h, None);
+        assert!(matches!(
+            futures_util::poll!(Box::pin(idle.finish(LoadState::NetworkIdle, false))),
+            std::task::Poll::Ready(Ok(_))
+        ));
+        assert_eq!(navigation_watch(&h, None).current_url(), "about:blank");
+        assert_eq!(
+            navigation_watch(&h, Some("child")).current_url(),
+            "about:blank"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_recalculation_includes_the_parent_request_on_child_removal() {
+        let h = navigation_test_harness(8);
+        h.emit(
+            json!({"sessionId":"page-session","method":"Page.frameAttached",
+            "params":{"frameId":"child","parentFrameId":"main"}}),
+        );
+        navigation_watch(&h, None)
+            .finish(LoadState::NetworkIdle, false)
+            .await
+            .unwrap();
+        h.emit(
+            json!({"sessionId":"page-session","method":"Network.requestWillBeSent",
+            "params":{"frameId":"main","requestId":"open","redirectResponse":{"status":302}}}),
+        );
+        navigation_watch(&h, None)
+            .finish(LoadState::NetworkIdle, false)
+            .await
+            .unwrap();
+        h.emit(
+            json!({"sessionId":"page-session","method":"Page.frameDetached",
+            "params":{"frameId":"child","reason":"remove"}}),
+        );
+        let watch = navigation_watch(&h, None);
+        let wait = watch.finish(LoadState::NetworkIdle, false);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        h.emit(
+            json!({"sessionId":"page-session","method":"Network.loadingFinished",
+            "params":{"requestId":"open"}}),
+        );
+        wait.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redirect_headers_keep_their_hop_and_cache_skips_extra_info() {
+        for (cached, early, late) in [
+            (true, false, false),
+            (false, false, false),
+            (false, true, false),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            let h = navigation_test_harness(8);
+            let watch = navigation_watch(&h, None);
+            let extra = |value| {
+                json!({"sessionId":"page-session","method":"Network.responseReceivedExtraInfo",
+                "params":{"requestId":"r","headers":{"hop":value}}})
+            };
+            if early {
+                h.emit(extra("first"));
+            }
+            if !late {
+                h.emit(goto_document_request("r"));
+            }
+            let mut redirect = goto_document_request("r");
+            redirect["params"]["redirectHasExtraInfo"] = json!(true);
+            redirect["params"]["redirectResponse"] = json!({"status":302});
+            h.emit(redirect);
+            if !early && !late {
+                h.emit(extra("first"));
+            }
+            if cached {
+                h.emit(json!({"sessionId":"page-session","method":"Network.requestServedFromCache","params":{"requestId":"r"}}));
+            }
+            let mut answer = goto_document_response("r");
+            answer["params"]["hasExtraInfo"] = json!(true);
+            h.emit(answer);
+            h.emit(goto_frame_navigated("r", GOTO_TEST_URL));
+            let op = watch.navigate(SelectNavigation::Reload, 0, "commit");
+            tokio::pin!(op);
+            let result = futures_util::poll!(&mut op);
+            let std::task::Poll::Ready(Ok(result)) = result else {
+                panic!("response should be ready")
+            };
+            let response = result.response.unwrap();
+            if cached {
+                assert!(response["all_headers"].is_null());
+            } else {
+                assert_eq!(response["pending_headers"], true);
+                h.emit(json!({"sessionId":"page-session","method":"Network.loadingFinished","params":{"requestId":"r"}}));
+                h.emit(extra("last"));
+                h.emit(extra("surplus"));
+                let complete = watch
+                    .finish(LoadState::Commit, true)
+                    .await
+                    .unwrap()
+                    .response
+                    .unwrap();
+                assert_eq!(complete["all_headers"]["hop"], "last");
+            }
+            assert_eq!(response["redirect_hop"], if late { 0 } else { 1 });
+        }
     }
 
     #[test]
@@ -26703,6 +27085,7 @@ return this.dataset.mainWorldOverride === "observed";
     async fn observed_goto_timeout_reports_configured_budget_after_suboperation_timeout() {
         let mut harness = navigation_test_harness(4);
         let timeout = Duration::from_millis(150);
+        let started = tokio::time::Instant::now();
         let navigation = page_goto_observed_async(
             Arc::clone(&harness.page),
             "https://example.test/observed-timeout".to_owned(),
@@ -26717,7 +27100,14 @@ return this.dataset.mainWorldOverride === "observed";
                 &navigate,
                 json!({ "frameId": "frame-1", "loaderId": "loader-1" }),
             );
-            harness.next_command("Page.getFrameTree").await;
+            let command = harness.next_command_any().await;
+            if command["method"] == "Target.getTargets" {
+                // A delayed timer can wake after the deadline, leaving no time for a probe.
+                assert!(started.elapsed() >= timeout);
+                harness.reply(&command, json!({"targetInfos":[]}));
+            } else {
+                assert_eq!(command["method"], "Page.getFrameTree");
+            }
         };
 
         let (result, ()) = tokio::time::timeout(Duration::from_millis(300), async {
@@ -26743,23 +27133,10 @@ return this.dataset.mainWorldOverride === "observed";
             timeout,
         );
         let responder = async move {
-            harness
-                .reply_next(
-                    "Page.getFrameTree",
-                    json!({
-                        "frameTree": {
-                            "frame": {
-                                "id": "frame-main",
-                                "url": "https://example.test/reload-timeout"
-                            }
-                        }
-                    }),
-                )
-                .await;
             let reload = harness.next_command("Page.reload").await;
             tokio::time::sleep(Duration::from_millis(90)).await;
             harness.reply(&reload, json!({}));
-            harness.next_command("Runtime.evaluate").await;
+            harness.emit(goto_frame_navigated("reload", GOTO_TEST_URL));
         };
 
         let (result, ()) = tokio::time::timeout(Duration::from_millis(300), async {
@@ -26799,19 +27176,6 @@ return this.dataset.mainWorldOverride === "observed";
                         ]
                     }),
                 );
-                harness
-                    .reply_next(
-                        "Page.getFrameTree",
-                        json!({
-                            "frameTree": {
-                                "frame": {
-                                    "id": "frame-main",
-                                    "url": "https://example.test/history-current"
-                                }
-                            }
-                        }),
-                    )
-                    .await;
                 harness.next_command("Page.navigateToHistoryEntry").await;
             };
 
@@ -26987,27 +27351,46 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn set_content_ignores_load_before_document_opened() {
-        let harness = navigation_test_harness(4);
-        let client = &harness.page.browser.client;
-        let (mut events, mut cursor) = client.subscribe_with_cursor();
-        harness.emit(goto_load_event());
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Page.documentOpened",
-            "params": { "frame": { "id": "main" } }
-        }));
-        let wait = wait_for_opened_document(
-            client,
-            &mut events,
-            &mut cursor,
-            "page-session",
-            "load",
-            Duration::from_secs(1),
-        );
-        tokio::pin!(wait);
-        assert!(futures_util::poll!(&mut wait).is_pending());
-        harness.emit(goto_load_event());
-        assert!(wait.await.unwrap());
+        let mut harness = navigation_test_harness(4);
+        for _ in 0..2 {
+            let watch = navigation_watch(&harness, None);
+            let open = json!({"sessionId":"page-session","method":"Page.documentOpened","params":{"frame":{"id":"main"}}});
+            harness.emit(open.clone());
+            harness.emit(goto_load_event());
+            let write = watch.write("page-session", "Page.setDocumentContent", json!({}));
+            tokio::pin!(write);
+            let command =
+                command_during_wait(&mut harness, &mut write, "Page.setDocumentContent").await;
+            harness.emit(open.clone());
+            harness.emit(goto_load_event());
+            harness.emit(open.clone());
+            for _ in 0..128 {
+                harness.emit(
+                    json!({"sessionId":"page-session","method":"Page.navigatedWithinDocument",
+                    "params":{"frameId":"main","url":"about:blank#new"}}),
+                );
+            }
+            harness.reply(&command, json!({}));
+            harness.emit(open);
+            write.await.unwrap();
+            assert_eq!(watch.index.load(Ordering::Relaxed), 3);
+            let wait = watch.finish(LoadState::Load, false);
+            tokio::pin!(wait);
+            assert!(futures_util::poll!(&mut wait).is_pending());
+            harness.emit(goto_load_event());
+            wait.await.unwrap();
+        }
+        let watch = navigation_watch(&harness, None);
+        let write = watch.write("page-session", "Page.setDocumentContent", json!({}));
+        tokio::pin!(write);
+        let command =
+            command_during_wait(&mut harness, &mut write, "Page.setDocumentContent").await;
+        harness.reply(&command, json!({}));
+        assert!(write
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Page.documentOpened"));
     }
 
     #[tokio::test]
@@ -27019,15 +27402,12 @@ return this.dataset.mainWorldOverride === "observed";
             &client,
             &mut receiver,
             event_cursor,
-            None,
             "page-session",
             "commit",
             Some("main"),
-            Some("loader-new"),
+            "loader-new",
             None,
             Some(GOTO_TEST_URL),
-            false,
-            "Page.goto",
             OperationDeadline::new(Duration::from_secs(2)),
         );
         tokio::pin!(navigation);
@@ -27066,15 +27446,12 @@ return this.dataset.mainWorldOverride === "observed";
             &client,
             &mut receiver,
             event_cursor,
-            None,
             "page-session",
             "load",
             Some("main"),
-            Some("loader-blank"),
+            "loader-blank",
             None,
             Some("about:blank"),
-            false,
-            "Page.goto",
             OperationDeadline::new(Duration::from_secs(2)),
         );
         tokio::pin!(navigation);
@@ -27106,15 +27483,12 @@ return this.dataset.mainWorldOverride === "observed";
             &client,
             &mut receiver,
             event_cursor,
-            None,
             "page-session",
             "commit",
             Some("main"),
-            Some("loader-new"),
+            "loader-new",
             None,
             Some(GOTO_TEST_URL),
-            false,
-            "Page.goto",
             OperationDeadline::new(Duration::from_millis(200)),
         );
         let responder = async {
@@ -27227,15 +27601,12 @@ return this.dataset.mainWorldOverride === "observed";
             &client,
             &mut receiver,
             event_cursor,
-            None,
             "page-session",
             "load",
             Some("main"),
-            Some("loader-new"),
+            "loader-new",
             None,
             Some(GOTO_TEST_URL),
-            false,
-            "Page.goto",
             OperationDeadline::new(Duration::from_secs(3)),
         );
         tokio::pin!(navigation);
@@ -27281,26 +27652,20 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn goto_networkidle_wait_of_a_document_without_a_request_ends_after_the_idle_time() {
-        let harness = navigation_test_harness(16);
-        let client = Arc::clone(&harness.page.browser.client);
-        let (mut receiver, event_cursor) = client.subscribe_with_cursor();
-        let navigation = wait_for_navigation(
-            &client,
-            &mut receiver,
-            event_cursor,
+        let mut harness = navigation_test_harness(16);
+        let navigation = page_goto_observed_async(
+            harness.page.clone(),
+            "about:blank".into(),
+            "networkidle".into(),
+            Duration::from_secs(3),
             None,
-            "page-session",
-            "networkidle",
-            Some("main"),
-            Some("loader-blank"),
-            None,
-            Some("about:blank"),
-            false,
-            "Page.goto",
-            OperationDeadline::new(Duration::from_secs(3)),
         );
         tokio::pin!(navigation);
-
+        let command = command_during_wait(&mut harness, &mut navigation, "Page.navigate").await;
+        harness.reply(
+            &command,
+            json!({"frameId":"main","loaderId":"loader-blank"}),
+        );
         harness.emit(goto_frame_navigated("loader-blank", "about:blank"));
         harness.emit(goto_load_event());
         let started = tokio::time::Instant::now();
@@ -27308,7 +27673,11 @@ return this.dataset.mainWorldOverride === "observed";
             .await
             .expect("the idle time must end the wait")
             .expect("a document without a response must not end the wait with a timeout");
-        assert!(result.response.is_none());
+        assert_eq!(result.main_status, None);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.response_json).unwrap()["loader_id"],
+            "loader-blank"
+        );
         let elapsed = started.elapsed();
         assert!(
             elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(1_000),
@@ -27316,8 +27685,6 @@ return this.dataset.mainWorldOverride === "observed";
         );
     }
 
-    /// A reload with `networkidle` has one quiet time of 500 ms, in its navigation wait. The
-    /// wait for the load event after it adds no second quiet time.
     #[tokio::test]
     async fn reload_with_networkidle_has_one_quiet_time() {
         let mut harness = navigation_test_harness(16);
@@ -27360,15 +27727,12 @@ return this.dataset.mainWorldOverride === "observed";
                 &client,
                 &mut receiver,
                 event_cursor,
-                None,
                 "page-session",
                 "load",
                 Some("main"),
-                Some("loader-new"),
+                "loader-new",
                 None,
                 Some(GOTO_TEST_URL),
-                false,
-                "Page.goto",
                 OperationDeadline::new(Duration::from_secs(3)),
             );
             tokio::pin!(navigation);
@@ -28414,6 +28778,8 @@ impl CdpWriteTracker {
 
 #[derive(Clone)]
 struct CdpOutstandingCommand {
+    tree_cursor: u64,
+    reply_cursor: Option<Arc<AtomicU64>>,
     id: u64,
     method: String,
     session_id: Option<String>,
@@ -29836,6 +30202,7 @@ struct CdpEventLogEntry {
 }
 
 struct CdpEventLog {
+    documents: Documents,
     next_seq: u64,
     events: VecDeque<CdpEventLogEntry>,
     retained_bytes: usize,
@@ -29861,6 +30228,7 @@ impl CdpEventLog {
     fn new() -> Self {
         Self {
             next_seq: 0,
+            documents: Documents::default(),
             events: VecDeque::with_capacity(CDP_EVENT_LOG_LIMIT),
             retained_bytes: 0,
             retention_gate: Arc::new(CdpRetentionGate::new()),
@@ -29991,6 +30359,98 @@ impl CdpEventLog {
         self.next_seq
     }
 
+    fn deliver_attachments(&mut self, session: &str, events: &broadcast::Sender<Value>) {
+        for event in self.documents.take_attachments(session) {
+            let _ = events.send(self.push(event));
+        }
+    }
+
+    fn update_documents(&mut self, seq: u64, method: &str, event: &Value) -> bool {
+        match method {
+            "Target.attachedToTarget" => {
+                let Some((page, root)) = self.documents.owner(event) else {
+                    return event["params"]["targetInfo"]["type"] != "iframe";
+                };
+                let params = &event["params"];
+                let info = &params["targetInfo"];
+                let parent = info["parentFrameId"].as_str();
+                let frame = match info["type"].as_str() {
+                    Some("worker") => Some(parent.unwrap_or(root)),
+                    Some("iframe") => info["targetId"].as_str(),
+                    _ => None,
+                };
+                if let (Some(session), Some(frame)) = (params["sessionId"].as_str(), frame) {
+                    let page = page.to_owned();
+                    let frame = frame.to_owned();
+                    if !self.documents.attach(
+                        &page,
+                        session,
+                        &frame,
+                        info["type"] == "worker",
+                        parent,
+                    ) {
+                        return false;
+                    }
+                    if info["type"] == "iframe" {
+                        self.documents.attached(
+                            session,
+                            seq + 1,
+                            info["url"].as_str().unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(session) = event["params"]["sessionId"].as_str() {
+                    self.documents.remove(session);
+                }
+            }
+            "Inspector.detached" => {
+                if let Some(session) = event["sessionId"].as_str() {
+                    self.documents.remove(session);
+                }
+            }
+            "Target.targetDestroyed" | "Target.targetCrashed" | "Inspector.targetCrashed" => {
+                self.documents.end_pages(event);
+            }
+            "Page.lifecycleEvent"
+                if !matches!(
+                    event["params"]["name"].as_str(),
+                    Some("init" | "commit" | "DOMContentLoaded" | "load")
+                ) => {}
+            "Page.javascriptDialogClosed" => {
+                let Some(session) = event["sessionId"].as_str() else {
+                    return true;
+                };
+                if self
+                    .active_dialogs
+                    .get(session)
+                    .is_some_and(|(_, dialog)| dialog["type"] == "beforeunload")
+                {
+                    self.documents.push(seq, method, event);
+                }
+            }
+            "Page.lifecycleEvent"
+            | "Page.frameRequestedNavigation"
+            | "Page.frameAttached"
+            | "Page.frameDetached"
+            | "Page.frameNavigated"
+            | "Page.navigatedWithinDocument"
+            | "Page.documentOpened"
+            | "Page.frameStoppedLoading"
+            | "Page.domContentEventFired"
+            | "Page.loadEventFired"
+            | "Network.responseReceived"
+            | "Network.responseReceivedExtraInfo"
+            | "Network.requestServedFromCache"
+            | "Network.requestWillBeSent"
+            | "Network.loadingFinished"
+            | "Network.loadingFailed" => self.documents.push(seq, method, event),
+            _ => {}
+        }
+        true
+    }
+
     fn push(&mut self, mut event: Value) -> Value {
         let seq = self.next_seq;
         advance_lifetime_counter(&mut self.next_seq);
@@ -30001,6 +30461,7 @@ impl CdpEventLog {
             );
         }
         let method = event.get("method").and_then(Value::as_str);
+        let accepted = self.update_documents(seq, method.unwrap_or_default(), &event);
         if is_frame_cache_invalidation_method(method) {
             self.newest_frame_cache_event_seq = Some(seq);
         }
@@ -30028,6 +30489,9 @@ impl CdpEventLog {
                 }
             }
             _ => {}
+        }
+        if !accepted {
+            event["__rustwright_rejected_frame"] = json!(true);
         }
         let (retained_event, retained_bytes) = compact_retained_cdp_event(event.clone());
         self.retained_bytes = self.retained_bytes.saturating_add(retained_bytes);
@@ -30123,41 +30587,6 @@ impl CdpEventLog {
             .map(|entry| (entry.sequence, &entry.event))
     }
 
-    fn next_frame_navigation(
-        &self,
-        cursor: &mut u64,
-        session_id: &str,
-        frame_id: Option<&str>,
-    ) -> RwResult<Option<&Value>> {
-        self.require_replay_from(*cursor)?;
-        for (sequence, event) in self.iter_since(*cursor) {
-            *cursor = sequence.saturating_add(1);
-            if !check_navigation_event(event, session_id, frame_id)? {
-                continue;
-            }
-            let params = &event["params"];
-            let id = match event["method"].as_str() {
-                Some("Page.frameNavigated") => {
-                    let frame = &params["frame"];
-                    if !frame["url"].is_string()
-                        || (frame_id.is_some() && !frame["loaderId"].is_string())
-                    {
-                        continue;
-                    }
-                    frame["id"].as_str()
-                }
-                Some("Page.navigatedWithinDocument") if params["url"].is_string() => {
-                    params["frameId"].as_str()
-                }
-                _ => continue,
-            };
-            if id.is_some_and(|id| frame_id.is_none_or(|expected| id == expected)) {
-                return Ok(Some(event));
-            }
-        }
-        Ok(None)
-    }
-
     fn entries_between(&self, start: u64, end: u64) -> Vec<(u64, Value)> {
         let oldest = self.oldest_seq();
         let start_index = start.saturating_sub(oldest) as usize;
@@ -30167,16 +30596,6 @@ impl CdpEventLog {
             .take(end.saturating_sub(start) as usize)
             .map(|entry| (entry.sequence, entry.event.clone()))
             .collect()
-    }
-
-    fn require_replay_from(&self, cursor: u64) -> RwResult<()> {
-        let dropped = self.oldest_seq().saturating_sub(cursor);
-        if dropped > 0 {
-            return Err(RwError::Message(format!(
-                "CDP event log overflow: dropped {dropped} event(s)"
-            )));
-        }
-        Ok(())
     }
 
     fn cursor_after_event(&self, cursor: u64, event: &Value) -> u64 {
@@ -30227,6 +30646,22 @@ fn dispatch_cdp_payload_with_diagnostics(
         }) && runtime_state.lock().unwrap().history_reply(id, &payload)
         {
             return;
+        }
+        if let Some(cursor) = command.as_ref().and_then(|c| c.reply_cursor.as_ref()) {
+            cursor.store(event_log.lock().unwrap().cursor(), Ordering::Release);
+        }
+        if let Some(command) = command.as_ref().filter(|c| c.method == "Page.getFrameTree") {
+            if let Some(session) = command.session_id.as_deref() {
+                let mut log = event_log.lock().unwrap();
+                let receipt = log.cursor();
+                log.documents.tree(
+                    session,
+                    &payload["result"]["frameTree"],
+                    command.tree_cursor,
+                    receipt,
+                );
+                log.deliver_attachments(session, &events);
+            }
         }
         traffic_log
             .lock()
@@ -30288,6 +30723,13 @@ fn dispatch_cdp_payload_with_diagnostics(
             .unwrap()
             .push(CdpTrafficEntry::received_event(&payload));
         let mut event_log = event_log.lock().unwrap();
+        if matches!(
+            payload["method"].as_str(),
+            Some("Target.attachedToTarget" | "Target.detachedFromTarget")
+        ) && event_log.documents.defer_attachment(&payload)
+        {
+            return;
+        }
         event_log.record_action_dispatch_receipt(&payload);
         let payload = event_log.push(payload);
         let _ = events.send(payload);
@@ -31057,7 +31499,11 @@ impl CdpClient {
         // Serialize terminal release with every dispatcher and page-event write. Once disabled,
         // no reader or in-flight handler can repopulate the stores after this clear.
         self.retention_gate().disable();
-        self.event_log.lock().unwrap().clear_retained();
+        {
+            let mut log = self.event_log.lock().unwrap();
+            log.documents = Documents::default();
+            log.clear_retained();
+        }
         self.traffic_log.lock().unwrap().clear_for_close();
         self.runtime_state.lock().unwrap().clear_for_close();
         self.pending.lock().unwrap().clear();
@@ -31181,6 +31627,7 @@ impl CdpClient {
                 timeout,
                 None,
                 Some(&mut event_cursor),
+                None,
             )
             .await?;
         Ok((result, event_cursor))
@@ -31203,9 +31650,16 @@ impl CdpClient {
         let id = self.next_command_id();
         let (tx, response) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        let tree_cursor = if method == "Page.getFrameTree" {
+            self.event_log.lock().unwrap().cursor()
+        } else {
+            0
+        };
         self.outstanding.lock().unwrap().insert(
             id,
             CdpOutstandingCommand {
+                tree_cursor,
+                reply_cursor: None,
                 id,
                 method: method.to_string(),
                 session_id: session_id.map(ToString::to_string),
@@ -31252,6 +31706,7 @@ impl CdpClient {
         self.record_sent_command(method);
         drop(retention_guard);
         Ok(QueuedCdpCommand {
+            cursor: tree_cursor,
             method: method.to_string(),
             timeout,
             response,
@@ -31306,6 +31761,7 @@ impl CdpClient {
                     ack: ack_tx,
                 }),
                 None,
+                None,
             )
             .await;
         // A reply of any kind proves the command was written, so the happy path
@@ -31328,6 +31784,7 @@ impl CdpClient {
         timeout: Duration,
         tracker: Option<CdpWriteTracker>,
         event_cursor: Option<&mut u64>,
+        reply_cursor: Option<Arc<AtomicU64>>,
     ) -> RwResult<Value> {
         let retention_gate = self.retention_gate();
         let retention_guard = retention_gate
@@ -31343,9 +31800,16 @@ impl CdpClient {
             .as_ref()
             .map(|tracker| Arc::clone(&tracker.state))
             .unwrap_or_else(|| Arc::new(CdpWriteState::new()));
+        let tree_cursor = if method == "Page.getFrameTree" {
+            self.event_log.lock().unwrap().cursor()
+        } else {
+            0
+        };
         self.outstanding.lock().unwrap().insert(
             id,
             CdpOutstandingCommand {
+                tree_cursor,
+                reply_cursor,
                 id,
                 method: method.to_string(),
                 session_id: session_id.map(ToString::to_string),
@@ -31428,6 +31892,8 @@ impl CdpClient {
         self.outstanding.lock().unwrap().insert(
             id,
             CdpOutstandingCommand {
+                tree_cursor: 0,
+                reply_cursor: None,
                 id,
                 method: method.to_string(),
                 session_id: session_id.map(ToString::to_string),
@@ -31507,6 +31973,8 @@ impl CdpClient {
             self.outstanding.lock().unwrap().insert(
                 id,
                 CdpOutstandingCommand {
+                    tree_cursor: 0,
+                    reply_cursor: None,
                     id,
                     method: method.to_string(),
                     session_id: session_id.map(ToString::to_string),
@@ -32673,7 +33141,7 @@ struct PageInner {
     registry_generation: u64,
     session_id: String,
     context_id: Option<String>,
-    main_frame_id: Mutex<Option<String>>,
+    main_frame_id: Arc<Mutex<Option<String>>>,
     /// Serializes the navigation transitions of the page. Lock it with
     /// `lock_navigation_transition`, which states the lock order.
     navigation_transition_lock: Mutex<NavigationTransitionState>,
@@ -32753,6 +33221,13 @@ impl AttachedSessionCleanup {
             self.done.send_replace(true);
             return false;
         };
+        self.browser
+            .client
+            .event_log
+            .lock()
+            .unwrap()
+            .documents
+            .remove(&session_id);
         let cleanup = Arc::clone(self);
         let browser = Arc::clone(&self.browser);
         let runtime = browser.runtime.handle().clone();
@@ -32917,13 +33392,16 @@ impl PageInner {
         page_history::release(self);
         let retention_gate = self.browser.client.retention_gate();
         let _retention_guard = retention_gate.lock_for_release();
-        self.browser
-            .client
-            .event_log
-            .lock()
-            .unwrap()
-            .active_dialogs
-            .remove(&self.session_id);
+        {
+            let mut log = self
+                .browser
+                .client
+                .event_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            log.active_dialogs.remove(&self.session_id);
+            log.documents.remove(&self.session_id);
+        }
         self.network_requests.lock().unwrap().clear_for_close();
         self.native_network_records
             .lock()
@@ -33001,13 +33479,16 @@ impl Drop for PageInner {
             self as *const PageInner,
         );
         self.close_in_background();
-        self.browser
-            .client
-            .event_log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active_dialogs
-            .remove(&self.session_id);
+        {
+            let mut log = self
+                .browser
+                .client
+                .event_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            log.active_dialogs.remove(&self.session_id);
+            log.documents.remove(&self.session_id);
+        }
     }
 }
 
@@ -34251,12 +34732,16 @@ impl PageFrameState {
     }
 
     fn forget_frame_session_cache(&mut self, session_id: &str) {
+        self.invalidate_execution_contexts_for_session(session_id);
+        self.forget_frame_session_indexes(session_id);
+    }
+
+    fn forget_frame_session_indexes(&mut self, session_id: &str) {
         self.page_domain_enabled_sessions.remove(session_id);
         self.frame_tree_populated_sessions.remove(session_id);
         self.frame_tree_dirty_sessions.remove(session_id);
         self.frame_tree_generations.remove(session_id);
         self.frame_invalidation_sequences.remove(session_id);
-        self.invalidate_execution_contexts_for_session(session_id);
     }
 
     fn subscribe_session_updates(&self) -> watch::Receiver<u64> {
@@ -34396,20 +34881,6 @@ impl PageFrameState {
         if reclaimable {
             self.frame_attachment_locks.remove(frame_id);
         }
-    }
-
-    fn claim_manual_session_for_frame(
-        &mut self,
-        frame_id: &str,
-        session_id: &str,
-    ) -> FrameSessionOwnershipClaim {
-        if let Some(existing) = self
-            .session_pin_for_frame(frame_id)
-            .filter(|pin| self.session_pin_still_owns_frame(frame_id, pin))
-        {
-            return FrameSessionOwnershipClaim::Existing(existing);
-        }
-        FrameSessionOwnershipClaim::Claimed(self.record_session_for_frame(frame_id, session_id))
     }
 
     fn swap_replaces_pin(&self, frame_id: &str, pin: &FrameSessionPin) -> bool {
@@ -34733,29 +35204,8 @@ impl PageFrameState {
             self.child_order.insert(parent_id, children);
         }
 
-        for frame_id in &removed_frame_ids {
-            self.invalidate_frame_attachment(frame_id);
-        }
-        self.frames
-            .retain(|frame_id, _| !removed_frame_ids.contains(frame_id));
-        self.frame_sessions
-            .retain(|frame_id, _| !removed_frame_ids.contains(frame_id));
-        self.frame_loader_ids
-            .retain(|frame_id, _| !removed_frame_ids.contains(frame_id));
-        self.frame_session_errors
-            .retain(|frame_id, _| !removed_frame_ids.contains(frame_id));
-        self.session_frames
-            .retain(|_, frame_id| !removed_frame_ids.contains(frame_id));
-
-        for session_id in &removed_session_ids {
-            self.iframe_sessions_armed.remove(session_id);
-            self.iframe_sessions_ready.remove(session_id);
-            self.iframe_setup_started.remove(session_id);
-            self.page_domain_enabled_sessions.remove(session_id);
-            self.frame_tree_populated_sessions.remove(session_id);
-            self.frame_tree_dirty_sessions.remove(session_id);
-            self.frame_tree_generations.remove(session_id);
-            self.frame_invalidation_sequences.remove(session_id);
+        if !removed_frame_ids.is_empty() {
+            self.remove_frame_ids(&removed_frame_ids);
         }
 
         let session_roots = tree.session_roots.drain().collect::<Vec<_>>();
@@ -35261,68 +35711,82 @@ impl PageFrameState {
         }
     }
 
-    fn remove_frame_inner(&mut self, frame_id: &str, removed_generations: &mut Vec<u64>) {
-        let children = self.child_order.remove(frame_id).unwrap_or_default();
-        for child in children {
-            self.remove_frame_inner(&child, removed_generations);
-        }
-        self.frames.remove(frame_id);
-        self.frame_loader_ids.remove(frame_id);
-        self.invalidate_execution_contexts_for_frame(frame_id);
-        if let Some(generation) = self.frame_attachment_generations.get(frame_id).copied() {
-            removed_generations.push(generation);
-        }
-        self.invalidate_frame_attachment(frame_id);
-        if self
-            .frame_attachment_locks
-            .get(frame_id)
-            .is_some_and(|attachment_lock| Arc::strong_count(attachment_lock) == 1)
-        {
-            self.frame_attachment_locks.remove(frame_id);
+    fn remove_frame(&mut self, frame_id: &str) -> Vec<u64> {
+        let mut stack = vec![frame_id.to_owned()];
+        let mut ids = HashSet::new();
+        while let Some(id) = stack.pop() {
+            stack.extend(self.child_order.remove(&id).unwrap_or_default());
+            ids.insert(id);
         }
         for children in self.child_order.values_mut() {
-            children.retain(|child| child != frame_id);
+            children.retain(|id| !ids.contains(id));
         }
+        let generations = self.remove_frame_ids(&ids);
+        self.notify_session_update();
+        generations
     }
 
-    fn remove_frame(&mut self, frame_id: &str) -> Vec<u64> {
-        let mut removed_generations = Vec::new();
-        self.remove_frame_inner(frame_id, &mut removed_generations);
-        self.notify_session_update();
-        removed_generations
+    fn remove_frame_ids(&mut self, ids: &HashSet<String>) -> Vec<u64> {
+        let mut generations = Vec::new();
+        let mut sessions = HashSet::new();
+        for id in ids {
+            self.frames.remove(id);
+            self.frame_loader_ids.remove(id);
+            self.frame_swaps.remove(id);
+            self.frame_session_errors.remove(id);
+            if let Some(generation) = self.frame_attachment_generations.remove(id) {
+                generations.push(generation);
+                advance_lifetime_counter(&mut self.next_attachment_generation);
+            }
+            if self
+                .frame_attachment_locks
+                .get(id)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            {
+                self.frame_attachment_locks.remove(id);
+            }
+            if let Some(session) = self.frame_sessions.remove(id) {
+                advance_lifetime_counter(&mut self.frame_ownership_generation);
+                sessions.insert(session);
+            }
+        }
+        self.session_frames.retain(|session, id| {
+            if !ids.contains(id) {
+                return true;
+            }
+            sessions.insert(session.clone());
+            false
+        });
+        for owner in self.frame_sessions.values() {
+            sessions.remove(owner);
+        }
+        self.execution_contexts
+            .retain(|(session, id), _| !ids.contains(id) && !sessions.contains(session));
+        for session in sessions {
+            self.invalidate_iframe_session_markers(&session);
+            if session != self.main_session_id {
+                self.forget_frame_session_indexes(&session);
+            }
+        }
+        generations
     }
 
     #[cfg(test)]
-
     fn prune_frames_not_in(&mut self, authoritative_frame_ids: &HashSet<String>) -> Vec<u64> {
-        let stale_frame_ids = self
+        let stale = self
             .frames
             .keys()
             .chain(self.frame_sessions.keys())
             .chain(self.frame_attachment_generations.keys())
             .chain(self.frame_attachment_locks.keys())
-            .filter(|frame_id| !authoritative_frame_ids.contains(*frame_id))
+            .filter(|id| !authoritative_frame_ids.contains(*id))
             .cloned()
-            .collect::<HashSet<_>>();
-        let mut removed_generations = Vec::new();
-        for frame_id in stale_frame_ids {
-            self.frames.remove(&frame_id);
-            if let Some(generation) = self.frame_attachment_generations.get(&frame_id).copied() {
-                removed_generations.push(generation);
-            }
-            self.invalidate_frame_attachment(&frame_id);
-            if self
-                .frame_attachment_locks
-                .get(&frame_id)
-                .is_some_and(|attachment_lock| Arc::strong_count(attachment_lock) == 1)
-            {
-                self.frame_attachment_locks.remove(&frame_id);
-            }
-        }
+            .collect();
+        let removed_generations = self.remove_frame_ids(&stale);
         self.child_order
-            .retain(|parent_id, _| authoritative_frame_ids.contains(parent_id));
+            .retain(|id, _| authoritative_frame_ids.contains(id));
         for children in self.child_order.values_mut() {
-            children.retain(|child_id| authoritative_frame_ids.contains(child_id));
+            children.retain(|child| authoritative_frame_ids.contains(child));
         }
         let stale_session_ids = self
             .session_frames
@@ -35429,10 +35893,8 @@ impl PageInner {
             .and_then(Value::as_str)
             .ok_or_else(|| RwError::Message("CDP did not return a main frame id".to_string()))?
             .to_string();
-        if own_session {
-            *self.main_frame_id.lock().unwrap() = Some(frame_id.clone());
-        }
-        Ok(frame_id)
+        let mut cached = self.main_frame_id.lock().unwrap();
+        Ok(cached.get_or_insert(frame_id).clone())
     }
 
     fn session_for_frame_id(&self, frame_id: &str) -> RwResult<String> {
@@ -35470,29 +35932,6 @@ impl PageInner {
         let main_id = self.main_frame_id.lock().unwrap().clone();
         let state = self.frame_state.lock().unwrap();
         resolve_cached_main_frame_url(main_id.as_deref(), &state)
-    }
-
-    fn record_frame_navigation_url(&self, frame_id: &str, url: &str, session_id: &str) {
-        self.frame_state.lock().unwrap().record_frame(
-            frame_id.to_string(),
-            None,
-            None,
-            Some(url.to_string()),
-            session_id.to_string(),
-        );
-    }
-
-    fn record_history_navigation_url(&self, frame_id: &str, url: &str, mut cursor: u64) {
-        // A redirect or a script can change the URL while the history entry loads.
-        let log = self.browser.client.event_log.lock().unwrap();
-        if !matches!(
-            log.next_frame_navigation(&mut cursor, &self.session_id, Some(frame_id)),
-            Ok(None)
-        ) {
-            return;
-        }
-        *self.main_frame_id.lock().unwrap() = Some(frame_id.to_string());
-        self.record_frame_navigation_url(frame_id, url, &self.session_id);
     }
 
     fn frame_tree_payload(&self) -> Value {
@@ -35614,17 +36053,7 @@ struct PyCdpEventWaiter {
 #[cfg(feature = "python")]
 #[pyclass(name = "_NavigationWaiter")]
 struct PyNavigationWaiter {
-    page: Arc<PageInner>,
-    frame_id: Option<String>,
-    state: Mutex<NavigationWaitState>,
-}
-
-#[cfg(feature = "python")]
-struct NavigationWaitState {
-    events: broadcast::Receiver<Value>,
-    cursor: u64,
-    responses: broadcast::Receiver<Value>,
-    response_cursor: u64,
+    inner: Mutex<Option<Arc<RustwrightDocumentWatch>>>,
 }
 
 #[cfg(feature = "python")]
@@ -35982,7 +36411,9 @@ impl PageEventStreamState {
         match event.get("method").and_then(Value::as_str) {
             Some("Target.attachedToTarget") => {
                 let target_info = event.pointer("/params/targetInfo").unwrap_or(&Value::Null);
-                if target_info.get("type").and_then(Value::as_str) != Some("iframe") {
+                if event["__rustwright_rejected_frame"] == true
+                    || target_info.get("type").and_then(Value::as_str) != Some("iframe")
+                {
                     return;
                 }
                 let Some(parent_session_id) = event.get("sessionId").and_then(Value::as_str) else {
@@ -36709,112 +37140,100 @@ impl PyCdpEventWaiter {
 }
 
 #[cfg(feature = "python")]
-impl PyNavigationWaiter {
-    fn lock_state(&self) -> PyResult<MutexGuard<'_, NavigationWaitState>> {
-        self.state
-            .try_lock()
-            .map_err(|_| PyRuntimeError::new_err("navigation waiter is already waiting"))
-    }
-
-    fn run<T: Send>(
-        &self,
-        py: Python<'_>,
-        operation: impl Future<Output = RwResult<T>> + Send,
-    ) -> PyResult<T> {
-        // Keep the same response matcher while checking for page closure and Ctrl+C.
-        let mut operation = std::pin::pin!(operation);
-        loop {
-            if let Some(error) = page_wait_owner_error(&self.page) {
-                return Err(py_err(error));
-            }
-            let slice = py.detach(|| {
-                self.page.browser.block_on_raw(async {
-                    tokio::time::timeout(Duration::from_millis(50), &mut operation).await
-                })
-            });
-            match slice {
-                Ok(result) => return result.map_err(py_err),
-                Err(_) => py.check_signals()?,
-            }
+fn wait_with_signals<T: Send>(
+    py: Python<'_>,
+    browser: &BrowserInner,
+    future: impl Future<Output = RwResult<T>> + Send,
+) -> PyResult<T> {
+    let mut future = Box::pin(future);
+    loop {
+        // Only the Python main thread can run signal handlers. Keep the same wait armed.
+        let result = py.detach(|| {
+            browser.block_on_raw(async {
+                tokio::time::timeout(Duration::from_millis(50), &mut future).await
+            })
+        });
+        match result {
+            Ok(value) => return value.map_err(py_err),
+            Err(_) => py.check_signals()?,
         }
+    }
+}
+
+#[cfg(feature = "python")]
+impl PyNavigationWaiter {
+    fn get(&self) -> PyResult<Arc<RustwrightDocumentWatch>> {
+        self.inner
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| PyRuntimeError::new_err("Navigation wait ended"))
+    }
+}
+
+#[cfg(feature = "python")]
+impl RustwrightDocumentWatch {
+    async fn step(&self, op: &str, state: &str) -> RwResult<String> {
+        match op {
+            "next" => return self.select(SelectNavigation::Next, 0).await,
+            "event" => return self.select(SelectNavigation::Event, 0).await,
+            "current" => {
+                return self
+                    .until(|docs| {
+                        let ready =
+                            self.initial_url.get().is_some() || docs.next(self.key, 1)?.is_some();
+                        Ok(ready.then(|| self.current_url()))
+                    })
+                    .await
+            }
+            _ => {}
+        }
+        let result = self
+            .finish(LoadState::parse(state)?, op == "response")
+            .await?;
+        Ok(result.response.unwrap_or(Value::Null).to_string())
     }
 }
 
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyNavigationWaiter {
-    fn wait(&self, py: Python<'_>, timeout_ms: f64) -> PyResult<String> {
-        let mut state = self.lock_state()?;
-        let NavigationWaitState { events, cursor, .. } = &mut *state;
-        let timeout = BrowserInner::command_timeout(Some(timeout_ms));
-        let payload = self.run(
-            py,
-            wait_for_frame_navigation(
-                &self.page.browser.client,
-                events,
-                cursor,
-                &self.page.session_id,
-                self.frame_id.as_deref(),
-                timeout,
-            ),
-        )?;
-        Ok(payload.to_string())
+    #[getter]
+    fn url(&self) -> PyResult<String> {
+        Ok(self.get()?.current_url())
     }
 
-    fn wait_for_opened_document(
+    fn close(&self) {
+        self.inner.lock().unwrap().take();
+    }
+
+    #[pyo3(signature = (op, state="load", cancel=None))]
+    fn step(
         &self,
         py: Python<'_>,
+        op: &str,
         state: &str,
-        timeout_ms: f64,
-    ) -> PyResult<bool> {
-        let mut guard = self.lock_state()?;
-        let NavigationWaitState { events, cursor, .. } = &mut *guard;
-        self.run(
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<String> {
+        let watch = self.get()?;
+        wait_with_signals(
             py,
-            wait_for_opened_document(
-                &self.page.browser.client,
-                events,
-                cursor,
-                &self.page.session_id,
-                state,
-                BrowserInner::command_timeout(Some(timeout_ms)),
-            ),
+            &watch.page.browser,
+            cancelable(cancel.map(|c| c.token.clone()), watch.step(op, state)),
         )
     }
 
-    fn check_frame(&self) -> PyResult<()> {
-        let state = self.lock_state()?;
-        let log = self.page.browser.client.event_log.lock().unwrap();
-        log.require_replay_from(state.cursor).map_err(py_err)?;
-        for (_, event) in log.iter_since(state.cursor) {
-            check_navigation_event(event, &self.page.session_id, self.frame_id.as_deref())
-                .map_err(py_err)?;
-        }
-        Ok(())
-    }
-
-    fn response(&self, py: Python<'_>, loader_id: &str, timeout_ms: f64) -> PyResult<String> {
-        let mut state = self.lock_state()?;
-        let cursor = state.response_cursor;
-        let result = self.run(
+    #[pyo3(signature = (op, state="load"))]
+    fn step_async(&self, py: Python<'_>, op: String, state: &str) -> PyResult<Py<PyAny>> {
+        let watch = self.get()?;
+        let state = state.to_owned();
+        let handle = watch.page.browser.runtime.handle().clone();
+        python_future_on(
             py,
-            wait_for_navigation(
-                &self.page.browser.client,
-                &mut state.responses,
-                cursor,
-                None,
-                &self.page.session_id,
-                "commit",
-                self.frame_id.as_deref(),
-                Some(loader_id),
-                None,
-                None,
-                false,
-                "Page.expect_navigation",
-                OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms))),
-            ),
-        )?;
-        Ok(result.response.unwrap_or(Value::Null).to_string())
+            handle,
+            async move { watch.step(&op, &state).await },
+            |py, value| Ok(value.into_pyobject(py)?.unbind().into_any()),
+        )
     }
 }
 
@@ -36822,11 +37241,13 @@ fn evaluate_expression_for_page(
     page: Arc<PageInner>,
     expression: String,
     timeout_ms: Option<f64>,
+    cancel: Option<CancelToken>,
 ) -> RwResult<String> {
     let timeout = BrowserInner::command_timeout(timeout_ms);
     let browser = Arc::clone(&page.browser);
-    browser.block_on(evaluate_expression_for_page_async(
-        page, expression, timeout,
+    browser.block_on(cancelable(
+        cancel,
+        evaluate_expression_for_page_async(page, expression, timeout),
     ))
 }
 
@@ -38177,7 +38598,7 @@ async fn pointer_action_ordering_barrier(
 }
 
 async fn settle_after_pointer_action(
-    page: &PageInner,
+    page: &Arc<PageInner>,
     session_id: &str,
     events: &mut broadcast::Receiver<Value>,
     deadline: OperationDeadline,
@@ -38189,15 +38610,7 @@ async fn settle_after_pointer_action(
             if session_id == page.session_id
                 && (is_locator_wait_context_loss(&error) || is_page_not_attached_error(&error)) =>
         {
-            settle_history_navigation(
-                page,
-                &page.browser.client,
-                events,
-                session_id,
-                "domcontentloaded",
-                deadline,
-            )
-            .await
+            wait_for_document_state(page, None, LoadState::DomContentLoaded, deadline).await
         }
         // An OOPIF can replace its target session synchronously from the click
         // handler. Context loss proves the input reached that renderer; the page
@@ -38639,14 +39052,17 @@ fn evaluate_expression_for_frame(
     frame_id: String,
     expression: String,
     timeout_ms: Option<f64>,
+    cancel: Option<CancelToken>,
 ) -> RwResult<String> {
     let timeout = BrowserInner::command_timeout(timeout_ms);
     let browser = Arc::clone(&page.browser);
     let client = Arc::clone(&browser.client);
     let session_id = page.session_for_frame_id(&frame_id)?;
     let realm_identity = format!("frame:{frame_id}");
-    browser.block_on(async move {
-        enable_console_capture_for_session_if_requested(&page, &session_id, timeout).await?;
+    browser.block_on(cancelable(cancel, async move {
+        let deadline = OperationDeadline::new(timeout);
+        enable_console_capture_for_session_if_requested(&page, &session_id, deadline.remaining()?)
+            .await?;
         let world = client
             .send(
                 "Page.createIsolatedWorld",
@@ -38655,7 +39071,7 @@ fn evaluate_expression_for_frame(
                     "worldName": FRAME_UTILITY_WORLD_NAME,
                 }),
                 Some(&session_id),
-                timeout,
+                deadline.remaining()?,
             )
             .await?;
         let context_id = world
@@ -38672,10 +39088,10 @@ fn evaluate_expression_for_frame(
             &realm,
             Some(&context_id),
             expression.into(),
-            OperationDeadline::new(timeout),
+            deadline,
         )
         .await
-    })
+    }))
 }
 
 async fn evaluate_expression_in_session(
@@ -41435,54 +41851,6 @@ fn goto_response_fallback(target_url: &str, loader_id: Option<&str>) -> Value {
     })
 }
 
-async fn finish_same_document_goto(
-    page: &PageInner,
-    events: &mut broadcast::Receiver<Value>,
-    mut cursor: u64,
-    frame_id: &str,
-    child_session: Option<&str>,
-    target_url: &str,
-    deadline: OperationDeadline,
-) -> RwResult<()> {
-    let session_id = match child_session {
-        Some(session) => session,
-        None => {
-            *page.main_frame_id.lock().unwrap() = Some(frame_id.to_owned());
-            page.session_id.as_str()
-        }
-    };
-    // Chrome can answer Page.navigate before its event. A later wait must not see
-    // that event as a new navigation.
-    let timeout = deadline
-        .remaining_capped(NAVIGATION_RECONCILIATION_MAX_BUDGET)
-        .unwrap_or_default();
-    match wait_for_frame_navigation(
-        &page.browser.client,
-        events,
-        &mut cursor,
-        session_id,
-        Some(frame_id),
-        timeout,
-    )
-    .await
-    {
-        Ok(_) => Ok(()),
-        Err(RwError::Timeout(_)) => {
-            if let Some(error) = page_wait_owner_error(page) {
-                return Err(error);
-            }
-            let mut state = page.frame_state.lock().unwrap();
-            if state.session_owns_frame(frame_id, session_id) {
-                if let Some(frame) = state.frames.get_mut(frame_id) {
-                    frame.url = target_url.to_owned();
-                }
-            }
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-}
-
 async fn page_goto_async(
     page: Arc<PageInner>,
     url: String,
@@ -41494,6 +41862,7 @@ async fn page_goto_async(
     let started_at = Instant::now();
     let client = Arc::clone(&page.browser.client);
     let session_id = page.session_id.clone();
+    let watch = RustwrightDocumentWatch::new(&page, None, false, deadline)?;
     let (mut events, event_cursor) = client.subscribe_with_cursor();
     let target_url = url.clone();
     let mut params = json!({ "url": url });
@@ -41501,13 +41870,13 @@ async fn page_goto_async(
         params["referrer"] = Value::String(referer);
         params["referrerPolicy"] = Value::String("unsafeUrl".to_string());
     }
-    let result = match client
-        .send(
+    let result = match watch
+        .command(client.send(
             "Page.navigate",
             params,
             Some(&session_id),
             deadline.remaining()?,
-        )
+        ))
         .await
     {
         Ok(result) => result,
@@ -41524,29 +41893,17 @@ async fn page_goto_async(
         Err(error) => return Err(error),
     };
     check_navigate_answer(&client, "Page.goto", &result, &target_url)?;
-    let loader_id = result
-        .get("loaderId")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
     let navigation_frame_id = result
         .get("frameId")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    if loader_id.is_none() {
-        if let Some(frame_id) = navigation_frame_id.as_deref() {
-            finish_same_document_goto(
-                &page,
-                &mut events,
-                event_cursor,
-                frame_id,
-                None,
-                &target_url,
-                deadline,
-            )
+    let Some(loader) = result.get("loaderId").and_then(Value::as_str) else {
+        watch
+            .select(SelectNavigation::Goto(None, &target_url), event_cursor)
             .await?;
-        }
+        watch.finish(LoadState::parse(&wait_until)?, false).await?;
         return Ok(Value::Null.to_string());
-    }
+    };
     let navigation_frame_id = match navigation_frame_id {
         Some(frame_id) => frame_id,
         None => page
@@ -41558,15 +41915,16 @@ async fn page_goto_async(
         &client,
         &mut events,
         event_cursor,
-        None,
         &session_id,
-        &wait_until,
+        if wait_until == "networkidle" {
+            "commit"
+        } else {
+            &wait_until
+        },
         Some(&navigation_frame_id),
-        loader_id.as_deref(),
+        loader,
         None,
         None,
-        false,
-        "Page.goto",
         deadline,
     )
     .await
@@ -41590,9 +41948,18 @@ async fn page_goto_async(
         }
         Err(error) => return Err(error),
     };
+    if wait_until == "networkidle" {
+        watch
+            .select(
+                SelectNavigation::Goto(Some(loader), &target_url),
+                event_cursor,
+            )
+            .await?;
+        watch.finish(LoadState::NetworkIdle, false).await?;
+    }
     Ok(response
         .response
-        .unwrap_or_else(|| goto_response_fallback(&target_url, loader_id.as_deref()))
+        .unwrap_or_else(|| goto_response_fallback(&target_url, Some(loader)))
         .to_string())
 }
 
@@ -41642,6 +42009,7 @@ async fn page_goto_observed_impl(
     let started_at = Instant::now();
     let client = Arc::clone(&page.browser.client);
     let session_id = page.session_id.clone();
+    let watch = RustwrightDocumentWatch::new(&page, None, false, deadline)?;
     let (mut events, event_cursor) = client.subscribe_with_cursor();
     // Observation may finish at the matching main-frame navigation so it can
     // retain the response status. Keep a second, pre-dispatch subscription for
@@ -41654,13 +42022,13 @@ async fn page_goto_observed_impl(
         params["referrer"] = Value::String(referer);
         params["referrerPolicy"] = Value::String("unsafeUrl".to_string());
     }
-    let result = match client
-        .send(
+    let result = match watch
+        .command(client.send(
             "Page.navigate",
             params,
             Some(&session_id),
             deadline.remaining()?,
-        )
+        ))
         .await
     {
         Ok(result) => result,
@@ -41677,46 +42045,35 @@ async fn page_goto_observed_impl(
         Err(error) => return Err(error),
     };
     check_navigate_answer(&client, "Page.goto", &result, &target_url)?;
-    let loader_id = result
-        .get("loaderId")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
     let frame_id = result
         .get("frameId")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    if loader_id.is_none() {
-        if let Some(frame_id) = frame_id.as_deref() {
-            finish_same_document_goto(
-                &page,
-                &mut events,
-                event_cursor,
-                frame_id,
-                None,
-                &target_url,
-                deadline,
-            )
+    let Some(loader) = result.get("loaderId").and_then(Value::as_str) else {
+        watch
+            .select(SelectNavigation::Goto(None, &target_url), event_cursor)
             .await?;
-        }
+        watch.finish(LoadState::parse(&wait_until)?, false).await?;
         return Ok(NavigationObservation {
             response_json: Value::Null.to_string(),
             main_status: None,
             same_document: true,
         });
-    }
+    };
     let response = match wait_for_navigation(
         &client,
         &mut events,
         event_cursor,
-        None,
         &session_id,
-        &wait_until,
+        if wait_until == "networkidle" {
+            "commit"
+        } else {
+            &wait_until
+        },
         frame_id.as_deref(),
-        loader_id.as_deref(),
+        loader,
         None,
         Some(target_url.as_str()),
-        false,
-        "Page.goto",
         deadline,
     )
     .await
@@ -41740,28 +42097,309 @@ async fn page_goto_observed_impl(
         }
         Err(error) => return Err(error),
     };
-    // A commit wait ended at the commit of the document, so it has no later completion point.
-    if !response.same_document && wait_until != "commit" {
+    if response.same_document {
+        watch
+            .select(SelectNavigation::Goto(None, &target_url), event_cursor)
+            .await?;
+        watch.finish(LoadState::parse(&wait_until)?, false).await?;
+    } else if wait_until == "networkidle" {
+        watch
+            .select(
+                SelectNavigation::Goto(Some(loader), &target_url),
+                event_cursor,
+            )
+            .await?;
+        watch.finish(LoadState::NetworkIdle, false).await?;
+    } else if wait_until != "commit" {
         wait_for_navigation(
             &client,
             &mut completion_events,
             completion_event_cursor,
-            None,
             &session_id,
             &wait_until,
             frame_id.as_deref(),
-            loader_id.as_deref(),
+            loader,
             None,
             None,
-            false,
-            "Page.goto",
             deadline,
         )
         .await?;
     }
     Ok(observation_from_wait(response, || {
-        goto_response_fallback(&target_url, loader_id.as_deref())
+        goto_response_fallback(&target_url, Some(loader))
     }))
+}
+
+/// A navigation and its initial load states belong to one operation.
+#[doc(hidden)]
+pub struct RustwrightDocumentWatch {
+    page: Arc<PageInner>,
+    key: u64,
+    deadline: OperationDeadline,
+    index: AtomicUsize,
+    initial_url: Arc<std::sync::OnceLock<String>>,
+}
+
+impl Drop for RustwrightDocumentWatch {
+    fn drop(&mut self) {
+        let mut log = self
+            .page
+            .browser
+            .client
+            .event_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        log.documents.unwatch(&self.page.session_id, self.key);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SelectNavigation<'a> {
+    Next,
+    Event,
+    Reload,
+    History(&'a str),
+    Goto(Option<&'a str>, &'a str),
+}
+
+impl RustwrightDocumentWatch {
+    fn new(
+        page: &Arc<PageInner>,
+        frame: Option<&str>,
+        all: bool,
+        deadline: OperationDeadline,
+    ) -> RwResult<Self> {
+        if let Some(error) = page_wait_owner_error(page) {
+            return Err(error);
+        }
+        let mut log = page.browser.client.event_log.lock().unwrap();
+        let docs = log.documents.page(&page.session_id)?;
+        let key = docs.watch(frame, all)?;
+        let initial_url = docs.get(key)?.events[0].url.clone();
+        Ok(Self {
+            page: page.clone(),
+            key,
+            deadline,
+            index: AtomicUsize::new(0),
+            initial_url,
+        })
+    }
+
+    fn traversal(page: &Arc<PageInner>, deadline: OperationDeadline) -> RwResult<Self> {
+        let watch = Self::new(page, None, false, deadline)?;
+        page.browser
+            .client
+            .event_log
+            .lock()
+            .unwrap()
+            .documents
+            .page(&page.session_id)?
+            .require_root()?;
+        Ok(watch)
+    }
+
+    async fn until<T>(
+        &self,
+        mut look: impl FnMut(&PageDocuments) -> RwResult<Option<T>>,
+    ) -> RwResult<T> {
+        let client = &self.page.browser.client;
+        let mut alive = client.alive_tx.subscribe();
+        loop {
+            if !*alive.borrow_and_update() {
+                return Err(RwError::Disconnected);
+            }
+            if let Some(error) = page_wait_owner_error(&self.page) {
+                return Err(error);
+            }
+            let (change, wake) = {
+                let mut log = client.event_log.lock().unwrap();
+                let docs = log.documents.page(&self.page.session_id)?;
+                let next = docs.advance(tokio::time::Instant::now().min(self.deadline.at));
+                let wake = next.unwrap_or(self.deadline.at).min(self.deadline.at);
+                if let Some(value) = look(docs)? {
+                    return Ok(value);
+                }
+                self.deadline.remaining()?;
+                (Arc::clone(&docs.changed).notified_owned(), wake)
+            };
+            tokio::select! {
+                _ = change => {}
+                _ = alive.changed() => return Err(RwError::Disconnected),
+                _ = tokio::time::sleep_until(wake) => {}
+            }
+        }
+    }
+
+    async fn command<T>(&self, command: impl Future<Output = RwResult<T>>) -> RwResult<T> {
+        let check = |docs: &PageDocuments| {
+            if docs.get(self.key)?.detached.is_some() {
+                return Err(RwError::Message("Frame was detached".into()));
+            }
+            Ok(())
+        };
+        let result = tokio::select! {
+            biased;
+            end = self.until::<T>(|docs| check(docs).map(|_| None)) => return end,
+            result = command => result?,
+        };
+        if let Some(error) = page_wait_owner_error(&self.page) {
+            return Err(error);
+        }
+        let mut log = self.page.browser.client.event_log.lock().unwrap();
+        check(log.documents.page(&self.page.session_id)?)?;
+        Ok(result)
+    }
+
+    async fn write(&self, session: &str, method: &str, params: Value) -> RwResult<()> {
+        let client = &self.page.browser.client;
+        let mut start = 0;
+        let reply = Arc::new(AtomicU64::new(0));
+        let result = self
+            .command(client.send_with_optional_write_tracker(
+                method,
+                params,
+                Some(session),
+                self.deadline.remaining()?,
+                None,
+                Some(&mut start),
+                Some(reply.clone()),
+            ))
+            .await?;
+        if method == "Runtime.evaluate" {
+            runtime_result_to_json(&result)?;
+        }
+        let end = reply.load(Ordering::Acquire);
+        let mut log = client.event_log.lock().unwrap();
+        let watch = log.documents.page(&self.page.session_id)?.get(self.key)?;
+        let index = watch
+            .events
+            .iter()
+            .rposition(|nav| {
+                matches!(nav.kind, NavigationKind::Opened) && (start..end).contains(&nav.sequence)
+            })
+            .ok_or_else(|| {
+                RwError::Message(if watch.detached.is_some() {
+                    "Frame was detached".into()
+                } else {
+                    "set_content: browser did not report Page.documentOpened during the write"
+                        .into()
+                })
+            })?;
+        self.index.store(index, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn select(&self, selection: SelectNavigation<'_>, cursor: u64) -> RwResult<String> {
+        use NavigationKind::*;
+        use SelectNavigation::*;
+        self.until(|docs| loop {
+            let index = self.index.load(Ordering::Relaxed) + 1;
+            let Some(nav) = docs.next(self.key, index)? else {
+                return Ok(None);
+            };
+            if nav.sequence >= cursor && docs.waiting_for_url(nav) {
+                return Ok(None);
+            }
+            self.index.store(index, Ordering::Relaxed);
+            if nav.sequence < cursor || (matches!(nav.kind, NewDocument) && nav.url.get().is_none()) {
+                continue;
+            }
+            let address = nav.url.get().map(String::as_str).unwrap_or_default();
+            if let Failed { loader, message, url } = &nav.kind {
+                let method = match selection {
+                    Event | Goto(None, _) => continue,
+                    Goto(Some(expected), _) if expected != loader.as_str() => continue,
+                    Goto(Some(_), _) => "Frame.goto",
+                    Reload => "Page.reload",
+                    History(method) => method,
+                    Next => return Err(RwError::Message(if message == "net::ERR_ABORTED" {
+                        format!("{message}; maybe frame was detached?")
+                    } else { message.clone() })),
+                };
+                let suffix = if url.is_empty() { String::new() } else { format!(" at {url}") };
+                return Err(RwError::Message(format!("{method}: {message}{suffix}")));
+            }
+            let selected = match selection {
+                Reload => matches!(nav.kind, NewDocument),
+                Goto(None, _) => matches!(nav.kind, SameDocument),
+                Goto(Some(loader), url) => {
+                    if matches!(nav.kind, NewDocument) && nav.loader.as_ref() != loader {
+                        return Err(RwError::Message(format!(
+                            "Navigation to \"{url}\" is interrupted by another navigation to \"{}\"", address
+                        )));
+                    }
+                    matches!(nav.kind, NewDocument)
+                }
+                _ => matches!(nav.kind, SameDocument | NewDocument),
+            };
+            if selected {
+                let value = if matches!(selection, Event) {
+                    json!({
+                        "detached": docs.detached(&nav.frame),
+                        "frame": {"id": nav.frame, "url": address, "name": nav.name, "parentId": nav.parent}
+                    }).to_string()
+                } else {
+                    address.to_owned()
+                };
+                return Ok(Some(value));
+            }
+        }).await
+    }
+
+    async fn finish(&self, state: LoadState, response: bool) -> RwResult<NavigationWaitResult> {
+        let index = self.index.load(Ordering::Relaxed);
+        let (response, same) = self
+            .until(|docs| {
+                let same = matches!(
+                    docs.get(self.key)?.events[index].kind,
+                    NavigationKind::SameDocument
+                );
+                Ok(docs
+                    .outcome(self.key, index, state, response)?
+                    .map(|value| (value, same)))
+            })
+            .await?;
+        Ok(completed_navigation(response.as_deref().cloned(), same))
+    }
+
+    async fn navigate(
+        &self,
+        kind: SelectNavigation<'_>,
+        cursor: u64,
+        state: &str,
+    ) -> RwResult<NavigationWaitResult> {
+        self.select(kind, cursor).await?;
+        self.finish(LoadState::parse(state)?, true).await
+    }
+
+    pub fn current_url(&self) -> String {
+        self.initial_url.get().cloned().unwrap_or_default()
+    }
+
+    pub fn next_url(&self) -> RwResult<String> {
+        self.page
+            .browser
+            .block_on_raw(self.select(SelectNavigation::Next, 0))
+    }
+
+    pub fn wait_for_state(&self, state: &str) -> RwResult<()> {
+        self.page
+            .browser
+            .block_on_raw(self.finish(LoadState::parse(state)?, false))
+            .map(|_| ())
+    }
+}
+
+async fn wait_for_document_state(
+    page: &Arc<PageInner>,
+    frame: Option<&str>,
+    state: LoadState,
+    deadline: OperationDeadline,
+) -> RwResult<()> {
+    RustwrightDocumentWatch::new(page, frame, false, deadline)?
+        .finish(state, false)
+        .await
+        .map(|_| ())
 }
 
 async fn page_reload_observed_async(
@@ -41784,68 +42422,35 @@ async fn page_reload_observed_impl(
     timeout: Duration,
 ) -> RwResult<NavigationObservation> {
     let deadline = OperationDeadline::new(timeout);
-    let expected_frame_id = page
-        .main_frame_id(&client, &session_id, deadline.remaining()?)
-        .await?;
-    let expected_url = main_frame_url_after_received_events(&page);
-    let (mut events, event_cursor) = client.subscribe_with_cursor();
-    // The observed waiter can capture the main response and finish on the
-    // matching Page.frameNavigated event. The legacy reload contract instead
-    // completes only after its requested load-state event, so subscribe before
-    // Page.reload for that independent completion wait as well.
-    let mut completion_events = client.subscribe();
-    loop {
-        match client
-            .send(
+    let watch = RustwrightDocumentWatch::traversal(&page, deadline)?;
+    let mut events = client.subscribe();
+    let cursor = loop {
+        match watch
+            .command(client.send_with_event_cursor(
                 "Page.reload",
                 json!({}),
                 Some(&session_id),
                 deadline.remaining()?,
-            )
+            ))
             .await
         {
-            Ok(_) => break,
+            Ok((_, cursor)) => break cursor,
             Err(error) if is_page_not_attached_error(&error) => {
-                wait_for_page_attachment_signal(&mut events, &session_id, deadline).await?;
+                watch
+                    .command(wait_for_page_attachment_signal(
+                        &mut events,
+                        &session_id,
+                        deadline,
+                    ))
+                    .await?;
             }
             Err(error) => return Err(error),
         }
-    }
-    let response = wait_for_navigation(
-        &client,
-        &mut events,
-        event_cursor,
-        None,
-        &session_id,
-        &wait_until,
-        Some(expected_frame_id.as_str()),
-        None,
-        expected_url.as_deref(),
-        expected_url.as_deref(),
-        false,
-        "Page.reload",
-        deadline,
-    )
-    .await?;
-    if wait_until != "commit" {
-        // The navigation wait above ended at the requested state. For `networkidle`, that
-        // is the idle network with its quiet time. So this wait needs only the load event,
-        // and it adds no second quiet time.
-        let completion_state = if wait_until == "networkidle" {
-            "load"
-        } else {
-            wait_until.as_str()
-        };
-        wait_for_load_state(
-            &client,
-            &mut completion_events,
-            &session_id,
-            completion_state,
-            deadline.remaining()?,
-        )
+    };
+    let result = watch
+        .navigate(SelectNavigation::Reload, cursor, &wait_until)
         .await?;
-    }
-    Ok(observation_from_wait(response, || Value::Null))
+    Ok(observation_from_wait(result, || Value::Null))
 }
 
 async fn page_history_observed_async(
@@ -41870,13 +42475,14 @@ async fn page_history_observed_impl(
     timeout: Duration,
 ) -> RwResult<HistoryNavigationObservation> {
     let deadline = OperationDeadline::new(timeout);
-    let history = client
-        .send(
+    let watch = RustwrightDocumentWatch::traversal(&page, deadline)?;
+    let history = watch
+        .command(client.send(
             "Page.getNavigationHistory",
             json!({}),
             Some(&session_id),
             deadline.remaining()?,
-        )
+        ))
         .await?;
     let current_index = history
         .get("currentIndex")
@@ -41904,54 +42510,25 @@ async fn page_history_observed_impl(
             method: "Page.getNavigationHistory".to_string(),
             message: "entry did not include id".to_string(),
         })?;
-    let target_url = entry
-        .get("url")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let main_frame_id = page
-        .main_frame_id(&client, &session_id, deadline.remaining()?)
+    let (_, cursor) = watch
+        .command(client.send_with_event_cursor(
+            "Page.navigateToHistoryEntry",
+            json!({"entryId":entry_id}),
+            Some(&session_id),
+            deadline.remaining()?,
+        ))
         .await?;
-    let (mut events, event_cursor) = client.subscribe_with_cursor();
-    let restore_initiation_cursor =
-        send_history_entry_navigation(&client, entry_id, &session_id, deadline.remaining()?)
-            .await?;
-    let response = wait_for_navigation(
-        &client,
-        &mut events,
-        event_cursor,
-        Some(restore_initiation_cursor),
-        &session_id,
-        &wait_until,
-        Some(main_frame_id.as_str()),
-        None,
-        target_url.as_deref(),
-        target_url.as_deref(),
-        false,
-        if offset < 0 {
-            "Page.go_back"
-        } else {
-            "Page.go_forward"
-        },
-        deadline,
-    )
-    .await?;
-    if !response.same_document && wait_until != "commit" {
-        settle_history_navigation(
-            &page,
-            &client,
-            &mut events,
-            &session_id,
-            &wait_until,
-            deadline,
-        )
+    let method = if offset < 0 {
+        "Page.go_back"
+    } else {
+        "Page.go_forward"
+    };
+    let result = watch
+        .navigate(SelectNavigation::History(method), cursor, &wait_until)
         .await?;
-    }
-    if let Some(target_url) = target_url.as_deref() {
-        page.record_history_navigation_url(&main_frame_id, target_url, restore_initiation_cursor);
-    }
     Ok(HistoryNavigationObservation {
         had_entry: true,
-        navigation: observation_from_wait(response, || Value::Null),
+        navigation: observation_from_wait(result, || Value::Null),
     })
 }
 
@@ -44106,19 +44683,51 @@ impl PyPage {
         self.inner.main_frame_id.lock().unwrap().clone()
     }
 
-    fn navigation_waiter(&self, frame_id: Option<String>) -> PyNavigationWaiter {
-        let client = &self.inner.browser.client;
-        let log = client.event_log.lock().unwrap();
-        PyNavigationWaiter {
-            page: Arc::clone(&self.inner),
-            frame_id,
-            state: Mutex::new(NavigationWaitState {
-                events: client.subscribe(),
-                cursor: log.cursor(),
-                responses: client.subscribe(),
-                response_cursor: log.cursor(),
-            }),
-        }
+    fn navigation_headers(&self, request_id: &str) -> Option<String> {
+        let page = &self.inner;
+        page.browser
+            .block_on(async {
+                let wait = async {
+                    loop {
+                        let notified = {
+                            let mut log = page.browser.client.event_log.lock().unwrap();
+                            let docs = log.documents.page(&page.session_id).ok()?;
+                            if let Some(response) = docs.response_headers(request_id)? {
+                                return Some(response);
+                            }
+                            docs.changed.clone().notified_owned()
+                        };
+                        notified.await;
+                    }
+                };
+                Ok(tokio::time::timeout(Duration::from_millis(100), wait)
+                    .await
+                    .ok()
+                    .flatten())
+            })
+            .ok()
+            .flatten()
+            .map(|response| {
+                json!({
+                    "all_headers":response["all_headers"],"headers_text":response["headers_text"]
+                })
+                .to_string()
+            })
+    }
+
+    #[pyo3(signature = (frame_id=None, timeout_ms=None, all_frames=false))]
+    fn navigation_waiter(
+        &self,
+        frame_id: Option<&str>,
+        timeout_ms: Option<f64>,
+        all_frames: bool,
+    ) -> PyResult<PyNavigationWaiter> {
+        let deadline = OperationDeadline::new(BrowserInner::command_timeout(timeout_ms));
+        let watch = RustwrightDocumentWatch::new(&self.inner, frame_id, all_frames, deadline)
+            .map_err(py_err)?;
+        Ok(PyNavigationWaiter {
+            inner: Mutex::new(Some(Arc::new(watch))),
+        })
     }
 
     #[pyo3(signature = (timeout_ms=None))]
@@ -44653,27 +45262,33 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         });
     }
 
-    #[pyo3(signature = (response_request_ids_json=None, timeout_ms=None))]
+    #[pyo3(signature = (response_request_ids_json=None, timeout_ms=None, cancel=None))]
     fn prepare_navigation(
         &self,
         py: Python<'_>,
         response_request_ids_json: Option<&str>,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let request_ids =
             parse_navigation_request_ids(response_request_ids_json).map_err(py_err)?;
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
+        let cancel = cancel.map(|c| c.token.clone());
         py.detach(move || {
-            browser
-                .block_on(prepare_navigation_async(&page, request_ids, timeout))
-                .map(|payload| payload.to_string())
+            browser.block_on(cancelable(cancel, async move {
+                let pending = prepare_navigation_async(&page, request_ids, timeout);
+                let payload = tokio::time::timeout(timeout, pending)
+                    .await
+                    .map_err(|_| RwError::Timeout(duration_millis_u64(timeout)))??;
+                Ok(payload.to_string())
+            }))
         })
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (url, wait_until=None, timeout_ms=None, referer=None))]
+    #[pyo3(signature = (url, wait_until=None, timeout_ms=None, referer=None, cancel=None))]
     fn goto(
         &self,
         py: Python<'_>,
@@ -44681,6 +45296,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
         referer: Option<&str>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
         let page = Arc::clone(&self.inner);
         let url = url.to_string();
@@ -44688,13 +45304,18 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let referer = referer.map(ToString::to_string);
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
-        py.detach(move || {
-            browser.block_on(page_goto_async(page, url, wait_until, timeout, referer))
-        })
-        .map_err(py_err)
+        let cancel = cancel.map(|c| c.token.clone());
+        wait_with_signals(
+            py,
+            &browser,
+            cancelable(
+                cancel,
+                page_goto_async(page, url, wait_until, timeout, referer),
+            ),
+        )
     }
 
-    #[pyo3(signature = (frame_id, url, wait_until=None, timeout_ms=None, referer=None))]
+    #[pyo3(signature = (frame_id, url, wait_until=None, timeout_ms=None, referer=None, cancel=None))]
     fn goto_frame(
         &self,
         py: Python<'_>,
@@ -44703,6 +45324,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
         referer: Option<&str>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
         let page = Arc::clone(&self.inner);
         let frame_id = frame_id.to_string();
@@ -44713,130 +45335,121 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let browser = Arc::clone(&page.browser);
         let client = Arc::clone(&browser.client);
         let session_id = page.session_for_frame_id(&frame_id).map_err(py_err)?;
-        py.detach(move || {
-            browser.block_on(async move {
+        let cancel = cancel.map(|c| c.token.clone());
+        wait_with_signals(
+            py,
+            &browser,
+            cancelable(cancel, async move {
                 let deadline = OperationDeadline::new(timeout);
-                let (mut events, event_cursor) = client.subscribe_with_cursor();
-                let navigation_frame_id = frame_id.clone();
-                let target_url = url.clone();
-                let mut params = json!({ "url": url, "frameId": frame_id });
+                let watch = RustwrightDocumentWatch::new(&page, Some(&frame_id), false, deadline)?;
+                let mut params = json!({"url":url, "frameId":frame_id});
                 if let Some(referer) = referer {
                     params["referrer"] = Value::String(referer);
                     params["referrerPolicy"] = Value::String("unsafeUrl".to_string());
                 }
-                let result = client
-                    .send(
+                let (answer, cursor) = watch
+                    .command(client.send_with_event_cursor(
                         "Page.navigate",
                         params,
                         Some(&session_id),
                         deadline.remaining()?,
-                    )
+                    ))
                     .await?;
-                check_navigate_answer(&client, "Frame.goto", &result, &target_url)?;
-                let loader_id = result
-                    .get("loaderId")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                if loader_id.is_none() {
-                    let navigated_frame_id = result
-                        .get("frameId")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&navigation_frame_id);
-                    finish_same_document_goto(
-                        &page,
-                        &mut events,
-                        event_cursor,
-                        navigated_frame_id,
-                        Some(&session_id),
-                        &target_url,
-                        deadline,
-                    )
-                    .await?;
-                    return Ok(Value::Null.to_string());
+                check_navigate_answer(&client, "Frame.goto", &answer, &url)?;
+                let kind = SelectNavigation::Goto(answer["loaderId"].as_str(), &url);
+                let result = watch.navigate(kind, cursor, &wait_until).await?;
+                // The listener can still have the previous document when the watch wakes.
+                let mut log = client.event_log.lock().unwrap();
+                if let Some(address) = log.documents.page(&page.session_id)?.frame_url(&frame_id) {
+                    if let Some(frame) = page.frame_state.lock().unwrap().frames.get_mut(&frame_id)
+                    {
+                        frame.url.clone_from(address);
+                    }
                 }
-                let response = wait_for_navigation(
-                    &client,
-                    &mut events,
-                    event_cursor,
-                    None,
-                    &session_id,
-                    &wait_until,
-                    Some(&navigation_frame_id),
-                    loader_id.as_deref(),
-                    None,
-                    Some(target_url.as_str()),
-                    false,
-                    "Frame.goto",
-                    deadline,
-                )
-                .await?;
-                let _ = client;
-                Ok(response
-                    .response
-                    .unwrap_or_else(|| goto_response_fallback(&target_url, loader_id.as_deref()))
-                    .to_string())
-            })
-        })
-        .map_err(|error| normalize_navigation_timeout(error, OperationDeadline::new(timeout)))
-        .map_err(py_err)
+                Ok(result.response.unwrap_or(Value::Null).to_string())
+            }),
+        )
     }
 
-    #[pyo3(signature = (state=None, timeout_ms=None))]
-    fn wait_for_load_state(&self, state: Option<&str>, timeout_ms: Option<f64>) -> PyResult<()> {
-        let page = Arc::clone(&self.inner);
-        let state = state.unwrap_or("load").to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                let mut events = client.subscribe();
-                wait_for_load_state(&client, &mut events, &session_id, &state, timeout).await
-            })
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (html, timeout_ms=None))]
-    fn set_content(&self, html: &str, timeout_ms: Option<f64>) -> PyResult<()> {
-        let page = Arc::clone(&self.inner);
-        let html = html.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                let frame_id = page.main_frame_id(&client, &session_id, timeout).await?;
-                let frame_id_json = serde_json::to_string(&frame_id)?;
-                let html_json = serde_json::to_string(&html)?;
-                let params_json = format!("{{\"frameId\":{frame_id_json},\"html\":{html_json}}}");
-                client
-                    .send_raw_params_json(
-                        "Page.setDocumentContent",
-                        &params_json,
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                client
-                    .send(
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": stealth_init_script(),
-                            // Playwright writes content with a user gesture.
-                            // Chrome needs one to show a beforeunload dialog.
-                            "userGesture": true,
-                            "awaitPromise": false,
-                            "returnByValue": true,
-                        }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
+    #[pyo3(signature = (html, state, timeout_ms, frame_id=None, cancel=None))]
+    fn set_content(
+        &self,
+        py: Python<'_>,
+        html: &str,
+        state: &str,
+        timeout_ms: f64,
+        frame_id: Option<&str>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<()> {
+        let page = &self.inner;
+        let deadline = OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms)));
+        let watch =
+            RustwrightDocumentWatch::new(page, frame_id, false, deadline).map_err(py_err)?;
+        let client = &page.browser.client;
+        let cancel = cancel.map(|c| c.token.clone());
+        wait_with_signals(
+            py,
+            &page.browser,
+            cancelable(cancel, async {
+                let session = match frame_id {
+                    Some(id) => page.session_for_frame_id(id)?,
+                    None => page.session_id.clone(),
+                };
+                let (id, use_document_content) = {
+                    let mut log = client.event_log.lock().unwrap();
+                    let docs = log.documents.page(&page.session_id)?;
+                    if frame_id.is_none() {
+                        docs.require_root()?;
+                    }
+                    let id = frame_id.unwrap_or(&docs.main_frame).to_owned();
+                    (id, frame_id.is_none() && !docs.main_non_html)
+                };
+                if use_document_content {
+                    watch
+                        .write(
+                            &session,
+                            "Page.setDocumentContent",
+                            json!({"frameId":id,"html":html}),
+                        )
+                        .await?;
+                    let params = json!({
+                        "expression": stealth_init_script(),
+                        "userGesture": true,
+                        "awaitPromise": false,
+                        "returnByValue": true
+                    });
+                    watch
+                        .command(client.send(
+                            "Runtime.evaluate",
+                            params,
+                            Some(&session),
+                            deadline.remaining()?,
+                        ))
+                        .await?;
+                } else {
+                    let html = serde_json::to_string(html)?;
+                    let world = watch
+                        .command(client.send(
+                            "Page.createIsolatedWorld",
+                            json!({"frameId":id,"worldName":FRAME_UTILITY_WORLD_NAME}),
+                            Some(&session),
+                            deadline.remaining()?,
+                        ))
+                        .await?;
+                    let context = world
+                        .get("executionContextId")
+                        .ok_or_else(|| RwError::Message("Frame was detached".into()))?;
+                    let params = json!({
+                        "expression": format!("(() => {{ document.open(); document.write({html}); document.close(); }})()"),
+                        "contextId": context,
+                        "userGesture": true, "returnByValue": true
+                    });
+                    watch.write(&session, "Runtime.evaluate", params).await?;
+                }
+                watch.finish(LoadState::parse(state)?, false).await?;
                 Ok(())
-            })
-            .map_err(py_err)
+            }),
+        )
     }
 
     #[pyo3(signature = (source, timeout_ms=None, run_immediately=false))]
@@ -45369,17 +45982,19 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (expression, arg_json=None, timeout_ms=None))]
+    #[pyo3(signature = (expression, arg_json=None, timeout_ms=None, cancel=None))]
     fn evaluate(
         &self,
         py: Python<'_>,
         expression: &str,
         arg_json: Option<&str>,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
         let expression = make_evaluate_expression(expression, arg_json);
         let page = Arc::clone(&self.inner);
-        py.detach(move || evaluate_expression_for_page(page, expression, timeout_ms))
+        let cancel = cancel.map(|c| c.token.clone());
+        py.detach(move || evaluate_expression_for_page(page, expression, timeout_ms, cancel))
             .map_err(py_err)
     }
 
@@ -45397,7 +46012,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (frame_id, expression, arg_json=None, timeout_ms=None))]
+    #[pyo3(signature = (frame_id, expression, arg_json=None, timeout_ms=None, cancel=None))]
     fn evaluate_frame(
         &self,
         py: Python<'_>,
@@ -45405,12 +46020,16 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         expression: &str,
         arg_json: Option<&str>,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
         let expression = make_evaluate_expression(expression, arg_json);
         let page = Arc::clone(&self.inner);
         let frame_id = frame_id.to_string();
-        py.detach(move || evaluate_expression_for_frame(page, frame_id, expression, timeout_ms))
-            .map_err(py_err)
+        let cancel = cancel.map(|c| c.token.clone());
+        py.detach(move || {
+            evaluate_expression_for_frame(page, frame_id, expression, timeout_ms, cancel)
+        })
+        .map_err(py_err)
     }
 
     #[pyo3(signature = (frame_id, expression, timeout_ms=None))]
@@ -45426,9 +46045,11 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         };
         let page = Arc::clone(&self.inner);
         let frame_id = frame_id.to_string();
-        py.detach(move || evaluate_expression_for_frame(page, frame_id, expression, timeout_ms))
-            .map(Some)
-            .map_err(py_err)
+        py.detach(move || {
+            evaluate_expression_for_frame(page, frame_id, expression, timeout_ms, None)
+        })
+        .map(Some)
+        .map_err(py_err)
     }
 
     #[pyo3(signature = (expression, arg_json=None, timeout_ms=None, cancel=None))]
@@ -45825,38 +46446,65 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .unwrap_or_default())
     }
 
-    #[pyo3(signature = (wait_until=None, timeout_ms=None))]
-    fn reload(&self, wait_until: Option<&str>, timeout_ms: Option<f64>) -> PyResult<String> {
+    #[pyo3(signature = (wait_until=None, timeout_ms=None, cancel=None))]
+    fn reload(
+        &self,
+        py: Python<'_>,
+        wait_until: Option<&str>,
+        timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<String> {
         let page = Arc::clone(&self.inner);
-        let wait_until = wait_until.unwrap_or("load").to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                let mut events = client.subscribe();
-                client
-                    .send("Page.reload", json!({}), Some(&session_id), timeout)
-                    .await?;
-                if wait_until != "commit" {
-                    wait_for_load_state(&client, &mut events, &session_id, &wait_until, timeout)
-                        .await?;
-                }
-                Ok(Value::Null.to_string())
-            })
-            .map_err(|error| normalize_navigation_timeout(error, OperationDeadline::new(timeout)))
-            .map_err(py_err)
+        wait_with_signals(
+            py,
+            &browser,
+            cancelable(
+                cancel.map(|c| c.token.clone()),
+                page_reload_observed_async(
+                    Arc::clone(&page),
+                    Arc::clone(&browser.client),
+                    page.session_id.clone(),
+                    wait_until.unwrap_or("load").to_owned(),
+                    BrowserInner::command_timeout(timeout_ms),
+                ),
+            ),
+        )
+        .map(|result| result.response_json)
     }
 
-    #[pyo3(signature = (wait_until=None, timeout_ms=None))]
-    fn go_back(&self, wait_until: Option<&str>, timeout_ms: Option<f64>) -> PyResult<String> {
-        self.navigate_history(-1, wait_until, timeout_ms)
+    #[pyo3(signature = (wait_until=None, timeout_ms=None, cancel=None))]
+    fn go_back(
+        &self,
+        py: Python<'_>,
+        wait_until: Option<&str>,
+        timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<String> {
+        self.navigate_history(
+            py,
+            -1,
+            wait_until,
+            timeout_ms,
+            cancel.map(|c| c.token.clone()),
+        )
     }
 
-    #[pyo3(signature = (wait_until=None, timeout_ms=None))]
-    fn go_forward(&self, wait_until: Option<&str>, timeout_ms: Option<f64>) -> PyResult<String> {
-        self.navigate_history(1, wait_until, timeout_ms)
+    #[pyo3(signature = (wait_until=None, timeout_ms=None, cancel=None))]
+    fn go_forward(
+        &self,
+        py: Python<'_>,
+        wait_until: Option<&str>,
+        timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<String> {
+        self.navigate_history(
+            py,
+            1,
+            wait_until,
+            timeout_ms,
+            cancel.map(|c| c.token.clone()),
+        )
     }
 
     #[pyo3(signature = (locator_json, index, body, timeout_ms=None))]
@@ -46458,12 +47106,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         Ok(base64_data)
     }
 
-    #[pyo3(signature = (request_id, timeout_ms=None))]
+    #[pyo3(signature = (request_id, timeout_ms=None, cancel=None))]
     fn response_body(
         &self,
         py: Python<'_>,
         request_id: &str,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
         let page = Arc::clone(&self.inner);
         let request_id = request_id.to_string();
@@ -46471,8 +47120,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let browser = Arc::clone(&page.browser);
         let client = Arc::clone(&browser.client);
         let session_id = page.session_id.clone();
+        let cancel = cancel.map(|c| c.token.clone());
         py.detach(move || {
-            browser.block_on(async move {
+            browser.block_on(cancelable(cancel, async move {
                 let deadline = tokio::time::Instant::now() + timeout;
                 let mut last_error = None;
                 loop {
@@ -46495,11 +47145,11 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         Ok(result) => return Ok(result.to_string()),
                         Err(error) => {
                             last_error = Some(error);
-                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            tokio::time::sleep(Duration::from_millis(20).min(remaining)).await;
                         }
                     }
                 }
-            })
+            }))
         })
         .map_err(py_err)
     }
@@ -46984,9 +47634,14 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                             continue;
                         }
                     }
+                    let root = info["parentFrameId"]
+                        .as_str()
+                        .or_else(|| info["parentId"].as_str())
+                        .or(opener)
+                        .unwrap_or(&opener_target_id);
                     if let Ok(worker) = attach_existing_worker(
                         Arc::clone(&browser_for_task),
-                        Some(Arc::clone(&page_for_task)),
+                        Some((Arc::clone(&page_for_task), root.into())),
                         target_id.to_string(),
                         url,
                         timeout,
@@ -48580,112 +49235,39 @@ impl PyPage {
 
     fn navigate_history(
         &self,
+        py: Python<'_>,
         offset: i64,
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
+        cancel: Option<CancelToken>,
     ) -> PyResult<String> {
         let page = Arc::clone(&self.inner);
-        let wait_until = wait_until.unwrap_or("load").to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                let deadline = OperationDeadline::new(timeout);
-                let history = client
-                    .send(
-                        "Page.getNavigationHistory",
-                        json!({}),
-                        Some(&session_id),
-                        deadline.remaining()?,
-                    )
-                    .await?;
-                let current_index = history
-                    .get("currentIndex")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| {
-                        RwError::Message(
-                            "CDP did not return a navigation history index".to_string(),
-                        )
-                    })?;
-                let target_index = current_index + offset;
-                let entries = history
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        RwError::Message(
-                            "CDP did not return navigation history entries".to_string(),
-                        )
-                    })?;
-                if target_index < 0 || target_index as usize >= entries.len() {
-                    return Ok(Value::Null.to_string());
-                }
-                let navigation_frame_id = if wait_until == "commit" {
-                    page.main_frame_id.lock().unwrap().clone()
-                } else {
-                    Some(
-                        page.main_frame_id(&client, &session_id, deadline.remaining()?)
-                            .await?,
-                    )
-                };
-                let entry_id = entries[target_index as usize]
-                    .get("id")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| {
-                        RwError::Message(
-                            "CDP did not return a navigation history entry id".to_string(),
-                        )
-                    })?;
-                let target_url = entries[target_index as usize]
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let (mut events, event_cursor) = client.subscribe_with_cursor();
-                let restore_initiation_cursor = send_history_entry_navigation(
-                    &client,
-                    entry_id,
-                    &session_id,
-                    deadline.remaining()?,
-                )
-                .await?;
-                let response = wait_for_navigation(
-                    &client,
-                    &mut events,
-                    event_cursor,
-                    Some(restore_initiation_cursor),
-                    &session_id,
-                    &wait_until,
-                    navigation_frame_id.as_deref(),
-                    None,
-                    target_url.as_deref(),
-                    target_url.as_deref(),
-                    true,
-                    if offset < 0 {
-                        "Page.go_back"
-                    } else {
-                        "Page.go_forward"
-                    },
-                    deadline,
-                )
-                .await?;
-                if response.same_document {
-                    return Ok(Value::Null.to_string());
-                }
-                // A restored document can have a cached response in the binding.
-                Ok(response
-                    .response
-                    .unwrap_or_else(|| {
-                        json!({ "cached_response_url": target_url.as_deref().map(url_without_fragment) })
-                    })
-                    .to_string())
-            })
-            .map_err(|error| normalize_navigation_timeout(error, OperationDeadline::new(timeout)))
-            .map_err(py_err)
+        wait_with_signals(
+            py,
+            &browser,
+            cancelable(
+                cancel,
+                page_history_observed_async(
+                    Arc::clone(&page),
+                    Arc::clone(&browser.client),
+                    page.session_id.clone(),
+                    offset,
+                    wait_until.unwrap_or("load").to_owned(),
+                    BrowserInner::command_timeout(timeout_ms),
+                ),
+            ),
+        )
+        .map(|result| result.navigation.response_json)
     }
 
     fn evaluate_expression(&self, expression: &str, timeout_ms: Option<f64>) -> RwResult<String> {
-        evaluate_expression_for_page(Arc::clone(&self.inner), expression.to_string(), timeout_ms)
+        evaluate_expression_for_page(
+            Arc::clone(&self.inner),
+            expression.to_string(),
+            timeout_ms,
+            None,
+        )
     }
 
     /// Evaluates `expression` in the main frame and returns a remote handle.
@@ -49395,7 +49977,7 @@ impl RustwrightNavigationHarness {
             registry_generation: 0,
             session_id: "page-session".to_owned(),
             context_id: None,
-            main_frame_id: Mutex::new(None),
+            main_frame_id: Arc::new(Mutex::new(None)),
             navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
             frame_state: Mutex::new(PageFrameState::new("page-session".to_owned())),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
@@ -49416,6 +49998,16 @@ impl RustwrightNavigationHarness {
             crashed: AtomicBool::new(false),
             close_target_on_drop: AtomicBool::new(false),
         });
+        {
+            let mut log = event_log.lock().unwrap();
+            log.documents.register(&page.session_id, &page.target_id);
+            let tree =
+                json!({"frame":{"id":"frame-main","loaderId":"initial","url":"about:blank"}});
+            log.documents.tree(&page.session_id, &tree, 0, 0);
+            log.documents.take_attachments(&page.session_id);
+            log.documents.page(&page.session_id).unwrap().root_id =
+                Some(page.main_frame_id.clone());
+        }
         Self {
             page: RustwrightPage { inner: page },
             write_rx,
@@ -49453,11 +50045,15 @@ impl RustwrightNavigationHarness {
     }
 
     pub fn reply(&self, command: &Value, result: Value) {
-        dispatch_cdp_payload(
+        dispatch_cdp_payload_with_diagnostics(
             json!({ "id": command["id"], "result": result }),
             Arc::clone(&self.pending),
+            self.page.inner.browser.client.outstanding.clone(),
             self.events.clone(),
             Arc::clone(&self.event_log),
+            self.page.inner.browser.client.traffic_log.clone(),
+            self.page.inner.browser.client.runtime_state.clone(),
+            None,
         );
     }
 
@@ -51369,57 +51965,8 @@ impl RustwrightPage {
         timeout: Duration,
         cancel: Option<&CancelToken>,
     ) -> RwResult<String> {
-        let page = Arc::clone(&self.inner);
-        let wait_until = wait_until.unwrap_or("load").to_string();
-        validate_navigation_wait_state(&wait_until)?;
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        let operation_client = Arc::clone(&client);
-        let operation_session_id = session_id.clone();
-        let result = browser.block_on_raw(cancelable_navigation(
-            client,
-            session_id,
-            cancel.cloned(),
-            async move {
-                let deadline = OperationDeadline::new(timeout);
-                let mut events = operation_client.subscribe();
-                loop {
-                    match operation_client
-                        .send(
-                            "Page.reload",
-                            json!({}),
-                            Some(&operation_session_id),
-                            deadline.remaining()?,
-                        )
-                        .await
-                    {
-                        Ok(_) => break,
-                        Err(error) if is_page_not_attached_error(&error) => {
-                            wait_for_page_attachment_signal(
-                                &mut events,
-                                &operation_session_id,
-                                deadline,
-                            )
-                            .await?;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                if wait_until != "commit" {
-                    wait_for_load_state(
-                        &operation_client,
-                        &mut events,
-                        &operation_session_id,
-                        &wait_until,
-                        deadline.remaining()?,
-                    )
-                    .await?;
-                }
-                Ok(Value::Null.to_string())
-            },
-        ));
-        result.map_err(|error| normalize_navigation_timeout(error, OperationDeadline::new(timeout)))
+        self.reload_with_cancel_observed(wait_until, timeout, cancel)?;
+        Ok(Value::Null.to_string())
     }
 
     pub fn reload_with_cancel_observed(
@@ -51450,74 +51997,28 @@ impl RustwrightPage {
         ))
     }
 
+    #[doc(hidden)]
+    pub fn watch_document(&self, timeout: Duration) -> RwResult<RustwrightDocumentWatch> {
+        RustwrightDocumentWatch::new(&self.inner, None, false, OperationDeadline::new(timeout))
+    }
+
     pub fn wait_for_load_state(&self, state: &str, timeout: Duration) -> RwResult<()> {
         self.wait_for_load_state_with_cancel(state, timeout, None)
     }
 
-    /// Waits until the document of the page has the load state. `commit` returns at once: a
-    /// page always has a committed document. `timeout` limits the whole wait.
+    /// Waits for the current document and its descendants to reach the requested state.
     pub fn wait_for_load_state_with_cancel(
         &self,
         state: &str,
         timeout: Duration,
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
-        if validate_navigation_wait_state(state).is_err() {
-            return Err(RwError::InvalidInput(
-                "load state must be load, domcontentloaded, networkidle, or commit".to_string(),
-            ));
-        }
-        if state == "commit" {
-            return Ok(());
-        }
-        let page = Arc::clone(&self.inner);
-        let state = state.to_string();
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        let deadline = OperationDeadline::new(timeout);
-        browser
-            .block_on_raw(cancelable(cancel.cloned(), async move {
-                let mut events = client.subscribe();
-                let ready_state = client
-                    .send(
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": "document.readyState",
-                            "returnByValue": true,
-                        }),
-                        Some(&session_id),
-                        deadline.remaining()?,
-                    )
-                    .await?
-                    .pointer("/result/value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let already_reached = match state.as_str() {
-                    "load" | "networkidle" => ready_state == "complete",
-                    "domcontentloaded" => {
-                        matches!(ready_state.as_str(), "interactive" | "complete")
-                    }
-                    _ => false,
-                };
-                if !already_reached {
-                    return wait_for_load_state(
-                        &client,
-                        &mut events,
-                        &session_id,
-                        &state,
-                        deadline.remaining()?,
-                    )
-                    .await;
-                }
-                if state == "networkidle" {
-                    wait_for_quiet_time_after_load(deadline).await?;
-                }
-                Ok(())
-            }))
-            // Each part has the time that is left. The error names the whole limit.
-            .map_err(|error| normalize_navigation_timeout(error, deadline))
+        let state = LoadState::parse(state)?;
+        let page = &self.inner;
+        page.browser.block_on_raw(cancelable(
+            cancel.cloned(),
+            wait_for_document_state(page, None, state, OperationDeadline::new(timeout)),
+        ))
     }
 
     pub fn title(&self, timeout_ms: Option<f64>) -> RwResult<String> {
@@ -52287,123 +52788,8 @@ return waitForScrollSettle();
         timeout: Duration,
         cancel: Option<&CancelToken>,
     ) -> RwResult<(bool, String)> {
-        let page = Arc::clone(&self.inner);
-        let wait_until = wait_until.unwrap_or("load").to_string();
-        validate_navigation_wait_state(&wait_until)?;
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        let operation_client = Arc::clone(&client);
-        let operation_session_id = session_id.clone();
-        let result = browser.block_on_raw(cancelable_navigation(
-            client,
-            session_id,
-            cancel.cloned(),
-            async move {
-                let deadline = OperationDeadline::new(timeout);
-                let history = operation_client
-                    .send(
-                        "Page.getNavigationHistory",
-                        json!({}),
-                        Some(&operation_session_id),
-                        deadline.remaining()?,
-                    )
-                    .await?;
-                let current_index = history
-                    .get("currentIndex")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| RwError::Cdp {
-                        method: "Page.getNavigationHistory".to_string(),
-                        message: "response did not include currentIndex".to_string(),
-                    })?;
-                let target_index = current_index + offset;
-                let entries = history
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| RwError::Cdp {
-                        method: "Page.getNavigationHistory".to_string(),
-                        message: "response did not include entries".to_string(),
-                    })?;
-                if target_index < 0 || target_index as usize >= entries.len() {
-                    return Ok((false, Value::Null.to_string()));
-                }
-                let navigation_frame_id = if wait_until == "commit" {
-                    page.main_frame_id.lock().unwrap().clone()
-                } else {
-                    Some(
-                        page.main_frame_id(
-                            &operation_client,
-                            &operation_session_id,
-                            deadline.remaining()?,
-                        )
-                        .await?,
-                    )
-                };
-                let entry = &entries[target_index as usize];
-                let entry_id =
-                    entry
-                        .get("id")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| RwError::Cdp {
-                            method: "Page.getNavigationHistory".to_string(),
-                            message: "entry did not include id".to_string(),
-                        })?;
-                let target_url = entry
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let (mut events, event_cursor) = operation_client.subscribe_with_cursor();
-                let restore_initiation_cursor = send_history_entry_navigation(
-                    &operation_client,
-                    entry_id,
-                    &operation_session_id,
-                    deadline.remaining()?,
-                )
-                .await?;
-                let response = wait_for_navigation(
-                    &operation_client,
-                    &mut events,
-                    event_cursor,
-                    Some(restore_initiation_cursor),
-                    &operation_session_id,
-                    &wait_until,
-                    navigation_frame_id.as_deref(),
-                    None,
-                    target_url.as_deref(),
-                    target_url.as_deref(),
-                    true,
-                    if offset < 0 {
-                        "Page.go_back"
-                    } else {
-                        "Page.go_forward"
-                    },
-                    deadline,
-                )
-                .await?;
-                if !response.same_document && wait_until != "commit" {
-                    settle_history_navigation(
-                        &page,
-                        &operation_client,
-                        &mut events,
-                        &operation_session_id,
-                        &wait_until,
-                        deadline,
-                    )
-                    .await?;
-                }
-                if let (Some(frame_id), Some(target_url)) =
-                    (navigation_frame_id.as_deref(), target_url.as_deref())
-                {
-                    page.record_history_navigation_url(
-                        frame_id,
-                        target_url,
-                        restore_initiation_cursor,
-                    );
-                }
-                Ok((true, response.response.unwrap_or(Value::Null).to_string()))
-            },
-        ));
-        result.map_err(|error| normalize_navigation_timeout(error, OperationDeadline::new(timeout)))
+        let result = self.navigate_history_observed(offset, wait_until, timeout, cancel)?;
+        Ok((result.had_entry, result.navigation.response_json))
     }
 
     fn evaluate_locator_json(
@@ -53815,71 +54201,23 @@ async fn wait_for_page_attachment_signal(
     }
 }
 
-async fn settle_history_navigation(
-    page: &PageInner,
-    client: &CdpClient,
-    events: &mut broadcast::Receiver<Value>,
-    session_id: &str,
-    wait_until: &str,
-    deadline: OperationDeadline,
-) -> RwResult<()> {
-    if session_id != page.session_id {
-        return Err(RwError::Message(
-            "history navigation settlement requires the page's main session".to_string(),
-        ));
-    }
-    loop {
-        let ready_state = client
-            .send(
-                "Runtime.evaluate",
-                json!({
-                    "expression": "document.readyState",
-                    "returnByValue": true,
-                }),
-                Some(session_id),
-                deadline.remaining()?,
-            )
-            .await;
-        match ready_state {
-            Ok(result) => {
-                let ready_state = result
-                    .pointer("/result/value")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let ready = match wait_until {
-                    "domcontentloaded" => matches!(ready_state, "interactive" | "complete"),
-                    "load" | "networkidle" => ready_state == "complete",
-                    _ => true,
-                };
-                if ready {
-                    match client
-                        .send(
-                            "Page.getFrameTree",
-                            json!({}),
-                            Some(session_id),
-                            deadline.remaining()?,
-                        )
-                        .await
-                    {
-                        Ok(_) => return Ok(()),
-                        Err(error) if is_page_not_attached_error(&error) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
-            Err(error)
-                if is_locator_wait_context_loss(&error) || is_page_not_attached_error(&error) => {}
-            Err(error) => return Err(error),
+impl LoadState {
+    fn parse(state: &str) -> RwResult<Self> {
+        use LoadState::*;
+        match state {
+            "commit" => Ok(Commit),
+            "domcontentloaded" => Ok(DomContentLoaded),
+            "load" => Ok(Load),
+            "networkidle" => Ok(NetworkIdle),
+            _ => Err(RwError::InvalidInput(
+                "load state must be load, domcontentloaded, networkidle, or commit".to_owned(),
+            )),
         }
-        wait_for_page_attachment_signal(events, session_id, deadline).await?;
     }
 }
 
 fn validate_navigation_wait_state(state: &str) -> RwResult<()> {
-    if matches!(
-        state,
-        "load" | "domcontentloaded" | "networkidle" | "commit"
-    ) {
+    if LoadState::parse(state).is_ok() {
         Ok(())
     } else {
         Err(RwError::InvalidInput(
@@ -54182,11 +54520,35 @@ async fn attach_existing_page_unregistered(
     .await?;
     session_cleanup.set_session(session_id.clone());
     let session_guard = AttachedSessionGuard::new(session_cleanup);
-    let (page_events, event_stream_start_cursor) = browser.client.subscribe_with_cursor();
-    if new_target {
-        initialize_new_page_session(&browser, &session_id).await?;
+    let main_frame_id = Arc::new(Mutex::new(None));
+    let (page_events, event_stream_start_cursor) = {
+        let mut log = browser.client.event_log.lock().unwrap();
+        let address = if new_target {
+            "about:blank".to_owned()
+        } else {
+            log.events
+                .iter()
+                .rev()
+                .find_map(|entry| {
+                    let event = &entry.event;
+                    (event["method"] == "Target.attachedToTarget"
+                        && event["params"]["sessionId"] == session_id)
+                        .then(|| event["params"]["targetInfo"]["url"].as_str())
+                        .flatten()
+                })
+                .unwrap_or_default()
+                .to_owned()
+        };
+        log.documents.register(&session_id, &target_id);
+        let cursor = log.cursor();
+        log.documents.attached(&session_id, cursor, &address);
+        log.documents.page(&session_id)?.root_id = Some(main_frame_id.clone());
+        (browser.client.subscribe(), log.cursor())
+    };
+    let initial_tree = if new_target {
+        initialize_new_page_session(&browser, &session_id).await?
     } else {
-        let version = initialize_attached_page_session(&browser, &session_id).await?;
+        let (tree, version) = initialize_attached_page_session(&browser, &session_id).await?;
         startup_timing::measure_phase_async(
             browser.startup_probe.as_deref(),
             startup_timing::Phase::PageStealth,
@@ -54201,7 +54563,8 @@ async fn attach_existing_page_unregistered(
             enable_page_iframe_auto_attach(&browser.client, &session_id, Duration::from_secs(5)),
         )
         .await?;
-    }
+        tree
+    };
     let page_inner = startup_timing::measure_phase_async(
         browser.startup_probe.as_deref(),
         startup_timing::Phase::PageStateAndFrameTree,
@@ -54213,7 +54576,7 @@ async fn attach_existing_page_unregistered(
                 registry_generation,
                 session_id: session_id.clone(),
                 context_id,
-                main_frame_id: Mutex::new(None),
+                main_frame_id,
                 navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
                 frame_state: Mutex::new(PageFrameState::new(session_id.clone())),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
@@ -54244,8 +54607,15 @@ async fn attach_existing_page_unregistered(
                 event_stream_start_cursor,
                 &session_id,
             );
-            let _ =
-                ensure_frame_tree_session(&page_inner, &session_id, Duration::from_secs(5)).await;
+            let _ = install_initial_tree(&page_inner, &session_id, initial_tree).await;
+            browser
+                .client
+                .event_log
+                .lock()
+                .unwrap()
+                .documents
+                .page(&session_id)?
+                .finish_setup(new_target);
             Ok::<_, RwError>(page_inner)
         },
     )
@@ -54259,7 +54629,7 @@ async fn attach_existing_page_unregistered(
 #[cfg(feature = "python")]
 async fn attach_existing_worker(
     browser: Arc<BrowserInner>,
-    page: Option<Arc<PageInner>>,
+    owner: Option<(Arc<PageInner>, String)>,
     target_id: String,
     url: String,
     timeout: Duration,
@@ -54278,9 +54648,18 @@ async fn attach_existing_worker(
         .and_then(Value::as_str)
         .ok_or_else(|| RwError::Message("CDP did not return a worker sessionId".to_string()))?
         .to_string();
-    if let Some(page) = &page {
-        page_history::register_worker(page, &session_id, &target_id);
-    }
+    let page = owner.map(|(page, root)| {
+        browser.client.event_log.lock().unwrap().documents.attach(
+            &page.session_id,
+            &session_id,
+            &root,
+            true,
+            None,
+        );
+        page_history::register_worker(&page, &session_id, &target_id);
+        prepare_worker_resume(&browser.client, &session_id, timeout, false);
+        page
+    });
     install_worker_stealth_defaults(&browser.client, &session_id).await?;
     Ok(PyWorker {
         browser,
@@ -54485,26 +54864,44 @@ fn claim_manual_attached_iframe_session(
     target_url: Option<String>,
 ) -> Option<FrameSessionOwnershipClaim> {
     with_live_page_retention(page, || {
+        let mut log = page.browser.client.event_log.lock().unwrap();
         let mut state = page.frame_state.lock().unwrap();
-        match state.claim_manual_session_for_frame(frame_id, child_session_id) {
-            FrameSessionOwnershipClaim::Existing(pin) => FrameSessionOwnershipClaim::Existing(pin),
-            FrameSessionOwnershipClaim::Claimed(pin) => {
-                state.record_frame(
-                    frame_id.to_string(),
-                    parent_frame_id,
-                    None,
-                    None,
-                    child_session_id.to_string(),
-                );
-                state.seed_attached_frame_metadata(frame_id, &pin, target_name, target_url);
-                FrameSessionOwnershipClaim::Claimed(pin)
-            }
+        if let Some(pin) = state
+            .session_pin_for_frame(frame_id)
+            .filter(|pin| state.session_pin_still_owns_frame(frame_id, pin))
+        {
+            return Some(FrameSessionOwnershipClaim::Existing(pin));
         }
+        if !log.documents.attach(
+            &page.session_id,
+            child_session_id,
+            frame_id,
+            false,
+            parent_frame_id.as_deref(),
+        ) {
+            return None;
+        }
+        let cursor = log.cursor();
+        log.documents.attached(
+            child_session_id,
+            cursor,
+            target_url.as_deref().unwrap_or_default(),
+        );
+        let pin = state.record_session_for_frame(frame_id, child_session_id);
+        state.record_frame(
+            frame_id.into(),
+            parent_frame_id,
+            None,
+            None,
+            child_session_id.into(),
+        );
+        state.seed_attached_frame_metadata(frame_id, &pin, target_name, target_url);
+        Some(FrameSessionOwnershipClaim::Claimed(pin))
     })
+    .flatten()
 }
 
 #[cfg(test)]
-
 fn register_attached_iframe_session(
     page: &Arc<PageInner>,
     frame_id: String,
@@ -54570,17 +54967,42 @@ fn register_attached_iframe_session_at_sequence(
     Ok(Some(session_pin))
 }
 
-const DEFAULT_ATTACHED_SESSION_DOMAINS: [&str; 3] = ["Page.enable", "DOM.enable", "Network.enable"];
+fn queue_session_domains(
+    client: &CdpClient,
+    session: &str,
+    timeout: Duration,
+) -> (
+    [RwResult<QueuedCdpCommand>; 3],
+    RwResult<QueuedCdpCommand>,
+    RwResult<QueuedCdpCommand>,
+) {
+    let enqueue = |method, params| client.enqueue(method, params, Some(session), timeout);
+    let page = enqueue("Page.enable", json!({}));
+    let tree = enqueue("Page.getFrameTree", json!({}));
+    let replay = enqueue("Page.setLifecycleEventsEnabled", json!({"enabled":true}));
+    (
+        [
+            page,
+            enqueue("DOM.enable", json!({})),
+            enqueue("Network.enable", json!({})),
+        ],
+        tree,
+        replay,
+    )
+}
 
 // Only a target protected by CreatedTargetGuard can run later mutations
 // before an earlier command has succeeded.
-async fn initialize_new_page_session(browser: &BrowserInner, session_id: &str) -> RwResult<()> {
+async fn initialize_new_page_session(
+    browser: &BrowserInner,
+    session_id: &str,
+) -> RwResult<QueuedCdpCommand> {
     let client = &browser.client;
     let probe = browser.startup_probe.as_deref();
     let parent = Some(startup_timing::ParentPhase::PageCreate);
     let timeout = Duration::from_secs(5);
     let enqueue = |method: &str, params| client.enqueue(method, params, Some(session_id), timeout);
-    let domains = DEFAULT_ATTACHED_SESSION_DOMAINS.map(|method| enqueue(method, json!({})));
+    let (domains, tree, _replay) = queue_session_domains(client, session_id, timeout);
     let binding = enqueue_action_dispatch_binding(client, session_id, timeout);
     let focus = enqueue_focus_emulation(client, session_id, timeout);
     let chooser = enqueue_file_chooser_intercept(client, session_id, timeout);
@@ -54696,7 +55118,7 @@ async fn initialize_new_page_session(browser: &BrowserInner, session_id: &str) -
         // A missing optional reply must not delay attachment.
         let _ = focus.command.response.try_recv();
     }
-    Ok(())
+    tree
 }
 
 struct PendingBrowserVersion {
@@ -54707,18 +55129,18 @@ struct PendingBrowserVersion {
 async fn initialize_attached_page_session(
     browser: &BrowserInner,
     session_id: &str,
-) -> RwResult<Option<PendingBrowserVersion>> {
+) -> RwResult<(QueuedCdpCommand, Option<PendingBrowserVersion>)> {
     let client = &browser.client;
     let startup_probe = browser.startup_probe.as_deref();
     let timeout = Duration::from_secs(5);
-    startup_timing::measure_phase_async(
+    let tree = startup_timing::measure_phase_async(
         startup_probe,
         startup_timing::Phase::PageDomains,
         Some(startup_timing::ParentPhase::PageCreate),
         enable_attached_session_domains(client, session_id, timeout),
     )
     .await?;
-    startup_timing::measure_phase_async(
+    let version = startup_timing::measure_phase_async(
         startup_probe,
         startup_timing::Phase::PageOptionalAttach,
         Some(startup_timing::ParentPhase::PageCreate),
@@ -54727,21 +55149,18 @@ async fn initialize_attached_page_session(
             finish_attached_page_session_initialization(browser, session_id, timeout).await
         },
     )
-    .await
+    .await?;
+    Ok((tree, version))
 }
 
 async fn enable_attached_session_domains(
     client: &Arc<CdpClient>,
     session_id: &str,
     timeout: Duration,
-) -> RwResult<()> {
-    try_join_all(
-        DEFAULT_ATTACHED_SESSION_DOMAINS
-            .into_iter()
-            .map(|method| client.send(method, json!({}), Some(session_id), timeout)),
-    )
-    .await
-    .map(|_| ())
+) -> RwResult<QueuedCdpCommand> {
+    let (domains, tree, _replay) = queue_session_domains(client, session_id, timeout);
+    try_join_all(domains.map(|command| async move { command?.wait().await })).await?;
+    tree
 }
 
 async fn finish_attached_page_session_initialization(
@@ -54822,7 +55241,9 @@ async fn register_page_owned_iframes_from_event_log(page: &PageInner) -> bool {
             match event.get("method").and_then(Value::as_str) {
                 Some("Target.attachedToTarget") => {
                     let target_info = event.pointer("/params/targetInfo").unwrap_or(&Value::Null);
-                    if target_info.get("type").and_then(Value::as_str) != Some("iframe") {
+                    if event["__rustwright_rejected_frame"] == true
+                        || target_info.get("type").and_then(Value::as_str) != Some("iframe")
+                    {
                         continue;
                     }
                     let Some(parent_session_id) = event.get("sessionId").and_then(Value::as_str)
@@ -55577,9 +55998,10 @@ async fn setup_attached_iframe_session(
     };
     let active_page = ensure_live()?;
     let client = Arc::clone(&active_page.browser.client);
-    drop(active_page);
     let child_session_id = &session_pin.session_id;
-    enable_attached_session_domains(&client, child_session_id, Duration::from_secs(5)).await?;
+    drop(active_page);
+    let tree =
+        enable_attached_session_domains(&client, child_session_id, Duration::from_secs(5)).await?;
     let active_page = ensure_live()?;
     let Some(true) = with_live_page_retention(&active_page, || {
         if !iframe_session_is_live(&active_page, &frame_id, &session_pin) {
@@ -55631,7 +56053,7 @@ async fn setup_attached_iframe_session(
     .await?;
     drop(active_page);
     let active_page = ensure_live()?;
-    ensure_frame_tree_session(&active_page, child_session_id, Duration::from_secs(5)).await?;
+    install_initial_tree(&active_page, child_session_id, tree).await?;
     ensure_live()?;
     Ok(())
 }
@@ -55658,12 +56080,7 @@ async fn setup_attached_iframe_session_with_timeout(
         };
         pin
     };
-    try_join_all(
-        DEFAULT_ATTACHED_SESSION_DOMAINS
-            .into_iter()
-            .map(|method| client.send(method, json!({}), Some(&child_session_id), timeout)),
-    )
-    .await?;
+    enable_attached_session_domains(&client, &child_session_id, timeout).await?;
     {
         let mut state = page.frame_state.lock().unwrap();
         if !state.session_pin_still_owns_frame(&frame_id, &pin) {
@@ -55861,6 +56278,52 @@ fn advance_observation_event_cursor(page: &PageInner, cursor: u64) {
         .fetch_max(cursor, Ordering::SeqCst);
 }
 
+fn dispatch_frame_detaches(page: &Arc<PageInner>) {
+    let client = &page.browser.client;
+    let pending = {
+        let mut log = client.event_log.lock().unwrap();
+        let Ok(docs) = log.documents.page(&page.session_id) else {
+            return;
+        };
+        std::mem::take(&mut docs.decisions)
+    };
+    for (frame, (session, parent)) in pending {
+        page.browser.runtime.handle().spawn(decide_frame_detach(
+            page.clone(),
+            frame,
+            session,
+            parent,
+        ));
+    }
+}
+
+async fn decide_frame_detach(page: Arc<PageInner>, frame: String, session: String, parent: String) {
+    let client = &page.browser.client;
+    let _ = client
+        .send(
+            "Page.enable",
+            json!({}),
+            Some(&parent),
+            Duration::from_secs(5),
+        )
+        .await;
+    let removed = {
+        let mut log = client.event_log.lock().unwrap();
+        let cursor = log.cursor();
+        if !log.documents.ended(&session) {
+            return;
+        }
+        let Ok(docs) = log.documents.page(&page.session_id) else {
+            return;
+        };
+        if !docs.confirm_detach(&frame, &session, cursor) {
+            return;
+        }
+        page.frame_state.lock().unwrap().remove_frame(&frame)
+    };
+    page.iframe_setup_tasks.abort_generations(removed);
+}
+
 fn spawn_page_sequence_gated_event_listener(
     page: Weak<PageInner>,
     mut events: broadcast::Receiver<Value>,
@@ -55869,6 +56332,7 @@ fn spawn_page_sequence_gated_event_listener(
         let Some(initial_page) = page.upgrade() else {
             return;
         };
+        dispatch_frame_detaches(&initial_page);
         drop(initial_page);
         loop {
             let event = match events.recv().await {
@@ -55909,6 +56373,7 @@ fn spawn_page_sequence_gated_event_listener(
                 }
             }
             handle_page_oopif_event(Arc::clone(&page), event).await;
+            dispatch_frame_detaches(&page);
             if let Some(sequence) = event_sequence {
                 advance_contiguous_progress_after_live_event(&page, sequence);
                 advance_observation_event_cursor(&page, sequence.saturating_add(1));
@@ -56330,22 +56795,53 @@ async fn wait_for_worker_forwarding_capture(
         }
     }
 }
+fn prepare_worker_resume(
+    client: &CdpClient,
+    session: &str,
+    timeout: Duration,
+    browser: bool,
+) -> bool {
+    // The reader queues the target before it records the attachment under this gate.
+    let first = {
+        let gate = client.retention_gate();
+        let Some(_guard) = gate.lock_for_write() else {
+            return false;
+        };
+        client
+            .event_log
+            .lock()
+            .unwrap()
+            .documents
+            .claim_worker(session, browser)
+    };
+    let Some(first) = first else {
+        return false;
+    };
+    if first {
+        let _ = client.enqueue("Network.enable", json!({}), Some(session), timeout);
+    }
+    true
+}
+
 async fn resume_worker_after_claim(
     page: &PageInner,
     session_id: &str,
     timeout: Duration,
 ) -> RwResult<()> {
-    let result = page
-        .browser
-        .client
-        .send(
-            "Runtime.runIfWaitingForDebugger",
-            json!({}),
-            Some(session_id),
-            timeout,
-        )
-        .await
-        .map(|_| ());
+    let result = if !prepare_worker_resume(&page.browser.client, session_id, timeout, false) {
+        Ok(())
+    } else {
+        page.browser
+            .client
+            .send(
+                "Runtime.runIfWaitingForDebugger",
+                json!({}),
+                Some(session_id),
+                timeout,
+            )
+            .await
+            .map(|_| ())
+    };
     let Some(result) = with_live_page_retention(page, || {
         let mut state = page.frame_state.lock().unwrap();
         match result {
@@ -56486,17 +56982,17 @@ enum PageEnd {
 /// The end of the page that an event reports, if it reports one: the target of the page
 /// closed or crashed, or its session detached.
 fn page_end_from_cdp(page: &PageInner, event: &Value) -> Option<PageEnd> {
-    let targets_page = || {
-        event.pointer("/params/targetId").and_then(Value::as_str) == Some(page.target_id.as_str())
-    };
-    let from_page_session =
-        || event.get("sessionId").and_then(Value::as_str) == Some(page.session_id.as_str());
+    page_end_for_ids(&page.session_id, &page.target_id, event)
+}
+
+fn page_end_for_ids(session: &str, target: &str, event: &Value) -> Option<PageEnd> {
+    let targets_page = || event.pointer("/params/targetId").and_then(Value::as_str) == Some(target);
+    let from_page_session = || event.get("sessionId").and_then(Value::as_str) == Some(session);
     match event.get("method").and_then(Value::as_str)? {
         "Target.targetDestroyed" if targets_page() => Some(PageEnd::Closed),
         "Inspector.detached" if from_page_session() => Some(PageEnd::Closed),
         "Target.detachedFromTarget"
-            if event.pointer("/params/sessionId").and_then(Value::as_str)
-                == Some(page.session_id.as_str()) =>
+            if event.pointer("/params/sessionId").and_then(Value::as_str) == Some(session) =>
         {
             Some(PageEnd::Closed)
         }
@@ -56618,8 +57114,17 @@ async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
             let Some(resume_without_consumer) = with_live_page_retention(&page, || {
                 let mut state = page.frame_state.lock().unwrap();
                 state.arm_worker_resume_handoff(&child_session_id, event_sequence);
-                !state.worker_event_interest()
-                    && state.take_worker_resume_fallback(&child_session_id)
+                let fallback = !state.worker_event_interest()
+                    && state.take_worker_resume_fallback(&child_session_id);
+                drop(state);
+                page.browser
+                    .client
+                    .event_log
+                    .lock()
+                    .unwrap()
+                    .documents
+                    .worker_handoff(&child_session_id);
+                fallback
             }) else {
                 return;
             };
@@ -56636,6 +57141,9 @@ async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
                 });
             }
             spawn_worker_resume_watchdog(Arc::clone(&page), child_session_id);
+            return;
+        }
+        if event["__rustwright_rejected_frame"] == true {
             return;
         }
         if target_type != "iframe" {
@@ -57234,11 +57742,6 @@ mod native_console_record_tests {
 
     #[tokio::test]
     async fn console_capture_is_single_flight_and_replay_windows_are_session_scoped() {
-        assert_eq!(
-            DEFAULT_ATTACHED_SESSION_DOMAINS.as_slice(),
-            &["Page.enable", "DOM.enable", "Network.enable"]
-        );
-
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(8);
@@ -57280,7 +57783,7 @@ mod native_console_record_tests {
             registry_generation: 1,
             session_id: "root-session".to_string(),
             context_id: None,
-            main_frame_id: Mutex::new(None),
+            main_frame_id: Arc::new(Mutex::new(None)),
             navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
             frame_state: Mutex::new(PageFrameState::new("root-session".to_string())),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
@@ -58066,7 +58569,8 @@ fn reconcile_frame_cache_invalidations_locked(
             "Target.attachedToTarget" => {
                 let parent_session_id = event.get("sessionId").and_then(Value::as_str);
                 let target_info = event.pointer("/params/targetInfo").unwrap_or(&Value::Null);
-                if parent_session_id.is_some_and(|session_id| state.owns_session(session_id))
+                if event["__rustwright_rejected_frame"] != true
+                    && parent_session_id.is_some_and(|session_id| state.owns_session(session_id))
                     && target_info.get("type").and_then(Value::as_str) == Some("iframe")
                 {
                     if let Some(parent_session_id) = parent_session_id {
@@ -58286,6 +58790,7 @@ fn reconcile_frame_cache_invalidations_impl_with_hook(
     record_replayed_page_observations(page, reconciliation.replayed_page_observations);
     if listener_gap {
         advance_observation_event_cursor(page, replay_cursor);
+        dispatch_frame_detaches(page);
     }
     page.iframe_setup_tasks
         .abort_generations(reconciliation.removed_setup_generations);
@@ -58389,11 +58894,49 @@ fn materialize_authoritative_frame_node(
     Some(frame_id.to_string())
 }
 
+async fn install_initial_tree(
+    page: &Arc<PageInner>,
+    session_id: &str,
+    tree: QueuedCdpCommand,
+) -> RwResult<()> {
+    let generation = page
+        .frame_state
+        .lock()
+        .unwrap()
+        .frame_cache_refresh_generation(session_id);
+    let result = match generation {
+        Some(generation) => apply_queued_tree(page, session_id, generation, || Ok(tree)).await,
+        None => Ok(()),
+    };
+    // Also settle attachments when setup timed out without a tree reply.
+    let client = &page.browser.client;
+    client
+        .event_log
+        .lock()
+        .unwrap()
+        .deliver_attachments(session_id, &client.events);
+    result
+}
+
 async fn refresh_frame_tree_session_locked(
     page: &Arc<PageInner>,
     session_id: &str,
     generation: u64,
     timeout: Duration,
+) -> RwResult<()> {
+    apply_queued_tree(page, session_id, generation, || {
+        page.browser
+            .client
+            .enqueue("Page.getFrameTree", json!({}), Some(session_id), timeout)
+    })
+    .await
+}
+
+async fn apply_queued_tree(
+    page: &Arc<PageInner>,
+    session_id: &str,
+    generation: u64,
+    queue: impl FnOnce() -> RwResult<QueuedCdpCommand>,
 ) -> RwResult<()> {
     let Some((registered_root, ownership_generation, registered_root_sessions)) = ({
         let state = page.frame_state.lock().unwrap();
@@ -58409,11 +58952,9 @@ async fn refresh_frame_tree_session_locked(
     }) else {
         return Ok(());
     };
-    let (response, command_send_cursor) = page
-        .browser
-        .client
-        .send_with_event_cursor("Page.getFrameTree", json!({}), Some(session_id), timeout)
-        .await?;
+    let command = queue()?;
+    let command_send_cursor = command.cursor;
+    let response = command.wait().await?;
     let Some(root) = response.get("frameTree") else {
         return Ok(());
     };
@@ -58454,12 +58995,16 @@ async fn refresh_frame_tree_session_locked(
             Some(command_send_cursor),
             None,
         );
-        let authoritative_effects = if state.refresh_registration_is_current(
-            session_id,
-            registered_root.as_deref(),
-            ownership_generation,
-            generation,
-        ) {
+        let authoritative_effects = if !state
+            .frame_invalidation_sequences
+            .get(session_id)
+            .is_some_and(|seq| *seq >= command_send_cursor)
+            && state.refresh_registration_is_current(
+                session_id,
+                registered_root.as_deref(),
+                ownership_generation,
+                generation,
+            ) {
             let effects = state.apply_authoritative_frame_tree(session_id, tree);
             if effects.ownership_changed {
                 state.notify_session_update();
@@ -58487,16 +59032,6 @@ async fn refresh_frame_tree_session_locked(
     );
     arm_recovered_attached_iframe_sessions(page, reconciliation.recovered_sessions);
     Ok(())
-}
-
-async fn ensure_frame_tree_session(
-    page: &Arc<PageInner>,
-    session_id: &str,
-    timeout: Duration,
-) -> RwResult<()> {
-    reconcile_frame_cache_invalidations(page);
-    let deadline = OperationDeadline::new(timeout);
-    ensure_frame_tree_session_after_reconcile(page, session_id, deadline, timeout).await
 }
 
 async fn ensure_frame_tree_session_after_reconcile(
@@ -58777,6 +59312,11 @@ async fn settle_attached_target(
         return;
     }
     let timeout = Duration::from_secs(5);
+    if target.target_type == "worker"
+        && !prepare_worker_resume(&client, &target.session_id, timeout, true)
+    {
+        return;
+    }
     if target.target_type == "service_worker" {
         let _ = install_worker_stealth_defaults(&client, &target.session_id).await;
     }
@@ -60430,39 +60970,6 @@ fn is_executable_file(path: &Path) -> bool {
     {
         true
     }
-}
-
-async fn wait_for_load_state(
-    client: &CdpClient,
-    events: &mut broadcast::Receiver<Value>,
-    session_id: &str,
-    state: &str,
-    timeout: Duration,
-) -> RwResult<()> {
-    let _ = client;
-    let deadline = OperationDeadline::new(timeout);
-    let event = if state == "domcontentloaded" {
-        "Page.domContentEventFired"
-    } else {
-        "Page.loadEventFired"
-    };
-    wait_for_event(events, session_id, &[event], timeout).await?;
-    if state == "networkidle" {
-        wait_for_quiet_time_after_load(deadline).await?;
-    }
-    Ok(())
-}
-
-/// The quiet time of `networkidle` after the load: 500 ms. This wait does not look at the
-/// requests that are open. The quiet time is part of the wait, so the limit applies to it.
-async fn wait_for_quiet_time_after_load(deadline: OperationDeadline) -> RwResult<()> {
-    let quiet = Duration::from_millis(500);
-    let remaining = deadline.remaining()?;
-    tokio::time::sleep(remaining.min(quiet)).await;
-    if remaining < quiet {
-        return Err(navigation_timeout(deadline));
-    }
-    Ok(())
 }
 
 #[derive(Clone)]
@@ -62578,87 +63085,6 @@ async fn target_exists(
         .is_ok()
 }
 
-async fn wait_for_frame_navigation(
-    client: &CdpClient,
-    events: &mut broadcast::Receiver<Value>,
-    cursor: &mut u64,
-    session_id: &str,
-    frame_id: Option<&str>,
-    timeout: Duration,
-) -> RwResult<Value> {
-    let deadline = OperationDeadline::new(timeout);
-    loop {
-        {
-            let log = client.event_log.lock().unwrap();
-            if let Some(event) = log.next_frame_navigation(cursor, session_id, frame_id)? {
-                if let Some(payload) = frame_navigation_payload(event) {
-                    return Ok(payload);
-                }
-                continue;
-            }
-        }
-        wait_for_navigation_log_change(events, deadline).await?;
-    }
-}
-
-// Chrome reports documentOpened before the write returns. Without that event
-// or a continuous log, the caller must check the document directly.
-#[cfg(any(feature = "python", test))]
-async fn wait_for_opened_document(
-    client: &CdpClient,
-    events: &mut broadcast::Receiver<Value>,
-    cursor: &mut u64,
-    session_id: &str,
-    state: &str,
-    timeout: Duration,
-) -> RwResult<bool> {
-    let deadline = OperationDeadline::new(timeout);
-    let mut opened = false;
-    loop {
-        {
-            let log = client.event_log.lock().unwrap();
-            if *cursor < log.oldest_seq() {
-                return Ok(false);
-            }
-            let mut ready = false;
-            for (_, event) in log.iter_since(*cursor) {
-                if event["sessionId"] != session_id {
-                    continue;
-                }
-                match event["method"].as_str() {
-                    Some("Page.documentOpened" | "Page.frameNavigated")
-                        if main_frame_event_id(event).is_some() =>
-                    {
-                        opened |= event["method"] == "Page.documentOpened";
-                        ready = false;
-                    }
-                    Some("Page.domContentEventFired") if state == "domcontentloaded" => {
-                        ready = opened;
-                    }
-                    Some("Page.loadEventFired") => ready = opened,
-                    _ => {}
-                }
-            }
-            *cursor = log.cursor();
-            if !opened || ready {
-                return Ok(ready);
-            }
-        }
-        wait_for_navigation_log_change(events, deadline).await?;
-    }
-}
-
-async fn wait_for_navigation_log_change(
-    events: &mut broadcast::Receiver<Value>,
-    deadline: OperationDeadline,
-) -> RwResult<()> {
-    match tokio::time::timeout(deadline.remaining()?, events.recv()).await {
-        Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => Ok(()),
-        Ok(Err(_)) => Err(RwError::TargetClosed(TargetClosedKind::Page)),
-        Err(_) => Err(navigation_timeout(deadline)),
-    }
-}
-
 async fn wait_for_cdp_event(
     events: &mut broadcast::Receiver<Value>,
     session_id: Option<&str>,
@@ -63820,27 +64246,6 @@ fn navigation_ready_state_satisfies(state: &str, ready_state: &str) -> bool {
     }
 }
 
-fn frame_tree_matches_navigation(
-    node: &Value,
-    expected_frame_id: &str,
-    expected_url: Option<&str>,
-) -> bool {
-    let frame = node.get("frame").unwrap_or(&Value::Null);
-    if frame.get("id").and_then(Value::as_str) == Some(expected_frame_id) {
-        return expected_url
-            .map(|expected| cdp_frame_url(frame).as_deref() == Some(expected))
-            .unwrap_or(true);
-    }
-    node.get("childFrames")
-        .and_then(Value::as_array)
-        .map(|children| {
-            children
-                .iter()
-                .any(|child| frame_tree_matches_navigation(child, expected_frame_id, expected_url))
-        })
-        .unwrap_or(false)
-}
-
 /// True when `frame`, a frame object of the protocol, is the frame of the navigation and has
 /// the document that `loader_id` names.
 fn frame_has_document(frame: &Value, expected_frame_id: Option<&str>, loader_id: &str) -> bool {
@@ -63900,7 +64305,6 @@ async fn goto_document_reached_state(
     loader_id: &str,
     deadline: OperationDeadline,
 ) -> RwResult<bool> {
-    // A wait for the network to be idle starts at the load event.
     let lifecycle_state = match state {
         "commit" | "domcontentloaded" => state,
         _ => "load",
@@ -63954,144 +64358,9 @@ async fn goto_document_reached_state(
     Ok(reached && has_document().await?)
 }
 
-/// Asks the browser if the navigation reached `state`. A wait calls this when its events
-/// cannot show the state: near its deadline, and after it lost events.
-///
-/// After a `Page.goto` the page can still have the document before the navigation. So for a
-/// wait that knows its loader, the loader of the document is part of the question.
-async fn navigation_reached_state_now(
-    client: &CdpClient,
-    session_id: &str,
-    state: &str,
-    expected_frame_id: Option<&str>,
-    commit_loader: Option<&str>,
-    expected_url: Option<&str>,
-    deadline: OperationDeadline,
-) -> RwResult<bool> {
-    if state == "networkidle" {
-        // The browser cannot report that the network is idle.
-        return Ok(false);
-    }
-    match commit_loader {
-        Some(loader_id) => {
-            goto_document_reached_state(
-                client,
-                session_id,
-                state,
-                expected_frame_id,
-                loader_id,
-                deadline,
-            )
-            .await
-        }
-        None => {
-            reconcile_navigation_state(
-                client,
-                session_id,
-                state,
-                expected_frame_id,
-                expected_url,
-                deadline,
-            )
-            .await
-        }
-    }
-}
-
-async fn reconcile_navigation_state(
-    client: &CdpClient,
-    session_id: &str,
-    state: &str,
-    expected_frame_id: Option<&str>,
-    expected_url: Option<&str>,
-    deadline: OperationDeadline,
-) -> RwResult<bool> {
-    if !matches!(state, "domcontentloaded" | "load") {
-        return Ok(false);
-    }
-
-    let probe_budget = deadline
-        .remaining()?
-        .min(NAVIGATION_RECONCILIATION_MAX_BUDGET);
-    let probe_deadline = OperationDeadline {
-        at: tokio::time::Instant::now() + probe_budget,
-        timeout: deadline.timeout,
-    };
-    let ready_state = match client
-        .send(
-            "Runtime.evaluate",
-            json!({
-                "expression": "document.readyState",
-                "returnByValue": true,
-            }),
-            Some(session_id),
-            probe_deadline.remaining()?,
-        )
-        .await
-    {
-        Ok(result) => result,
-        Err(RwError::Timeout(_)) => return Err(navigation_timeout(deadline)),
-        Err(error)
-            if is_locator_wait_context_loss(&error) || is_page_not_attached_error(&error) =>
-        {
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    };
-    let ready_state = ready_state
-        .pointer("/result/value")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !navigation_ready_state_satisfies(state, ready_state) {
-        return Ok(false);
-    }
-
-    let frame_tree = match client
-        .send(
-            "Page.getFrameTree",
-            json!({}),
-            Some(session_id),
-            probe_deadline.remaining()?,
-        )
-        .await
-    {
-        Ok(frame_tree) => frame_tree,
-        Err(RwError::Timeout(_)) => return Err(navigation_timeout(deadline)),
-        Err(error) if is_page_not_attached_error(&error) => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    Ok(frame_tree.get("frameTree").is_some_and(|root| {
-        expected_frame_id
-            .map(|frame_id| frame_tree_matches_navigation(root, frame_id, expected_url))
-            .unwrap_or(true)
-    }))
-}
-
-async fn send_history_entry_navigation(
-    client: &CdpClient,
-    entry_id: i64,
-    session_id: &str,
-    timeout: Duration,
-) -> RwResult<u64> {
-    // Page.navigateToHistoryEntry returns no navigation id, so CDP cannot distinguish a
-    // concurrent same-session/frame/URL restore while the command is in flight. The pre-send
-    // event-log cursor is the strongest sound ownership bound available from the protocol.
-    let restore_initiation_cursor = client.event_cursor();
-    client
-        .send(
-            "Page.navigateToHistoryEntry",
-            json!({ "entryId": entry_id }),
-            Some(session_id),
-            timeout,
-        )
-        .await?;
-    Ok(restore_initiation_cursor)
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NavigationTerminalEvent {
     SameDocument,
-    BackForwardCacheRestore,
     Lifecycle,
 }
 
@@ -64117,40 +64386,20 @@ fn navigation_terminal_event(
         && expected_url.is_some_and(|expected| {
             cdp_frame_url(&event["params"]["frame"]).as_deref() == Some(expected)
         });
-    let restored_from_back_forward_cache = frame_navigated_to_expected
-        && event.pointer("/params/type").and_then(Value::as_str) == Some("BackForwardCacheRestore");
     let navigated_within_document_to_expected = method == "Page.navigatedWithinDocument"
         && frame_matches(event.pointer("/params/frameId").and_then(Value::as_str))
         && same_document_url
             .zip(event.pointer("/params/url").and_then(Value::as_str))
             .map(|(expected, actual)| expected == actual)
             .unwrap_or(false);
-    if restored_from_back_forward_cache {
-        return Some(NavigationTerminalEvent::BackForwardCacheRestore);
-    }
     if navigated_within_document_to_expected {
         return Some(NavigationTerminalEvent::SameDocument);
     }
     let reached_state = match state {
         "domcontentloaded" => method == "Page.domContentEventFired" || frame_navigated_to_expected,
-        "networkidle" | "load" => method == "Page.loadEventFired" || frame_navigated_to_expected,
         _ => method == "Page.loadEventFired" || frame_navigated_to_expected,
     };
     reached_state.then_some(NavigationTerminalEvent::Lifecycle)
-}
-
-fn navigation_terminal_lacks_owned_response(
-    terminal_event: NavigationTerminalEvent,
-    loader_id: Option<&str>,
-    expected_url: Option<&str>,
-    response: Option<&Value>,
-) -> bool {
-    matches!(
-        terminal_event,
-        NavigationTerminalEvent::Lifecycle | NavigationTerminalEvent::BackForwardCacheRestore
-    ) && loader_id.is_none()
-        && expected_url.is_some()
-        && response.is_none()
 }
 
 #[derive(Default)]
@@ -64161,13 +64410,9 @@ struct NavigationEventState {
     response_extra_request_id: Option<String>,
     response_extra_deadline: Option<tokio::time::Instant>,
     state_ready_to_return: bool,
-    active_requests: HashSet<String>,
-    load_reached: bool,
-    network_idle_deadline: Option<tokio::time::Instant>,
     state_reached_deadline: Option<tokio::time::Instant>,
     /// True when the document of the navigation committed: the browser sent
-    /// `Page.frameNavigated` with the loader that `Page.navigate` returned. It stays false
-    /// for a wait that does not know its loader.
+    /// `Page.frameNavigated` with the loader that `Page.navigate` returned.
     document_committed: bool,
     /// Set when a lifecycle event arrived before the commit. If no commit event follows,
     /// the wait asks the browser for the state of the document at this time.
@@ -64177,49 +64422,25 @@ struct NavigationEventState {
 impl NavigationEventState {
     /// True when the browser reported a document request of this navigation: a request of
     /// type Document for the frame and the loader of the navigation, when they are known.
-    fn saw_document_request(
-        &self,
-        expected_frame_id: Option<&str>,
-        loader_id: Option<&str>,
-    ) -> bool {
+    fn saw_document_request(&self, expected_frame_id: Option<&str>, loader_id: &str) -> bool {
         self.requests.values().any(|request| {
             request["resource_type"] == "Document"
                 && expected_frame_id.is_none_or(|id| request["frame_id"] == id)
-                && loader_id.is_none_or(|id| request["loader_id"] == id)
+                && request["loader_id"] == loader_id
         })
     }
-}
-
-/// The page session keeps its main frame across `Page.goto`. An iframe can change sessions
-/// during `Frame.goto`. The navigation waiter already saw the commit in this session, so
-/// it can wait for the same commit on its response receiver even for an iframe.
-///
-/// Such a wait accepts a lifecycle event only after the commit. A lifecycle event has no
-/// loader, and before the commit it is from the document that the navigation replaces.
-fn visible_commit_loader<'a>(method_label: &str, loader_id: Option<&'a str>) -> Option<&'a str> {
-    loader_id.filter(|_| matches!(method_label, "Page.goto" | "Page.expect_navigation"))
 }
 
 /// How long a wait gives the commit event to arrive after a lifecycle event that came before
 /// it. Then the wait asks the browser for the state of the document.
 const LIFECYCLE_BEFORE_COMMIT_PROBE_DELAY: Duration = Duration::from_millis(250);
 
-/// The step after the lifecycle event that the wait is for: the end of the wait, or the
-/// state that ends it later (network idle, late response headers, a late response).
+/// A response or its headers can arrive after the lifecycle event.
 fn finish_at_lifecycle(
     matcher: &mut NavigationEventState,
-    wait_until: &str,
     expected_frame_id: Option<&str>,
-    loader_id: Option<&str>,
+    loader_id: &str,
 ) -> Option<NavigationWaitResult> {
-    if wait_until == "networkidle" {
-        matcher.load_reached = true;
-        if matcher.active_requests.is_empty() {
-            matcher.network_idle_deadline =
-                Some(tokio::time::Instant::now() + Duration::from_millis(500));
-        }
-        return None;
-    }
     if matcher.response.is_some() {
         if matcher.response_extra_deadline.is_some() {
             matcher.state_ready_to_return = true;
@@ -64242,79 +64463,38 @@ fn finish_at_lifecycle(
 fn is_commit_of_navigation(
     event: &Value,
     expected_frame_id: Option<&str>,
-    loader_id: Option<&str>,
+    loader_id: &str,
 ) -> bool {
-    let (Some(loader_id), Some(frame)) = (loader_id, event.pointer("/params/frame")) else {
+    let Some(frame) = event.pointer("/params/frame") else {
         return false;
     };
     event["method"] == "Page.frameNavigated"
         && frame_has_document(frame, expected_frame_id, loader_id)
 }
 
-fn main_frame_event_id(event: &Value) -> Option<&str> {
-    let frame = event.pointer("/params/frame")?;
-    if frame.get("parentId").is_some() {
-        return None;
-    }
-    frame["id"].as_str()
-}
-
-// Check removal in event order. The frame cache can already reflect a later removal.
-fn check_navigation_event(
-    event: &Value,
-    session_id: &str,
-    watched_frame: Option<&str>,
-) -> RwResult<bool> {
-    if event["sessionId"] != session_id {
-        return Ok(false);
-    }
-    if let Some(id) = watched_frame {
-        let removed = event["method"] == "Page.frameDetached"
-            && event["params"]["reason"] == "remove"
-            && event["params"]["frameId"] == id;
-        // A main frame navigation removes children without a frameDetached event.
-        let page_navigated = event["method"] == "Page.frameNavigated"
-            && main_frame_event_id(event).is_some_and(|main_id| main_id != id);
-        if removed || page_navigated {
-            return Err(RwError::Message(
-                "Navigating frame was detached!".to_owned(),
-            ));
-        }
-    }
-    Ok(true)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn process_navigation_event(
     event: &Value,
-    event_log_position: Option<u64>,
     session_id: &str,
     wait_until: &str,
     expected_frame_id: Option<&str>,
-    loader_id: Option<&str>,
+    loader: &str,
     expected_url: Option<&str>,
     same_document_url: Option<&str>,
-    legacy_loaderless_response: bool,
-    method_label: &str,
-    restore_initiation_cursor: Option<u64>,
     matcher: &mut NavigationEventState,
 ) -> RwResult<Option<NavigationWaitResult>> {
+    let loader_id = Some(loader);
     if is_unreplayable_cdp_event(event) {
         let sequence = cdp_event_sequence(event).unwrap_or_default();
         return Err(RwError::Message(format!(
             "CDP event log contains unreplayable navigation event at sequence {sequence}"
         )));
     }
-    let watched_frame = expected_frame_id.filter(|_| method_label == "Page.expect_navigation");
-    if !check_navigation_event(event, session_id, watched_frame)? {
+    if event["sessionId"] != session_id {
         return Ok(None);
     }
     let method = event.get("method").and_then(Value::as_str).unwrap_or("");
     if method == "Network.requestWillBeSent" {
-        if let Some(request_id) = event.pointer("/params/requestId").and_then(Value::as_str) {
-            matcher.active_requests.insert(request_id.to_string());
-            matcher.network_idle_deadline = None;
-        }
         let prior_request = event
             .pointer("/params/requestId")
             .and_then(Value::as_str)
@@ -64345,15 +64525,9 @@ fn process_navigation_event(
             loader_id,
             request,
             expected_url,
-            legacy_loaderless_response,
             response_extra,
         ) {
             let waiting_for_extra = response_needs_extra_info(event, response_extra);
-            let is_non_document = candidate
-                .get("resource_type")
-                .and_then(Value::as_str)
-                .map(|resource_type| resource_type != "Document")
-                .unwrap_or(false);
             matcher.response = Some(candidate);
             if waiting_for_extra {
                 matcher.response_extra_request_id = request_id;
@@ -64364,21 +64538,12 @@ fn process_navigation_event(
                 matcher.response_extra_deadline = None;
             }
             if wait_until == "commit" {
-                if visible_commit_loader(method_label, loader_id).is_some()
-                    && !matcher.document_committed
-                {
+                if !matcher.document_committed {
                     // The response arrives before the document commits. Until the commit,
                     // the page still has the old document and the old URL. The
                     // `Page.frameNavigated` of this loader ends the wait.
                     return Ok(None);
                 }
-                if matcher.response_extra_deadline.is_some() {
-                    matcher.state_ready_to_return = true;
-                    return Ok(None);
-                }
-                return Ok(Some(completed_navigation(matcher.response.take(), false)));
-            }
-            if wait_until != "networkidle" && is_non_document {
                 if matcher.response_extra_deadline.is_some() {
                     matcher.state_ready_to_return = true;
                     return Ok(None);
@@ -64418,23 +64583,15 @@ fn process_navigation_event(
                 expected_url,
                 &matcher.requests,
                 matcher.response.as_ref(),
-                method_label,
+                "Page.goto",
             ) {
                 return Err(RwError::Message(message));
             }
         }
-        if let Some(request_id) = event.pointer("/params/requestId").and_then(Value::as_str) {
-            matcher.active_requests.remove(request_id);
-        }
-        if wait_until == "networkidle" && matcher.load_reached && matcher.active_requests.is_empty()
-        {
-            matcher.network_idle_deadline =
-                Some(tokio::time::Instant::now() + Duration::from_millis(500));
-        }
         return Ok(None);
     }
 
-    let commit_of_navigation = is_commit_of_navigation(event, expected_frame_id, loader_id);
+    let commit_of_navigation = is_commit_of_navigation(event, expected_frame_id, loader);
     if commit_of_navigation {
         matcher.document_committed = true;
         matcher.lifecycle_before_commit_probe_at = None;
@@ -64452,19 +64609,7 @@ fn process_navigation_event(
             .then_some(NavigationTerminalEvent::Lifecycle)
     });
     if let Some(terminal_event) = terminal_event {
-        if terminal_event == NavigationTerminalEvent::BackForwardCacheRestore
-            && expected_frame_id.is_some()
-            && matches!(method_label, "Page.go_back" | "Page.go_forward")
-            && restore_initiation_cursor
-                .zip(event_log_position)
-                .is_some_and(|(cursor, position)| position >= cursor)
-        {
-            return Ok(Some(completed_navigation(matcher.response.take(), false)));
-        }
-        if terminal_event == NavigationTerminalEvent::Lifecycle
-            && visible_commit_loader(method_label, loader_id).is_some()
-            && !matcher.document_committed
-        {
+        if terminal_event == NavigationTerminalEvent::Lifecycle && !matcher.document_committed {
             // The event is from the document that this navigation replaces, or the commit
             // event is missing. The wait asks the browser if no commit event follows.
             matcher
@@ -64472,23 +64617,10 @@ fn process_navigation_event(
                 .get_or_insert(tokio::time::Instant::now() + LIFECYCLE_BEFORE_COMMIT_PROBE_DELAY);
             return Ok(None);
         }
-        if navigation_terminal_lacks_owned_response(
-            terminal_event,
-            loader_id,
-            expected_url,
-            matcher.response.as_ref(),
-        ) {
-            return Ok(None);
-        }
         if terminal_event == NavigationTerminalEvent::SameDocument {
             return Ok(Some(completed_navigation(matcher.response.take(), true)));
         }
-        return Ok(finish_at_lifecycle(
-            matcher,
-            wait_until,
-            expected_frame_id,
-            loader_id,
-        ));
+        return Ok(finish_at_lifecycle(matcher, expected_frame_id, loader));
     }
     Ok(None)
 }
@@ -64497,15 +64629,12 @@ async fn wait_for_navigation(
     client: &CdpClient,
     events: &mut broadcast::Receiver<Value>,
     event_cursor: u64,
-    restore_initiation_cursor: Option<u64>,
     session_id: &str,
     state: &str,
     expected_frame_id: Option<&str>,
-    loader_id: Option<&str>,
+    loader_id: &str,
     expected_url: Option<&str>,
     same_document_url: Option<&str>,
-    legacy_loaderless_response: bool,
-    method_label: &str,
     deadline: OperationDeadline,
 ) -> RwResult<NavigationWaitResult> {
     let initial_remaining = deadline.remaining()?;
@@ -64515,7 +64644,6 @@ async fn wait_for_navigation(
         .min(initial_remaining);
     let reconciliation_at = deadline.at - reconciliation_budget;
     let mut deadline_reconciliation_attempted = false;
-    let commit_loader = visible_commit_loader(method_label, loader_id);
     let mut matcher = NavigationEventState::default();
     let mut replay_cursor = event_cursor;
     loop {
@@ -64525,13 +64653,12 @@ async fn wait_for_navigation(
         }
         if !deadline_reconciliation_attempted && now >= reconciliation_at {
             deadline_reconciliation_attempted = true;
-            let reconciled = navigation_reached_state_now(
+            let reconciled = goto_document_reached_state(
                 client,
                 session_id,
                 state,
                 expected_frame_id,
-                commit_loader,
-                expected_url,
+                loader_id,
                 deadline,
             )
             .await?;
@@ -64544,33 +64671,24 @@ async fn wait_for_navigation(
             .lifecycle_before_commit_probe_at
             .take_if(|probe_at| now >= *probe_at)
             .is_some();
-        // Only a wait with a visible commit starts this timer.
-        if let Some(commit_loader) = commit_loader.filter(|_| probe_due) {
+        if probe_due {
             let reached = goto_document_reached_state(
                 client,
                 session_id,
                 state,
                 expected_frame_id,
-                commit_loader,
+                loader_id,
                 deadline,
             )
             .await?;
             if reached {
                 if let Some(completed) =
-                    finish_at_lifecycle(&mut matcher, state, expected_frame_id, loader_id)
+                    finish_at_lifecycle(&mut matcher, expected_frame_id, loader_id)
                 {
                     return Ok(completed);
                 }
             }
             continue;
-        }
-        // The idle timer runs only after the load state, while no request is active. A
-        // document without a response, for example `about:blank`, also ends the wait here.
-        if matcher
-            .network_idle_deadline
-            .is_some_and(|idle| now >= idle)
-        {
-            return Ok(completed_navigation(matcher.response.take(), false));
         }
         if let Some(grace_deadline) = matcher.state_reached_deadline {
             if now >= grace_deadline {
@@ -64598,11 +64716,6 @@ async fn wait_for_navigation(
         if !deadline_reconciliation_attempted {
             remaining = remaining.min(reconciliation_at.saturating_duration_since(now));
         }
-        if state == "networkidle" {
-            if let Some(idle_deadline) = matcher.network_idle_deadline {
-                remaining = remaining.min(idle_deadline - now);
-            }
-        }
         if let Some(grace_deadline) = matcher.state_reached_deadline {
             remaining = remaining.min(grace_deadline - now);
         }
@@ -64614,26 +64727,19 @@ async fn wait_for_navigation(
         }
         match tokio::time::timeout(remaining, events.recv()).await {
             Ok(Ok(event)) => {
-                let previous_replay_cursor = replay_cursor;
                 replay_cursor = client
                     .event_log
                     .lock()
                     .unwrap()
                     .cursor_after_event(replay_cursor, &event);
-                let event_log_position = (replay_cursor != previous_replay_cursor)
-                    .then(|| replay_cursor.wrapping_sub(1));
                 if let Some(completed) = process_navigation_event(
                     &event,
-                    event_log_position,
                     session_id,
                     state,
                     expected_frame_id,
                     loader_id,
                     expected_url,
                     same_document_url,
-                    legacy_loaderless_response,
-                    method_label,
-                    restore_initiation_cursor,
                     &mut matcher,
                 )? {
                     return Ok(completed);
@@ -64643,26 +64749,19 @@ async fn wait_for_navigation(
                 let (replacement, replay_end) = client.subscribe_with_cursor();
                 let replayed_events = {
                     let log = client.event_log.lock().unwrap();
-                    if method_label == "Page.expect_navigation" {
-                        log.require_replay_from(replay_cursor)?;
-                    }
                     log.entries_between(replay_cursor, replay_end)
                 };
                 *events = replacement;
                 replay_cursor = replay_end;
-                for (event_log_position, event) in replayed_events {
+                for (_, event) in replayed_events {
                     if let Some(completed) = process_navigation_event(
                         &event,
-                        Some(event_log_position),
                         session_id,
                         state,
                         expected_frame_id,
                         loader_id,
                         expected_url,
                         same_document_url,
-                        legacy_loaderless_response,
-                        method_label,
-                        restore_initiation_cursor,
                         &mut matcher,
                     )? {
                         return Ok(completed);
@@ -64672,13 +64771,12 @@ async fn wait_for_navigation(
                 // end that way: the commit event after the lost events ends it.
                 if matcher.response.is_none()
                     && state != "commit"
-                    && navigation_reached_state_now(
+                    && goto_document_reached_state(
                         client,
                         session_id,
                         state,
                         expected_frame_id,
-                        commit_loader,
-                        expected_url,
+                        loader_id,
                         deadline,
                     )
                     .await?
@@ -64696,13 +64794,6 @@ async fn wait_for_navigation(
                     && tokio::time::Instant::now() >= reconciliation_at
                 {
                     continue;
-                }
-                if state == "networkidle"
-                    && matcher.load_reached
-                    && matcher.response.is_some()
-                    && matcher.active_requests.is_empty()
-                {
-                    return Ok(completed_navigation(matcher.response.take(), false));
                 }
                 if matcher.state_reached_deadline.is_some() {
                     return Ok(completed_navigation(matcher.response.take(), false));
@@ -65145,7 +65236,6 @@ mod navigation_and_action_retry_tests {
                 Some("shared-loader"),
                 None,
                 None,
-                false,
                 None,
             ),
             None
@@ -65159,7 +65249,6 @@ mod navigation_and_action_retry_tests {
             Some("shared-loader"),
             None,
             None,
-            false,
             None,
         )
         .is_some());
@@ -65172,7 +65261,6 @@ fn navigation_response_from_event(
     loader_id: Option<&str>,
     request: Option<Value>,
     expected_url: Option<&str>,
-    legacy_loaderless_response: bool,
     response_extra: Option<&Value>,
 ) -> Option<Value> {
     let params = event.get("params")?;
@@ -65189,19 +65277,6 @@ fn navigation_response_from_event(
         }
         if params.get("loaderId").and_then(Value::as_str) != Some(expected_loader_id) {
             return None;
-        }
-    } else if legacy_loaderless_response {
-        // Preserve the original public history contract exactly: without a
-        // loader, the first Document response wins regardless of URL, while a
-        // non-Document response is accepted only when its URL is the target.
-        if response_type != "Document" {
-            let matches_expected_url = expected_url
-                .zip(response.get("url").and_then(Value::as_str))
-                .map(|(expected, actual)| expected == actual)
-                .unwrap_or(false);
-            if !matches_expected_url {
-                return None;
-            }
         }
     } else {
         if response_type != "Document" {
@@ -65250,42 +65325,6 @@ fn navigation_response_from_event(
         payload["headers_text"] = extra.get("headersText").cloned().unwrap_or(Value::Null);
     }
     Some(payload)
-}
-
-async fn wait_for_event(
-    events: &mut broadcast::Receiver<Value>,
-    session_id: &str,
-    methods: &[&str],
-    timeout: Duration,
-) -> RwResult<()> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(RwError::Timeout(timeout.as_millis() as u64));
-        }
-        let remaining = deadline - now;
-        match tokio::time::timeout(remaining, events.recv()).await {
-            Ok(Ok(event)) => {
-                let matches_session = event
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(|value| value == session_id)
-                    .unwrap_or(false);
-                let matches_method = event
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .map(|method| methods.iter().any(|candidate| candidate == &method))
-                    .unwrap_or(false);
-                if matches_session && matches_method {
-                    return Ok(());
-                }
-            }
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(_)) => return Err(RwError::Message("CDP event stream closed".to_string())),
-            Err(_) => return Err(RwError::Timeout(timeout.as_millis() as u64)),
-        }
-    }
 }
 
 const WIRE_ARRAY_TAG: &str = "__rustwright_cdp_array__";
