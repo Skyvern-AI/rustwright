@@ -986,13 +986,8 @@ def http_server():
                 self.wfile.write(body)
                 return
             if self.path == "/history-redirect-blocked":
-                body = b"<main>Blocked redirect destination</main>"
-                self.send_response(200, "OK")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Type", "text/html")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self.close_connection = True
+                self.connection.close()
                 return
             if self.path == "/action-dispatch-forgery":
                 body = b"""
@@ -9669,14 +9664,12 @@ def test_history_navigation_ignores_matching_child_same_document_event(
 
 def test_history_redirect_abort_rejects_stale_attachment_response(page, http_server):
     saved_url = f"{http_server}/history-redirect-saved"
-    blocked_url = f"{http_server}/history-redirect-blocked"
     page.goto(saved_url)
     page.goto(f"{http_server}/history-redirect-after")
-    page.route(blocked_url, lambda route: route.abort("failed"))
 
     with pytest.raises(
         Error,
-        match=r"Page\.go_back: net::ERR_FAILED at .*/history-redirect-blocked",
+        match=r"Page\.go_back: net::ERR_EMPTY_RESPONSE at .*/history-redirect-blocked",
     ):
         page.go_back(timeout=2_000)
 
