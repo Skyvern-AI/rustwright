@@ -5842,7 +5842,7 @@ def test_browser_cdp_session_send_after_browser_close_matches_playwright(page):
 
 
 def test_browser_version_and_type_are_playwright_style_properties(browser):
-    assert "Chrome" in browser.version or "Chromium" in browser.version
+    assert re.fullmatch(r"\d+(?:\.\d+){3}", browser.version)
     assert browser.browser_type.name == "chromium"
 
 
@@ -7390,7 +7390,7 @@ def test_api_request_context_cookie_storage_state(playwright, http_server, tmp_p
     assert state["origins"] == []
     assert any(cookie["name"] == "session" and cookie["value"] == "abc123" for cookie in state["cookies"])
 
-    state_path = tmp_path / "api-storage-state.json"
+    state_path = tmp_path / "state" / "api-storage-state.json"
     assert request.storage_state(path=str(state_path)) == state
     assert json.loads(state_path.read_text()) == state
     for value, message in [
@@ -8083,7 +8083,7 @@ def test_expect_download_captures_file(page, http_server, tmp_path: Path):
     download = download_info.value
     saved_path = download.path()
     assert isinstance(saved_path, Path)
-    copied_path = tmp_path / "copy.txt"
+    copied_path = tmp_path / "downloads" / "copy.txt"
     download.save_as(str(copied_path))
 
     assert download.suggested_filename == "report.txt"
@@ -8101,7 +8101,7 @@ def test_download_save_as_fetches_when_cdp_path_is_not_local(page, http_server, 
     from playwright.sync_api import Download
 
     remote_only_path = tmp_path / "remote-browser-download-guid"
-    copy_path = tmp_path / "remote-copy.txt"
+    copy_path = tmp_path / "downloads" / "remote-copy.txt"
     download = Download(
         page,
         {
@@ -8807,7 +8807,7 @@ def test_launch_hidden_pipe_transport_opt_in(playwright, monkeypatch):
     browser = playwright.chromium.launch(headless=True)
     try:
         assert browser._ws_endpoint == "pipe://chromium"
-        assert "Chrome" in browser.version
+        assert re.fullmatch(r"\d+(?:\.\d+){3}", browser.version)
         page = browser.new_page()
         page.set_content("<button id='go'>Go</button>")
         assert page.locator("#go").text_content() == "Go"
@@ -27572,6 +27572,13 @@ def test_context_geolocation_permissions_and_environment_options(browser, http_s
     assert page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches")
     assert page.evaluate("matchMedia('(forced-colors: active)').matches")
     assert page.evaluate("matchMedia('(prefers-contrast: more)').matches")
+    page.set_content("<button onclick=\"window.open()\">Open</button>")
+    with page.expect_popup() as popup_info:
+        page.click("button")
+    popup = popup_info.value
+    assert popup.evaluate("Intl.DateTimeFormat().resolvedOptions().locale") == "fr-FR"
+    assert popup.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone") == "America/Los_Angeles"
+    popup.close()
     assert page.goto(f"{http_server}/request-headers").json()["accept-language"] == "fr-FR"
     context.close()
 
@@ -27643,6 +27650,9 @@ def test_page_emulate_media_option_validation_matches_playwright(page):
 
 
 def test_context_string_header_and_http_credential_validation_matches_playwright(browser):
+    with pytest.raises(Error, match="^Invalid timezone ID: Invalid/Zone$"):
+        browser.new_page(timezone_id="Invalid/Zone")
+
     invalid_context_cases = [
         ({"timezone_id": 123}, "Browser.new_context: timezone_id: expected string, got number"),
         ({"timezone_id": True}, "Browser.new_context: timezone_id: expected string, got boolean"),
@@ -28188,15 +28198,41 @@ def test_context_set_offline_toggles_network(browser, http_server):
     context.close()
 
 
-def test_context_cookies_roundtrip(browser):
+def test_context_cookies_roundtrip(browser, tmp_path: Path):
     context = browser.new_context()
 
     context.add_cookies([{"name": "sid", "value": "abc", "url": "https://example.com"}])
     cookies = context.cookies("https://example.com")
 
-    assert any(cookie["name"] == "sid" and cookie["value"] == "abc" for cookie in cookies)
+    assert cookies == [
+        {
+            "name": "sid",
+            "value": "abc",
+            "domain": "example.com",
+            "path": "/",
+            "expires": -1,
+            "httpOnly": False,
+            "secure": True,
+            "sameSite": "Lax",
+        }
+    ]
+    assert context.storage_state()["cookies"] == cookies
     context.clear_cookies()
     assert not any(cookie["name"] == "sid" for cookie in context.cookies("https://example.com"))
+
+    key = {"topLevelSite": "https://example.com", "hasCrossSiteAncestor": False}
+    legacy = {**cookies[0], "sameSite": "None", "partitionKey": key}
+    with pytest.raises(Error, match="partitionKey: expected string, got object"):
+        context.add_cookies([legacy])
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"cookies": [legacy], "origins": []}), encoding="utf-8")
+    context.set_storage_state(path)
+    partitioned = context.cookies()
+    assert partitioned == [{**legacy, "partitionKey": key["topLevelSite"], "_crHasCrossSiteAncestor": False}]
+    assert context.storage_state()["cookies"] == partitioned
+    context.clear_cookies()
+    context.add_cookies(partitioned)
+    assert context.cookies() == partitioned
     context.close()
 
 
@@ -28339,7 +28375,7 @@ def test_context_storage_state_includes_cookies_and_local_storage(browser, http_
     page.goto(f"{http_server}/page")
     page.evaluate("localStorage.setItem('token', 'abc')")
     context.add_cookies([{"name": "sid", "value": "123", "url": http_server}])
-    path = tmp_path / "state.json"
+    path = tmp_path / "state" / "state.json"
 
     state = context.storage_state(path=str(path))
 
@@ -28351,6 +28387,9 @@ def test_context_storage_state_includes_cookies_and_local_storage(browser, http_
         }
     ]
     assert json.loads(path.read_text(encoding="utf-8")) == state
+    with pytest.raises(NotADirectoryError) as blocked:
+        context.storage_state(path=path / "nested.json")
+    assert blocked.value.filename == str(path / "nested.json")
     for value, message in [
         ("bad", "BrowserContext.storage_state: indexed_db: expected boolean, got string"),
         (1, "BrowserContext.storage_state: indexed_db: expected boolean, got number"),
@@ -30089,13 +30128,16 @@ def test_closed_shadow_dom_is_not_pierced_by_selectors(page):
 
 
 def test_screenshot_returns_png_and_writes_path(page, tmp_path: Path):
-    path = tmp_path / "screen.png"
+    path = tmp_path / "shots" / "page" / "screen.png"
     page.set_content("<style>body{background:white}</style><h1>Shot</h1>")
 
     data = page.screenshot(path=str(path))
 
     assert data.startswith(b"\x89PNG")
     assert path.read_bytes().startswith(b"\x89PNG")
+    with pytest.raises(NotADirectoryError) as blocked:
+        page.screenshot(path=path / "nested.png")
+    assert blocked.value.filename == str(path / "nested.png")
 
 
 def test_screenshot_type_quality_and_path_extension_match_playwright(page, tmp_path: Path):
@@ -30267,7 +30309,7 @@ def test_screenshot_animation_and_caret_options_match_playwright(page):
 
 
 def test_locator_screenshot_captures_element_clip(page, tmp_path: Path):
-    path = tmp_path / "element.png"
+    path = tmp_path / "shots" / "element.png"
     page.set_content(
         """
         <style>
@@ -30316,8 +30358,11 @@ def test_page_screencast_overlay_helpers(page):
     assert page.locator("#__rustwright_screencast_overlay").count() == 0
 
 
-def test_context_record_video_dir_exposes_basic_video_artifact(browser, tmp_path: Path):
-    context = browser.new_context(record_video_dir=str(tmp_path / "videos"))
+def test_context_record_video_dir_exposes_basic_video_artifact(browser, tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    context = browser.new_context(record_video_dir="videos")
+    (tmp_path / "other").mkdir()
+    monkeypatch.chdir(tmp_path / "other")
     page = context.new_page()
     video = page.video
 
@@ -30331,7 +30376,8 @@ def test_context_record_video_dir_exposes_basic_video_artifact(browser, tmp_path
         page.wait_for_timeout(120)
     page.close()
 
-    video_path = Path(video.path())
+    video_path = video.path()
+    assert video_path.parent == tmp_path.resolve() / "videos"
     assert video_path.is_file()
     if shutil.which("ffmpeg"):
         assert video_path.suffix == ".webm"
@@ -30381,7 +30427,7 @@ def test_context_record_video_size_applies_to_basic_video_artifact(browser, tmp_
     page.wait_for_timeout(200)
     page.close()
 
-    video_path = Path(video.path())
+    video_path = video.path()
     assert video_path.is_file()
     if video_path.suffix == ".webm":
         assert webm_size(video_path) == (320, 240)
@@ -30439,7 +30485,7 @@ def test_request_gc_collects_unreferenced_objects(page):
 
 
 def test_pdf_returns_bytes_and_writes_path(page, tmp_path: Path):
-    path = tmp_path / "page.pdf"
+    path = tmp_path / "pdfs" / "page.pdf"
     page.set_content("<h1>PDF</h1>")
 
     data = page.pdf(path=str(path))
@@ -35624,7 +35670,7 @@ def test_async_skyvern_page_artifact_input_helpers_yield_event_loop():
             self.keyboard = SlowMethods("keyboard", calls)
             self.mouse = SlowMethods("mouse", calls)
             self.touchscreen = SlowMethods("touchscreen", calls)
-            self.video = SlowMethods("video", calls, {"path": "/tmp/video.webm"})
+            self.video = SlowMethods("video", calls, {"path": Path("video.webm")})
             self.locator_result = SlowMethods(
                 "locator",
                 calls,
@@ -35655,7 +35701,7 @@ def test_async_skyvern_page_artifact_input_helpers_yield_event_loop():
         assert await assert_yields(page.title) == "Page Title"
         assert await assert_yields(page.content) == "<html></html>"
         assert await assert_yields(lambda: page.screenshot(full_page=True)) == b"page-png"
-        assert await assert_yields(page.video.path) == "/tmp/video.webm"
+        assert await assert_yields(page.video.path) == Path("video.webm")
         await assert_yields(lambda: page.keyboard.type("abc"))
         await assert_yields(lambda: page.mouse.move(1, 2))
         await assert_yields(lambda: page.mouse.wheel(0, 100))
@@ -37577,6 +37623,10 @@ def test_context_weberror_event_wraps_page_error(browser):
 
 
 def test_unsupported_browser_types_raise(playwright):
+    for name in ("chromium", "firefox", "webkit"):
+        assert playwright[name] is getattr(playwright, name)
+    with pytest.raises(ValueError, match="^Invalid browser request$"):
+        playwright["request"]
     with pytest.raises(Error):
         playwright.firefox.launch()
 
@@ -37685,6 +37735,10 @@ def test_async_api_basic_flow():
         from playwright.async_api import async_playwright
 
         async with async_playwright() as p:
+            for name in ("chromium", "firefox", "webkit"):
+                assert p[name] is getattr(p, name)
+            with pytest.raises(ValueError, match="^Invalid browser request$"):
+                p["request"]
             browser = await p.chromium.launch(headless=True)
             page = await browser.new_page()
             await page.set_content("<title>Async</title><button title='Run action'>Go</button>")
@@ -47686,6 +47740,10 @@ def test_async_pdf_accepts_pathlike_path(tmp_path: Path):
 
             assert data.startswith(b"%PDF")
             assert path.read_bytes() == data
+            with pytest.raises(NotADirectoryError):
+                await page.pdf(path=path / "nested.pdf")
+            with pytest.raises(NotADirectoryError):
+                await page.screenshot(path=path / "nested.png")
             await browser.close()
 
     asyncio.run(run())
@@ -47705,7 +47763,7 @@ def test_async_context_record_video_dir_exposes_basic_video_artifact(tmp_path: P
             await page.set_content("<main style='width:120px;height:80px;background:blue'>Video</main>")
             await page.close()
 
-            video_path = Path(await video.path())
+            video_path = await video.path()
             assert video_path.is_file()
             if shutil.which("ffmpeg"):
                 assert video_path.suffix == ".webm"
@@ -47737,7 +47795,7 @@ def test_async_context_page_event_handler_can_await_video_path(tmp_path: Path):
             async def on_page(new_page):
                 try:
                     assert new_page.video is not None
-                    video_path = Path(await new_page.video.path())
+                    video_path = await new_page.video.path()
                     assert video_path.is_file()
                     done.set_result((new_page, video_path))
                 except BaseException as exc:
@@ -47782,7 +47840,7 @@ def test_async_video_delete_lifecycle_and_save_as_validation(tmp_path: Path):
             await asyncio.wait_for(preclose_save, timeout=3)
             assert preclose_copy_path.exists()
 
-            video_path = Path(await video.path())
+            video_path = await video.path()
             assert video_path.is_file()
             copy_path = tmp_path / f"async-copy{video_path.suffix}"
             await video.save_as(copy_path)
@@ -47793,7 +47851,7 @@ def test_async_video_delete_lifecycle_and_save_as_validation(tmp_path: Path):
 
             await video.delete()
             assert not video_path.exists()
-            assert Path(await video.path()) == video_path
+            assert await video.path() == video_path
             with pytest.raises(Error) as save_error:
                 await video.save_as(tmp_path / f"async-after-delete{video_path.suffix}")
             assert str(save_error.value).splitlines()[0] == (
@@ -47817,14 +47875,14 @@ def test_async_video_delete_lifecycle_and_save_as_validation(tmp_path: Path):
                 "<main style='width:160px;height:120px;background:olive'>Async delete video</main>"
             )
             await delete_page.wait_for_timeout(100)
-            delete_path = Path(await delete_video.path())
+            delete_path = await delete_video.path()
             preclose_delete = asyncio.create_task(delete_video.delete())
             await asyncio.sleep(0.5)
             assert not preclose_delete.done()
             await delete_page.close()
             await asyncio.wait_for(preclose_delete, timeout=3)
             assert not delete_path.exists()
-            assert Path(await delete_video.path()) == delete_path
+            assert await delete_video.path() == delete_path
             with pytest.raises(Error) as preclose_delete_error:
                 await delete_video.delete()
             assert str(preclose_delete_error.value).splitlines()[0] == (
@@ -48284,11 +48342,10 @@ def test_async_cdp_sessions_send_commands():
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             try:
-                assert "Chrome" in browser.version or "Chromium" in browser.version
                 assert browser.browser_type.name == "chromium"
                 browser_session = await browser.new_browser_cdp_session()
                 version = await browser_session.send("Browser.getVersion")
-                assert "product" in version
+                assert browser.version == version["product"].split("/", 1)[1]
 
                 page = await browser.new_page()
                 await page.set_content("<title>Async CDP</title>")
