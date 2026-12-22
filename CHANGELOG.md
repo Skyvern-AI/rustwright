@@ -8,6 +8,15 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 - Python: The local address behind `expose_function()`, `expose_binding()` and
   `route_web_socket()` now contains a random secret for each page.
+- Python API requests and `route.fetch()` follow redirects with Playwright's
+  rules. An `Authorization` header and a client certificate are used only for
+  their own origin, each address gets its own cookies, proxy and TLS settings,
+  and `307` and `308` keep the method and the body. The default limit is 20
+  redirects, and one timeout covers the whole request. If you omit `timeout`,
+  API requests use the context's time limit or 30 seconds by default.
+  `max_retries` repeats the request only when the connection resets.
+- Pages of a persistent context with a proxy use the proxy of the browser
+  directly. `page.url` and the response are correct after a redirect.
 
 ## [0.3.3] - 2026-12-20
 
