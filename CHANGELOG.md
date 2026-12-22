@@ -23,6 +23,11 @@ All notable user-facing changes to Rustwright are documented in this file.
   directory stays `/`.
 - In both Python APIs, `video.path()` now returns an absolute `pathlib.Path`.
   It previously returned a `str`.
+- Python: As in Playwright, a route handler now runs only for the first
+  request in a redirect chain. Header overrides from `route.continue_()`
+  apply to later requests in the chain while the page still has a route.
+  If your handler used to match the redirect target, update it to match
+  the first URL in the chain.
 
 ### Fixed
 
@@ -75,6 +80,17 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Popups now open without an error when the browser context has a `locale`
   or `timezone_id`.
 - An unknown time zone now raises `Invalid timezone ID: <id>`.
+- Python: Routes now see requests for resources that the browser has already
+  cached. As in Playwright, the browser cache is off while a page has a route.
+- Python: `route.continue_()` and `route.fallback()` now ignore attempts to
+  override protected headers such as `Host`, as Playwright does. These
+  overrides no longer block the request.
+- Python: `route.fulfill()` now adds the CORS headers that let a page read a
+  response from another origin, unless the response already specifies
+  `Access-Control-Allow-Origin`.
+- Python: Cross-origin routes now work when the browser sends a preflight
+  request. While a page has a route, Rustwright answers the preflight
+  itself, as Playwright does. The handler gets the request that follows.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 
