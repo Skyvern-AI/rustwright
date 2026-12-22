@@ -4721,6 +4721,45 @@ multiline-compatible = """4.5.6"""
     }
 
     #[tokio::test]
+    async fn input_protocol_type_newline_presses_enter() {
+        for text in ["a\n", "a\r"] {
+            let (client, mut peer) = input_cdp_transport();
+            let (result, commands) = tokio::join!(
+                dispatch_direct_keyboard_text(
+                    &client,
+                    "test-session",
+                    text,
+                    None,
+                    Duration::from_secs(1),
+                    BrowserKeyboardPlatform::Control,
+                ),
+                peer.commands(4),
+            );
+            result.unwrap();
+            let events = commands.iter().map(|command| {
+                assert_eq!(command["method"], "Input.dispatchKeyEvent");
+                let params = &command["params"];
+                (
+                    params["type"].as_str().unwrap(),
+                    params["key"].as_str().unwrap(),
+                    params["text"].as_str(),
+                )
+            });
+            assert_eq!(
+                events.collect::<Vec<_>>(),
+                [
+                    ("keyDown", "a", Some("a")),
+                    ("keyUp", "a", None),
+                    ("keyDown", "Enter", Some("\r")),
+                    ("keyUp", "Enter", None),
+                ]
+            );
+            assert_eq!(commands[2]["params"]["code"], "Enter");
+            assert_eq!(commands[2]["params"]["unmodifiedText"], "\r");
+        }
+    }
+
+    #[tokio::test]
     async fn input_protocol_type_uppercase_letter_holds_shift() {
         let (client, mut peer) = input_cdp_transport();
         let (result, commands) = tokio::join!(
@@ -52671,6 +52710,15 @@ fn ensure_not_cancelled(cancel: Option<&CancelToken>) -> RwResult<()> {
     }
 }
 
+fn typed_key(character: char) -> Option<String> {
+    match character {
+        '\n' | '\r' => Some("Enter".to_string()),
+        _ if !character.is_ascii() || character.is_ascii_control() => None,
+        'A'..='Z' => Some(format!("Shift+{}", character.to_ascii_lowercase())),
+        _ => Some(character.to_string()),
+    }
+}
+
 async fn dispatch_typed_character(
     client: &CdpClient,
     session_id: &str,
@@ -52680,7 +52728,7 @@ async fn dispatch_typed_character(
     delay_policy: InputDispatchPolicy,
     platform: BrowserKeyboardPlatform,
 ) -> RwResult<()> {
-    if !character.is_ascii() || character.is_ascii_control() {
+    let Some(key) = typed_key(character) else {
         let dispatch_timeout = input_transport_timeout(deadline, delay_policy)?;
         let action = resolve_input_action_send(
             client
@@ -52699,11 +52747,6 @@ async fn dispatch_typed_character(
             eprintln!("rustwright: input delay failed after committed insertText: {error}");
         }
         return Ok(());
-    }
-    let key = if character.is_ascii_uppercase() {
-        format!("Shift+{}", character.to_ascii_lowercase())
-    } else {
-        character.to_string()
     };
     dispatch_key_press_impl(
         client,
@@ -52728,13 +52771,8 @@ async fn dispatch_typed_character_without_text(
     delay_policy: InputDispatchPolicy,
     platform: BrowserKeyboardPlatform,
 ) -> RwResult<()> {
-    if !character.is_ascii() || character.is_ascii_control() {
+    let Some(key) = typed_key(character) else {
         return wait_input_delay(delay, deadline, delay_policy).await;
-    }
-    let key = if character.is_ascii_uppercase() {
-        format!("Shift+{}", character.to_ascii_lowercase())
-    } else {
-        character.to_string()
     };
     dispatch_key_press_without_text(
         client,
