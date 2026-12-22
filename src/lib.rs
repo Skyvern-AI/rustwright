@@ -43,6 +43,8 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue, Uri};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream};
 
+#[cfg(any(feature = "python", test))]
+mod page_history;
 mod startup_timing;
 mod telemetry;
 #[cfg(any(feature = "python", test))]
@@ -8167,14 +8169,11 @@ multiline-compatible = """4.5.6"""
     }
 
     #[test]
-    fn navigation_history_expression_drains_both_named_buffers() {
-        let expression = navigation_history_expression("console-buffer", "page-errors");
-
-        assert!(expression.contains("console-buffer"));
-        assert!(expression.contains("page-errors"));
-        assert!(expression.contains("console: drain"));
-        assert!(expression.contains("page_errors: drain"));
-        assert_eq!(expression.matches("splice(0, history.length)").count(), 1);
+    fn stealth_init_script_leaves_console_and_error_reporting_alone() {
+        let script = stealth_init_script();
+        assert!(!script.contains("console"));
+        assert!(!script.contains("page_error_history"));
+        assert!(!script.contains("unhandledrejection"));
     }
 
     #[test]
@@ -28405,6 +28404,8 @@ struct CdpRuntimeState {
     /// The session of the engine on which the browser reports every page
     /// target (see `track_page_targets`). No consumer sees its events.
     target_tracking_session: Option<String>,
+    #[cfg(any(feature = "python", test))]
+    history_readers: page_history::HistoryReaders,
     /// Receives every attached target. The reader fills it while it reads the
     /// event, so a slow consumer cannot miss a target that waits for a resume.
     attached_target_tx: Option<mpsc::UnboundedSender<AttachedTarget>>,
@@ -28429,6 +28430,8 @@ impl CdpRuntimeState {
             frame_loaders: HashMap::new(),
             pending_popup_openers: PendingPopupOpeners::default(),
             target_tracking_session: None,
+            #[cfg(any(feature = "python", test))]
+            history_readers: page_history::HistoryReaders::default(),
             attached_target_tx: None,
             navigate_answer_names_download: false,
             #[cfg(any(test, feature = "test-support"))]
@@ -28535,6 +28538,10 @@ impl CdpRuntimeState {
     /// consumer can see the event. Returns false for an event that no consumer
     /// may see.
     fn ingest_event(&mut self, event: &mut Value) -> bool {
+        #[cfg(any(feature = "python", test))]
+        if self.ingest_history_event(event) {
+            return false;
+        }
         if self.is_target_tracking_event(event) {
             self.observe_tracked_target(event);
             return false;
@@ -28768,15 +28775,21 @@ impl CdpRuntimeState {
         self.frame_loaders = HashMap::new();
         self.pending_popup_openers = PendingPopupOpeners::default();
         self.target_tracking_session = None;
+        #[cfg(any(feature = "python", test))]
+        {
+            self.history_readers = page_history::HistoryReaders::default();
+        }
         self.attached_target_tx = None;
     }
 }
+
+const SERIALIZER_RELEASE_ID_START: u64 = 8_000_000_000_000_000;
 
 fn spawn_serializer_release_pump(
     mut release_rx: mpsc::UnboundedReceiver<SerializerRelease>,
     write_tx: mpsc::UnboundedSender<CdpOutgoing>,
 ) {
-    static NEXT_RELEASE_ID: AtomicU64 = AtomicU64::new(8_000_000_000_000_000);
+    static NEXT_RELEASE_ID: AtomicU64 = AtomicU64::new(SERIALIZER_RELEASE_ID_START);
     tokio::spawn(async move {
         while let Some(release) = release_rx.recv().await {
             let id = NEXT_RELEASE_ID.fetch_add(1, Ordering::SeqCst);
@@ -29769,6 +29782,16 @@ fn dispatch_cdp_payload_with_diagnostics(
     if let Some(id) = payload.get("id").and_then(Value::as_u64) {
         let sender = pending.lock().unwrap().remove(&id);
         let command = outstanding.lock().unwrap().remove(&id);
+        #[cfg(any(feature = "python", test))]
+        if command.as_ref().is_none_or(|command| {
+            matches!(
+                command.method.as_str(),
+                "Runtime.enable" | "Runtime.disable"
+            )
+        }) && runtime_state.lock().unwrap().history_reply(id, &payload)
+        {
+            return;
+        }
         traffic_log
             .lock()
             .unwrap()
@@ -29821,13 +29844,13 @@ fn dispatch_cdp_payload_with_diagnostics(
                 detector.store(false, Ordering::SeqCst);
             }
         }
+        if !deliver {
+            return;
+        }
         traffic_log
             .lock()
             .unwrap()
             .push(CdpTrafficEntry::received_event(&payload));
-        if !deliver {
-            return;
-        }
         let mut event_log = event_log.lock().unwrap();
         event_log.record_action_dispatch_receipt(&payload);
         let payload = event_log.push(payload);
@@ -30588,6 +30611,16 @@ impl CdpClient {
         self.outstanding.lock().unwrap().clear();
     }
 
+    fn next_command_id(&self) -> u64 {
+        // Reserve even ids for private history replies, including replies after detach.
+        let step = if cfg!(any(feature = "python", test)) {
+            2
+        } else {
+            1
+        };
+        self.next_id.fetch_add(step, Ordering::SeqCst)
+    }
+
     fn record_sent_command(&self, method: &str) {
         if method == "Page.getFrameTree" {
             self.sent_get_frame_tree_count
@@ -30714,7 +30747,7 @@ impl CdpClient {
         if !self.is_connected() {
             return Err(RwError::Disconnected);
         }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = self.next_command_id();
         let (tx, response) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
         self.outstanding.lock().unwrap().insert(
@@ -30761,6 +30794,8 @@ impl CdpClient {
             self.mark_closed();
             return Err(RwError::Disconnected);
         }
+        #[cfg(any(feature = "python", test))]
+        self.history_command(id, session_id, method);
         self.record_sent_command(method);
         drop(retention_guard);
         Ok(QueuedCdpCommand {
@@ -30848,7 +30883,7 @@ impl CdpClient {
         if !self.is_connected() {
             return Err(RwError::Disconnected);
         }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = self.next_command_id();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
         let write_state = tracker
@@ -30934,7 +30969,7 @@ impl CdpClient {
             Some(session_id) => Some(serde_json::to_string(session_id)?),
             None => None,
         };
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = self.next_command_id();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
         self.outstanding.lock().unwrap().insert(
@@ -31013,7 +31048,7 @@ impl CdpClient {
         }
         let mut receivers = Vec::with_capacity(params_json_list.len());
         for params_json in params_json_list {
-            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let id = self.next_command_id();
             let (tx, rx) = oneshot::channel();
             self.pending.lock().unwrap().insert(id, tx);
             self.outstanding.lock().unwrap().insert(
@@ -32202,7 +32237,10 @@ struct PageInner {
 
 #[derive(Default)]
 struct ConsoleCaptureState {
+    #[cfg(any(feature = "python", test))]
+    history: Arc<page_history::PageHistory>,
     requested: AtomicBool,
+    setup_complete: AtomicBool,
     enabled_sessions: Arc<tokio::sync::Mutex<HashSet<String>>>,
     setup_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -32413,6 +32451,8 @@ impl PageInner {
     fn release_memory_buffers(&self) {
         self.lifecycle.clear_before_unload();
         self.target_closed.store(true, Ordering::SeqCst);
+        #[cfg(any(feature = "python", test))]
+        page_history::release(self);
         let retention_gate = self.browser.client.retention_gate();
         let _retention_guard = retention_gate.lock_for_release();
         self.browser
@@ -32435,6 +32475,9 @@ impl PageInner {
         self.frame_state.lock().unwrap().clear_for_close();
         self.console_capture
             .requested
+            .store(false, Ordering::SeqCst);
+        self.console_capture
+            .setup_complete
             .store(false, Ordering::SeqCst);
         let enabled_sessions = Arc::clone(&self.console_capture.enabled_sessions);
         let sessions_cleared = match enabled_sessions.try_lock() {
@@ -32487,6 +32530,8 @@ impl PageInner {
 
 impl Drop for PageInner {
     fn drop(&mut self) {
+        #[cfg(any(feature = "python", test))]
+        page_history::release(self);
         self.abort_iframe_setup_tasks();
         self.browser.attached_pages.remove_page(
             &self.target_id,
@@ -40857,8 +40902,7 @@ async fn resolve_screenshot_clip(
     }))
 }
 
-const NAVIGATION_HISTORY_TIMEOUT: Duration = Duration::from_millis(250);
-
+#[cfg(feature = "python")]
 async fn retain_navigation_response_bodies_async(
     client: &CdpClient,
     session_id: &str,
@@ -40874,7 +40918,7 @@ async fn retain_navigation_response_bodies_async(
                 "Network.getResponseBody",
                 json!({ "requestId": request_id }),
                 Some(session_id),
-                NAVIGATION_HISTORY_TIMEOUT,
+                Duration::from_millis(250),
             )
             .await
         {
@@ -40884,91 +40928,24 @@ async fn retain_navigation_response_bodies_async(
     Value::Object(retained)
 }
 
-fn navigation_history_expression(
-    console_buffer_name: &str,
-    page_error_buffer_name: &str,
-) -> String {
-    let console_name =
-        serde_json::to_string(console_buffer_name).unwrap_or_else(|_| "\"\"".to_string());
-    let page_error_name =
-        serde_json::to_string(page_error_buffer_name).unwrap_or_else(|_| "\"\"".to_string());
-    format!(
-        r#"(() => {{
-          const drain = (owner, name) => {{
-            try {{
-              const history = owner && owner[name];
-              if (!Array.isArray(history) || history.length === 0) return [];
-              return history.splice(0, history.length);
-            }} catch (_) {{
-              return [];
-            }}
-          }};
-          return {{
-            console: drain(typeof console === "undefined" ? null : console, {console_name}),
-            page_errors: drain(typeof window === "undefined" ? null : window, {page_error_name})
-          }};
-        }})()"#
-    )
-}
-
-async fn drain_navigation_history_async(
-    client: &CdpClient,
-    session_id: &str,
-    console_buffer_name: &str,
-    page_error_buffer_name: &str,
-) -> Value {
-    let result = client
-        .send(
-            "Runtime.evaluate",
-            json!({
-                "expression": navigation_history_expression(
-                    console_buffer_name,
-                    page_error_buffer_name,
-                ),
-                "awaitPromise": false,
-                "returnByValue": true,
-                "userGesture": true,
-            }),
-            Some(session_id),
-            NAVIGATION_HISTORY_TIMEOUT,
-        )
-        .await;
-    match result
-        .as_ref()
-        .ok()
-        .and_then(|value| runtime_result_to_json(value).ok())
-        .and_then(|value| serde_json::from_str::<Value>(&value).ok())
-    {
-        Some(Value::Object(history)) => Value::Object(history),
-        _ => json!({ "console": [], "page_errors": [] }),
-    }
-}
-
+#[cfg(feature = "python")]
 async fn prepare_navigation_async(
-    page: &Arc<PageInner>,
-    console_buffer_name: &str,
-    page_error_buffer_name: &str,
+    page: &PageInner,
     request_ids: Vec<String>,
+    timeout: Duration,
 ) -> RwResult<Value> {
-    let client = Arc::clone(&page.browser.client);
-    let session_id = page.session_id.clone();
-    let response_bodies =
-        retain_navigation_response_bodies_async(&client, &session_id, &request_ids).await;
-    let history = drain_navigation_history_async(
-        &client,
-        &session_id,
-        console_buffer_name,
-        page_error_buffer_name,
+    let started = Instant::now();
+    let response_bodies = retain_navigation_response_bodies_async(
+        &page.browser.client,
+        &page.session_id,
+        &request_ids,
     )
     .await;
-    let mut payload = match history {
-        Value::Object(history) => history,
-        _ => serde_json::Map::new(),
-    };
-    payload.insert("response_bodies".to_string(), response_bodies);
-    Ok(Value::Object(payload))
+    page_history::prepare_navigation(page, timeout.saturating_sub(started.elapsed())).await;
+    Ok(json!({ "response_bodies": response_bodies }))
 }
 
+#[cfg(feature = "python")]
 fn parse_navigation_request_ids(request_ids_json: Option<&str>) -> RwResult<Vec<String>> {
     match request_ids_json {
         None => Ok(Vec::new()),
@@ -44132,28 +44109,57 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (console_buffer_name, page_error_buffer_name, response_request_ids_json=None))]
+    fn console_messages(&self, py: Python<'_>, all: bool) -> String {
+        let page = &self.inner;
+        py.detach(|| {
+            page.browser
+                .block_on_raw(page_history::read(page, page_history::Kind::Console, all))
+        })
+    }
+
+    fn page_errors(&self, py: Python<'_>, all: bool) -> String {
+        let page = &self.inner;
+        py.detach(|| {
+            page.browser
+                .block_on_raw(page_history::read(page, page_history::Kind::Error, all))
+        })
+    }
+
+    fn console_worker_sessions(&self) -> Vec<String> {
+        page_history::worker_sessions(&self.inner)
+    }
+
+    fn clear_console_messages(&self, py: Python<'_>) {
+        let page = &self.inner;
+        py.detach(|| {
+            page.browser
+                .block_on_raw(page_history::clear(page, page_history::Kind::Console))
+        });
+    }
+
+    fn clear_page_errors(&self, py: Python<'_>) {
+        let page = &self.inner;
+        py.detach(|| {
+            page.browser
+                .block_on_raw(page_history::clear(page, page_history::Kind::Error))
+        });
+    }
+
+    #[pyo3(signature = (response_request_ids_json=None, timeout_ms=None))]
     fn prepare_navigation(
         &self,
         py: Python<'_>,
-        console_buffer_name: &str,
-        page_error_buffer_name: &str,
         response_request_ids_json: Option<&str>,
+        timeout_ms: Option<f64>,
     ) -> PyResult<String> {
+        let timeout = BrowserInner::command_timeout(timeout_ms);
         let request_ids =
             parse_navigation_request_ids(response_request_ids_json).map_err(py_err)?;
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
-        let console_buffer_name = console_buffer_name.to_string();
-        let page_error_buffer_name = page_error_buffer_name.to_string();
         py.detach(move || {
             browser
-                .block_on(prepare_navigation_async(
-                    &page,
-                    &console_buffer_name,
-                    &page_error_buffer_name,
-                    request_ids,
-                ))
+                .block_on(prepare_navigation_async(&page, request_ids, timeout))
                 .map(|payload| payload.to_string())
         })
         .map_err(py_err)
@@ -44871,6 +44877,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         }
                     }
                 }
+                page_history::set_media(&page, params["media"].as_str().unwrap_or_default());
                 client
                     .send(
                         "Emulation.setEmulatedMedia",
@@ -49993,6 +50000,15 @@ impl RustwrightBrowserContext {
     }
 }
 
+fn offline_params(offline: bool) -> Value {
+    json!({
+        "offline": offline,
+        "latency": 0,
+        "downloadThroughput": -1,
+        "uploadThroughput": -1,
+    })
+}
+
 /// Turns the network of one session off or on, with the same command as Playwright. The
 /// throughput of -1 removes each limit.
 async fn session_set_offline(
@@ -50001,15 +50017,12 @@ async fn session_set_offline(
     offline: bool,
     timeout: Duration,
 ) -> RwResult<()> {
+    #[cfg(any(feature = "python", test))]
+    page_history::set_offline(client, session_id, offline);
     client
         .send(
             "Network.emulateNetworkConditions",
-            json!({
-                "offline": offline,
-                "latency": 0,
-                "downloadThroughput": -1,
-                "uploadThroughput": -1,
-            }),
+            offline_params(offline),
             Some(session_id),
             timeout,
         )
@@ -53533,11 +53546,15 @@ async fn attach_page(
             page,
             session_guard,
         } = attached_page;
+        #[cfg(any(feature = "python", test))]
+        page_history::register(&page);
         match browser
             .attached_pages
             .register(&target_id, &page, generation, &attach_lock)
         {
             AttachedPageRegistration::Registered => {
+                #[cfg(any(feature = "python", test))]
+                page_history::attach(&page);
                 session_guard.disarm();
                 return Ok(page);
             }
@@ -53690,6 +53707,9 @@ async fn attach_existing_worker(
         .and_then(Value::as_str)
         .ok_or_else(|| RwError::Message("CDP did not return a worker sessionId".to_string()))?
         .to_string();
+    if let Some(page) = &page {
+        page_history::register_worker(page, &session_id, &target_id);
+    }
     install_worker_stealth_defaults(&browser.client, &session_id).await?;
     Ok(PyWorker {
         browser,
@@ -54425,6 +54445,10 @@ async fn enable_console_capture(
     )
     .await
     .map_err(|_| RwError::Timeout(timeout.as_millis() as u64))?;
+    if page.console_capture.setup_complete.load(Ordering::SeqCst) {
+        return with_live_page_retention(page, HashMap::new)
+            .ok_or(RwError::TargetClosed(TargetClosedKind::Page));
+    }
     let samples = prepare_console_capture(page, deadline).await?;
     enable_console_capture_with_samples(page, deadline, samples).await
 }
@@ -54445,7 +54469,13 @@ async fn enable_console_capture_with_samples(
         .await?;
         replay_until.insert(session_id, cutoff);
     }
-    Ok(replay_until)
+    with_live_page_retention(page, || {
+        page.console_capture
+            .setup_complete
+            .store(true, Ordering::SeqCst);
+        replay_until
+    })
+    .ok_or(RwError::TargetClosed(TargetClosedKind::Page))
 }
 
 async fn enable_console_capture_for_session_if_requested(
@@ -54487,6 +54517,8 @@ async fn sample_console_replay_clock_for_page(
     )
     .await
     .ok()?;
+    #[cfg(any(feature = "python", test))]
+    let started = tokio::time::Instant::now();
     let response = page
         .browser
         .client
@@ -54508,11 +54540,18 @@ async fn sample_console_replay_clock_for_page(
     {
         return None;
     }
-    response
+    let sample = response
         .pointer("/result/result/value")
         .or_else(|| response.pointer("/result/value"))
         .and_then(Value::as_f64)
-        .filter(|sample| sample.is_finite())
+        .filter(|sample| sample.is_finite())?;
+    #[cfg(any(feature = "python", test))]
+    {
+        let sampled = started + started.elapsed() / 2;
+        let mut runtime = page.browser.client.runtime_state.lock().unwrap();
+        runtime.history_readers.clock = Some((sampled, sample));
+    }
+    Some(sample)
 }
 
 fn begin_console_replay_cutoff(client: &CdpClient, session_id: &str, sample: Option<f64>) -> u64 {
@@ -56416,7 +56455,8 @@ fn native_console_record_from_event(event: &Value) -> Option<RustwrightConsoleRe
         .collect::<Vec<_>>();
     let text = args
         .iter()
-        .map(console_value_text)
+        .zip(&remote_args)
+        .map(|(value, arg)| console_value_text(value, arg))
         .collect::<Vec<_>>()
         .join(" ");
     let call_frames = params
@@ -58429,174 +58469,6 @@ const STEALTH_INIT_SCRIPT: &str = r#"
       });
     }
   } catch (_) {}
-  try {
-    const historyName = '__console_history__';
-    const wrappedName = '__console_history_wrapped__';
-    if (!Array.isArray(console[historyName])) {
-      Object.defineProperty(console, historyName, {
-        value: [],
-        configurable: false,
-        enumerable: false,
-        writable: false
-      });
-    }
-    const history = console[historyName];
-    const textFor = value => {
-      try {
-        if (typeof value === 'string') return value;
-        if (value === null) return 'null';
-        if (value === undefined) return 'undefined';
-        return String(value);
-      } catch (_) {
-        return '';
-      }
-    };
-    const valueFor = value => {
-      try {
-        if (value === null || value === undefined) return value;
-        const type = typeof value;
-        if (type === 'string' || type === 'number' || type === 'boolean') return value;
-        return textFor(value);
-      } catch (_) {
-        return '';
-      }
-    };
-    const typeFor = method => method === 'warn' ? 'warning' : method;
-    for (const method of ['debug', 'error', 'info', 'log', 'warn']) {
-      const original = console[method];
-      if (typeof original !== 'function' || original[wrappedName]) continue;
-      const wrapped = new Proxy(original, {
-        apply(target, thisArg, args) {
-          try {
-            history.push({
-              type: typeFor(method),
-              text: Array.from(args || []).map(textFor).join(' '),
-              timestamp: Date.now(),
-              args: Array.from(args || []).map(valueFor),
-              location: {
-                url: String(location && location.href || ''),
-                lineNumber: 0,
-                columnNumber: 0
-              }
-            });
-            if (history.length > 200) history.splice(0, history.length - 200);
-          } catch (_) {}
-          return Reflect.apply(target, thisArg, args);
-        }
-      });
-      try { Object.defineProperty(wrapped, wrappedName, { value: true }); } catch (_) {}
-      try { Object.defineProperty(console, method, { value: wrapped, configurable: true, writable: true }); } catch (_) {}
-    }
-  } catch (_) {}
-  try {
-    const historyName = '__page_error_history__';
-    const errorHandlerName = '__page_error_history_error_handler__';
-    const rejectionHandlerName = '__page_error_history_rejection_handler__';
-    const ensureHistory = target => {
-      if (!target) return null;
-      if (!Array.isArray(target[historyName])) {
-        try {
-          Object.defineProperty(target, historyName, {
-            value: [],
-            configurable: false,
-            enumerable: false,
-            writable: false
-          });
-        } catch (_) {}
-      }
-      return Array.isArray(target[historyName]) ? target[historyName] : null;
-    };
-    const localHistory = ensureHistory(window);
-    const topHistory = (() => {
-      try {
-        return window.top && window.top !== window ? ensureHistory(window.top) : localHistory;
-      } catch (_) {
-        return localHistory;
-      }
-    })();
-    const histories = [];
-    if (localHistory) histories.push(localHistory);
-    if (topHistory && histories.indexOf(topHistory) === -1) histories.push(topHistory);
-    const textFor = value => {
-      try {
-        if (value === null) return 'null';
-        if (value === undefined) return '';
-        return String(value);
-      } catch (_) {
-        return '';
-      }
-    };
-    const dataProperty = (value, name) => {
-      try {
-        if (!value || (typeof value !== 'object' && typeof value !== 'function')) return '';
-        let current = value;
-        for (let depth = 0; current && depth < 4; depth += 1) {
-          const descriptor = Object.getOwnPropertyDescriptor(current, name);
-          if (descriptor) {
-            if ('value' in descriptor) return textFor(descriptor.value);
-            return '';
-          }
-          current = Object.getPrototypeOf(current);
-        }
-      } catch (_) {}
-      return '';
-    };
-    const pushRecord = record => {
-      try {
-        for (const history of histories) {
-          history.push(record);
-          if (history.length > 200) history.splice(0, history.length - 200);
-        }
-      } catch (_) {}
-    };
-    const recordFor = (value, fallbackMessage, fallbackName) => {
-      const message = dataProperty(value, 'message') || textFor(fallbackMessage || value) || 'Page error';
-      const name = dataProperty(value, 'name') || fallbackName || 'Error';
-      const stack = dataProperty(value, 'stack');
-      return {
-        type: 'error',
-        name,
-        message,
-        stack,
-        timestamp: Date.now(),
-        location: {
-          url: String(location && location.href || ''),
-          lineNumber: 0,
-          columnNumber: 0
-        }
-      };
-    };
-    const errorHandler = event => {
-      try {
-        const record = recordFor(event && event.error, event && event.message, 'Error');
-        record.location = {
-          url: String(event && event.filename || location && location.href || ''),
-          lineNumber: Number(event && event.lineno || 0) || 0,
-          columnNumber: Number(event && event.colno || 0) || 0
-        };
-        pushRecord(record);
-      } catch (_) {}
-    };
-    const rejectionHandler = event => {
-      try {
-        pushRecord(recordFor(event && event.reason, event && event.reason, 'UnhandledRejection'));
-      } catch (_) {}
-    };
-    try {
-      if (typeof window[errorHandlerName] === 'function') {
-        window.removeEventListener('error', window[errorHandlerName], true);
-      }
-    } catch (_) {}
-    try {
-      if (typeof window[rejectionHandlerName] === 'function') {
-        window.removeEventListener('unhandledrejection', window[rejectionHandlerName], true);
-      }
-    } catch (_) {}
-    try { Object.defineProperty(window, errorHandlerName, { value: errorHandler, configurable: true, enumerable: false, writable: true }); } catch (_) {}
-    try { Object.defineProperty(window, rejectionHandlerName, { value: rejectionHandler, configurable: true, enumerable: false, writable: true }); } catch (_) {}
-    window.addEventListener('error', errorHandler, true);
-    window.addEventListener('unhandledrejection', rejectionHandler, true);
-  } catch (_) {}
 })();
 "#;
 
@@ -60399,7 +60271,9 @@ fn process_page_observation_event_with_page(
         return;
     }
     let matched = match method {
-        "Runtime.consoleAPICalled" => console_from_event(event).map(|payload| ("console", payload)),
+        "Runtime.consoleAPICalled" => {
+            console_from_event(event, ConsoleArgs::Handles).map(|payload| ("console", payload))
+        }
         "Runtime.exceptionThrown" => event
             .get("params")
             .cloned()
@@ -61008,7 +60882,7 @@ fn console_event_matches(
     let Some(expected_text) = text else {
         return true;
     };
-    let Some(payload) = console_from_event(event) else {
+    let Some(payload) = console_from_event(event, ConsoleArgs::Handles) else {
         return false;
     };
     let actual_text = payload.get("text").and_then(Value::as_str).unwrap_or("");
@@ -61223,7 +61097,7 @@ async fn process_console_wait_event(
         {
             return Ok(None);
         }
-        let Some(mut message) = console_from_event(&event) else {
+        let Some(mut message) = console_from_event(&event, ConsoleArgs::Handles) else {
             return Ok(None);
         };
         if let Some(sequence) = event_sequence {
@@ -62958,35 +62832,60 @@ fn download_from_begin_event(event: &Value, download_path: &str) -> Option<Value
     }))
 }
 
-fn console_from_event(event: &Value) -> Option<Value> {
+enum ConsoleArgs {
+    Handles,
+    #[cfg(any(feature = "python", test))]
+    Values,
+}
+
+fn console_from_event(event: &Value, mode: ConsoleArgs) -> Option<Value> {
     let params = event.get("params")?;
     let args = params
         .get("args")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let values: Vec<Value> = args.iter().map(console_arg_value).collect();
     let session_id = event.get("sessionId").and_then(Value::as_str);
-    let handle_args: Vec<Value> = args
-        .iter()
-        .map(|arg| {
-            let mut remote = arg.clone();
-            if let (Some(session_id), Some(remote)) = (session_id, remote.as_object_mut()) {
-                remote.insert(
-                    "__rustwright_session_id".to_string(),
-                    Value::String(session_id.to_string()),
-                );
-            }
-            json!({
-                "__rustwright_cdp_remote_object__": remote,
-            })
-        })
-        .collect();
     let text = values
         .iter()
-        .map(console_value_text)
+        .zip(args)
+        .map(|(value, arg)| console_value_text(value, arg))
         .collect::<Vec<_>>()
         .join(" ");
+    let args: Vec<Value> = match mode {
+        #[cfg(any(feature = "python", test))]
+        ConsoleArgs::Values => values
+            .into_iter()
+            .zip(args)
+            .map(|(value, arg)| {
+                if arg["type"] == "undefined" {
+                    json!({"__rustwright_cdp_remote_object__": {"type": "undefined"}})
+                } else if let Some(marker) = arg.get("unserializableValue") {
+                    json!({"__rustwright_cdp_remote_object__": {
+                        "type": arg["type"], "unserializableValue": marker
+                    }})
+                } else {
+                    value
+                }
+            })
+            .collect(),
+        ConsoleArgs::Handles => args
+            .iter()
+            .map(|arg| {
+                let mut remote = arg.clone();
+                if let (Some(session_id), Some(remote)) = (session_id, remote.as_object_mut()) {
+                    remote.insert(
+                        "__rustwright_session_id".to_string(),
+                        Value::String(session_id.to_string()),
+                    );
+                }
+                json!({
+                    "__rustwright_cdp_remote_object__": remote,
+                })
+            })
+            .collect(),
+    };
     let location = params
         .pointer("/stackTrace/callFrames/0")
         .map(|frame| {
@@ -63007,7 +62906,7 @@ fn console_from_event(event: &Value) -> Option<Value> {
     Some(json!({
         "type": params.get("type").cloned().unwrap_or(Value::String("log".to_string())),
         "text": text,
-        "args": handle_args,
+        "args": args,
         "location": location,
         "timestamp": params.get("timestamp").cloned().unwrap_or(Value::Null),
         "session_id": session_id,
@@ -63051,7 +62950,10 @@ fn console_arg_value(arg: &Value) -> Value {
     Value::Null
 }
 
-fn console_value_text(value: &Value) -> String {
+fn console_value_text(value: &Value, arg: &Value) -> String {
+    if arg["type"] == "undefined" {
+        return "undefined".to_string();
+    }
     match value {
         Value::Null => "null".to_string(),
         Value::String(text) => text.clone(),
