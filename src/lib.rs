@@ -12975,7 +12975,10 @@ multiline-compatible = """4.5.6"""
             assert_eq!(binding["sessionId"], expected_session_id);
             assert_eq!(
                 binding["params"],
-                json!({ "name": ACTION_DISPATCH_BINDING_NAME })
+                json!({
+                    "name": ACTION_DISPATCH_BINDING_NAME,
+                    "executionContextName": FRAME_UTILITY_WORLD_NAME,
+                })
             );
             self.reply(&binding, json!({}));
         }
@@ -54001,8 +54004,10 @@ impl ActionDispatchBindingRegistration {
 /// Writes the registration of the action binding and returns before the browser answers.
 ///
 /// The browser runs the commands of one session in the order of their arrival. So a command
-/// that the caller writes after this one finds the binding in each world that exists now, and
-/// the caller can wait for the two answers together.
+/// that the caller writes after this one finds the binding in each utility world that exists
+/// now, and the caller can wait for the two answers together.
+///
+/// Only the utility world gets the binding, so page scripts cannot see or call it.
 fn enqueue_action_dispatch_binding(
     client: &CdpClient,
     session_id: &str,
@@ -54011,7 +54016,10 @@ fn enqueue_action_dispatch_binding(
     client
         .enqueue(
             "Runtime.addBinding",
-            json!({ "name": ACTION_DISPATCH_BINDING_NAME }),
+            json!({
+                "name": ACTION_DISPATCH_BINDING_NAME,
+                "executionContextName": FRAME_UTILITY_WORLD_NAME,
+            }),
             Some(session_id),
             timeout,
         )
