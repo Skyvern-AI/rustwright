@@ -252,6 +252,7 @@ function normalizeScreenshotOptions(options = {}) {
   if (hasOwn(options, 'path')) out.path = String(options.path);
   if (hasOwn(options, 'fullPage')) out.fullPage = Boolean(options.fullPage);
   if (hasOwn(options, 'clip')) out.clip = options.clip;
+  if (hasOwn(options, 'scale')) out.scale = options.scale;
   if (hasOwn(options, 'timeout')) out.timeout = Number(options.timeout);
   if (hasOwn(options, 'type')) out.type = String(options.type);
   if (options.quality !== undefined) {
