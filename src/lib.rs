@@ -45,6 +45,8 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream};
 
 mod startup_timing;
 mod telemetry;
+#[cfg(any(feature = "python", test))]
+mod url_glob;
 
 pub type RwResult<T> = Result<T, RwError>;
 type CdpPendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<RwResult<Value>>>>>;
@@ -34902,6 +34904,28 @@ fn build_frame_tree_node_guarded(
 }
 
 #[cfg(feature = "python")]
+#[pyclass(name = "_UrlGlob", frozen)]
+struct PyUrlGlob {
+    inner: url_glob::UrlGlob,
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl PyUrlGlob {
+    #[new]
+    #[pyo3(signature = (pattern, base_url=None, web_socket=false))]
+    fn new(pattern: &str, base_url: Option<&str>, web_socket: bool) -> PyResult<Self> {
+        let inner = url_glob::UrlGlob::new(pattern, base_url, web_socket)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    fn matches(&self, url: &str) -> bool {
+        self.inner.is_match(url)
+    }
+}
+
+#[cfg(feature = "python")]
 #[pyclass(name = "Browser")]
 struct PyBrowser {
     inner: Arc<BrowserInner>,
@@ -68302,6 +68326,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyRustCancelToken>()?;
     module.add_class::<PyRustFutureSettler>()?;
     module.add_class::<PyRustShutdownGate>()?;
+    module.add_class::<PyUrlGlob>()?;
     module.add_class::<PyBrowser>()?;
     module.add_class::<PyBrowserContext>()?;
     module.add_class::<PyPage>()?;

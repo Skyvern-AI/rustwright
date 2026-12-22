@@ -5,7 +5,6 @@ import contextvars
 import collections.abc
 import copy
 import functools
-import fnmatch
 import inspect
 import json
 import math
@@ -3521,23 +3520,60 @@ def _normalize_pdf_options(
     return pdf_options
 
 
-def _url_matches(expected: str | Pattern[str] | Callable[[str], bool], current: str, *, ignore_case: Optional[bool] = None) -> bool:
-    if callable(expected):
-        return bool(expected(current))
-    if hasattr(expected, "search"):
+@functools.lru_cache(maxsize=256)
+def _compile_url_glob(base_url: Optional[str], pattern: str, web_socket: bool) -> Any:
+    try:
+        return _rustwright._UrlGlob(pattern, base_url, web_socket)
+    except ValueError as exc:
+        raise Error(str(exc)) from None
+
+
+def _validate_url_glob(
+    base_url: Optional[str], matcher: Any, *, method: Optional[str] = None, web_socket: bool = False,
+) -> None:
+    if callable(matcher) or matcher is None or hasattr(matcher, "search"):
+        return
+    pattern = str(matcher)
+    if not pattern:
+        return
+    try:
+        _compile_url_glob(base_url, pattern, web_socket)
+    except Error as exc:
+        if method is None:
+            raise
+        raise Error(f"{method}: {exc}") from None
+
+
+def _url_matches(
+    base_url: Optional[str], matcher: Any, url: str, *, web_socket: bool = False, event: Any = None,
+) -> bool:
+    if callable(matcher):
+        return bool(matcher(url if event is None else event))
+    if matcher is None:
+        return True
+    if hasattr(matcher, "search"):
+        return bool(matcher.search(url))
+    pattern = str(matcher)
+    return not pattern or _compile_url_glob(base_url, pattern, web_socket).matches(url)
+
+
+def _url_assertion_matches(expected: Any, current: str, ignore_case: Optional[bool]) -> bool:
+    if not isinstance(expected, str):
         if ignore_case is True:
-            return bool(re.search(expected.pattern, current, expected.flags | re.IGNORECASE))  # type: ignore[union-attr]
+            return bool(re.search(expected.pattern, current, expected.flags | re.IGNORECASE))
         if ignore_case is False:
-            return bool(re.search(expected.pattern, current, expected.flags & ~re.IGNORECASE))  # type: ignore[union-attr]
-        return bool(expected.search(current))  # type: ignore[union-attr]
-    pattern = str(expected)
-    current_text = str(current)
+            return bool(re.search(expected.pattern, current, expected.flags & ~re.IGNORECASE))
+        return _url_matches(None, expected, current)
     if ignore_case is True:
-        pattern = pattern.lower()
-        current_text = current_text.lower()
-    if any(char in pattern for char in "*?["):
-        return fnmatch.fnmatch(current_text, pattern)
-    return pattern == current_text
+        expected, current = expected.lower(), current.lower()
+    if expected == current:
+        return True
+    if "*" not in expected and "{" not in expected:
+        return False
+    try:
+        return _url_matches(None, expected, current)
+    except Error:
+        return False
 
 
 def _validate_wait_for_url_matcher(expected: Any, *, allow_none: bool = False) -> None:
@@ -3548,12 +3584,6 @@ def _validate_wait_for_url_matcher(expected: Any, *, allow_none: bool = False) -
     if isinstance(expected, str) or callable(expected) or hasattr(expected, "search"):
         return
     expected("")
-
-
-def _wait_for_url_matches(expected: Any, current: str) -> bool:
-    if expected is None:
-        return True
-    return _url_matches(expected, current)
 
 
 def _wait_for_url_timeout_error(timeout_ms: float) -> TimeoutError:
@@ -3606,17 +3636,6 @@ def _file_chooser_directory_inventory(
     return expected_files
 
 
-def _resolve_url_match_base(base_url: Optional[str], expected: Any) -> Any:
-    if not base_url or not isinstance(expected, str) or expected.startswith("*"):
-        return expected
-    if expected.startswith(("about:", "data:", "chrome:", "edge:", "file:")):
-        return expected
-    try:
-        return url_parse.urljoin(base_url, expected)
-    except Exception:
-        return expected
-
-
 def _resolve_url_assertion_base(base_url: Optional[str], expected: Any) -> Any:
     if not base_url or not isinstance(expected, str):
         return expected
@@ -3626,17 +3645,6 @@ def _resolve_url_assertion_base(base_url: Optional[str], expected: Any) -> Any:
         return url_parse.urljoin(base_url, expected)
     except Exception:
         return expected
-
-
-def _frame_url_matches(expected: str | Pattern[str] | Callable[[str], bool], current: str) -> bool:
-    if callable(expected):
-        return bool(expected(current))
-    if hasattr(expected, "search"):
-        return bool(expected.search(current))  # type: ignore[union-attr]
-    pattern = str(expected)
-    if any(char in pattern for char in "*?["):
-        return fnmatch.fnmatch(str(current), pattern)
-    return pattern == str(current)
 
 
 def _url_origin(value: str) -> str:
@@ -4838,7 +4846,8 @@ def _websocket_route_install_script(binding_name: str, *, installed_name: str, d
   }};
 
   function RoutedWebSocket(url, protocols) {{
-    const absoluteUrl = new URL(String(url), root.location && root.location.href || undefined).href;
+    const base = root.document?.baseURI || root.location?.href;
+    const absoluteUrl = new URL(String(url), base).href.replace(/^http/, 'ws');
     const protocolList = normalizeProtocols(protocols);
     const response = callBinding({{ type: 'create', url: absoluteUrl, protocols: protocolList }});
     if (!response || !response.routed) {{
@@ -6194,6 +6203,11 @@ def _normalize_record_har_options(options: Dict[str, Any], *, method: str) -> No
     record_har_path = _option_value(options, "record_har_path", "recordHarPath")
     if not record_har_path:
         return
+    _validate_url_glob(
+        _option_value(options, "base_url", "baseURL") or None,
+        _option_value(options, "record_har_url_filter", "recordHarUrlFilter"),
+        method=method,
+    )
     normalized_record_har_path = str(record_har_path)
     if "record_har_path" in options:
         options["record_har_path"] = normalized_record_har_path
@@ -6333,7 +6347,7 @@ def _write_har(
     seen: set[tuple[Optional[str], str, Optional[int]]] = set()
     for page in pages:
         for response in page._response_log:
-            if url_filter is not None and not _url_matches(url_filter, response.url):
+            if not _url_matches(page._base_url, url_filter, response.url):
                 continue
             key = (response._request_id, response.url, response.status)
             if key in seen:
@@ -8330,20 +8344,8 @@ def _response_from_payload(page: "Page", payload: dict[str, Any], fallback_url: 
     return response
 
 
-def _network_event_matches(matcher: Any, event: Request | Response, *, base_url: Optional[str] = None) -> bool:
-    if matcher is None:
-        return True
-    if callable(matcher):
-        return bool(matcher(event))
-    return _url_matches(_resolve_url_match_base(base_url, matcher), event.url)
-
-
-def _route_url_matches(matcher: Any, request: Request, *, base_url: Optional[str] = None) -> bool:
-    if matcher is None:
-        return True
-    if callable(matcher):
-        return bool(matcher(request.url))
-    return _url_matches(_resolve_url_match_base(base_url, matcher), request.url)
+def _url_event_matches(target: "Page | BrowserContext", matcher: Any, event: "Request | Response | Worker") -> bool:
+    return _url_matches(target._base_url, matcher, event.url, event=event)
 
 
 def _console_event_matches(matcher: Any, event: "ConsoleMessage") -> bool:
@@ -8433,20 +8435,8 @@ def _page_error_event_matches(matcher: Any, event: Error) -> bool:
     return str(matcher) in str(event)
 
 
-def _websocket_event_matches(matcher: Any, event: "WebSocket") -> bool:
-    if matcher is None:
-        return True
-    if callable(matcher):
-        return bool(matcher(event))
-    return _url_matches(matcher, event.url)
-
-
-def _worker_event_matches(matcher: Any, event: "Worker") -> bool:
-    if matcher is None:
-        return True
-    if callable(matcher):
-        return bool(matcher(event))
-    return _url_matches(matcher, event.url)
+def _websocket_event_matches(page: "Page", matcher: Any, event: "WebSocket") -> bool:
+    return _url_matches(page._base_url, matcher, event.url, web_socket=True, event=event)
 
 
 def _websocket_from_payload(page: "Page", payload: dict[str, Any]) -> "WebSocket":
@@ -8527,7 +8517,12 @@ def _event_matcher_kind(kind: str) -> str:
     return kind.rsplit(".", 1)[-1]
 
 
-def _validate_event_matcher(kind: str, matcher: Any, *, method: str) -> None:
+def _validate_event_matcher(kind: str, matcher: Any, *, method: str, target: Any = None) -> None:
+    if target is not None and kind in {
+        "request", "response", "requestfinished", "requestfailed", "websocket", "worker", "serviceworker",
+    }:
+        _validate_url_glob(target._base_url, matcher, method=method, web_socket=kind == "websocket")
+        return
     if (
         _event_matcher_kind(kind) not in {"console", "pageerror"}
         or matcher is None
@@ -8593,10 +8588,6 @@ def _network_event_from_payload(page: "Page", payload: dict[str, Any], kind: str
     if isinstance(event, Request):
         page._note_network_lifecycle_event(kind, event)
     return event
-
-
-def _network_event_matches_descriptor(page: "Page", matcher: Any, event: Request | Response) -> bool:
-    return _network_event_matches(matcher, event, base_url=page._base_url)
 
 
 def _network_log_state(page: "Page", kind: str) -> dict[str, Any]:
@@ -8747,7 +8738,7 @@ def _network_event_descriptor(kind: str) -> _EventWaiterDescriptor:
         timeout_method="Page.wait_for_event",
         waiter_factory=lambda page: page._core.network_event_waiter(kind),
         payload_to_value=lambda page, payload: _network_event_from_payload(page, payload, kind),
-        matches=_network_event_matches_descriptor,
+        matches=_url_event_matches,
         context_state_factory=lambda page: _network_log_state(page, kind),
         buffered_values=lambda page, state: _network_log_values(page, state, kind),
     )
@@ -8807,7 +8798,7 @@ _EVENT_WAITER_DESCRIPTORS: dict[str, _EventWaiterDescriptor] = {
         timeout_method="Page.wait_for_event",
         waiter_factory=lambda page: page._core.websocket_event_waiter("created"),
         payload_to_value=lambda page, payload: _websocket_from_payload(page, payload),
-        matches=lambda _page, matcher, event: _websocket_event_matches(matcher, event),
+        matches=_websocket_event_matches,
         recreate_waiter_on_rejection=True,
     ),
     "worker": _EventWaiterDescriptor(
@@ -8815,7 +8806,7 @@ _EVENT_WAITER_DESCRIPTORS: dict[str, _EventWaiterDescriptor] = {
         timeout_method="Page.wait_for_event",
         waiter_factory=lambda page: page._worker_event_waiter(),
         payload_to_value=lambda page, core: page._worker_from_core(core),
-        matches=lambda _page, matcher, event: _worker_event_matches(matcher, event),
+        matches=_url_event_matches,
         decode_payload=_identity_event_payload,
     ),
     "load": _EventWaiterDescriptor(
@@ -8861,7 +8852,7 @@ _EVENT_WAITER_DESCRIPTORS: dict[str, _EventWaiterDescriptor] = {
         timeout_method="BrowserContext.wait_for_event",
         waiter_factory=lambda context: context._service_worker_event_waiter(),
         payload_to_value=_context_service_worker_from_core,
-        matches=lambda _context, matcher, event: _worker_event_matches(matcher, event),
+        matches=_url_event_matches,
         decode_payload=_identity_event_payload,
         on_match=_emit_service_worker,
     ),
@@ -9007,6 +8998,7 @@ def _wait_for_descriptor_event(
     deadline: Any = _UNSET,
     timeout_display: Optional[str] = None,
 ) -> Any:
+    _validate_event_matcher(kind, matcher, method=method or _event_waiter_descriptor(kind).timeout_method, target=target)
     release = None
     dialog_release = None
     if (
@@ -9066,7 +9058,6 @@ def _wait_for_descriptor_event_impl(
     """Drive a typed native waiter without duplicating deadline or predicate policy."""
 
     descriptor = _event_waiter_descriptor(kind)
-    _validate_event_matcher(kind, matcher, method=method or descriptor.timeout_method)
     if deadline is _UNSET:
         deadline, timeout_display = _event_deadline_for_target(
             target,
@@ -9571,9 +9562,10 @@ def _event_context_manager(
     timeout: Optional[float],
     *,
     prefer_native: bool = True,
+    method: Optional[str] = None,
 ) -> Any:
     descriptor = _event_waiter_descriptor(kind)
-    _validate_event_matcher(kind, matcher, method=descriptor.timeout_method)
+    _validate_event_matcher(kind, matcher, method=method or descriptor.timeout_method, target=target)
     strategy = descriptor.context_manager
     if strategy == "native":
         # A page-level console waiter observes the persistent Rust stream directly.
@@ -10224,7 +10216,7 @@ class _RouteRegistration:
     _handler_errors: list[BaseException] = field(default_factory=list, repr=False)
 
     def matches(self, request: Request) -> bool:
-        if not _route_url_matches(self.matcher, request, base_url=self.base_url):
+        if not _url_matches(self.base_url, self.matcher, request.url):
             return False
         with self._lock:
             return self.times is None or self.times > 0
@@ -13323,6 +13315,7 @@ class BrowserContext:
         self._browser = browser
         self._owns_browser = owns_browser
         self._options = options or {}
+        self._base_url = _option_value(self._options, "base_url", "baseURL") or None
         self._slow_mo_ms = browser._slow_mo_ms if browser is not None else 0.0
         self._pages: list[Page] = []
         self._init_scripts: list[str] = []
@@ -13411,7 +13404,7 @@ class BrowserContext:
         self._clock = Clock(context=self)
         self._debugger = Debugger(self)
         self.request = APIRequestContext(
-            base_url=self._options.get("base_url") or self._options.get("baseURL"),
+            base_url=self._base_url,
             extra_http_headers=self._options.get("extra_http_headers"),
             user_agent=self._options.get("user_agent") or self._options.get("userAgent"),
             http_credentials=self._options.get("http_credentials") or self._options.get("httpCredentials"),
@@ -13677,7 +13670,7 @@ class BrowserContext:
             for registration in self._har_routes:
                 page._add_route_registration(registration)
             for matcher, handler in self._websocket_routes:
-                page.route_web_socket(matcher, handler)
+                page._add_websocket_route(matcher, handler)
             for name, callback, needs_source, wants_handle in self._bindings:
                 page._install_context_binding(
                     name,
@@ -13765,7 +13758,7 @@ class BrowserContext:
             "**/*",
             client_certificate_handler,
             None,
-            self._options.get("base_url") or self._options.get("baseURL"),
+            self._base_url,
             "internal",
         )
         page._add_route_registration(registration)
@@ -13792,7 +13785,7 @@ class BrowserContext:
         for registration in self._har_routes:
             page._add_route_registration(registration)
         for matcher, handler in self._websocket_routes:
-            page.route_web_socket(matcher, handler)
+            page._add_websocket_route(matcher, handler)
         for name, callback, needs_source, wants_handle in self._bindings:
             page._install_context_binding(
                 name,
@@ -14235,13 +14228,8 @@ class BrowserContext:
         *,
         times: Optional[int] = None,
     ) -> None:
-        registration = _RouteRegistration(
-            url,
-            handler,
-            _normalize_route_times(times),
-            self._options.get("base_url") or self._options.get("baseURL"),
-            "context",
-        )
+        _validate_url_glob(self._base_url, url, method="BrowserContext.route")
+        registration = _RouteRegistration(url, handler, _normalize_route_times(times), self._base_url, "context")
         self._routes.append(registration)
         for page in self._pages:
             page._add_route_registration(registration)
@@ -14257,6 +14245,7 @@ class BrowserContext:
         update_mode: Optional[str] = None,
     ) -> None:
         route_url = "**/*" if url is None else url
+        _validate_url_glob(self._base_url, route_url, method="BrowserContext.route_from_har")
         update_enabled = bool(update)
         if update_enabled:
             har_path = str(har)
@@ -14293,13 +14282,7 @@ class BrowserContext:
             update=update_enabled,
             method="BrowserContext.route_from_har",
         )
-        registration = _RouteRegistration(
-            route_url,
-            handler,
-            None,
-            self._options.get("base_url") or self._options.get("baseURL"),
-            "context",
-        )
+        registration = _RouteRegistration(route_url, handler, None, self._base_url, "context")
         self._har_routes.append(registration)
         for page in self._pages:
             page._add_route_registration(registration)
@@ -14747,9 +14730,10 @@ class BrowserContext:
         return session
 
     def route_web_socket(self, url: Any, handler: Callable[..., Any]) -> None:
+        _validate_url_glob(self._base_url, url, method="BrowserContext.route_web_socket", web_socket=True)
         self._websocket_routes.append((url, handler))
         for page in self._pages:
-            page.route_web_socket(url, handler)
+            page._add_websocket_route(url, handler)
 
     def on(self, event: str, f: Callable[..., Any]) -> None:
         self.remove_listener(event, f)
@@ -15447,13 +15431,24 @@ class Frame(_EventEmitter):
             _ = self._page.frames
         if self._frame_id is None:
             raise Error("Frame.goto: frame is detached")
+
+        def wait_for_address(address: str) -> None:
+            # Frame URLs can include fragments that responses omit.
+            expected = address.partition("#")[0]
+            remaining = max(1.0, (deadline - time.monotonic()) * 1000)
+            self.wait_for_url(
+                lambda current: current.partition("#")[0] == expected,
+                timeout=remaining,
+                wait_until=normalized_state,
+            )
+
         try:
             target_scheme = url_parse.urlparse(target_url).scheme.lower()
         except ValueError:
             target_scheme = ""
         if target_scheme in {"about", "data"}:
             self.evaluate("(url) => { location.href = url; return true; }", target_url)
-            self.wait_for_url(target_url, timeout=max(1.0, (deadline - time.monotonic()) * 1000), wait_until=normalized_state)
+            wait_for_address(target_url)
             return None
         if target_scheme == "javascript":
             script = url_parse.unquote(target_url[len("javascript:") :])
@@ -15488,8 +15483,8 @@ class Frame(_EventEmitter):
             return None
         response = _response_from_payload(self._page, payload, fallback_url=target_url)
         if normalized_state != "commit":
-            remaining = max(1.0, (deadline - time.monotonic()) * 1000)
-            self.wait_for_url(target_url, timeout=remaining, wait_until=normalized_state)
+            # A frame can receive its response before the new document commits.
+            wait_for_address(response.url)
         return self._page._remember_navigation_response(response)
 
     def wait_for_url(
@@ -15509,9 +15504,9 @@ class Frame(_EventEmitter):
         if timeout_ms <= 0:
             timeout_ms = 24 * 60 * 60 * 1000
         deadline = time.monotonic() + (timeout_ms / 1000)
-        expected_url = _resolve_url_match_base(self._page._base_url, url)
+        _validate_url_glob(self._page._base_url, url)
         while time.monotonic() < deadline:
-            if _wait_for_url_matches(expected_url, self.url):
+            if _url_matches(self._page._base_url, url, self.url):
                 if normalized_state != "commit":
                     remaining = max(1.0, (deadline - time.monotonic()) * 1000)
                     if self._is_main:
@@ -16813,10 +16808,11 @@ class Page:
         *,
         url: Any = None,
     ) -> Optional[Frame]:
+        _validate_url_glob(self._base_url, url)
         for frame in self.frames:
             if name is not None and frame.name != name:
                 continue
-            if url is not None and not _frame_url_matches(url, frame.url):
+            if url is not None and not _url_matches(self._base_url, url, frame.url):
                 continue
             return frame
         return None
@@ -17809,7 +17805,7 @@ class Page:
         if timeout_ms <= 0:
             timeout_ms = 24 * 60 * 60 * 1000
         deadline = time.monotonic() + (timeout_ms / 1000)
-        expected_url = _resolve_url_match_base(self._base_url, url)
+        _validate_url_glob(self._base_url, url)
         while time.monotonic() < deadline:
             remaining = max(1.0, (deadline - time.monotonic()) * 1000)
             try:
@@ -17817,7 +17813,7 @@ class Page:
             except TimeoutError:
                 time.sleep(0.02)
                 continue
-            if _wait_for_url_matches(expected_url, current):
+            if _url_matches(self._base_url, url, current):
                 if normalized_state != "commit":
                     remaining = max(1.0, (deadline - time.monotonic()) * 1000)
                     self._wait_for_document_state(normalized_state, timeout=remaining, timeout_label="URL")
@@ -17863,7 +17859,6 @@ class Page:
             timeout_ms = 24 * 60 * 60 * 1000
         deadline = time.monotonic() + (timeout_ms / 1000)
         waiter = waiter or self._core.network_event_waiter("response")
-        expected_matcher = _resolve_url_match_base(self._base_url, matcher)
         while True:
             remaining = (deadline - time.monotonic()) * 1000
             if remaining <= 0:
@@ -17874,7 +17869,7 @@ class Page:
                 response = _response_from_payload(self, payload)
                 request = response.request
                 if request is not None and request.is_navigation_request():
-                    if expected_matcher is None or _url_matches(expected_matcher, response.url):
+                    if _url_matches(self._base_url, matcher, response.url):
                         normalized_state = "load" if wait_until is None else str(wait_until).replace("_", "-")
                         if normalized_state != "commit":
                             remaining = max(1.0, (deadline - time.monotonic()) * 1000)
@@ -17893,7 +17888,7 @@ class Page:
                 continue
             params = payload.get("params") if isinstance(payload, dict) else None
             url = str((params or {}).get("url") or self.url)
-            if expected_matcher is None or _url_matches(expected_matcher, url):
+            if _url_matches(self._base_url, matcher, url):
                 return None
 
     def expect_request(
@@ -17902,7 +17897,7 @@ class Page:
         *,
         timeout: Optional[float] = None,
     ) -> _EventContextManager:
-        return _event_context_manager(self, "request", url_or_predicate, timeout)
+        return _event_context_manager(self, "request", url_or_predicate, timeout, method="Page.expect_request")
 
     def expect_response(
         self,
@@ -17910,7 +17905,7 @@ class Page:
         *,
         timeout: Optional[float] = None,
     ) -> _EventContextManager:
-        return _event_context_manager(self, "response", url_or_predicate, timeout)
+        return _event_context_manager(self, "response", url_or_predicate, timeout, method="Page.expect_response")
 
     def _wait_for_console_event(
         self,
@@ -18145,7 +18140,7 @@ class Page:
         )
 
     def expect_websocket(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _WebSocketEventContextManager:
-        return _event_context_manager(self, "websocket", predicate, timeout)
+        return _event_context_manager(self, "websocket", predicate, timeout, method="Page.expect_websocket")
 
     def _sync_worker_event_interest_locked(self) -> None:
         interested = self._worker_listener_interest or self._worker_waiter_interest_count > 0
@@ -18439,7 +18434,7 @@ class Page:
         )
 
     def expect_worker(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _WorkerEventContextManager:
-        return _event_context_manager(self, "worker", predicate, timeout)
+        return _event_context_manager(self, "worker", predicate, timeout, method="Page.expect_worker")
 
     def _wait_for_page_cdp_event(
         self,
@@ -18712,6 +18707,7 @@ class Page:
         *,
         times: Optional[int] = None,
     ) -> None:
+        _validate_url_glob(self._base_url, url, method="Page.route")
         self._add_route_registration(_RouteRegistration(url, handler, _normalize_route_times(times), self._base_url))
 
     def _add_route_registration(self, registration: _RouteRegistration) -> None:
@@ -18875,6 +18871,7 @@ class Page:
         update_mode: Optional[str] = None,
     ) -> None:
         url = "**/*" if url is None else url
+        _validate_url_glob(self._base_url, url, method="Page.route_from_har")
         update_enabled = bool(update)
         if update_enabled:
             har_path = str(har)
@@ -18890,15 +18887,13 @@ class Page:
             self.on("request", lambda _: None)
             self.on("response", lambda _: None)
             return
-        self.route(
-            url,
-            _make_har_route_handler(
-                har,
-                not_found=not_found,
-                update=update_enabled,
-                method="Page.route_from_har",
-            ),
+        handler = _make_har_route_handler(
+            har,
+            not_found=not_found,
+            update=update_enabled,
+            method="Page.route_from_har",
         )
+        self._add_route_registration(_RouteRegistration(url, handler, base_url=self._base_url))
 
     def unroute(self, url: Any, handler: Optional[Callable[..., Any]] = None) -> None:
         removed: list[_RouteRegistration] = []
@@ -21113,6 +21108,10 @@ class Page:
         _raise_first_route_handler_error("Page.unroute_all", removed)
 
     def route_web_socket(self, url: Any, handler: Callable[..., Any]) -> None:
+        _validate_url_glob(self._base_url, url, method="Page.route_web_socket", web_socket=True)
+        self._add_websocket_route(url, handler)
+
+    def _add_websocket_route(self, url: Any, handler: Callable[..., Any]) -> None:
         self._websocket_routes.append((url, handler))
         self._ensure_websocket_route_shim()
 
@@ -21177,12 +21176,12 @@ class Page:
 
     def _matching_websocket_route_handler(self, url: str) -> Optional[Callable[..., Any]]:
         for matcher, handler in reversed(self._websocket_routes):
-            if _url_matches(matcher, url):
+            if _url_matches(self._base_url, matcher, url, web_socket=True):
                 return handler
         return None
 
     def expect_request_finished(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _EventContextManager:
-        return _event_context_manager(self, "requestfinished", predicate or "**/*", timeout)
+        return _event_context_manager(self, "requestfinished", predicate, timeout, method="Page.expect_request_finished")
 
     def expect_navigation(
         self,
@@ -21191,6 +21190,7 @@ class Page:
         wait_until: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> _NavigationContextManager:
+        _validate_url_glob(self._base_url, url, method="Page.expect_navigation")
         return _NavigationContextManager(self, url, wait_until, timeout)
 
     def _start_video_recording(
@@ -30115,7 +30115,7 @@ class _Expectation:
 
         def check() -> tuple[bool, str]:
             actual = self.actual.url
-            return _url_matches(expected, actual, ignore_case=ignore_case), f"url {expected!r}, got {actual!r}"
+            return _url_assertion_matches(expected, actual, ignore_case), f"url {expected!r}, got {actual!r}"
 
         self._poll(check, f"url {expected!r}", timeout, api_method="PageAssertions.to_have_url")
 

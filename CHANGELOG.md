@@ -17,6 +17,15 @@ All notable user-facing changes to Rustwright are documented in this file.
   `max_retries` repeats the request only when the connection resets.
 - Pages of a persistent context with a proxy use the proxy of the browser
   directly. `page.url` and the response are correct after a redirect.
+- Python URL patterns now support alternatives such as `**/*.{png,jpg}` and
+  addresses without a trailing slash such as `https://example.com`.
+  An unmatched `{` or `}` raises an error, and `\{` matches a literal `{`.
+  `?` and `[...]` are literal, and an empty pattern matches every address.
+  Since `*` no longer crosses `/`, use `https://example.com/**` instead of
+  `https://example.com/*` for nested paths. `page.frame(url=...)`, WebSocket
+  routes and `record_har_url_filter` now use the context's `base_url`.
+- Python: `frame.goto()` no longer times out when the address redirects or
+  contains `#` or `[...]`.
 
 ## [0.3.3] - 2026-12-20
 
