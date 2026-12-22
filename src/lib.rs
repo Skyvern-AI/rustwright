@@ -40,8 +40,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::uri::PathAndQuery;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue, Uri};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream};
+use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream};
 
 mod document_state;
 use document_state::{Documents, LoadState, NavigationKind, PageDocuments};
@@ -552,6 +553,7 @@ impl Drop for SpawnedTaskAbortGuard {
     }
 }
 
+const CDP_WEBSOCKET_MAX_BYTES: usize = 256 * 1024 * 1024;
 const CDP_EVENT_LOG_LIMIT: usize = 8192;
 const CDP_EVENT_LOG_MAX_BYTES: usize = 8 * 1024 * 1024;
 const CDP_EVENT_LOG_MAX_ENTRY_BYTES: usize = 64 * 1024;
@@ -8016,6 +8018,47 @@ multiline-compatible = """4.5.6"""
             request_target("ws://127.0.0.1:9222/devtools/browser/abc"),
             "/devtools/browser/abc"
         );
+    }
+
+    #[tokio::test]
+    async fn cdp_websocket_accepts_a_large_frame_and_the_next_reply() {
+        const FRAME_BYTES: usize = 17 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for large in [true, false] {
+                let message = socket.next().await.unwrap().unwrap();
+                let command: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                let id = &command["id"];
+                let reply = if large {
+                    let mut bytes = Vec::with_capacity(FRAME_BYTES);
+                    write!(bytes, r#"{{"id":{id},"result":{{"data":""#).unwrap();
+                    let suffix = br#""}}"#;
+                    bytes.resize(FRAME_BYTES - suffix.len(), b'x');
+                    bytes.extend_from_slice(suffix);
+                    String::from_utf8(bytes).unwrap()
+                } else {
+                    json!({"id": id, "result": {"product": "Chromium"}}).to_string()
+                };
+                socket.send(Message::Text(reply.into())).await.unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&endpoint).await.unwrap();
+        let timeout = Duration::from_secs(10);
+        let screenshot = client
+            .send("Page.captureScreenshot", json!({}), None, timeout)
+            .await
+            .unwrap();
+        assert!(screenshot["data"].as_str().unwrap().len() > 16 * 1024 * 1024);
+        let version = client
+            .send("Browser.getVersion", json!({}), None, timeout)
+            .await
+            .unwrap();
+        assert_eq!(version["product"], "Chromium");
+        server.await.unwrap();
     }
 
     #[test]
@@ -31041,6 +31084,10 @@ impl CdpClient {
             CONNECT_DNS_RESOLUTION_COUNT.fetch_add(1, Ordering::SeqCst);
         }
 
+        // Chromium can send a whole CDP reply in a single frame.
+        let ws_config = WebSocketConfig::default()
+            .max_frame_size(Some(CDP_WEBSOCKET_MAX_BYTES))
+            .max_message_size(Some(CDP_WEBSOCKET_MAX_BYTES));
         #[cfg(feature = "test-support")]
         if request.uri().scheme_str() == Some("wss") {
             if let Some(test_ca_pem) = test_ca_pem {
@@ -31078,7 +31125,7 @@ impl CdpClient {
                 let (stream, _) = tokio_tungstenite::client_async_tls_with_config(
                     request,
                     tcp_stream,
-                    None,
+                    Some(ws_config),
                     Some(connector),
                 )
                 .await
@@ -31088,7 +31135,7 @@ impl CdpClient {
             }
         }
 
-        let (mut stream, _) = connect_async(request)
+        let (mut stream, _) = connect_async_with_config(request, Some(ws_config), false)
             .await
             .map_err(|_| RwError::ConnectFailed)?;
         if let MaybeTlsStream::Plain(tcp_stream) = stream.get_mut() {
@@ -31328,20 +31375,23 @@ impl CdpClient {
                     Ok(size) => size,
                     Err(_) => break,
                 };
-                buffer.extend_from_slice(&chunk[..bytes_read]);
-                while let Some(index) = buffer.iter().position(|byte| *byte == 0) {
-                    let message = buffer.drain(..=index).collect::<Vec<_>>();
-                    let payload_bytes = &message[..message.len().saturating_sub(1)];
-                    if payload_bytes.is_empty() {
+                let mut remaining = &chunk[..bytes_read];
+                while let Some(index) = remaining.iter().position(|byte| *byte == 0) {
+                    buffer.extend_from_slice(&remaining[..index]);
+                    remaining = &remaining[index + 1..];
+                    if buffer.is_empty() {
                         continue;
                     }
-                    let Ok(payload) = serde_json::from_slice::<Value>(payload_bytes) else {
+                    let payload = serde_json::from_slice::<Value>(&buffer);
+                    buffer.clear();
+                    let Ok(payload) = payload else {
                         continue;
                     };
                     if incoming_tx.send(payload).is_err() {
                         break 'read_loop;
                     }
                 }
+                buffer.extend_from_slice(remaining);
             }
         });
 
