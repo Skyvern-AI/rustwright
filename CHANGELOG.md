@@ -123,6 +123,8 @@ All notable user-facing changes to Rustwright are documented in this file.
   a `pausedstatechanged` handler could read the state after the next
   `resume()` call. When a worker queues handlers on the caller's event loop,
   they now run in the same order as on earlier Python versions.
+- Running `page.wait_for_selector()` and `page.evaluate()` together just after
+  `page.goto()` no longer causes a false "Execution context was destroyed" error.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 
