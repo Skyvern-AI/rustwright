@@ -2238,6 +2238,15 @@ def _unroute_all_should_wait(behavior: Any) -> bool:
     return behavior is not None and behavior != "default" and behavior != "ignoreErrors"
 
 
+def _is_ignorable_route_error(exc: Error) -> bool:
+    message = str(exc)
+    return (
+        _is_target_closed_message(message)
+        or "Invalid InterceptionId" in message
+        or "Fetch domain is not enabled" in message
+    )
+
+
 def _raise_route_handler_error(method: str, exc: BaseException) -> None:
     message = f"{method}: {exc}"
     exc_type = type(exc)
@@ -9835,10 +9844,24 @@ def _http_status_phrase(status: int) -> str:
 
 
 class Route(_EventEmitter):
-    def __init__(self, page: "Page", route_request_id: str, request: Request):
+    def __init__(
+        self,
+        page: "Page",
+        route_request_id: str,
+        request: Request,
+        *,
+        original_headers: Optional[dict[str, str]] = None,
+        redirected_request_id: Optional[str] = None,
+    ):
         self._page = page
         self._route_request_id = route_request_id
         self._request = request
+        # Fallback can change the request that later handlers see.
+        self._original_url = request.url
+        self._original_headers = original_headers if original_headers is not None else {}
+        self._redirected_request_id = redirected_request_id
+        self._redirect_headers_json: Optional[str] = None
+        self._internal = False
         self._handled = False
         self._handler_action_taken = False
         self._fallback_requested = False
@@ -9860,12 +9883,14 @@ class Route(_EventEmitter):
         headers: Optional[dict[str, str]] = None,
         post_data: Any = None,
     ) -> None:
-        header_list = None
+        if self._redirected_request_id is not None:
+            url = method = post_data = None
+        headers_json = self._redirect_headers_json
         if headers is not None:
-            header_list = [
+            headers_json = json_module_dumps([
                 {"name": key, "value": value}
                 for key, value in headers.items()
-            ]
+            ])
         encoded_post_data = None
         if post_data is not None:
             payload = _encode_route_override_post_data(post_data)
@@ -9875,10 +9900,13 @@ class Route(_EventEmitter):
             self._route_request_id,
             url,
             method,
-            None if header_list is None else json_module_dumps(header_list),
+            headers_json,
             encoded_post_data,
             self._page._default_timeout,
+            None if headers_json is None else list(self._original_headers.items()),
         )
+        if headers_json is not None:
+            self._page._remember_redirect_headers(self._route_request_id, headers_json)
         self._handled = True
         self._handler_action_taken = True
 
@@ -9945,7 +9973,8 @@ class Route(_EventEmitter):
         self._fallback_requested = True
         self._handler_action_taken = True
 
-    def _prepare_for_handler(self) -> None:
+    def _prepare_for_handler(self, *, internal: bool) -> None:
+        self._internal = internal
         self._fallback_requested = False
         self._handler_action_taken = False
 
@@ -10109,15 +10138,17 @@ class Route(_EventEmitter):
                 _set_header_entries(response_headers, "content-type", content_type)
         if payload and not _has_header_entry(response_headers, "content-length"):
             _set_header_entries(response_headers, "content-length", str(len(payload)))
-        header_list = response_headers
+        # Internal handlers relay a server response and must preserve its CORS policy.
         _call(
             self._page._core.fetch_fulfill,
             self._route_request_id,
             response_status,
-            json_module_dumps(header_list),
+            json_module_dumps(response_headers),
             base64.b64encode(payload).decode("ascii"),
             response_phrase,
             self._page._default_timeout,
+            None if self._internal else self._original_url,
+            None if self._internal else _request_header_value(self._original_headers, "origin"),
         )
         if self._request._request_id:
             self._page._remember_fulfilled_route_body(str(self._request._request_id), payload)
@@ -10132,6 +10163,8 @@ class _RouteRegistration:
     times: Optional[int] = None
     base_url: Optional[str] = None
     scope: str = "page"
+    internal: bool = False
+    sees_redirect_hops: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _handler_errors: list[BaseException] = field(default_factory=list, repr=False)
 
@@ -13654,7 +13687,9 @@ class BrowserContext:
                 return
             route.fulfill(response=response)
 
-        page.route("**/*", proxy_handler)
+        page._add_route_registration(
+            _RouteRegistration("**/*", proxy_handler, base_url=page._base_url, internal=True, sees_redirect_hops=True)
+        )
 
     def _install_client_certificate_route(self, page: "Page") -> None:
         if not _option_value(self._options, "client_certificates", "clientCertificates"):
@@ -13681,6 +13716,8 @@ class BrowserContext:
             None,
             self._base_url,
             "internal",
+            internal=True,
+            sees_redirect_hops=True,
         )
         page._add_route_registration(registration)
 
@@ -14203,7 +14240,9 @@ class BrowserContext:
             update=update_enabled,
             method="BrowserContext.route_from_har",
         )
-        registration = _RouteRegistration(route_url, handler, None, self._base_url, "context")
+        registration = _RouteRegistration(
+            route_url, handler, None, self._base_url, "context", sees_redirect_hops=True
+        )
         self._har_routes.append(registration)
         for page in self._pages:
             page._add_route_registration(registration)
@@ -16259,10 +16298,12 @@ class Page:
         self._har_recordings: list[tuple[str | Path, Any, Optional[str], Optional[str]]] = []
         self._route_thread: Optional[threading.Thread] = None
         self._route_waiter: Any = None
+        self._redirect_headers: dict[str, str] = {}
         self._active_route_handlers = 0
         self._active_route_condition = threading.Condition()
         self._fetch_enabled = False
         self._fetch_auth_enabled = False
+        self._fetch_cache_disabled = False
         self._auth_thread: Optional[threading.Thread] = None
         self._auth_waiter: Any = None
         self._proxy_auth_credentials: Optional[tuple[str, str]] = None
@@ -17152,6 +17193,7 @@ class Page:
         self._worker_console_forwards.clear()
         self._owned_cdp_sessions.clear()
         self._routes.clear()
+        self._redirect_headers.clear()
         self._websocket_routes.clear()
         self._bindings.clear()
         self._har_recordings.clear()
@@ -18449,8 +18491,10 @@ class Page:
         self._add_route_registration(_RouteRegistration(url, handler, _normalize_route_times(times), self._base_url))
 
     def _add_route_registration(self, registration: _RouteRegistration) -> None:
-        self._routes.append(registration)
-        self._ensure_route_thread()
+        # Serialize activation with the listener disabling Fetch after the last route.
+        with self._active_route_condition:
+            self._routes.append(registration)
+            self._ensure_route_thread()
 
     def _remove_route_registrations(
         self,
@@ -18471,36 +18515,50 @@ class Page:
 
     def _enable_fetch_for_current_handlers(self) -> None:
         has_routes = self._has_active_routes()
-        patterns = [{"urlPattern": "*"}] if has_routes or self._fetch_auth_enabled else []
-        if not patterns:
-            try:
-                _call(self._core.disable_fetch, self._default_timeout)
-            finally:
-                self._fetch_enabled = False
+        if not has_routes and not self._fetch_auth_enabled:
+            if self._fetch_enabled or self._fetch_cache_disabled:
+                self._disable_fetch()
             return
-        _call(
+        cache_disabled = has_routes if has_routes != self._fetch_cache_disabled else None
+        cache_ok = _call(
             self._core.enable_fetch,
-            json_module_dumps(patterns) if patterns else "",
+            json_module_dumps([{"urlPattern": "*"}]),
             self._default_timeout,
             self._fetch_auth_enabled,
+            cache_disabled,
         )
         self._fetch_enabled = has_routes
+        if cache_ok:
+            self._fetch_cache_disabled = has_routes
+        if not has_routes:
+            self._redirect_headers.clear()
+
+    def _disable_fetch(self, *, force_cache_reset: bool = False) -> None:
+        cache_disabled = False if force_cache_reset or self._fetch_cache_disabled else None
+        try:
+            _call(self._core.disable_fetch, self._default_timeout, cache_disabled)
+            self._fetch_cache_disabled = False
+        finally:
+            self._fetch_enabled = False
+            self._redirect_headers.clear()
 
     def _disable_fetch_if_no_active_routes(self) -> None:
         if self._has_active_routes():
             return
         with self._active_route_condition:
-            if self._active_route_handlers > 0:
+            if self._active_route_handlers > 0 or self._has_active_routes() or not self._event_listeners_active():
                 return
-        if not self._fetch_enabled and not self._fetch_auth_enabled:
-            return
-        if self._fetch_auth_enabled:
-            self._enable_fetch_for_current_handlers()
-            return
-        try:
-            _call(self._core.disable_fetch, self._default_timeout)
-        finally:
-            self._fetch_enabled = False
+            if self._fetch_enabled or self._fetch_cache_disabled:
+                self._enable_fetch_for_current_handlers()
+
+    def _remember_redirect_headers(self, request_id: str, headers_json: str) -> None:
+        # Keep the caller's array. Each hop restores its own protected headers.
+        with self._active_route_condition:
+            if not self._fetch_enabled or not self._event_listeners_active():
+                return
+            self._redirect_headers[request_id] = headers_json
+            if len(self._redirect_headers) > 256:
+                self._redirect_headers.pop(next(iter(self._redirect_headers)))
 
     def _begin_route_handler(self) -> None:
         with self._active_route_condition:
@@ -18631,7 +18689,9 @@ class Page:
             update=update_enabled,
             method="Page.route_from_har",
         )
-        self._add_route_registration(_RouteRegistration(url, handler, base_url=self._base_url))
+        self._add_route_registration(
+            _RouteRegistration(url, handler, base_url=self._base_url, sees_redirect_hops=True)
+        )
 
     def unroute(self, url: Any, handler: Optional[Callable[..., Any]] = None) -> None:
         removed: list[_RouteRegistration] = []
@@ -18662,27 +18722,64 @@ class Page:
         thread.start()
 
     def _route_loop(self) -> None:
-        while self._event_listeners_active():
+        def update_fetch() -> bool:
+            try:
+                self._disable_fetch_if_no_active_routes()
+            except Error:
+                # Stop on a failed transition, just as on a failed waiter.
+                return False
+            return True
+
+        listening = True
+        while listening and self._event_listeners_active():
             if not self._fetch_enabled:
                 time.sleep(0.05)
                 continue
             try:
                 payload = json.loads(_call(self._route_waiter.wait, 500.0))
             except TimeoutError:
+                # Another page can consume the last use of a shared context route.
+                listening = update_fetch()
                 continue
             except Error:
                 break
             self._begin_route_handler()
             try:
                 request = _request_from_route_payload(payload, self)
-                route = Route(self, str(payload.get("route_request_id") or ""), request)
+                route = Route(
+                    self,
+                    str(payload.get("route_request_id") or ""),
+                    request,
+                    original_headers=payload.get("headers"),
+                    redirected_request_id=payload.get("redirected_request_id"),
+                )
+                if route._redirected_request_id is not None:
+                    route._redirect_headers_json = self._redirect_headers.pop(route._redirected_request_id, None)
+                if request.method == "OPTIONS" and any(
+                    not registration.internal and registration.active for registration in self._routes
+                ):
+                    try:
+                        if _call(
+                            self._core.fetch_fulfill_preflight,
+                            route._route_request_id,
+                            request.method,
+                            list(route._original_headers.items()),
+                            self._default_timeout,
+                        ):
+                            continue
+                    except Error as exc:
+                        if self._closed or _is_ignorable_route_error(exc):
+                            continue
+                        raise
                 unhandled_handler_error = False
                 for registration in list(reversed(self._routes)):
+                    if route._redirected_request_id is not None and not registration.sees_redirect_hops:
+                        continue
                     if not registration.matches(request):
                         continue
                     if not registration.consume():
                         continue
-                    route._prepare_for_handler()
+                    route._prepare_for_handler(internal=registration.internal)
                     try:
                         self._invoke_route_handler(registration.handler, route, route.request)
                     except Exception as exc:
@@ -18701,19 +18798,12 @@ class Page:
                     try:
                         route._continue_after_fallback()
                     except Error as exc:
-                        if self._closed:
-                            break
-                        message = str(exc)
-                        if (
-                            _is_target_closed_message(message)
-                            or "Invalid InterceptionId" in message
-                            or "Fetch domain is not enabled" in message
-                        ):
+                        if self._closed or _is_ignorable_route_error(exc):
                             continue
                         raise
             finally:
                 self._end_route_handler()
-                self._disable_fetch_if_no_active_routes()
+                listening = update_fetch()
 
     def _matching_route_registrations(self, request: Request) -> list[_RouteRegistration]:
         registrations = []
@@ -21293,12 +21383,20 @@ class Page:
             self._screencast.stop()
             for har_path, url_filter, content_mode, har_mode in self._har_recordings:
                 _write_har(har_path, [self], url_filter, content_mode=content_mode, har_mode=har_mode)
-            if self._fetch_enabled:
-                try:
-                    _call(self._core.disable_fetch, self._default_timeout)
-                except Error:
-                    pass
-                self._fetch_enabled = False
+            # Bounded wait: a blocked route handler must not stall close. Without the lock,
+            # the Fetch flags can race the route thread; close accepts that.
+            acquired = self._active_route_condition.acquire(timeout=1.0)
+            try:
+                if not acquired or self._fetch_enabled or self._fetch_auth_enabled or self._fetch_cache_disabled:
+                    try:
+                        self._disable_fetch(force_cache_reset=not acquired)
+                    except Error:
+                        pass
+                    else:
+                        self._fetch_auth_enabled = False
+            finally:
+                if acquired:
+                    self._active_route_condition.release()
             if self._binding_server is not None:
                 self._binding_server.stop()
                 self._binding_server = None

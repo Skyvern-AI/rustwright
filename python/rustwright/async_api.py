@@ -3608,7 +3608,11 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         if (
             self._sync._video is not None
             or self._sync._har_recordings
+            # The first route can still be waiting for Fetch.enable to finish.
+            or self._sync._routes
             or self._sync._fetch_enabled
+            or self._sync._fetch_auth_enabled
+            or self._sync._fetch_cache_disabled
             or self._sync._binding_server is not None
             or self._sync._crash_session is not None
         ):
