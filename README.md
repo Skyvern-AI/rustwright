@@ -1,13 +1,13 @@
 <div align="center">
 
-<img src="docs/assets/banner.png" alt="Rustwright — a drop-in replacement for Playwright" width="840" />
+<img src="https://raw.githubusercontent.com/Skyvern-AI/rustwright/main/docs/assets/banner.png" alt="Rustwright — a drop-in replacement for Playwright" width="840" />
 
-**A Rust rewrite of Playwright**, a popular browser automation library. Rustwright is interoperable with Playwright but runs on an in-process Rust CDP engine — **[2.6× faster](#benchmarks)** and **[70% less memory](BENCHMARK.md#client-memory-form-fill-diagnostic)** (no Node driver), with no Playwright automation fingerprint. Alpha; Chromium-only.
+**A Rust rewrite of Playwright**, a popular browser automation library. Rustwright is interoperable with Playwright but runs on an in-process Rust CDP engine — **[2.6× faster](#benchmarks)** and **[70% less memory](https://github.com/Skyvern-AI/rustwright/blob/main/BENCHMARK.md#client-memory-form-fill-diagnostic)** (no Node driver), with no Playwright automation fingerprint. Alpha; Chromium-only.
 
 [![status: alpha](https://img.shields.io/badge/status-alpha-orange)](#project-status)
 [![tests](https://img.shields.io/github/actions/workflow/status/Skyvern-AI/rustwright/test.yml?label=tests)](https://github.com/Skyvern-AI/rustwright/actions/workflows/test.yml)
-[![license: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Python 3.9–3.14 + 3.15 pre-release](https://img.shields.io/badge/python-3.9%E2%80%933.14%20%2B%203.15%20pre--release-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Skyvern-AI/rustwright/blob/main/LICENSE)
+[![Python 3.9–3.14 + 3.15 pre-release](https://img.shields.io/badge/python-3.9%E2%80%933.14%20%2B%203.15%20pre--release-3776AB?logo=python&logoColor=white)](https://github.com/Skyvern-AI/rustwright/blob/main/pyproject.toml)
 [![npm](https://img.shields.io/npm/v/rustwright?logo=npm&label=npm)](https://www.npmjs.com/package/rustwright)
 [![Chromium only](https://img.shields.io/badge/browser-Chromium-4285F4?logo=googlechrome&logoColor=white)](#limitations)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/fG2XXEuQX3)
@@ -77,7 +77,7 @@ The Node binding drives an existing Chromium/Chrome — point Rustwright at it w
   await browser.close();
 ```
 
-See the network-independent [`examples/quickstart.js`](examples/quickstart.js) example. After building the Node binding from source, run it from the repository root with `node examples/quickstart.js`.
+See the network-independent [`examples/quickstart.js`](https://github.com/Skyvern-AI/rustwright/blob/main/examples/quickstart.js) example. After building the Node binding from source, run it from the repository root with `node examples/quickstart.js`.
 
 Only a subset of the API surface is bridged — see [Limitations](#limitations).
 
@@ -87,12 +87,12 @@ These bindings run the same engine. They expose a small API: launch Chromium, op
 
 | Language | Install | Requires | Guide |
 | --- | --- | --- | --- |
-| Rust | `cargo add rustwright` | Rust 1.85+ | [`rust-native/`](rust-native/README.md) |
-| Ruby | `gem install rustwright` | Ruby 2.6+ | [`ruby/`](ruby/README.md) |
-| C# / .NET | `dotnet add package Rustwright` | .NET 8+ | [`csharp/`](csharp/README.md) |
-| Java | Add `io.github.skyvern-ai:rustwright` from Maven Central | JDK 23+ | [`java/`](java/README.md) |
-| Go | `go get github.com/Skyvern-AI/rustwright/go` | Go 1.23+ and the C library | [`go/`](go/README.md) |
-| PHP | Use the [`php/`](php/) directory of this repository | PHP 8.1+ with `ext-ffi`, and the C library | [`php/`](php/README.md) |
+| Rust | `cargo add rustwright` | Rust 1.85+ | [`rust-native/`](https://github.com/Skyvern-AI/rustwright/blob/main/rust-native/README.md) |
+| Ruby | `gem install rustwright` | Ruby 2.6+ | [`ruby/`](https://github.com/Skyvern-AI/rustwright/blob/main/ruby/README.md) |
+| C# / .NET | `dotnet add package Rustwright` | .NET 8+ | [`csharp/`](https://github.com/Skyvern-AI/rustwright/blob/main/csharp/README.md) |
+| Java | Add `io.github.skyvern-ai:rustwright` from Maven Central | JDK 23+ | [`java/`](https://github.com/Skyvern-AI/rustwright/blob/main/java/README.md) |
+| Go | `go get github.com/Skyvern-AI/rustwright/go` | Go 1.23+ and the C library | [`go/`](https://github.com/Skyvern-AI/rustwright/blob/main/go/README.md) |
+| PHP | Use the [`php/`](https://github.com/Skyvern-AI/rustwright/tree/main/php) directory of this repository | PHP 8.1+ with `ext-ffi`, and the C library | [`php/`](https://github.com/Skyvern-AI/rustwright/blob/main/php/README.md) |
 
 The Ruby, .NET, and Java packages include the native library, so they need no Rust toolchain. The Go module has no tagged release yet, so `go get` resolves to the latest commit. Go and PHP load the C library from a path. Build it first:
 
@@ -123,18 +123,18 @@ rustwright-cli click @e1
 rustwright-cli close
 ```
 
-See [`cli/README.md`](cli/README.md) for the full command surface. For a Model Context Protocol
-server, use the standalone [`rustwright-mcp`](mcp/) package.
+See [`cli/README.md`](https://github.com/Skyvern-AI/rustwright/blob/main/cli/README.md) for the full command surface. For a Model Context Protocol
+server, use the standalone [`rustwright-mcp`](https://github.com/Skyvern-AI/rustwright/tree/main/mcp) package.
 
 ## Why Rustwright?
 
 <div align="center">
 
-<img src="docs/assets/rustwright_vs_playwright_memory.gif" alt="70% less memory: library memory while both tools fill the same form. Rustwright peaks at 24 MiB, Playwright at 158 MiB." width="560" />
+<img src="https://raw.githubusercontent.com/Skyvern-AI/rustwright/main/docs/assets/rustwright_vs_playwright_memory.gif" alt="70% less memory: library memory while both tools fill the same form. Rustwright peaks at 24 MiB, Playwright at 158 MiB." width="560" />
 
-<img src="docs/assets/rustwright_vs_playwright_timing.gif" alt="2.6× faster: Rustwright and Playwright fill the same form side by side. Rustwright finishes in 0.87 s, Playwright in 2.22 s." width="560" />
+<img src="https://raw.githubusercontent.com/Skyvern-AI/rustwright/main/docs/assets/rustwright_vs_playwright_timing.gif" alt="2.6× faster: Rustwright and Playwright fill the same form side by side. Rustwright finishes in 0.87 s, Playwright in 2.22 s." width="560" />
 
-<sub>Recorded on 21 December 2026 with Rustwright 0.3.3 and playwright-python 1.66.0. Both GIFs play at quarter speed; the clock shows real seconds. The end cards show one recorded pair; 2.6× is the <a href="BENCHMARK.md#form-fill-speed">five-machine median</a>. The chart counts the library's own processes (Python and the Playwright driver), not the browser: this pair measured 85% less, and 70% is an <a href="BENCHMARK.md#client-memory-form-fill-diagnostic">earlier measurement</a>.</sub>
+<sub>Recorded on 21 December 2026 with Rustwright 0.3.3 and playwright-python 1.66.0. Both GIFs play at quarter speed; the clock shows real seconds. The end cards show one recorded pair; 2.6× is the <a href="https://github.com/Skyvern-AI/rustwright/blob/main/BENCHMARK.md#form-fill-speed">five-machine median</a>. The chart counts the library's own processes (Python and the Playwright driver), not the browser: this pair measured 85% less, and 70% is an <a href="https://github.com/Skyvern-AI/rustwright/blob/main/BENCHMARK.md#client-memory-form-fill-diagnostic">earlier measurement</a>.</sub>
 
 </div>
 
@@ -160,7 +160,7 @@ Give an agent or shell script a browser through compact accessibility snapshots 
 `rustwright-mcp` is a native Rust MCP server (no Python or Node runtime in the
 serving path) that gives any MCP client `browser_*` tools over stdio, with
 compact accessibility snapshots and inline PNG screenshots. It lives in
-[`mcp/`](mcp/) and is the canonical Rustwright MCP server.
+[`mcp/`](https://github.com/Skyvern-AI/rustwright/tree/main/mcp) and is the canonical Rustwright MCP server.
 
 #### Install
 
@@ -217,7 +217,7 @@ Open `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS 
 | You do not have a browser installed | `pip install rustwright && python -m rustwright install chromium` — the server finds the downloaded browser automatically. |
 | Screenshots are too large to inline | Tune `RUSTWRIGHT_MCP_SCREENSHOT_MAX_BYTES`; oversized captures fall back to a temp-file path instead of inline image content. |
 
-See [`mcp/README.md`](mcp/README.md) for the full tool list and
+See [`mcp/README.md`](https://github.com/Skyvern-AI/rustwright/blob/main/mcp/README.md) for the full tool list and
 configuration. Setting up via an AI agent? Tell it to fetch
 `https://raw.githubusercontent.com/Skyvern-AI/rustwright/HEAD/mcp/README.md`
 and follow it.
@@ -246,7 +246,7 @@ rustwright close
 - Add `--json` for one JSON object per command when scripting.
 - Use `--session NAME` for named browser sessions.
 
-See [the agent interface guide](docs/agent-interfaces.md) for every verb, flag, and security detail.
+See [the agent interface guide](https://github.com/Skyvern-AI/rustwright/blob/main/docs/agent-interfaces.md) for every verb, flag, and security detail.
 
 ## Remote browsers (Skyvern)
 
@@ -263,7 +263,7 @@ Each session returns a `browser_address` CDP endpoint that Rustwright connects t
 
 Use `chromium.connect_over_cdp()` for every remote Chromium connection.
 `BrowserType.connect()` is not a CDP alias and does not support Playwright
-`run-server` endpoints. See the [remote-browser guide](docs/REMOTE_BROWSERS.md)
+`run-server` endpoints. See the [remote-browser guide](https://github.com/Skyvern-AI/rustwright/blob/main/docs/REMOTE_BROWSERS.md)
 for migration steps, endpoint diagnostics, security guidance, and the pinned
 Open WebUI compose recipe.
 
@@ -319,20 +319,20 @@ Cold timing covers the whole process from start to exit, including browser start
 
 | Mode | Rustwright | playwright-python | Median speedup | Range across machines | Pairs Rustwright won |
 |---|---:|---:|---:|---:|---:|
-| Cold | 844.8 ms | 2166.3 ms | **[2.564×](BENCHMARK.md#form-fill-speed)** | 2.537× to 2.627× | 200 of 200 |
+| Cold | 844.8 ms | 2166.3 ms | **[2.564×](https://github.com/Skyvern-AI/rustwright/blob/main/BENCHMARK.md#form-fill-speed)** | 2.537× to 2.627× | 200 of 200 |
 | Warm | 885.0 ms | 1833.2 ms | 2.071× | 2.068× to 2.144× | 200 of 200 |
 
 On each machine, we divided Playwright's median time by Rustwright's. Each row shows the median and range of those five ratios. Both times are medians from a machine with the median ratio for that mode. No jobs failed.
 
-We ran this [single-form test](BENCHMARK.md#form-fill-method) directly on five fresh CI machines, without containers or memory limits.
+We ran this [single-form test](https://github.com/Skyvern-AI/rustwright/blob/main/BENCHMARK.md#form-fill-method) directly on five fresh CI machines, without containers or memory limits.
 
 In the same run on the same machines, Rustwright 0.3.2 had a median speedup of 1.830× cold and 1.757× warm.
 
 Of 200 cold Rustwright jobs, 56 took more than 12% longer than the fastest Rustwright job on their machine. The smallest cold speedup per machine ranged from 2.056× to 2.079×.
 
-Rustwright is not faster at everything. In a simulated-network test (20 fields without file selections, a local relay that adds a 55 ms round trip), starting the library, connecting and opening the first page took a median of 2001 ms with Rustwright and 614 ms with Playwright. Playwright was faster at this step in all 30 pairs. Rustwright finished the whole job faster in all 30 pairs (43.27 s against 76.38 s). We did not measure shorter jobs or a real remote browser. See [`BENCHMARK.md`](BENCHMARK.md#form-fill-speed) for the method, all results and the tasks where Rustwright was slower.
+Rustwright is not faster at everything. In a simulated-network test (20 fields without file selections, a local relay that adds a 55 ms round trip), starting the library, connecting and opening the first page took a median of 2001 ms with Rustwright and 614 ms with Playwright. Playwright was faster at this step in all 30 pairs. Rustwright finished the whole job faster in all 30 pairs (43.27 s against 76.38 s). We did not measure shorter jobs or a real remote browser. See [`BENCHMARK.md`](https://github.com/Skyvern-AI/rustwright/blob/main/BENCHMARK.md#form-fill-speed) for the method, all results and the tasks where Rustwright was slower.
 
-On memory, a [form-fill diagnostic](BENCHMARK.md#client-memory-form-fill-diagnostic) recorded the client library's footprint at **133.5 MiB for playwright-python (Python + Node driver) versus 40.6 MiB for Rustwright (no driver) — about 70% less**; a separate [async-concurrency diagnostic](docs/async-design.md#update-high-concurrency-fixes-2026-07) measured ~66% less on the same client-stack basis. Both cover the part the library controls — Chromium-dominated whole-process memory is roughly equal — and both are demo-grade diagnostics, not capped-CI evidence.
+On memory, a [form-fill diagnostic](https://github.com/Skyvern-AI/rustwright/blob/main/BENCHMARK.md#client-memory-form-fill-diagnostic) recorded the client library's footprint at **133.5 MiB for playwright-python (Python + Node driver) versus 40.6 MiB for Rustwright (no driver) — about 70% less**; a separate [async-concurrency diagnostic](https://github.com/Skyvern-AI/rustwright/blob/main/docs/async-design.md#update-high-concurrency-fixes-2026-07) measured ~66% less on the same client-stack basis. Both cover the part the library controls — Chromium-dominated whole-process memory is roughly equal — and both are demo-grade diagnostics, not capped-CI evidence.
 
 ## Alternatives
 
@@ -351,10 +351,10 @@ Rustwright's lane: **a Rust CDP engine under the Playwright API, for Chromium.**
 
 ## Limitations
 
-See [`LIMITATIONS.md`](LIMITATIONS.md) for detail.
+See [`LIMITATIONS.md`](https://github.com/Skyvern-AI/rustwright/blob/main/LIMITATIONS.md) for detail.
 
 - **Alpha** — API shape covered; full **behavioral** parity not yet proven.
-- **API coverage** — ~96% of Playwright's Python sync API (**515 of 536** methods; **411** exercised by the shared parity registry); the async API provides **488 of 536**. Full report: [`docs/PARITY.md`](docs/PARITY.md).
+- **API coverage** — ~96% of Playwright's Python sync API (**515 of 536** methods; **411** exercised by the shared parity registry); the async API provides **488 of 536**. Full report: [`docs/PARITY.md`](https://github.com/Skyvern-AI/rustwright/blob/main/docs/PARITY.md).
 - **Chromium only** — Firefox and WebKit error explicitly.
 - **Node bindings are early** — a subset of the surface is bridged (`launch`, `connectOverCDP`, browser contexts with cookies and offline mode, `newPage`, `goto`, `reload`, `goBack`, `goForward`, `waitForLoadState`, `waitForURL`, `errors.TimeoutError`, `click`, `fill`, `title`, `textContent`, `evaluate`, `screenshot`, `close`); routing, tracing, and locators are Python-only for now.
 - **Async concurrency (Python)** — the async API wraps the sync engine via threads; recommended for **≈≤25 concurrent workflows/process**, not high fan-out.
@@ -365,14 +365,14 @@ See [`LIMITATIONS.md`](LIMITATIONS.md) for detail.
 
 - [ ] **Kotlin binding** — idiomatic Kotlin wrapper (Kotlin/JVM can already consume the Java FFM binding)
 - [ ] Grow the new language bindings beyond the alpha subset (contexts, routing, locators)
-- [x] **Rustwright MCP server** — expose browser automation as tools for MCP-compatible AI agents ([mcp/](mcp/))
+- [x] **Rustwright MCP server** — expose browser automation as tools for MCP-compatible AI agents ([mcp/](https://github.com/Skyvern-AI/rustwright/tree/main/mcp))
 - [ ] CI / Testbox-backed benchmark evidence
 - [ ] Broaden the Node.js surface (routing, locators, more context options)
 - [ ] Close remaining OOPIF gaps
 
 Recently shipped:
 
-- [x] **Language bindings (alpha)** — Go, Java, C#/.NET, Ruby, and PHP over a shared C ABI, plus a native Rust API ([`bindings/CONTRACT.md`](bindings/CONTRACT.md)); cross-language equivalence gated in CI
+- [x] **Language bindings (alpha)** — Go, Java, C#/.NET, Ruby, and PHP over a shared C ABI, plus a native Rust API ([`bindings/CONTRACT.md`](https://github.com/Skyvern-AI/rustwright/blob/main/bindings/CONTRACT.md)); cross-language equivalence gated in CI
 - [x] Python package published to PyPI
 - [x] Node.js binding published to npm
 - [x] Native async engine over the Tokio CDP core
@@ -386,7 +386,7 @@ Firefox and WebKit are **not planned** — Rustwright is deliberately Chromium-o
 
 Rustwright is Rust + Python + Node. `cargo` builds the engine; `maturin develop --release` installs the Python package; `cd node && npm run build` builds the Node addon; the Python suite exercises the engine against real Chromium. Full Docker gate: **1,046 tests pass** (6 skipped), plus **515/515** shared parity cases run against real Playwright; CI (`test.yml`) runs a fast representative subset on every PR.
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for build details and the code-layout reality.
+See [`CONTRIBUTING.md`](https://github.com/Skyvern-AI/rustwright/blob/main/CONTRIBUTING.md) for build details and the code-layout reality.
 
 ## Project status
 
@@ -408,7 +408,7 @@ export DISABLE_TELEMETRY=1   # or DO_NOT_TRACK=1
 
 ## License
 
-[MIT](LICENSE) © 2026 Ikonomos Inc (dba Skyvern)
+[MIT](https://github.com/Skyvern-AI/rustwright/blob/main/LICENSE) © 2026 Ikonomos Inc (dba Skyvern)
 
 <div align="center">
 <sub>Built with 🦀🐉 and a lot of CDP frames · <a href="https://github.com/Skyvern-AI/rustwright">Skyvern-AI/rustwright</a></sub>
