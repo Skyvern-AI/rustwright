@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use futures_util::{future::try_join_all, stream::FuturesUnordered, SinkExt, StreamExt};
 #[cfg(feature = "python")]
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
@@ -2723,6 +2723,16 @@ fn ffi_error_message(error: RwError) -> String {
 
 #[cfg(feature = "python")]
 fn py_err(error: RwError) -> PyErr {
+    if let RwError::Io(io) = &error {
+        if let Some(file) = io
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<OutputFileError>())
+        {
+            let code = file.source.raw_os_error();
+            // OSError selects the subclass from errno on Unix and winerror on Windows.
+            return PyOSError::new_err((code, file.source.to_string(), file.path.clone(), code));
+        }
+    }
     match error {
         RwError::Message(message) => PyRuntimeError::new_err(message),
         RwError::InvalidInput(message) => PyValueError::new_err(message),
@@ -13072,6 +13082,31 @@ multiline-compatible = """4.5.6"""
         assert!(!state.pages[0].is_closed());
     }
 
+    #[test]
+    fn cookie_projection_returns_only_playwright_fields() {
+        let mut raw = json!({
+            "name": "sid", "value": "one", "domain": "example.test", "path": "/",
+            "expires": -1, "httpOnly": true, "secure": true, "size": 6, "session": true
+        });
+        let mut expected = json!({
+            "name": "sid", "value": "one", "domain": "example.test", "path": "/",
+            "expires": -1, "httpOnly": true, "secure": true, "sameSite": "Lax"
+        });
+        assert_eq!(playwright_cookie_from_cdp(&raw), expected);
+        raw["sameSite"] = json!("None");
+        raw["partitionKey"] = json!({
+            "topLevelSite": "https://example.test", "hasCrossSiteAncestor": false
+        });
+        expected["sameSite"] = json!("None");
+        expected["partitionKey"] = json!("https://example.test");
+        expected["_crHasCrossSiteAncestor"] = json!(false);
+        assert_eq!(playwright_cookie_from_cdp(&raw), expected);
+        let restored = cdp_cookie_param(0, &playwright_cookie_from_cdp(&raw)).unwrap();
+        assert_eq!(restored["partitionKey"], raw["partitionKey"]);
+        let expired = cdp_cookie_param(0, &cookie_for_clear(&raw)).unwrap();
+        assert_eq!(expired["partitionKey"], raw["partitionKey"]);
+    }
+
     /// The URL filter of `cookies(urls)` has the rules of `filterCookies` of Playwright 1.65.
     #[test]
     fn cookie_url_filter_has_the_rules_of_playwright() {
@@ -13165,7 +13200,7 @@ multiline-compatible = """4.5.6"""
         ));
     }
 
-    /// `add_cookies` converts a cookie as `rewriteCookies` of Playwright 1.65 does, with the
+    /// `add_cookies` converts a cookie as `rewriteCookies` of Playwright 1.66 does, with the
     /// same messages.
     #[test]
     fn add_cookies_converts_a_cookie_as_playwright_does() {
@@ -13175,7 +13210,7 @@ multiline-compatible = """4.5.6"""
         )
         .unwrap();
         assert_eq!(from_url["domain"], "example.test");
-        assert_eq!(from_url["path"], "/app/");
+        assert_eq!(from_url["path"], "/app");
         assert_eq!(from_url["secure"], true);
         let top = cdp_cookie_param(
             0,
@@ -31997,6 +32032,15 @@ async fn close_context_async(context: Arc<ContextInner>, timeout: Duration) -> R
 }
 
 impl ContextInner {
+    fn default_for_browser(browser: &Arc<BrowserInner>) -> Arc<Self> {
+        Arc::new(Self {
+            browser: Arc::clone(browser),
+            context_id: None,
+            lifecycle: Arc::new(CloseLifecycle::new()),
+            dispose_on_drop: AtomicBool::new(false),
+        })
+    }
+
     fn mark_delivered(&self) {
         self.dispose_on_drop.store(false, Ordering::SeqCst);
     }
@@ -35717,6 +35761,12 @@ struct PyBackgroundPageEventWaiter {
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyBrowser {
+    fn default_context(&self) -> PyBrowserContext {
+        PyBrowserContext {
+            inner: ContextInner::default_for_browser(&self.inner),
+        }
+    }
+
     fn new_page_async(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let browser = Arc::clone(&self.inner);
         let runtime = browser.runtime.handle().clone();
@@ -35830,10 +35880,10 @@ impl PyBrowser {
                     .await
             })
             .map_err(py_err)?;
-        Ok(result
-            .get("product")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+        let product = result["product"].as_str().unwrap_or_default();
+        Ok(product
+            .split_once('/')
+            .map_or(product, |(_, version)| version)
             .to_string())
     }
 
@@ -35994,70 +36044,33 @@ impl PyBrowserContext {
         )
     }
 
-    #[pyo3(signature = (timeout_ms=None))]
-    fn cookies(&self, timeout_ms: Option<f64>) -> PyResult<String> {
-        let browser = Arc::clone(&self.inner.browser);
-        let client = Arc::clone(&browser.client);
-        let context_id = self.inner.context_id.clone();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let result = browser
-            .block_on(async move {
-                let mut params = json!({});
-                if let Some(context_id) = context_id {
-                    params["browserContextId"] = Value::String(context_id);
-                }
-                client
-                    .send("Storage.getCookies", params, None, timeout)
-                    .await
-            })
-            .map_err(py_err)?;
-        Ok(result
-            .get("cookies")
-            .cloned()
-            .unwrap_or_else(|| json!([]))
-            .to_string())
+    #[pyo3(signature = (timeout_ms=None, urls=None))]
+    fn cookies(&self, timeout_ms: Option<f64>, urls: Option<Vec<String>>) -> PyResult<String> {
+        self.inner
+            .cookies(
+                urls.as_deref().unwrap_or_default(),
+                timeout_ms,
+                playwright_cookie_from_cdp,
+            )
+            .map_err(py_err)
+    }
+
+    fn cookies_for_clear(&self) -> PyResult<String> {
+        self.inner
+            .cookies(&[], None, cookie_for_clear)
+            .map_err(py_err)
     }
 
     #[pyo3(signature = (cookies_json, timeout_ms=None))]
     fn add_cookies(&self, cookies_json: &str, timeout_ms: Option<f64>) -> PyResult<()> {
-        let cookies: Value = serde_json::from_str(cookies_json)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let browser = Arc::clone(&self.inner.browser);
-        let client = Arc::clone(&browser.client);
-        let context_id = self.inner.context_id.clone();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        browser
-            .block_on(async move {
-                let mut params = json!({ "cookies": cookies });
-                if let Some(context_id) = context_id {
-                    params["browserContextId"] = Value::String(context_id);
-                }
-                client
-                    .send("Storage.setCookies", params, None, timeout)
-                    .await?;
-                Ok(())
-            })
+        self.inner
+            .add_cookies(cookies_json, timeout_ms)
             .map_err(py_err)
     }
 
     #[pyo3(signature = (timeout_ms=None))]
     fn clear_cookies(&self, timeout_ms: Option<f64>) -> PyResult<()> {
-        let browser = Arc::clone(&self.inner.browser);
-        let client = Arc::clone(&browser.client);
-        let context_id = self.inner.context_id.clone();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        browser
-            .block_on(async move {
-                let mut params = json!({});
-                if let Some(context_id) = context_id {
-                    params["browserContextId"] = Value::String(context_id);
-                }
-                client
-                    .send("Storage.clearCookies", params, None, timeout)
-                    .await?;
-                Ok(())
-            })
-            .map_err(py_err)
+        self.inner.clear_cookies(timeout_ms).map_err(py_err)
     }
 
     #[pyo3(signature = (permissions_json, origin=None, timeout_ms=None))]
@@ -42897,6 +42910,29 @@ async fn capture_screenshot_when_ready(
     answer
 }
 
+#[derive(Debug, Error)]
+#[error("Failed to write {path}: {source}")]
+struct OutputFileError {
+    path: String,
+    source: std::io::Error,
+}
+
+fn write_output_file(path: &str, bytes: &[u8]) -> RwResult<()> {
+    if let Some(parent) = Path::new(path).parent() {
+        // Let the write report the error for the requested file.
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(path, bytes).map_err(|source| {
+        RwError::Io(std::io::Error::new(
+            source.kind(),
+            OutputFileError {
+                path: path.to_string(),
+                source,
+            },
+        ))
+    })
+}
+
 async fn page_screenshot_async(
     page: Arc<PageInner>,
     path: Option<String>,
@@ -42961,7 +42997,7 @@ async fn page_screenshot_async(
         .map_err(|error| RwError::Message(error.to_string()))?;
     if let Some(path) = path {
         let path_bytes = bytes.clone();
-        tokio::task::spawn_blocking(move || std::fs::write(path, path_bytes))
+        tokio::task::spawn_blocking(move || write_output_file(&path, &path_bytes))
             .await
             .map_err(|error| RwError::Message(error.to_string()))??;
     }
@@ -43203,6 +43239,54 @@ async fn dispatch_mouse_click_async(
         timeout,
     )
     .await
+}
+
+#[cfg(feature = "python")]
+enum RendererOverride<'a> {
+    Locale(&'a str),
+    Timezone(&'a str),
+}
+
+#[cfg(feature = "python")]
+fn set_renderer_override(
+    page: &PageInner,
+    setting: RendererOverride<'_>,
+    timeout_ms: Option<f64>,
+) -> RwResult<()> {
+    const LOCALE_ALREADY_SET: &str = "Another locale override is already in effect";
+    const TIMEZONE_ALREADY_SET: &str = "Timezone override is already in effect";
+    const INVALID_TIMEZONE: &str = "Invalid timezone";
+
+    let (method, params, already_set) = match setting {
+        RendererOverride::Locale(locale) => (
+            "Emulation.setLocaleOverride",
+            json!({ "locale": locale }),
+            LOCALE_ALREADY_SET,
+        ),
+        RendererOverride::Timezone(id) => (
+            "Emulation.setTimezoneOverride",
+            json!({ "timezoneId": id }),
+            TIMEZONE_ALREADY_SET,
+        ),
+    };
+    let timeout = BrowserInner::command_timeout(timeout_ms);
+    let result = page.browser.block_on(page.browser.client.send(
+        method,
+        params,
+        Some(&page.session_id),
+        timeout,
+    ));
+    match (setting, result) {
+        (_, Ok(_)) => Ok(()),
+        // A popup can share its opener's renderer and inherit the same context settings.
+        (_, Err(RwError::Cdp { message, .. })) if message.contains(already_set) => Ok(()),
+        (RendererOverride::Timezone(id), Err(RwError::Cdp { message, .. }))
+            if message.contains(INVALID_TIMEZONE) =>
+        {
+            Err(RwError::Message(format!("Invalid timezone ID: {id}")))
+        }
+        (_, Err(error)) => Err(error),
+    }
 }
 
 #[cfg(feature = "python")]
@@ -44798,47 +44882,17 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
 
     #[pyo3(signature = (timezone_id, timeout_ms=None))]
     fn set_timezone(&self, timezone_id: &str, timeout_ms: Option<f64>) -> PyResult<()> {
-        let page = Arc::clone(&self.inner);
-        let timezone_id = timezone_id.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                client
-                    .send(
-                        "Emulation.setTimezoneOverride",
-                        json!({ "timezoneId": timezone_id }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                Ok(())
-            })
-            .map_err(py_err)
+        set_renderer_override(
+            &self.inner,
+            RendererOverride::Timezone(timezone_id),
+            timeout_ms,
+        )
+        .map_err(py_err)
     }
 
     #[pyo3(signature = (locale, timeout_ms=None))]
     fn set_locale(&self, locale: &str, timeout_ms: Option<f64>) -> PyResult<()> {
-        let page = Arc::clone(&self.inner);
-        let locale = locale.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                client
-                    .send(
-                        "Emulation.setLocaleOverride",
-                        json!({ "locale": locale }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                Ok(())
-            })
+        set_renderer_override(&self.inner, RendererOverride::Locale(locale), timeout_ms)
             .map_err(py_err)
     }
 
@@ -45975,8 +46029,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(&base64_data)
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-            std::fs::write(path, bytes)
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            write_output_file(&path, &bytes).map_err(py_err)?;
         }
         Ok(base64_data)
     }
@@ -49798,14 +49851,7 @@ impl RustwrightBrowser {
     /// `close()` closes the browser, as in Playwright.
     pub fn default_context(&self) -> RustwrightBrowserContext {
         RustwrightBrowserContext {
-            inner: Arc::new(ContextInner {
-                browser: Arc::clone(&self.inner),
-                context_id: None,
-                // Not used: the close of the default context is the close of the browser,
-                // and the lifecycle of the browser records it.
-                lifecycle: Arc::new(CloseLifecycle::new()),
-                dispose_on_drop: AtomicBool::new(false),
-            }),
+            inner: ContextInner::default_for_browser(&self.inner),
             state: Arc::clone(&self.default_context),
         }
     }
@@ -49870,23 +49916,14 @@ impl RustwrightBrowserContext {
     /// sends.
     pub fn cookies(&self, urls: &[String]) -> RwResult<String> {
         self.ensure_open()?;
-        let urls = urls
-            .iter()
-            .map(|url| {
-                reqwest::Url::parse(url)
-                    .map_err(|_| RwError::InvalidInput(format!("urls: invalid URL \"{url}\"")))
-            })
-            .collect::<RwResult<Vec<_>>>()?;
-        let result = self.send_storage_command("Storage.getCookies", json!({}))?;
-        let cookies = result
-            .get("cookies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|cookie| cookie_matches_urls(cookie, &urls))
-            .map(playwright_cookie_from_cdp)
-            .collect();
-        Ok(Value::Array(cookies).to_string())
+        self.inner.cookies(urls, None, playwright_cookie_from_cdp)
+    }
+
+    /// Returns the cookies that a binding can filter and send back to expire the matches.
+    #[doc(hidden)]
+    pub fn cookies_for_clear(&self) -> RwResult<String> {
+        self.ensure_open()?;
+        self.inner.cookies(&[], None, cookie_for_clear)
     }
 
     /// Adds cookies to this context. `cookies_json` is a JSON array of cookies in the shape
@@ -49894,17 +49931,13 @@ impl RustwrightBrowserContext {
     /// messages are those of Playwright.
     pub fn add_cookies(&self, cookies_json: &str) -> RwResult<()> {
         self.ensure_open()?;
-        let cookies: Value = serde_json::from_str(cookies_json)?;
-        let cookies = cdp_cookie_params(&cookies)?;
-        self.send_storage_command("Storage.setCookies", json!({ "cookies": cookies }))?;
-        Ok(())
+        self.inner.add_cookies(cookies_json, None)
     }
 
     /// Removes all cookies of this context.
     pub fn clear_cookies(&self) -> RwResult<()> {
         self.ensure_open()?;
-        self.send_storage_command("Storage.clearCookies", json!({}))?;
-        Ok(())
+        self.inner.clear_cookies(None)
     }
 
     /// Turns the network of this context off or on. The mode applies to the open pages of the
@@ -49987,16 +50020,63 @@ impl RustwrightBrowserContext {
         });
         Ok(())
     }
+}
 
-    fn send_storage_command(&self, method: &'static str, mut params: Value) -> RwResult<Value> {
-        let client = Arc::clone(&self.inner.browser.client);
-        if let Some(context_id) = &self.inner.context_id {
+impl ContextInner {
+    fn send_storage_command(
+        &self,
+        method: &'static str,
+        mut params: Value,
+        timeout_ms: Option<f64>,
+    ) -> RwResult<Value> {
+        let client = Arc::clone(&self.browser.client);
+        if let Some(context_id) = &self.context_id {
             params["browserContextId"] = Value::String(context_id.clone());
         }
-        let timeout = BrowserInner::command_timeout(None);
-        self.inner
-            .browser
+        let timeout = BrowserInner::command_timeout(timeout_ms);
+        self.browser
             .block_on(async move { client.send(method, params, None, timeout).await })
+    }
+
+    fn cookies(
+        &self,
+        urls: &[String],
+        timeout_ms: Option<f64>,
+        project: fn(&Value) -> Value,
+    ) -> RwResult<String> {
+        let urls = urls
+            .iter()
+            .map(|url| {
+                reqwest::Url::parse(url)
+                    .map_err(|_| RwError::InvalidInput(format!("urls: invalid URL \"{url}\"")))
+            })
+            .collect::<RwResult<Vec<_>>>()?;
+        let result = self.send_storage_command("Storage.getCookies", json!({}), timeout_ms)?;
+        let cookies = result
+            .get("cookies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|cookie| cookie_matches_urls(cookie, &urls))
+            .map(project)
+            .collect();
+        Ok(Value::Array(cookies).to_string())
+    }
+
+    fn add_cookies(&self, cookies_json: &str, timeout_ms: Option<f64>) -> RwResult<()> {
+        let cookies: Value = serde_json::from_str(cookies_json)?;
+        let cookies = cdp_cookie_params(&cookies)?;
+        self.send_storage_command(
+            "Storage.setCookies",
+            json!({ "cookies": cookies }),
+            timeout_ms,
+        )?;
+        Ok(())
+    }
+
+    fn clear_cookies(&self, timeout_ms: Option<f64>) -> RwResult<()> {
+        self.send_storage_command("Storage.clearCookies", json!({}), timeout_ms)?;
+        Ok(())
     }
 }
 
@@ -50088,16 +50168,23 @@ fn playwright_cookie_from_cdp(cookie: &Value) -> Value {
         // Chromium leaves `sameSite` out for a cookie that has no such attribute.
         "sameSite": cookie["sameSite"].as_str().unwrap_or("Lax"),
     });
-    if let Some(partition_key) = cookie.get("partitionKey").filter(|value| value.is_object()) {
-        copy["partitionKey"] = partition_key["topLevelSite"].clone();
-        copy["_crHasCrossSiteAncestor"] = partition_key["hasCrossSiteAncestor"].clone();
+    if let Some(site) = cookie["partitionKey"]["topLevelSite"].as_str() {
+        copy["partitionKey"] = json!(site);
+        if let Some(cross_site) = cookie["partitionKey"]["hasCrossSiteAncestor"].as_bool() {
+            copy["_crHasCrossSiteAncestor"] = json!(cross_site);
+        }
     }
     copy
 }
 
+fn cookie_for_clear(cookie: &Value) -> Value {
+    let mut expired = playwright_cookie_from_cdp(cookie);
+    expired["expires"] = json!(0);
+    expired
+}
+
 /// Reports if a request to one of `urls` sends the cookie. With no URL, each cookie matches.
-/// The rule is `filterCookies` of Playwright 1.65. The Python package has its own filter
-/// with older rules.
+/// The rule is `filterCookies` of Playwright 1.65.
 fn cookie_matches_urls(cookie: &Value, urls: &[reqwest::Url]) -> bool {
     if urls.is_empty() {
         return true;
@@ -50191,7 +50278,7 @@ fn cdp_cookie_param(index: usize, cookie: &Value) -> RwResult<Value> {
     };
     let partition_key = string_field("partitionKey")?.filter(|key| !key.is_empty());
 
-    // The rules of `rewriteCookies` of Playwright 1.65, in its order.
+    // The rules of `rewriteCookies` of Playwright 1.66, in its order.
     if url.is_none() && !(domain.is_some() && path.is_some()) {
         return Err(invalid("Cookie should have a url or a domain/path pair"));
     }
@@ -50224,9 +50311,10 @@ fn cdp_cookie_param(index: usize, cookie: &Value) -> RwResult<Value> {
         let parsed = reqwest::Url::parse(url).map_err(|_| {
             RwError::InvalidInput(format!("cookies[{index}].url: invalid URL \"{url}\""))
         })?;
-        // As `rewriteCookies`: the directory of the URL path, with its last `/`.
-        let url_path = parsed.path();
-        let directory = url_path.rfind('/').map_or("", |end| &url_path[..=end]);
+        let directory = match parsed.path().rsplit_once('/') {
+            Some((dir, _)) if !dir.is_empty() => dir,
+            _ => "/",
+        };
         param["url"] = json!(url);
         param["domain"] = json!(parsed.host_str().unwrap_or_default());
         param["path"] = json!(directory);

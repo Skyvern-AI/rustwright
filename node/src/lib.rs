@@ -348,6 +348,12 @@ impl BrowserContext {
         blocking(move || context.cookies(&urls)).await
     }
 
+    #[napi(js_name = "cookiesForClear")]
+    pub async fn cookies_for_clear(&self) -> Result<String> {
+        let context = self.inner.clone();
+        blocking(move || context.cookies_for_clear()).await
+    }
+
     #[napi(js_name = "addCookies")]
     pub async fn add_cookies(&self, cookies_json: String) -> Result<()> {
         let context = self.inner.clone();

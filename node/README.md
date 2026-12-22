@@ -65,7 +65,8 @@ await context.close();
 `bypass`; a username or a password is not supported yet. A context also has
 `setDefaultTimeout()` and `setDefaultNavigationTimeout()`. `browser.newPage()`
 opens the page in a new context, and `page.close()` closes that context, as in
-Playwright. The cookie methods have the rules of Playwright 1.65.
+Playwright. The cookie methods follow Playwright 1.66.0. For example, a cookie
+set with a URL ending in `/app/index.html` gets the path `/app`.
 
 `launch({ userDataDir })` starts the browser with the profile of that folder.
 The profile is the default context of the browser, `browser.contexts()[0]`.

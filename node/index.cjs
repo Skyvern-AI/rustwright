@@ -434,19 +434,14 @@ class BrowserContext {
       await addonCall(apiName, this._inner.clearCookies());
       return;
     }
-    const matching = JSON.parse(await addonCall(apiName, this._inner.cookies([]))).filter(
+    const matching = JSON.parse(await addonCall(apiName, this._inner.cookiesForClear())).filter(
       (cookie) =>
         cookieFieldMatches(cookie.name, options.name) &&
         cookieFieldMatches(cookie.domain, options.domain) &&
         cookieFieldMatches(cookie.path, options.path)
     );
     if (matching.length === 0) return;
-    // As Playwright 1.65 does, set each matching cookie again with an expiry time in the past.
-    // The browser then removes it. Playwright 1.59 removed all cookies and added the others
-    // again. The value stays, because a browser can reject a cookie with an
-    // empty name and an empty value.
-    const expired = JSON.stringify(matching.map((cookie) => ({ ...cookie, expires: 0 })));
-    await addonCall(apiName, this._inner.addCookies(expired));
+    await addonCall(apiName, this._inner.addCookies(JSON.stringify(matching)));
   }
 
   // Applies to the open pages of this context and to each page that it opens later.

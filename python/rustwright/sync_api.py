@@ -267,6 +267,7 @@ class StorageStateCookie(TypedDict, total=False):
     httpOnly: bool
     secure: bool
     sameSite: Literal["Lax", "None", "Strict"]
+    partitionKey: Optional[str]
 
 
 class StorageState(TypedDict, total=False):
@@ -2154,7 +2155,9 @@ def _proxy_bypasses_url(proxy: dict[str, str], target_url: str) -> bool:
     if not host:
         return False
     port = parsed.port
-    host_port = f"{host}:{port}" if port is not None else host
+    # urlparse drops the brackets around an IPv6 address.
+    address = f"[{host}]" if ":" in host else host
+    host_port = f"{address}:{port}" if port is not None else address
     for raw_entry in re.split(r"[,;\s]+", bypass):
         entry = raw_entry.strip().lower()
         if not entry or entry == "<-loopback>":
@@ -2165,7 +2168,7 @@ def _proxy_bypasses_url(proxy: dict[str, str], target_url: str) -> bool:
             if "." not in host and ":" not in host:
                 return True
             continue
-        if ":" in entry and entry == host_port:
+        if ":" in entry and entry in (address, host_port):
             return True
         if entry.startswith("*."):
             suffix = entry[2:]
@@ -3336,6 +3339,16 @@ def _normalize_path_arg(path: Any) -> Optional[str]:
     if isinstance(normalized, bytes):
         return os.fsdecode(normalized)
     return normalized
+
+
+def _ensure_parent_directory(path: str | bytes | Path) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError:
+            # Let the write report the error for the requested file.
+            pass
 
 
 def _screenshot_type_from_path(path: Optional[str]) -> Optional[str]:
@@ -5935,7 +5948,7 @@ def _normalize_add_cookie_payload(
             name=f"{item_label}[{index}].{field}",
         )
 
-    for field in ("url", "domain", "path"):
+    for field in ("url", "domain", "path", "partitionKey"):
         if field in cookie and cookie[field] is not None:
             normalized[field] = _normalize_string_option(
                 cookie[field],
@@ -5949,7 +5962,7 @@ def _normalize_add_cookie_payload(
             method=method,
             name=f"{item_label}[{index}].expires",
         )
-    for field in ("httpOnly", "secure"):
+    for field in ("httpOnly", "secure", "_crHasCrossSiteAncestor"):
         if field in cookie and cookie[field] is not None:
             normalized[field] = _normalize_boolean_option(
                 cookie[field],
@@ -6010,15 +6023,20 @@ def _normalize_storage_state_payload(
         cookies = normalized["cookies"]
         if isinstance(cookies, (str, bytes, bytearray)) or not isinstance(cookies, (list, tuple)):
             raise Error(f"{method}: storageState.cookies: expected array, got {_playwright_type_name(cookies)}")
-        normalized["cookies"] = [
-            _normalize_add_cookie_payload(
-                cookie,
-                index=index,
-                method=method,
-                item_label="storageState.cookies",
+        normalized_cookies = []
+        for index, cookie in enumerate(cookies):
+            # Older Rustwright state files stored Chromium's partition key object.
+            key = cookie.get("partitionKey") if isinstance(cookie, dict) else None
+            if isinstance(key, dict) and "topLevelSite" in key:
+                cookie = {
+                    **cookie,
+                    "partitionKey": key["topLevelSite"],
+                    "_crHasCrossSiteAncestor": key.get("hasCrossSiteAncestor"),
+                }
+            normalized_cookies.append(
+                _normalize_add_cookie_payload(cookie, index=index, method=method, item_label="storageState.cookies")
             )
-            for index, cookie in enumerate(cookies)
-        ]
+        normalized["cookies"] = normalized_cookies
 
     if "origins" in normalized and normalized["origins"] is not None:
         origins = normalized["origins"]
@@ -6370,7 +6388,7 @@ def _write_har(
     har = {
         "log": log
     }
-    output.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_parent_directory(output)
     if output.suffix.lower() == ".zip":
         with _api.zipfile.ZipFile(output, "w", compression=_api.zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("har.har", json.dumps(har, indent=2))
@@ -7692,6 +7710,7 @@ class APIRequestContext(_EventEmitter):
                 pass
         state = {"cookies": cookies, "origins": []}
         if path:
+            _ensure_parent_directory(path)
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump(state, handle)
         return state
@@ -8151,10 +8170,6 @@ def _cookie_matches_url(cookie: dict[str, Any], url: str) -> bool:
     return _path_matches_cookie(str(cookie.get("path") or "/"), parsed.path or "/")
 
 
-def _cookie_matches_any_url(cookie: dict[str, Any], urls: list[str]) -> bool:
-    return not urls or any(_cookie_matches_url(cookie, url) for url in urls)
-
-
 def _matches_cookie_filter(value: str, expected: Any) -> bool:
     if expected is None:
         return True
@@ -8175,21 +8190,9 @@ def _cookie_matches_clear_filters(
 ) -> bool:
     return (
         _matches_cookie_filter(str(cookie.get("name") or ""), name)
-        and _matches_cookie_filter(_cookie_domain(cookie), domain)
+        and _matches_cookie_filter(cookie["domain"], domain)
         and _matches_cookie_filter(str(cookie.get("path") or "/"), path)
     )
-
-
-def _cookie_to_set_cookie_param(cookie: dict[str, Any]) -> dict[str, Any]:
-    param = {
-        key: cookie[key]
-        for key in ("name", "value", "url", "domain", "path", "secure", "httpOnly", "sameSite")
-        if key in cookie and cookie[key] is not None
-    }
-    expires = cookie.get("expires")
-    if isinstance(expires, (int, float)) and expires >= 0:
-        param["expires"] = expires
-    return param
 
 
 class APIRequest(_EventEmitter):
@@ -10361,6 +10364,7 @@ class Download(_EventEmitter):
         if not self._accepted:
             raise Error(f"Download.save_as: {_DOWNLOADS_NOT_ACCEPTED}")
         source = self.path()
+        _ensure_parent_directory(destination)
         try:
             shutil.copyfile(source, destination)
             return
@@ -11400,6 +11404,11 @@ class Playwright(_EventEmitter):
         self.request = APIRequest()
         self.selectors = Selectors()
 
+    def __getitem__(self, name: str) -> BrowserType:
+        if name not in ("chromium", "firefox", "webkit"):
+            raise ValueError(f"Invalid browser {name}")
+        return getattr(self, name)
+
     @functools.cached_property
     def _devices(self) -> dict[str, dict[str, Any]]:
         return copy.deepcopy(_api._DEVICE_DESCRIPTORS)
@@ -12279,7 +12288,7 @@ class Browser:
         data = b"".join(chunks)
         if self._tracing_path is not None:
             output = Path(self._tracing_path)
-            output.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_parent_directory(output)
             output.write_bytes(data)
             self._tracing_path = None
         return data
@@ -12426,7 +12435,7 @@ class ScreencastFrame:
 
     def save_as(self, path: str | Path) -> None:
         output = Path(path)
-        output.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_parent_directory(output)
         output.write_bytes(self.data)
 
 
@@ -12462,7 +12471,7 @@ class Screencast(_EventEmitter):
             params["maxHeight"] = int(max_height)
         if path is not None:
             self._path = Path(path)
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_parent_directory(self._path)
         else:
             self._path = None
         self._on_frame = on_frame
@@ -12701,11 +12710,10 @@ class Video(_EventEmitter):
         while not self._page.is_closed():
             time.sleep(0.05)
 
-    def path(self) -> str:
-        if self._deleted:
-            return str(self._path)
-        self._ensure_artifact()
-        return str(self._path)
+    def path(self) -> Path:
+        if not self._deleted:
+            self._ensure_artifact()
+        return self._path
 
     def _save_as(self, path: str | Path, *, allow_before_close: bool) -> None:
         self._raise_if_deleted("Video.save_as")
@@ -12715,7 +12723,7 @@ class Video(_EventEmitter):
             self._wait_for_page_close()
         self._ensure_artifact()
         output = Path(os.fspath(path))
-        output.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_parent_directory(output)
         shutil.copyfile(self._path, output)
 
     def save_as(self, path: str | Path) -> None:
@@ -13152,7 +13160,7 @@ class Tracing(_EventEmitter):
 
     def _write_trace_zip(self, path: str | Path, data: bytes) -> None:
         output = Path(path)
-        output.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_parent_directory(output)
         raw_cdp_name = "rustwright-cdp-trace.json"
         resources: dict[str, bytes] = {raw_cdp_name: data}
         resources.update(self._artifact_resources)
@@ -13273,6 +13281,8 @@ class BrowserContext:
         record_video = self._options.get("recordVideo")
         if self._record_video_dir is None and isinstance(record_video, dict):
             self._record_video_dir = record_video.get("dir")
+        if self._record_video_dir:
+            self._record_video_dir = os.path.abspath(self._record_video_dir)
         self._record_video_size = _normalize_record_video_size(self._options)
         self._service_workers_policy = _normalize_service_workers_policy(self._options)
         self._persistent_browser_context_id: Optional[str] = None
@@ -13353,8 +13363,6 @@ class BrowserContext:
         if self._request_cookie_sync_required:
             return False
         if self._persistent_browser_context_id:
-            return False
-        if self._options.get("cookies"):
             return False
         if self._storage_state_origins:
             return False
@@ -14228,105 +14236,35 @@ class BrowserContext:
             page._remove_route_registrations(removed, behavior=behavior)
         _raise_first_route_handler_error("BrowserContext.unroute_all", removed)
 
+    def _cookie_context(self) -> Any:
+        if self._core is not None:
+            return self._core
+        if self._browser is None:
+            raise TargetClosedError(_TARGET_CLOSED_MESSAGE)
+        return self._browser._core.default_context()
+
     def cookies(self, urls: Any = None) -> list[dict[str, Any]]:
         requested_urls = _normalize_cookie_urls(urls)
-        if self._core is None:
-            if self._browser is not None and self._persistent_browser_context_id:
-                cookies = self._default_context_browser_cookies(requested_urls)
-            else:
-                cookies = list(self._options.get("cookies", []))
-        else:
-            cookies = json.loads(_call(self._core.cookies, 30_000.0))
-        return [cookie for cookie in cookies if _cookie_matches_any_url(cookie, requested_urls)]
-
-    def _default_context_browser_cookies(self, requested_urls: list[str]) -> list[dict[str, Any]]:
-        if self._browser is None:
-            return []
-        if requested_urls:
-            for page in list(self._pages):
-                if page.is_closed():
-                    continue
-                session: Optional[CDPSession] = None
-                try:
-                    session = self.new_cdp_session(page)
-                    payload = session.send("Network.getCookies", {"urls": requested_urls})
-                    cookies = payload.get("cookies", []) if isinstance(payload, dict) else []
-                    if isinstance(cookies, list):
-                        return [cookie for cookie in cookies if isinstance(cookie, dict)]
-                except Error:
-                    continue
-                finally:
-                    if session is not None:
-                        try:
-                            session.detach()
-                        except Error:
-                            pass
-        payload = self._send_default_context_browser_command("Storage.getCookies")
-        cookies = payload.get("cookies", []) if isinstance(payload, dict) else []
-        return [cookie for cookie in cookies if isinstance(cookie, dict)]
+        return json.loads(_call(self._cookie_context().cookies, 30_000.0, requested_urls))
 
     def add_cookies(self, cookies: list[dict[str, Any]]) -> None:
-        normalized = _normalize_add_cookies_payload(
-            cookies,
-            method="BrowserContext.add_cookies",
-        )
+        method = "BrowserContext.add_cookies"
+        normalized = _normalize_add_cookies_payload(cookies, method=method)
         self._mark_request_cookie_sync_required()
-        if self._core is not None:
-            _call(self._core.add_cookies, json.dumps(normalized), 30_000.0)
-        elif self._browser is not None:
-            self._send_default_context_browser_command(
-                "Storage.setCookies",
-                {"cookies": self._default_context_cookie_params(normalized)},
-            )
-        self._options["cookies"] = _merge_cookies(self._options.get("cookies", []), normalized)
+        _call_with_method_prefix(method, self._cookie_context().add_cookies, json.dumps(normalized), 30_000.0)
 
     def clear_cookies(self, *, name: Any = None, domain: Any = None, path: Any = None) -> None:
-        filters = {"name": name, "domain": domain, "path": path}
-        has_filters = any(value is not None for value in filters.values())
         self._mark_request_cookie_sync_required()
-        if not has_filters:
-            self._options["cookies"] = []
-            if self._core is not None:
-                _call(self._core.clear_cookies, 30_000.0)
-            elif self._browser is not None:
-                self._send_default_context_browser_command("Storage.clearCookies")
+        core = self._cookie_context()
+        if name is None and domain is None and path is None:
+            _call(core.clear_cookies, 30_000.0)
             return
-        cookies = self.cookies()
-        keep = [cookie for cookie in cookies if not _cookie_matches_clear_filters(cookie, **filters)]
-        self._options["cookies"] = keep
-        if self._core is not None:
-            _call(self._core.clear_cookies, 30_000.0)
-            if keep:
-                _call(self._core.add_cookies, json.dumps([_cookie_to_set_cookie_param(cookie) for cookie in keep]), 30_000.0)
-        elif self._browser is not None:
-            self._send_default_context_browser_command("Storage.clearCookies")
-            if keep:
-                self._send_default_context_browser_command(
-                    "Storage.setCookies",
-                    {"cookies": self._default_context_cookie_params(keep)},
-                )
-
-    def _default_context_cookie_params(self, cookies: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        base_url = _option_value(self._options, "base_url", "baseURL")
-        params: list[dict[str, Any]] = []
-        for cookie in cookies:
-            param = _cookie_to_set_cookie_param(cookie)
-            if not param.get("domain"):
-                param.pop("domain", None)
-            if "url" not in param and not param.get("domain", "").startswith("."):
-                if base_url and _cookie_matches_url(cookie, str(base_url)):
-                    param["url"] = str(base_url)
-                    param.pop("domain", None)
-                else:
-                    domain = _cookie_domain(cookie).lstrip(".")
-                    if domain:
-                        scheme = "https" if cookie.get("secure") else "http"
-                        param["url"] = f"{scheme}://{domain}{cookie.get('path') or '/'}"
-                        param.pop("domain", None)
-            if "url" not in param and "domain" not in param:
-                continue
-            params.append(param)
-        return params
+        matching = [
+            cookie for cookie in json.loads(_call(core.cookies_for_clear))
+            if _cookie_matches_clear_filters(cookie, name=name, domain=domain, path=path)
+        ]
+        if matching:
+            _call(core.add_cookies, json.dumps(matching), 30_000.0)
 
     def _send_default_context_browser_command(
         self,
@@ -14360,11 +14298,7 @@ class BrowserContext:
             if indexed_db is not None
             else False
         )
-        cookies = (
-            self.cookies()
-            if self._core is not None or (self._browser is not None and self._persistent_browser_context_id)
-            else list(self._options.get("cookies", []))
-        )
+        cookies = self.cookies()
         origins_by_name: dict[str, dict[str, Any]] = {}
         for page in list(self._pages):
             try:
@@ -14408,6 +14342,7 @@ class BrowserContext:
             "origins": origins,
         }
         if path:
+            _ensure_parent_directory(path)
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump(state, handle)
         return state

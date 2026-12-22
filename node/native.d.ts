@@ -13,6 +13,7 @@ export declare class BrowserContext {
   newPage(): Promise<Page>
   pages(timeout?: number | undefined | null): Promise<Array<Page>>
   cookies(urls: Array<string>): Promise<string>
+  cookiesForClear(): Promise<string>
   addCookies(cookiesJson: string): Promise<void>
   clearCookies(): Promise<void>
   setOffline(offline: boolean): Promise<void>

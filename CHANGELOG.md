@@ -15,6 +15,14 @@ All notable user-facing changes to Rustwright are documented in this file.
   current main document. It resets when the page loads a new document, even
   when a script starts the navigation. A navigation that leaves the current
   document in place keeps its history.
+- `context.cookies()` and `context.storage_state()` no longer include `size`,
+  `session`, `priority`, `sourceScheme`, or `sourcePort`. Missing `sameSite`
+  values default to `"Lax"`.
+- When you add a cookie with `url`, its default path is the directory without
+  the final slash. For example, `/app/index.html` gives `/app`. The root
+  directory stays `/`.
+- In both Python APIs, `video.path()` now returns an absolute `pathlib.Path`.
+  It previously returned a `str`.
 
 ### Fixed
 
@@ -51,6 +59,22 @@ All notable user-facing changes to Rustwright are documented in this file.
   now waits for slow frames to load.
 - Page scripts can no longer detect Rustwright's console and error history
   through a replaced `console.log` or extra property names on `window`.
+- `browser.version` now returns just the version number, such as
+  `160.0.8195.19`, without the browser name.
+- `context.cookies(url)` now excludes host-only cookies from subdomains.
+  It includes secure cookies for HTTP requests to localhost and loopback addresses.
+- Partitioned cookies now keep their partition when you save and restore
+  them. Each cookie includes the top-level site as a string in `partitionKey`
+  and a boolean in `_crHasCrossSiteAncestor`. Older storage state files still load.
+- With a filter, `context.clear_cookies()` now removes only matching cookies
+  and leaves the others unchanged.
+- Rustwright now creates missing parent folders when you save a screenshot,
+  PDF, download, or storage state file.
+- Both Python APIs now support `playwright["chromium"]`, `playwright["firefox"]`,
+  and `playwright["webkit"]`. Other names raise `ValueError`.
+- Popups now open without an error when the browser context has a `locale`
+  or `timezone_id`.
+- An unknown time zone now raises `Invalid timezone ID: <id>`.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 
