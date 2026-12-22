@@ -190,6 +190,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Regular expressions restart for each value. Invalid patterns raise errors
   when used. `ignore_case=False` overrides a case-insensitive pattern.
 - Roles use current labels, option text and shadow content. Labels prefer `aria-labelledby`.
+  A `<button>` gets its name from its label or contents, never its submission value.
+- Selectors support nested `:has()` and escaped CSS function names.
 - `inner_text()` preserves empty text and requires HTML. Assertions with
   `use_inner_text=True` read rendered text even for inputs.
 - Layout selectors use gaps between boxes. XPath starting with `/` is relative to the search element.
@@ -212,6 +214,17 @@ All notable user-facing changes to Rustwright are documented in this file.
   protocol events with `on("event", handler)` and set a timeout on `send()`.
   Frame sessions now attach to the frame's own target.
   Dropping a browser with an idle CDP listener no longer hangs Python.
+- Selector chains keep each step in scope, including lists and relative selectors.
+  Use `*css=div >> "Save"` to keep matching divs, `>> visible=true` to filter results,
+  `css:light=` to skip shadow roots and `>> internal:control=enter-frame >>` to enter frames.
+- Python adds `locator.visible` and `locator.within(parent)`. Use `xpath=.//a` for relative XPath.
+- Single-element actions reject ambiguous frame selectors. If the frame is missing,
+  `evaluate_all()` passes an empty list to the callback. Both `all_text_contents()`
+  and `all_inner_texts()` return an empty list.
+- CSS filters apply to their own part of a selector. For example, `div :visible`
+  finds visible descendants and `#h, button:visible` keeps `#h` even when hidden.
+  Nested selectors keep their original scope. Layout filters inside `:light()`
+  preserve distance order, and those inside `:has()` leave the outer order unchanged.
 - Element screenshots include the whole element after scrolling. Page clips
   follow the viewport and report errors for empty or invalid areas.
 - Filtered and combined locators keep their frame for actions and screenshot
@@ -247,8 +260,6 @@ All notable user-facing changes to Rustwright are documented in this file.
   stays in the memory of the page.
 - Page and frame reads and `wait_for_function()` retry when navigation replaces
   the document.
-- Python: `evaluate_all()` and the other collection methods return an empty
-  list when a frame is missing.
 - Python: You can press Ctrl+C to interrupt synchronous `evaluate()` and
   `wait_for_function()` calls.
 - Python: Locator evaluation timeouts apply to finding the element. A callback
