@@ -13958,35 +13958,47 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn locator_evaluation_never_resends_its_body_after_context_destruction() {
-        let mut harness = navigation_test_harness(8);
-        warm_main_frame_cache(&harness.page);
+        for stale_first in [false, true] {
+            let mut harness = navigation_test_harness(8);
+            warm_main_frame_cache(&harness.page);
 
-        // `Locator.evaluate` sends caller-supplied code through this path.
-        let evaluation = evaluate_locator_for_page(
-            Arc::clone(&harness.page),
-            json!({"kind": "css", "selector": "#beacon"}).to_string(),
-            0,
-            "return globalThis.beaconCount += 1;".to_string(),
-            Duration::from_millis(500),
-        );
-        let responder = async move {
-            harness
-                .reply_serializer_install("page-session", None, "serializer-before-navigation")
-                .await;
-            let interrupted = harness.next_command("Runtime.callFunctionOn").await;
-            harness.reply_error(&interrupted, "Execution context was destroyed.");
-            harness
-        };
-        let (result, mut harness) = tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(evaluation, responder)
-        })
-        .await
-        .expect("interrupted locator evaluation must return");
-        assert!(matches!(result, Err(RwError::ExecutionContextDestroyed)));
-        assert!(
-            harness.try_next_command_any().is_none(),
-            "the evaluation body must not be sent a second time"
-        );
+            // `Locator.evaluate` sends caller-supplied code through this path.
+            let evaluation = evaluate_locator_for_page(
+                Arc::clone(&harness.page),
+                json!({"kind": "css", "selector": "#beacon"}).to_string(),
+                0,
+                "return globalThis.beaconCount += 1;".to_string(),
+                Duration::from_millis(500),
+            );
+            let responder = async move {
+                harness
+                    .reply_serializer_install("page-session", None, "serializer-before-navigation")
+                    .await;
+                if stale_first {
+                    let rejected = harness.next_command("Runtime.callFunctionOn").await;
+                    harness.reply_error(&rejected, "Could not find object with given id");
+                    harness
+                        .reply_serializer_install("page-session", None, "replacement")
+                        .await;
+                }
+                let interrupted = harness.next_command("Runtime.callFunctionOn").await;
+                if stale_first {
+                    assert_eq!(interrupted["params"]["objectId"], "replacement");
+                }
+                harness.reply_error(&interrupted, "Execution context was destroyed.");
+                harness
+            };
+            let (result, mut harness) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(evaluation, responder)
+            })
+            .await
+            .expect("interrupted locator evaluation must return");
+            assert!(matches!(result, Err(RwError::ExecutionContextDestroyed)));
+            assert!(
+                harness.try_next_command_any().is_none(),
+                "the evaluation must stop after context destruction"
+            );
+        }
     }
 
     #[test]
@@ -24248,7 +24260,7 @@ return this.dataset.mainWorldOverride === "observed";
                     utility_world.pointer("/params/frameId").and_then(Value::as_str),
                     Some("frame-main")
                 );
-                harness.reply(&utility_world, json!({ "executionContextId": 3 }));
+                harness.reply(&utility_world, json!({ "executionContextId": 1 }));
                 harness
                     .reply_next(
                         "Runtime.callFunctionOn",
@@ -24293,7 +24305,7 @@ return this.dataset.mainWorldOverride === "observed";
                     utility_world.pointer("/params/frameId").and_then(Value::as_str),
                     Some("frame-main")
                 );
-                harness.reply(&utility_world, json!({ "executionContextId": 4 }));
+                harness.reply(&utility_world, json!({ "executionContextId": 1 }));
                 harness
                     .reply_next(
                         "Runtime.callFunctionOn",
@@ -24669,6 +24681,264 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
+    async fn serializer_waiter_takes_over_after_timeout_or_cancellation() {
+        for cancel in [false, true] {
+            let mut harness = navigation_test_harness(4);
+            let client = Arc::clone(&harness.page.browser.client);
+            let realm = client.serializer_realm_key("page-session", None);
+            let context = json!(7);
+            let install = |timeout| {
+                serializer_for_realm(
+                    &client,
+                    &realm,
+                    Some(&context),
+                    None,
+                    OperationDeadline::new(timeout),
+                )
+            };
+            let mut first = Box::pin(install(Duration::from_millis(50)));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            harness.next_command("Runtime.evaluate").await;
+            let generation = client.runtime_state.lock().unwrap().serializer_generations[&realm];
+            let mut waiter = Box::pin(install(Duration::from_secs(2)));
+            assert!(futures_util::poll!(&mut waiter).is_pending());
+            assert!(harness.try_next_command_any().is_none());
+
+            if cancel {
+                drop(first);
+            } else {
+                assert!(matches!(first.await, Err(RwError::Timeout(_))));
+            }
+            assert_eq!(
+                client.runtime_state.lock().unwrap().serializer_generations[&realm],
+                generation
+            );
+            let reply = harness.reply_serializer_install("page-session", Some(7), "replacement");
+            let (result, ()) = tokio::join!(waiter, reply);
+            assert_eq!(result.unwrap(), "replacement");
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_dead_serializer_errors_share_one_replacement() {
+        let mut harness = navigation_test_harness(4);
+        let client = Arc::clone(&harness.page.browser.client);
+        let realm = client.serializer_realm_key("page-session", Some("frame:main"));
+        let context = json!(7);
+        let deadline = OperationDeadline::new(Duration::from_secs(2));
+        let (initial, ()) = tokio::join!(
+            serializer_for_realm(&client, &realm, Some(&context), None, deadline),
+            harness.reply_serializer_install("page-session", Some(7), "dead"),
+        );
+        assert_eq!(initial.unwrap(), "dead");
+        let mut first = Box::pin(call_function_in_context_with_serialized_result_before(
+            &client,
+            &realm,
+            Some(&context),
+            "function() { globalThis.a ??= 0; return ++globalThis.a; }",
+            None,
+            deadline,
+        ));
+        let mut second = Box::pin(call_function_with_serialized_result_before(
+            &client,
+            &realm,
+            "receiver",
+            "function() { this.b ??= 0; return ++this.b; }",
+            None,
+            deadline,
+        ));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let a = harness.next_command("Runtime.callFunctionOn").await;
+        let b = harness.next_command("Runtime.callFunctionOn").await;
+        for call in [&a, &b] {
+            assert_eq!(call["params"]["arguments"][0]["objectId"], "dead");
+        }
+        harness.reply_error(&a, "Could not find object with given id");
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let install = harness.next_command("Runtime.evaluate").await;
+        assert_eq!(install["params"]["contextId"], 7);
+        harness.reply_error(&b, "Could not find object with given id");
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert!(harness.try_next_command_any().is_none());
+        harness.reply(&install, json!({"result": {"objectId": "new"}}));
+
+        // CDP rejected both stale arguments before it dispatched either body.
+        let replies = async {
+            for (receiver, body) in [("new", "++globalThis.a"), ("receiver", "++this.b")] {
+                let call = harness.next_command("Runtime.callFunctionOn").await;
+                let params = &call["params"];
+                assert_eq!(params["objectId"], receiver);
+                assert_eq!(params["arguments"][0]["objectId"], "new");
+                assert!(params["functionDeclaration"]
+                    .as_str()
+                    .unwrap()
+                    .contains(body));
+                harness.reply(&call, json!({"result": {"type": "number", "value": 1}}));
+            }
+        };
+        let (a, b, ()) = tokio::join!(first, second, replies);
+        assert_eq!(a.unwrap()["result"]["value"], 1);
+        assert_eq!(b.unwrap()["result"]["value"], 1);
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
+    async fn late_serializer_rejection_cannot_move_a_bound_evaluation_to_the_next_document() {
+        let mut harness = navigation_test_harness(4);
+        let client = Arc::clone(&harness.page.browser.client);
+        let realm = client.serializer_realm_key("page-session", Some("frame:main"));
+        let (release_tx, mut releases) = mpsc::unbounded_channel();
+        client.runtime_state.lock().unwrap().release_tx = Some(release_tx);
+        let deadline = OperationDeadline::new(Duration::from_secs(2));
+        let old_context = json!(7);
+        let new_context = json!(8);
+        let mut evaluation = Box::pin(evaluate_serialized_expression_before(
+            &client,
+            &realm,
+            Some(&old_context),
+            make_evaluate_expression("document.title", None).into(),
+            deadline,
+        ));
+        assert!(futures_util::poll!(&mut evaluation).is_pending());
+        harness
+            .reply_serializer_install("page-session", Some(7), "old")
+            .await;
+        assert!(futures_util::poll!(&mut evaluation).is_pending());
+        let old_call = harness.next_command("Runtime.callFunctionOn").await;
+        assert_eq!(old_call["params"]["objectId"], "old");
+        harness.observe_runtime_event(&json!({
+            "sessionId": "page-session",
+            "method": "Runtime.executionContextsCleared",
+            "params": {}
+        }));
+
+        let mut replacement = Box::pin(serializer_for_realm(
+            &client,
+            &realm,
+            Some(&new_context),
+            None,
+            deadline,
+        ));
+        let mut waiter = Box::pin(serializer_for_realm(
+            &client,
+            &realm,
+            Some(&old_context),
+            None,
+            deadline,
+        ));
+        assert!(futures_util::poll!(&mut replacement).is_pending());
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        harness
+            .reply_serializer_install("page-session", Some(8), "new")
+            .await;
+        assert_eq!(replacement.await.unwrap(), "new");
+
+        harness.reply_error(&old_call, "Could not find object with given id");
+        let refuse_installs = async {
+            // Both the queued waiter and the late retry must target context 7.
+            for _ in 0..2 {
+                let install = harness.next_command("Runtime.evaluate").await;
+                assert_eq!(install["params"]["contextId"], 7);
+                harness.reply_error(&install, "Cannot find context with specified id");
+            }
+        };
+        let (waiter, evaluation, ()) = tokio::join!(waiter, evaluation, refuse_installs);
+        for result in [waiter, evaluation] {
+            assert!(matches!(
+                result,
+                Err(RwError::Cdp { method, message })
+                    if method == "Runtime.evaluate" && message == "Cannot find context with specified id"
+            ));
+        }
+        assert_eq!(
+            client.serializer_handle(&realm, Some("8")).as_deref(),
+            Some("new")
+        );
+        assert!(releases.try_recv().is_err());
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
+    async fn new_context_replaces_and_releases_serializer_without_an_eviction_event() {
+        let mut harness = navigation_test_harness(4);
+        let client = Arc::clone(&harness.page.browser.client);
+        let realm = client.serializer_realm_key("page-session", Some("frame:main"));
+        let (release_tx, mut releases) = mpsc::unbounded_channel();
+        client.runtime_state.lock().unwrap().release_tx = Some(release_tx);
+        let deadline = OperationDeadline::new(Duration::from_secs(2));
+        for (id, handle) in [(7, "old"), (8, "new")] {
+            let context = json!(id);
+            let (result, ()) = tokio::join!(
+                serializer_for_realm(&client, &realm, Some(&context), None, deadline),
+                harness.reply_serializer_install("page-session", Some(id), handle),
+            );
+            assert_eq!(result.unwrap(), handle);
+        }
+        assert!(client.serializer_handle(&realm, Some("7")).is_none());
+        assert_eq!(
+            client.serializer_handle(&realm, Some("8")).as_deref(),
+            Some("new")
+        );
+        assert_eq!(releases.try_recv().unwrap().object_id, "old");
+        assert!(releases.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn unbound_evaluation_reinstalls_after_contexts_clear_during_install() {
+        let mut harness = navigation_test_harness(4);
+        let client = Arc::clone(&harness.page.browser.client);
+        let (release_tx, mut releases) = mpsc::unbounded_channel();
+        client.runtime_state.lock().unwrap().release_tx = Some(release_tx);
+        let realm = client.serializer_realm_key("page-session", None);
+        let deadline = OperationDeadline::new(Duration::from_secs(2));
+        let mut evaluate = Box::pin(evaluate_serialized_expression_before(
+            &client,
+            &realm,
+            None,
+            make_evaluate_expression(
+                "() => { globalThis.calls ??= 0; return ++globalThis.calls; }",
+                None,
+            )
+            .into(),
+            deadline,
+        ));
+        assert!(futures_util::poll!(&mut evaluate).is_pending());
+        let install = harness.next_command("Runtime.evaluate").await;
+        let mut bound = Box::pin(serializer_for_realm(
+            &client,
+            &realm,
+            None,
+            Some("old-receiver"),
+            deadline,
+        ));
+        assert!(futures_util::poll!(&mut bound).is_pending());
+        harness.observe_runtime_event(&json!({
+            "sessionId": "page-session",
+            "method": "Runtime.executionContextsCleared",
+            "params": {}
+        }));
+        harness.reply(&install, json!({"result": {"objectId": "old"}}));
+        let replies = async {
+            harness
+                .reply_serializer_install("page-session", None, "new")
+                .await;
+            let call = harness.next_command("Runtime.callFunctionOn").await;
+            assert_eq!(call["params"]["objectId"], "new");
+            harness.reply(&call, json!({"result": {"type": "number", "value": 1}}));
+        };
+        let (result, bound, ()) = tokio::join!(evaluate, bound, replies);
+        assert_eq!(result.unwrap(), "1");
+        assert!(matches!(bound, Err(RwError::ExecutionContextDestroyed)));
+        assert_eq!(releases.try_recv().unwrap().object_id, "old");
+        assert_eq!(
+            client.serializer_handle(&realm, None).as_deref(),
+            Some("new")
+        );
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
     async fn detached_realm_cannot_commit_in_flight_serializer_install() {
         let mut harness = navigation_test_harness(4);
         let client = Arc::clone(&harness.page.browser.client);
@@ -24748,9 +25018,47 @@ return this.dataset.mainWorldOverride === "observed";
         harness.reply_error_with_code(&install_command, -32_000, "serializer install failed");
 
         assert!(install.await.unwrap().is_err());
-        let state = client.runtime_state.lock().unwrap();
-        assert!(state.serializer_install_locks.is_empty());
-        assert!(state.serializer_generations.is_empty());
+        let assert_empty = || {
+            let state = client.runtime_state.lock().unwrap();
+            assert!(state.serializer_install_locks.is_empty());
+            assert!(state.serializer_generations.is_empty());
+        };
+        assert_empty();
+        let mut cancelled = Box::pin(serializer_for_realm(
+            &client,
+            &realm,
+            None,
+            None,
+            OperationDeadline::new(Duration::from_secs(1)),
+        ));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        harness.next_command("Runtime.evaluate").await;
+        drop(cancelled);
+        assert_empty();
+
+        let context = json!(7);
+        let mut bound = Box::pin(serializer_for_realm(
+            &client,
+            &realm,
+            Some(&context),
+            None,
+            OperationDeadline::new(Duration::from_secs(1)),
+        ));
+        assert!(futures_util::poll!(&mut bound).is_pending());
+        let install = harness.next_command("Runtime.evaluate").await;
+        harness.observe_runtime_event(&json!({
+            "sessionId": "page-session",
+            "method": "Runtime.executionContextsCleared",
+            "params": {}
+        }));
+        harness.reply_error(&install, "Cannot find context with specified id");
+        assert!(matches!(
+            bound.await,
+            Err(RwError::Cdp { method, message })
+                if method == "Runtime.evaluate" && message == "Cannot find context with specified id"
+        ));
+        assert_empty();
+        assert!(harness.try_next_command_any().is_none());
     }
 
     #[tokio::test]
@@ -24763,7 +25071,7 @@ return this.dataset.mainWorldOverride === "observed";
         let realm = client.serializer_realm_key("page-session", Some("frame:main"));
         let (generation, install_lock) = client.serializer_install_lock(&realm);
         {
-            let _install_guard = install_lock.lock().await;
+            let _install_guard = install_lock.mutex.lock().await;
             assert!(client.remember_serializer(
                 &realm,
                 generation,
@@ -24787,7 +25095,7 @@ return this.dataset.mainWorldOverride === "observed";
         let release = harness.next_command("Runtime.releaseObject").await;
         assert_eq!(release["sessionId"], "page-session");
         assert_eq!(release["params"]["objectId"], "live-serializer");
-        assert!(client.serializer_handle(&realm).is_none());
+        assert!(client.serializer_handle(&realm, None).is_none());
         assert!(client
             .runtime_state
             .lock()
@@ -24832,9 +25140,8 @@ return this.dataset.mainWorldOverride === "observed";
             harness.write_rx.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
-        assert!(client
-            .serializer_handle(&client.serializer_realm_key("page-session", Some("frame:main"),))
-            .is_none());
+        let realm = client.serializer_realm_key("page-session", Some("frame:main"));
+        assert!(client.serializer_handle(&realm, None).is_none());
     }
 
     #[tokio::test]
@@ -28365,6 +28672,29 @@ struct SerializerCacheEntry {
     confirmed_locator_kinds: u32,
 }
 
+#[derive(Default)]
+struct SerializerInstallLock {
+    mutex: tokio::sync::Mutex<()>,
+    evicted: AtomicBool,
+    detached: AtomicBool,
+}
+
+struct SerializerInstallGuard<'a> {
+    client: &'a CdpClient,
+    realm: &'a SerializerRealmKey,
+    lock: Option<Arc<SerializerInstallLock>>,
+}
+
+impl Drop for SerializerInstallGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.client.runtime_state.lock().unwrap();
+        // Drop our reference under the mutex so simultaneous cancellations
+        // cannot both leave cleanup to the other caller.
+        drop(self.lock.take());
+        state.prune_serializer_install(self.realm);
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RuntimeExecutionRealm {
     realm_identity: String,
@@ -28481,7 +28811,7 @@ impl PendingPopupOpeners {
 
 struct CdpRuntimeState {
     serializers: HashMap<SerializerRealmKey, SerializerCacheEntry>,
-    serializer_install_locks: HashMap<SerializerRealmKey, Arc<tokio::sync::Mutex<()>>>,
+    serializer_install_locks: HashMap<SerializerRealmKey, Arc<SerializerInstallLock>>,
     serializer_generations: HashMap<SerializerRealmKey, u64>,
     next_serializer_generation: u64,
     execution_realms: HashMap<(String, String), RuntimeExecutionRealm>,
@@ -28582,18 +28912,29 @@ impl CdpRuntimeState {
         let _ = release_enqueued;
     }
 
+    fn prune_serializer_install(&mut self, realm: &SerializerRealmKey) {
+        if !self.serializers.contains_key(realm)
+            && self
+                .serializer_install_locks
+                .get(realm)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            self.serializer_install_locks.remove(realm);
+            self.serializer_generations.remove(realm);
+        }
+    }
+
     fn evict_serializer_realms(
         &mut self,
         realms: impl IntoIterator<Item = SerializerRealmKey>,
         release_live: bool,
     ) {
         for realm in realms.into_iter().collect::<HashSet<_>>() {
-            let had_generation = self.serializer_generations.remove(&realm).is_some();
-            let had_lock = self.serializer_install_locks.remove(&realm).is_some();
-            let entry = self.serializers.remove(&realm);
-            if !had_generation && !had_lock && entry.is_none() {
-                continue;
+            self.serializer_generations.remove(&realm);
+            if let Some(lock) = self.serializer_install_locks.remove(&realm) {
+                lock.evicted.store(true, Ordering::Release);
             }
+            let entry = self.serializers.remove(&realm);
             if release_live {
                 if let Some(entry) = entry {
                     self.enqueue_serializer_release(SerializerRelease {
@@ -28722,6 +29063,11 @@ impl CdpRuntimeState {
             if let Some(detached_session_id) =
                 event.pointer("/params/sessionId").and_then(Value::as_str)
             {
+                for (realm, lock) in &self.serializer_install_locks {
+                    if realm.session_id == detached_session_id {
+                        lock.detached.store(true, Ordering::Release);
+                    }
+                }
                 self.evict_session(detached_session_id, false);
             }
             return;
@@ -28855,6 +29201,9 @@ impl CdpRuntimeState {
     }
     fn clear_for_close(&mut self) {
         self.serializers = HashMap::new();
+        for lock in self.serializer_install_locks.values() {
+            lock.detached.store(true, Ordering::Release);
+        }
         self.serializer_install_locks = HashMap::new();
         self.serializer_generations = HashMap::new();
         self.execution_realms = HashMap::new();
@@ -30042,13 +30391,21 @@ impl CdpClient {
         SerializerRealmKey::new(session_id, realm_identity)
     }
 
-    fn serializer_handle(&self, realm: &SerializerRealmKey) -> Option<String> {
-        self.runtime_state
-            .lock()
-            .unwrap()
-            .serializers
-            .get(realm)
-            .map(|entry| entry.object_id.clone())
+    fn serializer_handle(
+        &self,
+        realm: &SerializerRealmKey,
+        context_id: Option<&str>,
+    ) -> Option<String> {
+        let state = self.runtime_state.lock().unwrap();
+        let entry = state.serializers.get(realm)?;
+        // Only the browser can tell which context is still alive.
+        if context_id
+            .zip(entry.execution_context_id.as_deref())
+            .is_some_and(|(requested, cached)| requested != cached)
+        {
+            return None;
+        }
+        Some(entry.object_id.clone())
     }
 
     fn locator_helpers_confirmed(
@@ -30070,13 +30427,13 @@ impl CdpClient {
     fn serializer_install_lock(
         &self,
         realm: &SerializerRealmKey,
-    ) -> (u64, Arc<tokio::sync::Mutex<()>>) {
+    ) -> (u64, Arc<SerializerInstallLock>) {
         let mut runtime_state = self.runtime_state.lock().unwrap();
         let generation = runtime_state.ensure_serializer_generation(realm);
         let install_lock = runtime_state
             .serializer_install_locks
             .entry(realm.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .or_default()
             .clone();
         (generation, install_lock)
     }
@@ -30085,7 +30442,7 @@ impl CdpClient {
         &self,
         realm: &SerializerRealmKey,
         generation: u64,
-        install_lock: &Arc<tokio::sync::Mutex<()>>,
+        install_lock: &Arc<SerializerInstallLock>,
     ) -> bool {
         let runtime_state = self.runtime_state.lock().unwrap();
         runtime_state.serializer_generations.get(realm) == Some(&generation)
@@ -30099,7 +30456,7 @@ impl CdpClient {
         &self,
         realm: &SerializerRealmKey,
         generation: u64,
-        install_lock: &Arc<tokio::sync::Mutex<()>>,
+        install_lock: &Arc<SerializerInstallLock>,
         object_id: String,
         execution_context_id: Option<String>,
     ) -> bool {
@@ -30115,6 +30472,16 @@ impl CdpClient {
         }
         let execution_context_id =
             execution_context_id.or_else(|| runtime_state.execution_context_for_realm(realm));
+        if let Some(previous) = runtime_state
+            .serializers
+            .remove(realm)
+            .filter(|previous| previous.object_id != object_id)
+        {
+            runtime_state.enqueue_serializer_release(SerializerRelease {
+                session_id: realm.session_id.clone(),
+                object_id: previous.object_id,
+            });
+        }
         runtime_state.serializers.insert(
             realm.clone(),
             SerializerCacheEntry {
@@ -30124,28 +30491,6 @@ impl CdpClient {
             },
         );
         true
-    }
-
-    fn cleanup_serializer_install(
-        &self,
-        realm: &SerializerRealmKey,
-        generation: u64,
-        install_lock: &Arc<tokio::sync::Mutex<()>>,
-    ) {
-        let mut runtime_state = self.runtime_state.lock().unwrap();
-        let exact_lock = runtime_state
-            .serializer_install_locks
-            .get(realm)
-            .is_some_and(|current| Arc::ptr_eq(current, install_lock));
-        if exact_lock {
-            runtime_state.serializer_install_locks.remove(realm);
-        }
-        if exact_lock
-            && runtime_state.serializer_generations.get(realm) == Some(&generation)
-            && !runtime_state.serializers.contains_key(realm)
-        {
-            runtime_state.serializer_generations.remove(realm);
-        }
     }
 
     fn release_uncommitted_serializer(&self, realm: &SerializerRealmKey, object_id: String) {
@@ -30158,11 +30503,32 @@ impl CdpClient {
             });
     }
 
-    fn forget_serializer(&self, realm: &SerializerRealmKey) {
-        self.runtime_state
-            .lock()
-            .unwrap()
-            .evict_serializer_realms([realm.clone()], false);
+    fn forget_serializer(&self, realm: &SerializerRealmKey, object_id: &str) {
+        let mut state = self.runtime_state.lock().unwrap();
+        if state
+            .serializers
+            .get(realm)
+            .is_some_and(|entry| entry.object_id == object_id)
+        {
+            state.serializers.remove(realm);
+            state.prune_serializer_install(realm);
+        }
+    }
+
+    fn classify_serializer_error(
+        &self,
+        realm: &SerializerRealmKey,
+        object_id: &str,
+        error: RwError,
+    ) -> RwError {
+        if execution_context_destroyed_error(&error) {
+            self.forget_serializer(realm, object_id);
+            return RwError::ExecutionContextDestroyed;
+        }
+        if invalid_serializer_handle_error(&error) {
+            self.forget_serializer(realm, object_id);
+        }
+        error
     }
 
     fn frame_id_for_execution_context(
@@ -37926,49 +38292,64 @@ async fn serializer_for_realm(
     receiver_object_id: Option<&str>,
     deadline: OperationDeadline,
 ) -> RwResult<String> {
-    let (generation, install_lock) = client.serializer_install_lock(realm);
-    let _install_guard = install_lock.lock().await;
-    if !client.serializer_install_is_current(realm, generation, &install_lock) {
-        client.cleanup_serializer_install(realm, generation, &install_lock);
-        return Err(RwError::ExecutionContextDestroyed);
-    }
-    if let Some(object_id) = client.serializer_handle(realm) {
+    let requested_context = context_id.map(Value::to_string);
+    if let Some(object_id) = client.serializer_handle(realm, requested_context.as_deref()) {
         return Ok(object_id);
     }
-    let timeout = match deadline.remaining() {
-        Ok(timeout) => timeout,
-        Err(error) => {
-            client.cleanup_serializer_install(realm, generation, &install_lock);
-            return Err(error);
+    let bound = context_id.is_some() || receiver_object_id.is_some();
+    loop {
+        let (generation, lock) = client.serializer_install_lock(realm);
+        let guard = SerializerInstallGuard {
+            client,
+            realm,
+            lock: Some(lock),
+        };
+        let lock = guard.lock.as_ref().unwrap();
+        let _install_guard = tokio::time::timeout(deadline.remaining()?, lock.mutex.lock())
+            .await
+            .map_err(|_| RwError::Timeout(duration_millis_u64(deadline.timeout)))?;
+        // Validate the generation after the lookup in case a new document
+        // already has a handle under the same realm key.
+        let cached = client.serializer_handle(realm, requested_context.as_deref());
+        if client.serializer_install_is_current(realm, generation, lock) {
+            if let Some(object_id) = cached {
+                return Ok(object_id);
+            }
+            let result = install_runtime_value_serializer(
+                client,
+                &realm.session_id,
+                context_id,
+                receiver_object_id,
+                deadline.remaining()?,
+            )
+            .await;
+            match result {
+                Ok(object_id) => {
+                    if client.remember_serializer(
+                        realm,
+                        generation,
+                        lock,
+                        object_id.clone(),
+                        requested_context.clone(),
+                    ) {
+                        return Ok(object_id);
+                    }
+                    client.release_uncommitted_serializer(realm, object_id);
+                }
+                Err(error)
+                    if bound || client.serializer_install_is_current(realm, generation, lock) =>
+                {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
         }
-    };
-    let object_id = match install_runtime_value_serializer(
-        client,
-        &realm.session_id,
-        context_id,
-        receiver_object_id,
-        timeout,
-    )
-    .await
-    {
-        Ok(object_id) => object_id,
-        Err(error) => {
-            client.cleanup_serializer_install(realm, generation, &install_lock);
-            return Err(error);
+        // Only the helper has run. An unbound call can use the next document.
+        if lock.detached.load(Ordering::Acquire) || (bound && lock.evicted.load(Ordering::Acquire))
+        {
+            return Err(RwError::ExecutionContextDestroyed);
         }
-    };
-    if !client.remember_serializer(
-        realm,
-        generation,
-        &install_lock,
-        object_id.clone(),
-        context_id.map(Value::to_string),
-    ) {
-        client.cleanup_serializer_install(realm, generation, &install_lock);
-        client.release_uncommitted_serializer(realm, object_id);
-        return Err(RwError::ExecutionContextDestroyed);
     }
-    Ok(object_id)
 }
 
 async fn send_inline_serialized_evaluate(
@@ -38117,9 +38498,9 @@ async fn evaluate_serialized_expression_before(
         deadline,
     )
     .await
+    .map_err(|error| client.classify_serializer_error(realm, &serializer, error))
     {
         Err(error) if invalid_serializer_handle_error(&error) => {
-            client.forget_serializer(realm);
             let serializer =
                 serializer_for_realm(client, realm, context_id, None, deadline).await?;
             send_serialized_evaluate(
@@ -38130,11 +38511,8 @@ async fn evaluate_serialized_expression_before(
                 locator,
                 deadline,
             )
-            .await?
-        }
-        Err(error) if execution_context_destroyed_error(&error) => {
-            client.forget_serializer(realm);
-            return Err(RwError::ExecutionContextDestroyed);
+            .await
+            .map_err(|error| client.classify_serializer_error(realm, &serializer, error))?
         }
         result => result?,
     };
@@ -38195,9 +38573,9 @@ async fn call_function_with_serialized_result_before(
         deadline.remaining()?,
     )
     .await
+    .map_err(|error| client.classify_serializer_error(realm, &serializer, error))
     {
         Err(error) if invalid_serializer_handle_error(&error) => {
-            client.forget_serializer(realm);
             let serializer =
                 serializer_for_realm(client, realm, None, Some(object_id), deadline).await?;
             send_serialized_call_function(
@@ -38210,10 +38588,7 @@ async fn call_function_with_serialized_result_before(
                 deadline.remaining()?,
             )
             .await
-        }
-        Err(error) if execution_context_destroyed_error(&error) => {
-            client.forget_serializer(realm);
-            Err(RwError::ExecutionContextDestroyed)
+            .map_err(|error| client.classify_serializer_error(realm, &serializer, error))
         }
         result => result,
     }
@@ -38238,9 +38613,9 @@ async fn call_function_in_context_with_serialized_result_before(
         deadline.remaining()?,
     )
     .await
+    .map_err(|error| client.classify_serializer_error(realm, &serializer, error))
     {
         Err(error) if invalid_serializer_handle_error(&error) => {
-            client.forget_serializer(realm);
             let serializer =
                 serializer_for_realm(client, realm, context_id, None, deadline).await?;
             send_serialized_call_function(
@@ -38253,10 +38628,7 @@ async fn call_function_in_context_with_serialized_result_before(
                 deadline.remaining()?,
             )
             .await
-        }
-        Err(error) if execution_context_destroyed_error(&error) => {
-            client.forget_serializer(realm);
-            Err(RwError::ExecutionContextDestroyed)
+            .map_err(|error| client.classify_serializer_error(realm, &serializer, error))
         }
         result => result,
     }
