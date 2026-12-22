@@ -28874,42 +28874,56 @@ class _Expectation:
                 raise AssertionError(f"{self._custom_message}\n{detail}")
             raise AssertionError(detail)
 
-    def _deadline(self, timeout: Optional[float], api_method: str) -> float:
+    def _timeout_ms(self, timeout: Optional[float], api_method: str) -> float:
         effective_timeout = timeout if timeout is not None else self._timeout if self._timeout is not None else 5_000.0
-        return time.monotonic() + (_normalize_float_option(effective_timeout, method=api_method, name="timeout") / 1000)
+        return _normalize_float_option(effective_timeout, method=api_method, name="timeout")
 
     def _poll(
         self,
-        check: Callable[[], tuple[bool, str]],
+        check: Callable[[float], tuple[bool, str]],
         message: str,
         timeout: Optional[float] = None,
         *,
         api_method: str,
-        timeout_message: Optional[str] = None,
     ) -> None:
-        deadline = self._deadline(timeout, api_method)
-        last_detail = ""
+        timeout_ms = self._timeout_ms(timeout, api_method)
+        deadline = time.monotonic() + timeout_ms / 1000
+        remaining_ms = max(1.0, timeout_ms)
+        page = self.actual._page if isinstance(self.actual, Locator) else self.actual
+        context = page.context
+        owners = (page, context, context.browser) if context is not None else (page,)
         while True:
+            if any(_owner_is_closed(owner) for owner in owners):
+                last_detail = _TARGET_CLOSED_MESSAGE
+                break
+            if page._crashed:
+                last_detail = _PAGE_CRASHED_MESSAGE
+                break
+            terminal_error = page._core._assertion_terminal_error()
+            if terminal_error:
+                last_detail = terminal_error
+                break
             try:
-                condition, detail = check()
-                last_detail = detail
+                condition, last_detail = check(remaining_ms)
             except Exception as exc:
-                condition = False
                 last_detail = str(exc)
-            passed = not condition if self._negate else condition
-            if passed:
-                return
-            if time.monotonic() >= deadline:
-                if timeout_message is not None:
-                    detail = timeout_message
-                else:
-                    prefix = "expected not: " if self._negate else "expected: "
-                    suffix = f"; {last_detail}" if last_detail else ""
-                    detail = prefix + message + suffix
-                if self._custom_message:
-                    raise AssertionError(f"{self._custom_message}\n{detail}")
-                raise AssertionError(detail)
-            time.sleep(0.05)
+            else:
+                if condition != self._negate:
+                    return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+            remaining_ms = (deadline - time.monotonic()) * 1000
+            if remaining_ms <= 0:
+                break
+
+        prefix = "expected not: " if self._negate else "expected: "
+        suffix = f"; {last_detail}" if last_detail else ""
+        detail = prefix + message + suffix
+        if self._custom_message:
+            raise AssertionError(f"{self._custom_message}\n{detail}")
+        raise AssertionError(detail)
 
     def _native_locator_poll(
         self,
@@ -28923,8 +28937,7 @@ class _Expectation:
     ) -> None:
         if not isinstance(self.actual, Locator):
             raise AssertionError("native locator polling requires a Locator")
-        effective_timeout = timeout if timeout is not None else self._timeout if self._timeout is not None else 5_000.0
-        timeout_ms = _normalize_float_option(effective_timeout, method=api_method, name="timeout")
+        timeout_ms = self._timeout_ms(timeout, api_method)
         payload = dict(matcher)
         payload["negated"] = self._negate
         try:
@@ -28952,12 +28965,16 @@ class _Expectation:
 
         if bool(result.get("passed")):
             return
-        if timeout_message is not None:
+        if timeout_message is not None and not result.get("terminal"):
             detail = timeout_message
         else:
             prefix = "expected not: " if self._negate else "expected: "
             log = result.get("log")
-            last_detail = str(log) if log else detail_for_actual(result.get("actual"))
+            actual = result.get("actual")
+            if log and actual is not None:
+                last_detail = f"{detail_for_actual(actual)}; {log}"
+            else:
+                last_detail = str(log) if log else detail_for_actual(actual)
             suffix = f"; {last_detail}" if last_detail else ""
             detail = prefix + message + suffix
         if self._custom_message:
@@ -29186,7 +29203,7 @@ class _Expectation:
 
         if expected_indeterminate:
             expected = "indeterminate"
-            expected_checked: Optional[bool] = None
+            expected_checked = checked
         else:
             expected_checked = False if checked is False else True
             expected = "checked" if expected_checked else "unchecked"
@@ -29205,7 +29222,7 @@ class _Expectation:
     def to_be_attached(self, *, attached: Optional[bool] = None, timeout: Optional[float] = None) -> None:
         expected_attached = True if attached is None else bool(attached)
         self._native_locator_poll(
-            {**self._native_matcher_base("attached", strict=False), "expected": expected_attached},
+            {**self._native_matcher_base("attached"), "expected": expected_attached},
             f"locator attached state to be {expected_attached!r}",
             lambda actual: (
                 f"attached state is {bool((actual or {}).get('attached'))!r}, count {int((actual or {}).get('count') or 0)}"
@@ -29446,8 +29463,8 @@ class _Expectation:
         if not isinstance(expected, str) and expected not in (None, False, 0):
             raise Error("LocatorAssertions.to_match_aria_snapshot: source is not a string")
 
-        def check() -> tuple[bool, str]:
-            actual = self.actual.aria_snapshot(timeout=timeout)
+        def check(remaining_ms: float) -> tuple[bool, str]:
+            actual = self.actual.aria_snapshot(timeout=remaining_ms)
             return str(actual).strip() == str(expected).strip(), f"ARIA snapshot {expected!r}, got {actual!r}"
 
         self._poll(check, "ARIA snapshot to match", timeout, api_method="LocatorAssertions.to_match_aria_snapshot")
@@ -29469,11 +29486,9 @@ class _Expectation:
     def to_have_js_property(self, name: str, value: Any, *, timeout: Optional[float] = None) -> None:
         native_expected = self._native_js_property_expected(value)
         if not self._native_js_property_expected_supported(native_expected):
-            # Some runtime values intentionally decode to Python-native objects such
-            # as datetime and ParseResult. Preserve their exact legacy equality
-            # semantics instead of forcing them through the JSON matcher schema.
-            def check() -> tuple[bool, str]:
-                actual = self.actual.evaluate("(el, name) => el[name]", name)
+            # Keep the original evaluation wire format for Python values such as datetime.
+            def check(remaining_ms: float) -> tuple[bool, str]:
+                actual = self.actual.evaluate("(el, name) => el[name]", name, timeout=remaining_ms)
                 return (
                     self._js_property_values_equal(value, actual),
                     f"js property {name!r} {value!r}, got {actual!r}",
@@ -29531,8 +29546,8 @@ class _Expectation:
             _required_expectation_arg(title_or_reg_exp, "to_have_title", "title_or_reg_exp")
         )
 
-        def check() -> tuple[bool, str]:
-            actual = self.actual.title()
+        def check(remaining_ms: float) -> tuple[bool, str]:
+            actual = _call_with_method_prefix("Page.title", self.actual._core.title, remaining_ms)
             return self._matches(expected, actual), f"title {expected!r}, got {actual!r}"
 
         self._poll(check, f"title {expected!r}", timeout, api_method="PageAssertions.to_have_title")
@@ -29548,8 +29563,10 @@ class _Expectation:
         if isinstance(expected, str):
             expected = _resolve_url_assertion_base(getattr(self.actual, "_base_url", None), expected)
 
-        def check() -> tuple[bool, str]:
-            actual = self.actual.url
+        def check(remaining_ms: float) -> tuple[bool, str]:
+            # Page.url falls back to the cached address on a failed read.
+            actual = _call(self.actual._core.url, remaining_ms)
+            self.actual._last_url = actual
             return _url_assertion_matches(expected, actual, ignore_case), f"url {expected!r}, got {actual!r}"
 
         self._poll(check, f"url {expected!r}", timeout, api_method="PageAssertions.to_have_url")
