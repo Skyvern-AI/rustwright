@@ -653,8 +653,8 @@ const actionPosition = __ACTION_POSITION__;
 const needsReceivesEvents = __RECEIVES_EVENTS__;
 const deepElementFromPoint = (x, y) => {
   let hit = ownerDocument.elementFromPoint(x, y);
-  while (hit && hit.shadowRoot) {
-    const nested = hit.shadowRoot.elementFromPoint(x, y);
+  while (hit) {
+    const nested = shadow(hit)?.elementFromPoint(x, y);
     if (!nested || nested === hit) break;
     hit = nested;
   }
@@ -664,8 +664,7 @@ const targetContains = (node) => {
   let current = node;
   while (current) {
     if (current === el) return true;
-    const root = current.getRootNode ? current.getRootNode() : null;
-    current = current.parentElement || (root && root.host) || null;
+    current = slotOf(current) ?? parentOf(current);
   }
   return false;
 };
@@ -708,13 +707,7 @@ const snapshot = () => {
     if (aria === 'mixed') return { valid: true, checked: false, indeterminate: true, native_input: false, native_radio: false };
     return { valid: true, checked: false, indeterminate: false, native_input: false, native_radio: false };
   })();
-  const visibleState = (() => {
-    if (!attached || !el.isConnected) return false;
-    if (tagName === 'OPTION') return visible(el);
-    const computedStyle = ownerWindow.getComputedStyle(el);
-    if (!computedStyle || computedStyle.visibility === 'hidden' || computedStyle.display === 'none') return false;
-    return !!rect && rect.width > 0 && rect.height > 0;
-  })();
+  const visibleState = visible(el, rect);
   const disabled = attached && disabledState(el);
   const hasLayout = attached && el.getClientRects().length > 0;
   return {
@@ -763,6 +756,7 @@ if (hasNoCssMotion) {
 }
 return new Promise(resolve => {
   const finish = () => {
+    resetObservation();
     const second = snapshot();
     const left = first.rect;
     const right = second.rect;
@@ -776,20 +770,15 @@ return new Promise(resolve => {
 "#;
 const LOCATOR_ASSERTION_PROBE_TEMPLATE: &str = r#"
 const matcher = __MATCHER__;
-const normalizeAssertionText = value => String(value ?? '').replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim();
-const assertionRegExp = expected => {
-  try {
-    let flags = String(expected.flags || '');
-    if (matcher.ignore_case && !flags.includes('i')) flags += 'i';
-    return new RegExp(String(expected.pattern || ''), flags);
-  } catch (_) {
-    return /(?!)\b/;
-  }
-};
+const normalizeAssertionText = normalize;
+const expectedValues = matcher.array || matcher.kind === 'values' ? matcher.expected : [matcher.expected];
+for (const value of expectedValues || []) {
+  if (value?.kind === 'regex') regexFor(value, matcher.ignore_case);
+}
 const matchesAssertionValue = (expected, actual, normalizeText = false, contains = false) => {
   const raw = actual == null ? '' : String(actual);
   if (expected && typeof expected === 'object' && expected.kind === 'regex') {
-    return assertionRegExp(expected).test(raw);
+    return regexFor(expected, matcher.ignore_case).test(raw);
   }
   let left = raw;
   let right = String(expected ?? '');
@@ -803,20 +792,9 @@ const matchesAssertionValue = (expected, actual, normalizeText = false, contains
   }
   return contains ? left.includes(right) : left === right;
 };
-const assertionTextFor = current => {
-  if (!current) return null;
-  const tag = current.tagName || '';
-  const type = String(current.getAttribute('type') || '').toLowerCase();
-  if (tag === 'INPUT' && (type === 'button' || type === 'submit')) return current.value || '';
-  return matcher.use_inner_text ? current.innerText : current.textContent;
-};
-const assertionClassFor = current => {
-  if (!current) return null;
-  const value = current.className;
-  if (typeof value === 'string') return value;
-  if (value && typeof value.baseVal === 'string') return value.baseVal;
-  return current.getAttribute('class') || '';
-};
+const assertionTextFor = current => !current ? null :
+  matcher.use_inner_text ? current.innerText : selectorText(current).full;
+const assertionClassFor = current => current ? current.classList.toString() : null;
 const assertionCheckedState = current => {
   const tag = String(current.tagName || '').toUpperCase();
   const type = tag === 'INPUT' ? String(current.type || 'text').toLowerCase() : '';
@@ -1047,6 +1025,12 @@ const fillGuardKey = __FILL_GUARD_KEY__;
 const forced = __FORCED__;
 const nonFillableInputTypes = new Set(['button', 'checkbox', 'file', 'hidden', 'image', 'radio', 'reset', 'submit']);
 const valueLikeInputTypes = new Set(['color', 'date', 'datetime-local', 'month', 'range', 'time', 'week']);
+const editingHost = () => {
+  if ('value' in el) return el;
+  let node = el;
+  while (lightParent(node)?.isContentEditable) node = lightParent(node);
+  return node;
+};
 const fillObservationInfo = target => {
   if (!target) return {};
   const tagName = String(target.tagName || '').toUpperCase();
@@ -1135,12 +1119,7 @@ const installFillGuard = () => {
   const guardExpired = () => performance.now() > guard.expiresAt;
   const doc = el.ownerDocument;
   const view = doc.defaultView || window;
-  let fillTarget = el;
-  if (!('value' in el)) {
-    while (fillTarget.parentElement && fillTarget.parentElement.isContentEditable) {
-      fillTarget = fillTarget.parentElement;
-    }
-  }
+  const fillTarget = editingHost();
   const deepActiveElement = () => {
     let active = doc.activeElement;
     while (active && active.shadowRoot && active.shadowRoot.activeElement) {
@@ -1151,7 +1130,7 @@ const installFillGuard = () => {
   const guard = {
     locator: el,
     target: fillTarget,
-    observationInfo: fillObservationInfo,
+    observationInfo: target => { resetObservation(); return fillObservationInfo(target); },
     passive: false,
     diverted: false,
     precursorReceived: false,
@@ -1480,10 +1459,7 @@ if ('value' in el) {
   installFillGuard();
 } else {
   el.scrollIntoView({ block: 'center', inline: 'center' });
-  let fillTarget = el;
-  while (fillTarget.parentElement && fillTarget.parentElement.isContentEditable) {
-    fillTarget = fillTarget.parentElement;
-  }
+  const fillTarget = editingHost();
   if (typeof fillTarget.focus === 'function') fillTarget.focus({ preventScroll: true });
   const range = el.ownerDocument.createRange();
   range.selectNodeContents(el);
@@ -1499,13 +1475,7 @@ const deepActiveElement = () => {
   }
   return active;
 };
-let focusedTarget = el;
-if (!('value' in el)) {
-  while (focusedTarget.parentElement && focusedTarget.parentElement.isContentEditable) {
-    focusedTarget = focusedTarget.parentElement;
-  }
-}
-info.target_focused = deepActiveElement() === focusedTarget;
+info.target_focused = deepActiveElement() === editingHost();
 if (!info.target_focused) {
   const guard = globalThis[fillGuardKey];
   if (guard && typeof guard.cleanup === 'function') guard.cleanup();
@@ -1629,7 +1599,7 @@ return new Promise(resolve => setTimeout(() => resolve(result), 0));
 
 const LOCATOR_FAST_PATH_TEMPLATE: &str = r#"
 const fastArgs = __ARGS__;
-for (const candidate of Array.from(document.querySelectorAll('*'))) {
+for (const candidate of document.querySelectorAll('*')) {
   if (candidate.shadowRoot) return { ok: false, type: 'fallback' };
 }
 if (fastArgs.strict && matches.length > 1) {
@@ -1639,14 +1609,18 @@ __BODY__
 "#;
 
 const LOCATOR_FAST_COUNT_BODY: &str = "return { ok: true, count: matches.length };";
+const LOCATOR_INNER_TEXT: &str = r#"
+if (el && el.namespaceURI !== 'http://www.w3.org/1999/xhtml') throw new Error('Node is not an HTMLElement');
+return el ? el.innerText : null;
+"#;
 const LOCATOR_FAST_TEXT_BODY: &str = r#"
 if (!el) return { ok: false, type: 'fallback' };
-if (fastArgs.property === 'innerText') return { ok: true, value: el.innerText };
+if (fastArgs.property === 'innerText') return { ok: true, value: (() => {__INNER_TEXT__})() };
 return { ok: true, value: el.textContent };
 "#;
 const LOCATOR_FAST_ALL_TEXTS_BODY: &str = r#"
 const values = matches.map(current => {
-  if (fastArgs.property === 'innerText') return current.innerText || current.textContent || '';
+  if (fastArgs.property === 'innerText') return current.innerText;
   return current.textContent;
 });
 return { ok: true, values };
@@ -1660,7 +1634,6 @@ if (!el) return { ok: false, type: 'fallback' };
 return { ok: true, value: el.innerHTML };
 "#;
 const LOCATOR_FAST_VISIBILITY_BODY: &str = "return { ok: true, value: !!el && visible(el) };";
-const LOCATOR_FAST_ROLE_VISIBILITY_BODY: &str = "return { ok: true, value: !!el };";
 const LOCATOR_FAST_ENABLED_BODY: &str = r#"
 if (!el) return { ok: false, type: 'fallback' };
 return { ok: true, value: !disabledState(el) };
@@ -1882,7 +1855,9 @@ fn locator_fast_path_body(
         .unwrap_or(false);
     let body = match operation {
         "css_count" if simple_css_fast_spec(&spec) => Some(LOCATOR_FAST_COUNT_BODY.to_string()),
-        "css_text" if simple_css_fast_spec(&spec) => Some(LOCATOR_FAST_TEXT_BODY.to_string()),
+        "css_text" if simple_css_fast_spec(&spec) => {
+            Some(LOCATOR_FAST_TEXT_BODY.replace("__INNER_TEXT__", LOCATOR_INNER_TEXT))
+        }
         "css_all_texts" if simple_css_fast_spec(&spec) => {
             Some(LOCATOR_FAST_ALL_TEXTS_BODY.to_string())
         }
@@ -1908,7 +1883,7 @@ fn locator_fast_path_body(
                 .then(|| LOCATOR_FAST_IMMEDIATE_STATE_BODY.to_string())
         }
         "attribute_text" if simple_attribute_fast_spec(&spec) => {
-            Some(LOCATOR_FAST_TEXT_BODY.to_string())
+            Some(LOCATOR_FAST_TEXT_BODY.replace("__INNER_TEXT__", LOCATOR_INNER_TEXT))
         }
         "attribute_visibility" if simple_attribute_fast_spec(&spec) => {
             Some(LOCATOR_FAST_VISIBILITY_BODY.to_string())
@@ -1920,7 +1895,7 @@ fn locator_fast_path_body(
             Some(LOCATOR_FAST_ATTRIBUTE_BODY.to_string())
         }
         "role_visibility" if simple_role_fast_spec(&spec, explicit_index) => {
-            Some(LOCATOR_FAST_ROLE_VISIBILITY_BODY.to_string())
+            Some(LOCATOR_FAST_VISIBILITY_BODY.to_string())
         }
         "text_visibility" if simple_text_fast_spec(&spec) => {
             Some(LOCATOR_FAST_VISIBILITY_BODY.to_string())
@@ -8480,7 +8455,7 @@ multiline-compatible = """4.5.6"""
         assert!(SHADOW_PIERCING_QUERY_HELPER.contains("const parseSelectorList ="));
         assert!(SHADOW_PIERCING_QUERY_HELPER.contains("const matchesComplex ="));
         assert!(SHADOW_PIERCING_QUERY_HELPER.contains("const matchesRelative ="));
-        assert!(SHADOW_PIERCING_QUERY_HELPER.contains("while (stack.length)"));
+        assert!(SHADOW_PIERCING_QUERY_HELPER.contains("while (roots.length)"));
         assert!(!SHADOW_PIERCING_QUERY_HELPER.contains("const visit ="));
         assert!(!SHADOW_PIERCING_QUERY_HELPER.contains("Unsupported shadow-piercing"));
     }
@@ -37466,8 +37441,8 @@ const ownerDocument = el ? (el.ownerDocument || document) : document;
 const ownerWindow = ownerDocument.defaultView || window;
 const deepElementFromPoint = (x, y) => {{
   let hit = ownerDocument.elementFromPoint(x, y);
-  while (hit && hit.shadowRoot) {{
-    const nested = hit.shadowRoot.elementFromPoint(x, y);
+  while (hit) {{
+    const nested = shadow(hit)?.elementFromPoint(x, y);
     if (!nested || nested === hit) break;
     hit = nested;
   }}
@@ -37477,26 +37452,16 @@ const targetContains = node => {{
   let current = node;
   while (current) {{
     if (current === el) return true;
-    const root = current.getRootNode ? current.getRootNode() : null;
-    current = current.parentElement || (root && root.host) || null;
+    current = slotOf(current) ?? parentOf(current);
   }}
   return false;
 }};
 const snapshot = () => {{
   const attached = !!el && el.isConnected;
   const rect = attached ? el.getBoundingClientRect() : null;
-  const style = attached ? ownerWindow.getComputedStyle(el) : null;
-  const visible = !!(
-    attached &&
-    style &&
-    style.display !== 'none' &&
-    style.visibility !== 'hidden' &&
-    rect &&
-    rect.width > 0 &&
-    rect.height > 0
-  );
+  const shown = visible(el, rect);
   const enabled = attached && !disabledState(el);
-  const point = visible ? {{
+  const point = shown ? {{
     x: Math.min(
       Math.max(rect.left + (positionX === null ? rect.width / 2 : positionX), 0),
       Math.max(ownerWindow.innerWidth - 1, 0)
@@ -37511,10 +37476,10 @@ const snapshot = () => {{
     count: matches.length,
     strict_violation: false,
     attached,
-    visible,
+    visible: shown,
     enabled,
     stable: false,
-    receives_events: !!(visible && hit && targetContains(hit)),
+    receives_events: !!(shown && hit && targetContains(hit)),
     point_x: point ? point.x : null,
     point_y: point ? point.y : null,
     rect_x: rect ? Number(rect.left) : null,
@@ -37537,6 +37502,7 @@ return new Promise(resolve => {{
   const settle = () => {{
     if (settled) return;
     settled = true;
+    resetObservation();
     const second = snapshot();
     const left = first.rect;
     const right = second.rect;
@@ -40016,7 +39982,7 @@ async fn evaluate_locator_for_element_handle(
     };
     let function_declaration = format!(
         r#"function() {{
-  if (!this || this.nodeType !== Node.ELEMENT_NODE || typeof this.tagName !== 'string') {{
+  if (!this || this.nodeType !== 1 || typeof this.tagName !== 'string') {{
     throw new Error('JSHandle is not an Element');
   }}
   {attached_guard}
@@ -42622,7 +42588,7 @@ const timeoutMs = {timeout_millis};
 const snapshot = () => {{
   if (
     locatorRoot &&
-    locatorRoot.nodeType === Node.ELEMENT_NODE &&
+    locatorRoot.nodeType === 1 &&
     !locatorRoot.isConnected
   ) return {{ rootDetached: true }};
   const currentMatches = all(spec);
@@ -42662,8 +42628,10 @@ return new Promise(resolve => {{
     else if (next.strict) finish(`__rustwright_strict_violation__:${{next.count}}`);
     else if (next.matched) finish(next.attached);
   }};
-  observer = new MutationObserver(check);
-  observer.observe(document, {{ subtree: true, childList: true, attributes: true, characterData: true }});
+  if (observe) {{
+    observer = new observe(check);
+    observer.observe(document, {{ subtree: true, childList: true, attributes: true, characterData: true }});
+  }}
   interval = setInterval(check, 5);
   timer = setTimeout(() => finish('__rustwright_timeout__'), timeoutMs);
 }});
@@ -44525,7 +44493,7 @@ impl PyPage {
                     page,
                     locator_json,
                     index,
-                    "return el ? (el.innerText || el.textContent || '') : null;".to_string(),
+                    LOCATOR_INNER_TEXT.to_string(),
                     timeout,
                 )
                 .await?;
@@ -46996,7 +46964,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         index: usize,
         timeout_ms: Option<f64>,
     ) -> PyResult<Option<String>> {
-        let body = "return el ? (el.innerText || el.textContent || '') : null;";
+        let body = LOCATOR_INNER_TEXT;
         let json = self
             .evaluate_locator(locator_json, index, body, timeout_ms)
             .map_err(py_err)?;
@@ -52552,7 +52520,7 @@ return JSON.stringify(Array.from(el.selectedOptions).map(option => option.value)
     /// Return the rendered inner text of the matching element.
     pub fn inner_text(&self, selector: &str) -> RwResult<Option<String>> {
         let locator_json = selector_to_locator_json(selector)?;
-        let body = "return el ? (el.innerText || el.textContent || '') : null;".to_string();
+        let body = LOCATOR_INNER_TEXT.to_string();
         let json = self.evaluate_locator_json(locator_json, 0, body, None)?;
         Ok(serde_json::from_str::<Value>(&json)
             .ok()
@@ -54287,7 +54255,7 @@ fn selector_to_locator_json(selector: &str) -> RwResult<String> {
 }
 
 fn text_selector_spec(body: &str) -> Value {
-    let value = body.trim();
+    let value = body.trim_end();
     if value.len() >= 2 && value.starts_with('/') {
         if let Some(slash) = value.rfind('/').filter(|index| *index > 0) {
             return json!({
@@ -67340,7 +67308,9 @@ fn simple_css_locator_spec(value: &Value) -> bool {
     };
     match object.get("kind").and_then(Value::as_str) {
         Some("css") => {
-            object.len() == 2 && object.get("selector").and_then(Value::as_str).is_some()
+            (object.len() == 2
+                || (object.len() == 3 && object.get("visible").is_some_and(Value::is_boolean)))
+                && object.get("selector").and_then(Value::as_str).is_some()
         }
         Some("nth") => {
             object.len() == 3
@@ -67354,10 +67324,82 @@ fn simple_css_locator_spec(value: &Value) -> bool {
     }
 }
 
+// The installed closure retains browser functions, never the current selector or matches.
+const LOCATOR_ANCESTORS: &str = r#"
+const element = Element.prototype, nodeProto = Object.getPrototypeOf(element);
+const getter = (key, proto = nodeProto) => Function.call.bind(Object.getOwnPropertyDescriptor(proto, key).get);
+const typeOf = getter('nodeType'), parentNode = getter('parentNode');
+const host = getter('host', ShadowRoot.prototype), preceding = getter('previousElementSibling', element);
+const parentOf = node => {
+  const p = parentNode(node);
+  if (!p || typeOf(p) === 1) return p;
+  if (typeOf(p) === 11) {
+    try { return host(p); } catch { }
+  }
+  return null;
+};
+"#;
+
+const LOCATOR_DOM: &str = r#"
+const {Set, Map, WeakMap} = globalThis;
+const nativeMatch = element.matches, shadow = getter('shadowRoot', element);
+const firstElement = getter('firstElementChild', element), firstShadow = getter('firstElementChild', DocumentFragment.prototype);
+const following = getter('nextElementSibling', element);
+const queries = { 1: Element.prototype.querySelectorAll, 9: Document.prototype.querySelectorAll, 11: DocumentFragment.prototype.querySelectorAll };
+const query = (el, css) => queries[typeOf(el)].call(el, css);
+"#;
+
+const LOCATOR_NODE_ACCESS: &str = r#"
+const first = getter('firstChild'), next = getter('nextSibling');
+const lightParent = getter('parentElement'), slotOf = getter('assignedSlot', element);
+const {MutationObserver, getComputedStyle} = globalThis;
+const checkVisibility = Element.prototype.checkVisibility;
+const ranges = new WeakMap();
+"#;
+
+const LOCATOR_TEXT_ACCESS: &str = r#"
+const {RegExp} = globalThis;
+const Array = { from: globalThis.Array.from };
+const nameOf = getter('nodeName'), contains = Function.call.bind(nodeProto.contains);
+"#;
+
 // Keep one shadow-aware CSS lexer, AST, and matcher shared by every locator script.
 // DOM discovery is iterative; recursive matching is bounded by selector AST depth.
 const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
-  const queryAllDeep = (root, selector) => {
+  let cache;
+  const data = node => {
+    cache ??= new WeakMap();
+    if (!cache.has(node)) cache.set(node, {});
+    return cache.get(node);
+  };
+  const resetObservation = () => { cache = undefined; };
+  const all = current => { resetObservation(); return allIn(current, locatorRoot); };
+  const childrenOf = function* (el) {
+    for (let c = firstElement(el); c; c = following(c)) yield c;
+    const root = shadow(el);
+    if (root) for (let c = firstShadow(root); c; c = following(c)) yield c;
+  };
+  const inDOMOrder = elements => {
+    const selected = new Set(elements), branch = new Set(), roots = [], result = [];
+    for (let el of selected) {
+      while (!branch.has(el)) {
+        branch.add(el);
+        const parent = parentOf(el);
+        if (!parent) { roots.push(el); break; }
+        el = parent;
+      }
+    }
+    const stack = roots.reverse();
+    while (stack.length) {
+      const el = stack.pop();
+      if (selected.has(el)) result.push(el);
+      const children = [];
+      for (const child of childrenOf(el)) if (branch.has(child)) children.push(child);
+      while (children.length) stack.push(children.pop());
+    }
+    return result;
+  };
+  const queryAllDeep = (root, selector, sort = true) => {
     root = root || document;
     const source = String(selector);
 
@@ -67365,13 +67407,12 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
     // shadow-piercing lexer runs, so native SyntaxError details take priority.
     // XML documents do not create HTMLTemplateElement instances, so validate
     // those selectors on a detached element owned by the original document.
-    const ownerDocument = root.nodeType === Node.DOCUMENT_NODE
-      ? root
-      : (root.ownerDocument || document);
+    const rootType = typeOf(root);
+    const ownerDocument = rootType === 9 ? root : root.ownerDocument || document;
     const validationRoot = ownerDocument.contentType === 'text/html'
       ? ownerDocument.implementation.createHTMLDocument('')
       : ownerDocument.createElement('rustwright-selector-probe');
-    validationRoot.querySelectorAll(source);
+    query(validationRoot, source);
 
     const isCssWhitespace = char =>
       char === '\u0009' ||
@@ -67389,52 +67430,17 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
 
     const readEscape = (text, start) => {
       let end = start + 1;
-      if (end >= text.length) return { raw: '\\', end };
-      if (/[0-9a-fA-F]/.test(text[end])) {
-        let digits = 0;
-        while (end < text.length && digits < 6 && /[0-9a-fA-F]/.test(text[end])) {
-          end++;
-          digits++;
-        }
-        if (end < text.length && isCssWhitespace(text[end])) {
-          if (text[end] === '\r' && text[end + 1] === '\n') end += 2;
-          else end++;
-        }
-      } else {
-        end++;
-      }
+      while (end < text.length && end <= start + 6 && /[0-9a-f]/i.test(text[end])) end++;
+      if (end === start + 1 && end < text.length) end++;
+      else if (isCssWhitespace(text[end])) end += text.startsWith('\r\n', end) ? 2 : 1;
       return { raw: text.slice(start, end), end };
     };
 
-    const decodeIdentifier = value => {
-      let decoded = '';
-      let index = 0;
-      while (index < value.length) {
-        if (value[index] !== '\\') {
-          decoded += value[index++];
-          continue;
-        }
-        const escaped = readEscape(value, index);
-        const body = escaped.raw.slice(1);
-        const hex = /^[0-9a-fA-F]{1,6}/.exec(body);
-        if (hex) {
-          let codePoint = Number.parseInt(hex[0], 16);
-          if (
-            !codePoint ||
-            codePoint > 0x10ffff ||
-            (codePoint >= 0xd800 && codePoint <= 0xdfff)
-          ) {
-            codePoint = 0xfffd;
-          }
-          decoded += String.fromCodePoint(codePoint);
-        } else if (body) {
-          decoded += body[0];
-        } else {
-          decoded += '\ufffd';
-        }
-        index = escaped.end;
-      }
-      return decoded;
+    const decodeEscape = raw => {
+      if (!/[0-9a-f]/i.test(raw[1] || '')) return raw[1] || '\ufffd';
+      const code = Number.parseInt(raw.slice(1), 16);
+      return !code || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)
+        ? '\ufffd' : String.fromCodePoint(code);
     };
 
     const readFunction = (text, open) => {
@@ -67452,51 +67458,17 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           continue;
         }
         if (quote) {
-          value += char;
           if (char === quote) quote = '';
-          index++;
-          continue;
-        }
-        if (char === '"' || char === "'") {
-          quote = char;
-          value += char;
-          index++;
-          continue;
-        }
-        if (char === '/' && text[index + 1] === '*') {
+        } else if (char === '"' || char === "'") quote = char;
+        else if (char === '/' && text[index + 1] === '*') {
           const close = text.indexOf('*/', index + 2);
-          if (close < 0) {
-            index = text.length;
-            continue;
-          }
+          if (close < 0) break;
           index = close + 2;
           continue;
-        }
-        if (char === '[') {
-          bracketDepth++;
-          value += char;
-          index++;
-          continue;
-        }
-        if (char === ']') {
-          bracketDepth--;
-          value += char;
-          index++;
-          continue;
-        }
-        if (!bracketDepth && char === '(') {
-          depth++;
-          value += char;
-          index++;
-          continue;
-        }
-        if (!bracketDepth && char === ')') {
-          depth--;
-          if (!depth) return { value, end: index + 1 };
-          value += char;
-          index++;
-          continue;
-        }
+        } else if (char === '[') bracketDepth++;
+        else if (char === ']') bracketDepth--;
+        else if (!bracketDepth && char === '(') depth++;
+        else if (!bracketDepth && char === ')' && !--depth) return { value, end: index + 1 };
         value += char;
         index++;
       }
@@ -67513,11 +67485,6 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
         tokens.push({ type: 'native', value: raw });
         raw = '';
       };
-      const pushSpace = () => {
-        pushRaw();
-        if (!tokens.length || tokens[tokens.length - 1].type !== 'space')
-          tokens.push({ type: 'space' });
-      };
 
       let index = 0;
       while (index < text.length) {
@@ -67528,24 +67495,15 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           index = escaped.end;
           continue;
         }
-        if (quote) {
-          raw += char;
-          if (char === quote) quote = '';
-          index++;
-          continue;
-        }
-        if (char === '"' || char === "'") {
-          quote = char;
+        if (quote || char === '"' || char === "'") {
+          quote = !quote ? char : char === quote ? '' : quote;
           raw += char;
           index++;
           continue;
         }
         if (char === '/' && text[index + 1] === '*') {
           const close = text.indexOf('*/', index + 2);
-          if (close < 0) {
-            index = text.length;
-            continue;
-          }
+          if (close < 0) break;
           index = close + 2;
           continue;
         }
@@ -67577,13 +67535,13 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
             }
             if (text[nameEnd] === '\\') {
               const escaped = readEscape(text, nameEnd);
-              rawName += escaped.raw;
+              rawName += decodeEscape(escaped.raw);
               nameEnd = escaped.end;
               continue;
             }
             break;
           }
-          const name = decodeIdentifier(rawName).toLowerCase();
+          const name = rawName.toLowerCase();
           if (name === 'scope' && text[nameEnd] !== '(') {
             pushRaw();
             tokens.push({ type: 'scope' });
@@ -67603,7 +67561,8 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           }
         }
         if (isCssWhitespace(char)) {
-          pushSpace();
+          pushRaw();
+          tokens.push({ type: 'space' });
           index++;
           while (index < text.length && isCssWhitespace(text[index])) index++;
           continue;
@@ -67612,7 +67571,7 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           pushRaw();
           tokens.push({
             type: char === ',' ? 'comma' : 'combinator',
-            value: char,
+            value: char, index,
           });
           index++;
           continue;
@@ -67628,38 +67587,37 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
       return tokens;
     };
 
+    let hasRelative = false, hasScope = false;
     const parseSelectorList = (text, relative) => {
+      if (relative) hasRelative = true;
       const tokens = lex(text);
       const groups = [];
-      let parts = [];
+      let parts = [], native = '';
       let compounds = [];
       let combinators = [];
       let leading = null;
       let pendingSpace = false;
 
       const pushCompound = () => {
-        if (!parts.length) return false;
-        const normalized = [];
-        for (const part of parts) {
-          if (
-            part.type === 'native' &&
-            normalized.length &&
-            normalized[normalized.length - 1].type === 'native'
-          ) {
-            normalized[normalized.length - 1].value += part.value;
-          } else {
-            normalized.push(part);
-          }
-        }
-        compounds.push({ parts: normalized });
+        if (!native && !parts.length) return;
+        compounds.push({ native, parts });
+        native = '';
         parts = [];
-        return true;
       };
       const pushGroup = () => {
         pushCompound();
         if (!compounds.length || combinators.length + 1 !== compounds.length)
           throw new Error('Invalid CSS selector: incomplete complex selector');
-        groups.push({ compounds, combinators, leading: relative ? (leading || ' ') : null });
+        if (leading) {
+          compounds.unshift({ parts: [{ type: 'scope' }] });
+          combinators.unshift(leading);
+        }
+        const scoped = compounds.some(c => c.parts.some(p => p.type === 'scope'));
+        hasScope ||= scoped;
+        const { native: css, parts: filters } = compounds.at(-1);
+        const supplier = (!css || css === '*') && filters.find(p => p.type === 'scope' || p.name === 'is' || p.name === 'where');
+        const sibling = ['+', '~'].includes(combinators[0]) && compounds[0].parts.some(p => p.type === 'scope');
+        groups.push({ compounds, combinators, scoped, supplier, sibling });
         compounds = [];
         combinators = [];
         leading = null;
@@ -67668,7 +67626,7 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
 
       for (const token of tokens) {
         if (token.type === 'space') {
-          if (parts.length) pendingSpace = true;
+          if (native || parts.length) pendingSpace = true;
           continue;
         }
         if (token.type === 'comma') {
@@ -67676,7 +67634,7 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           continue;
         }
         if (token.type === 'combinator') {
-          if (parts.length) {
+          if (native || parts.length) {
             pushCompound();
             combinators.push(token.value);
           } else if (relative && !compounds.length && leading == null) {
@@ -67687,7 +67645,7 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           pendingSpace = false;
           continue;
         }
-        if (pendingSpace && parts.length) {
+        if (pendingSpace) {
           pushCompound();
           combinators.push(' ');
         }
@@ -67695,36 +67653,20 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
         if (token.type === 'function') {
           let selectors;
           if (token.name === 'is' || token.name === 'where') {
-            const armSource = token => {
-              if (token.type === 'native') return token.value;
-              if (token.type === 'space') return ' ';
-              if (token.type === 'combinator') return token.value;
-              if (token.type === 'scope') return ':scope';
-              if (token.type === 'function')
-                return `:${token.name}(${token.source})`;
-              return '';
-            };
             const arms = [];
-            let arm = '';
-            for (const innerToken of lex(token.source)) {
-              if (innerToken.type === 'comma') {
-                arms.push(cssTrim(arm));
-                arm = '';
-              } else {
-                arm += armSource(innerToken);
-              }
+            let start = 0;
+            for (const part of lex(token.source)) {
+              if (part.type !== 'comma') continue;
+              arms.push(cssTrim(token.source.slice(start, part.index)));
+              start = part.index + 1;
             }
-            arms.push(cssTrim(arm));
-            const probeDocument = root.nodeType === Node.DOCUMENT_NODE
-              ? root
-              : (root.ownerDocument || document);
-            const probe = root.nodeType === Node.ELEMENT_NODE
-              ? root
-              : (probeDocument.documentElement || probeDocument.createElement('div'));
+            arms.push(cssTrim(token.source.slice(start)));
+            const probe = rootType === 1 ? root :
+              ownerDocument.documentElement || ownerDocument.createElement('div');
             selectors = arms.flatMap(arm => {
               if (!arm) return [];
               try {
-                Element.prototype.matches.call(probe, arm);
+                nativeMatch.call(probe, arm);
               } catch (_) {
                 return [];
               }
@@ -67736,180 +67678,157 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
           } else {
             selectors = parseSelectorList(token.source, token.name === 'has');
           }
-          parts.push({
-            type: 'function',
-            name: token.name,
-            selectors,
-          });
-        } else {
-          parts.push({ ...token });
-        }
+          parts.push({ name: token.name, selectors });
+        } else if (token.type === 'native') native += token.value;
+        else parts.push(token);
       }
       pushGroup();
       return groups;
     };
 
     const ast = parseSelectorList(source, false);
-    const complexUsesScope = complex => complex.compounds.some(compound =>
-      compound.parts.some(part =>
-        part.type === 'scope' ||
-        (part.type === 'function' && part.selectors.some(complexUsesScope))
-      )
-    );
-    const selectorUsesScope = ast.some(complexUsesScope);
-    const elements = [];
-    const seen = new Set();
-    const initial = [];
-    const appendChildren = (node, output) => {
-      if (!node) return;
-      if (node.nodeType === Node.DOCUMENT_NODE) {
-        if (node.documentElement) output.push(node.documentElement);
-        return;
-      }
-      if (node.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
-        output.push(...Array.from(node.children || []));
-        return;
-      }
-      if (node.nodeType !== Node.ELEMENT_NODE) return;
-      if (node.shadowRoot) output.push(...Array.from(node.shadowRoot.children || []));
-      output.push(...Array.from(node.children || []));
+    // A list supplies candidates only when no native selector or earlier query does.
+    const listOrder = groups => {
+      if (groups.length !== 1) return groups.length > 1;
+      const nested = groups[0].supplier?.selectors;
+      return nested && listOrder(nested);
     };
-    appendChildren(root, initial);
-    const stack = initial.reverse();
-    let hasOpenShadowRoot = root.nodeType === Node.ELEMENT_NODE && !!root.shadowRoot;
-    while (stack.length) {
-      const element = stack.pop();
-      if (!element || seen.has(element)) continue;
-      seen.add(element);
-      elements.push(element);
-      if (element.shadowRoot) hasOpenShadowRoot = true;
-      const children = [];
-      appendChildren(element, children);
-      for (let index = children.length - 1; index >= 0; index--) stack.push(children[index]);
-    }
-    if (!hasOpenShadowRoot && !selectorUsesScope)
-      return Array.from(root.querySelectorAll(source));
-
-    const rootElement = root.nodeType === Node.ELEMENT_NODE
-      ? root
-      : root.nodeType === Node.DOCUMENT_NODE
-        ? root.documentElement
-        : null;
+    const nativeOnly = !hasScope && (rootType === 9 && !hasRelative ||
+      ast.every(g => !g.combinators.length && !g.compounds[0].parts.length));
     // Preserve the old recursive queryAllDeep order: a root's native qSA order
     // comes first, followed by each open shadow root in host document order.
+    const reachesSibling = g => g.sibling || g.supplier?.selectors?.some(reachesSibling);
+    const searchRoot = rootType === 1 && ast.some(reachesSibling) ? parentOf(root) || root : root;
     const orderedElements = [];
-    const orderedSeen = new Set();
-    const roots = [root];
+    const roots = [searchRoot];
     while (roots.length) {
       const currentRoot = roots.pop();
-      const descendants = Array.from(currentRoot.querySelectorAll('*'));
-      for (const element of descendants) {
-        if (orderedSeen.has(element)) continue;
-        orderedSeen.add(element);
-        orderedElements.push(element);
-      }
+      const descendants = query(currentRoot, '*');
       const shadowRoots = [];
-      if (currentRoot.nodeType === Node.ELEMENT_NODE && currentRoot.shadowRoot)
-        shadowRoots.push(currentRoot.shadowRoot);
+      if (currentRoot === searchRoot && rootType === 1 && shadow(searchRoot)) shadowRoots.push(shadow(searchRoot));
       for (const element of descendants) {
-        if (element.shadowRoot) shadowRoots.push(element.shadowRoot);
+        const nested = shadow(element);
+        if (nested) shadowRoots.push(nested);
       }
+      if (currentRoot === root && !shadowRoots.length && nativeOnly)
+        return [...query(root, source)];
+      for (const element of descendants) orderedElements.push(element);
       for (let index = shadowRoots.length - 1; index >= 0; index--)
         roots.push(shadowRoots[index]);
     }
-    const candidates = rootElement && selectorUsesScope && !seen.has(rootElement)
-      ? [rootElement, ...orderedElements]
-      : orderedElements;
-    const universeSet = new Set(elements);
-    if (rootElement) universeSet.add(rootElement);
+    if (hasScope && rootType === 1 && searchRoot === root) orderedElements.unshift(root);
     const nativeCaches = new Map();
-    const nativeMatches = (element, native) => {
-      if (!native || native === '*') return true;
-      let cache = nativeCaches.get(native);
-      if (!cache) {
-        cache = new WeakMap();
-        nativeCaches.set(native, cache);
-      }
-      if (!cache.has(element)) cache.set(element, element.matches(native));
-      return cache.get(element);
+    const nativeMatches = (el, css) => {
+      if (!css || css === '*') return true;
+      if (!nativeCaches.has(css)) nativeCaches.set(css, new WeakMap());
+      const memo = nativeCaches.get(css);
+      if (!memo.has(el)) memo.set(el, nativeMatch.call(el, css));
+      return memo.get(el);
     };
-    const deepParent = element => {
-      if (element.parentElement && universeSet.has(element.parentElement))
-        return element.parentElement;
-      const treeRoot = element.getRootNode && element.getRootNode();
-      const host = treeRoot && treeRoot.host;
-      return host && universeSet.has(host) ? host : null;
-    };
-    const deepPreviousSibling = element => element.previousElementSibling;
-
-    const matchesComplex = (element, complex, scope) => {
-      const matchAt = (candidate, index) => {
-        if (!candidate || !matchesCompound(candidate, complex.compounds[index], scope)) return false;
-        if (index === 0) return true;
-        const combinator = complex.combinators[index - 1];
-        if (combinator === '>') return matchAt(deepParent(candidate), index - 1);
-        if (combinator === '+') return matchAt(deepPreviousSibling(candidate), index - 1);
-        if (combinator === '~') {
-          for (
-            let sibling = deepPreviousSibling(candidate);
-            sibling;
-            sibling = deepPreviousSibling(sibling)
-          ) {
-            if (matchAt(sibling, index - 1)) return true;
+    const matchesComplex = (el, g, scope, originalScope, query = true, outside = false) => {
+      // Preserve native :scope on document elements and detached roots only for direct query arms.
+      const parent = g.scoped && (parentOf(scope) || (scope === root && rootType === 1 && ast.includes(g) && ownerDocument));
+      if (parent) { originalScope ||= scope; scope = parent; outside = false; }
+      // Only a query engine can supply the boundary itself as a candidate.
+      const last = g.compounds.length - 1;
+      const matchAt = (node, i) => {
+        const { native, parts } = g.compounds[i];
+        const source = query && i === last && g.supplier;
+        if (!source && (node === scope || (query && outside && i === last))) return false;
+        if (!nativeMatches(node, native)) return false;
+        for (const part of parts) {
+          if (part.type === 'scope') {
+            const target = originalScope || scope;
+            if (node !== (typeOf(target) === 9 ? target.documentElement : target)) return false;
+            continue;
           }
-          return false;
+          const matched = part.selectors.some(inner => part.name === 'has'
+            ? matchesRelative(node, inner, originalScope)
+            : matchesComplex(node, inner, scope, originalScope, part === source, outside));
+          if (part.name === 'not' ? matched : !matched) return false;
         }
-        for (let parent = deepParent(candidate); parent; parent = deepParent(parent)) {
-          if (matchAt(parent, index - 1)) return true;
+        if (!i) return true;
+        if (node === scope) return false;
+        const op = g.combinators[i - 1];
+        const step = op === '+' || op === '~' ? preceding : parentOf;
+        for (let p = step(node); p && p !== scope; p = step(p)) {
+          if (matchAt(p, i - 1)) return true;
+          if (op === '>' || op === '+') break;
         }
         return false;
       };
-      return matchAt(element, complex.compounds.length - 1);
+      return matchAt(el, last);
     };
-    const matchesRelative = (scope, relativeSelector) => {
-      const scoped = {
-        compounds: [{ parts: [{ type: 'scope' }] }, ...relativeSelector.compounds],
-        combinators: [relativeSelector.leading || ' ', ...relativeSelector.combinators],
-      };
-      return elements.some(element => matchesComplex(element, scoped, scope));
-    };
-    const matchesCompound = (element, compound, scope) => {
-      let native = '';
-      for (const part of compound.parts) {
-        if (part.type === 'native') {
-          native += part.value;
-          continue;
+    const matchesRelative = (scope, g, originalScope) => {
+      if (originalScope && g.supplier && matchesComplex(originalScope, g, scope, originalScope, true, true)) return true;
+      const siblings = reachesSibling(g);
+      for (let start = g.sibling && !originalScope ? following(scope) : scope; start; start = siblings && following(start)) {
+        const stack = [start];
+        while (stack.length) {
+          const node = stack.pop();
+          if (matchesComplex(node, g, scope, originalScope, true, start !== scope)) return true;
+          for (const child of childrenOf(node)) stack.push(child);
         }
-        if (part.type === 'scope') {
-          if (element !== scope) return false;
-          continue;
-        }
-        const matched = part.selectors.some(inner =>
-          part.name === 'has'
-            ? matchesRelative(element, inner)
-            : matchesComplex(element, inner, scope)
-        );
-        if (part.name === 'not' ? matched : !matched) return false;
+        if (start !== scope && g.combinators.length === 1 && g.combinators[0] === '+') break;
       }
-      return nativeMatches(element, native || '*');
+      return false;
     };
-
-    return candidates.filter(element =>
-      ast.some(complex => matchesComplex(element, complex, rootElement))
-    );
+    const result = orderedElements.filter(el => {
+      let p = el;
+      if (searchRoot !== root) while (p && p !== root) p = parentOf(p);
+      return ast.some(g => matchesComplex(el, g, root, null, true, !p));
+    });
+    return sort && listOrder(ast) ? inDOMOrder(result) : result;
   };
 "#;
 
 const CSS_VISIBLE: &str = r#"
-  const visible = el => {
-    if (!el || !el.isConnected) return false;
-    if ((el.tagName || '') === 'OPTION') return el.parentElement ? visible(el.parentElement) : false;
-    const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-    const style = view.getComputedStyle(el);
-    if (style.visibility === 'hidden' || style.display === 'none') return false;
-    const rect = el.getBoundingClientRect();
+  // Only descend into nodes whose result depends on their children.
+  const collect = (root, key, read, combine, rect, extra) => {
+    const entry = data(root);
+    if (!rect && entry[key] !== undefined) return entry[key];
+    const single = read(root, rect);
+    if (single !== undefined) return entry[key] = single;
+    const parents = [root];
+    const add = el => {
+      if ((data(el)[key] ??= read(el)) === undefined) parents.push(el);
+    };
+    for (const el of parents) {
+      for (let n = first(el); n; n = next(n)) if (typeOf(n) === 1) add(n);
+      const nested = extra?.(el);
+      if (nested) add(nested);
+    }
+    while (parents.length) {
+      const el = parents.pop();
+      data(el)[key] = combine(el, key);
+    }
+    return entry[key];
+  };
+  const hasContents = (el, key) => {
+    for (let child = first(el); child; child = next(child)) {
+      if (typeOf(child) === 1 && data(child)[key]) return true;
+      if (typeOf(child) !== 3) continue;
+      const doc = child.ownerDocument;
+      if (!ranges.has(doc)) ranges.set(doc, doc.createRange());
+      const range = ranges.get(doc);
+      range.selectNode(child);
+      const box = range.getBoundingClientRect();
+      range.setStart(doc, 0);
+      range.collapse(true);
+      if (box.width > 0 && box.height > 0) return true;
+    }
+    return false;
+  };
+  const hasBox = (el, style) => style.visibility === 'visible' && checkVisibility.call(el);
+  const boxVisible = (el, rect) => {
+    const style = getComputedStyle(el);
+    if (style.display === 'contents') return;
+    if (!hasBox(el, style)) return false;
+    rect ??= el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
+  const visible = (el, rect) => !!el?.isConnected && collect(el, 'visible', boxVisible, hasContents, rect);
+  const observe = MutationObserver;
 "#;
 
 const CSS_ROLE_ATTRIBUTES: &str = r#"
@@ -67931,125 +67850,6 @@ const CSS_ROLE_ATTRIBUTES: &str = r#"
 "#;
 
 const CSS_ACCESSIBILITY: &str = r#"
-  const normalize = value => String(value ?? '').replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim();
-  const fastAccessibilityKnownRoles = new Set([
-    'alert', 'alertdialog', 'application', 'article', 'banner', 'blockquote', 'button',
-    'caption', 'cell', 'checkbox', 'code', 'columnheader', 'combobox', 'complementary',
-    'contentinfo', 'definition', 'deletion', 'dialog', 'directory', 'document', 'emphasis',
-    'feed', 'figure', 'form', 'generic', 'grid', 'gridcell', 'group', 'heading', 'img',
-    'insertion', 'link', 'list', 'listbox', 'listitem', 'log', 'main', 'mark', 'marquee', 'math',
-    'meter', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'navigation',
-    'none', 'note', 'option', 'paragraph', 'presentation', 'progressbar', 'radio',
-    'radiogroup', 'region', 'row', 'rowgroup', 'rowheader', 'scrollbar', 'search',
-    'searchbox', 'separator', 'slider', 'spinbutton', 'status', 'strong', 'subscript',
-    'superscript', 'switch', 'tab', 'table', 'tablist', 'tabpanel', 'term', 'textbox',
-    'time', 'timer', 'toolbar', 'tooltip', 'tree', 'treegrid', 'treeitem'
-  ]);
-  const explicitRoleOf = node => {
-    for (const token of String(node && node.getAttribute ? node.getAttribute('role') || '' : '').trim().split(/\s+/).filter(Boolean)) {
-      if (fastAccessibilityKnownRoles.has(token)) return token;
-    }
-    return '';
-  };
-  const hiddenForName = (node, root, style) => {
-    if (!node || node.nodeType !== 1 || node === root) return false;
-    if (node.hasAttribute('hidden')) return true;
-    if (String(node.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
-    return style.visibility === 'hidden' || style.display === 'none';
-  };
-  const descendantText = (node, root) => {
-    if (!node) return '';
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-    if (node.nodeType !== Node.ELEMENT_NODE) return '';
-    const tag = node.tagName || '';
-    const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
-    const style = node === root ? null : view.getComputedStyle(node);
-    const hidden = hiddenForName(node, root, style);
-    let text = '';
-    if (!hidden) {
-      const type = String(node.getAttribute('type') || '').toLowerCase();
-      if (tag === 'IMG') text = node.getAttribute('alt') || node.getAttribute('title') || '';
-      else if (String(tag).toLowerCase() === 'svg') {
-        const title = node.querySelector('title');
-        text = title ? title.textContent || '' : node.getAttribute('title') || '';
-      } else if (explicitRoleOf(node) === 'img') {
-        text = node.getAttribute('aria-label') || node.getAttribute('title') || '';
-      } else if (tag === 'INPUT' && type === 'image') {
-        text = node.getAttribute('alt') || node.getAttribute('title') || 'Submit';
-      } else if (tag === 'INPUT' && type === 'file') {
-        text = 'Choose File';
-      } else if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type)) {
-        text = node.value || node.getAttribute('title') || (type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : '');
-      } else {
-        text = Array.from(node.childNodes || []).map(child => descendantText(child, root)).join('');
-      }
-    }
-    if (node === root) return text;
-    const display = style.display || 'inline';
-    return display !== 'inline' || tag === 'BR' ? ` ${text} ` : text;
-  };
-  const referencedText = (el, attribute) => {
-    const doc = el.ownerDocument || document;
-    const referencedControlText = node => {
-      const tag = node && node.tagName || '';
-      const type = String(node && node.getAttribute ? node.getAttribute('type') || '' : '').toLowerCase();
-      if (tag === 'TEXTAREA') return node.value || node.textContent || '';
-      if (tag === 'SELECT') {
-        return Array.from(node.selectedOptions || [])
-          .map(option => option.label || option.innerText || option.textContent || '')
-          .join(' ');
-      }
-      if (tag === 'INPUT') {
-        if (type === 'image') return node.getAttribute('alt') || node.getAttribute('title') || node.value || '';
-        if (['button', 'submit', 'reset'].includes(type)) {
-          if (node.value) return node.value;
-          if (type === 'submit') return 'Submit';
-          if (type === 'reset') return 'Reset';
-          return '';
-        }
-        if (type === 'hidden') return '';
-        return node.value || '';
-      }
-      return '';
-    };
-    const referencedNodeText = node => {
-      if (!node || node.nodeType !== 1) return '';
-      const controlText = referencedControlText(node);
-      if (controlText) return controlText;
-      const ariaLabel = node.getAttribute('aria-label');
-      if (ariaLabel) return ariaLabel;
-      const tag = node.tagName || '';
-      if (tag === 'IMG') return node.getAttribute('alt') || node.getAttribute('title') || '';
-      if (String(tag).toLowerCase() === 'svg') {
-        const title = node.querySelector('title');
-        return title ? title.textContent || '' : node.getAttribute('title') || '';
-      }
-      return descendantText(node, node) || node.innerText || node.textContent || '';
-    };
-    return String(el.getAttribute(attribute) || '')
-      .split(/\s+/)
-      .filter(Boolean)
-      .map(id => referencedNodeText(doc.getElementById(id)))
-      .join(' ');
-  };
-  const booleanAttribute = (el, property, attribute) => {
-    if (property in el) return !!el[property];
-    const value = String(el.getAttribute(attribute) || '').toLowerCase();
-    if (value === 'true') return true;
-    if (value === 'false') return false;
-    return null;
-  };
-  const headingLevel = el => {
-    const match = /^H([1-6])$/.exec(el.tagName || '');
-    if (match) return Number(match[1]);
-    const raw = el.getAttribute('aria-level');
-    if (raw == null || String(raw).trim() === '') return 0;
-    const value = Number(raw);
-    return Number.isFinite(value) ? value : 0;
-  };
-"#;
-
-const CSS_ROLE: &str = r#"
   const knownRoles = new Set([
     'alert', 'alertdialog', 'application', 'article', 'banner', 'blockquote', 'button',
     'caption', 'cell', 'checkbox', 'code', 'columnheader', 'combobox', 'complementary',
@@ -68071,23 +67871,22 @@ const CSS_ROLE: &str = r#"
   };
   const normalize = value => String(value ?? '').replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim();
   const hiddenForName = (node, root, style) => {
-    if (!node || node.nodeType !== 1 || node === root) return false;
-    if (node.hasAttribute('hidden')) return true;
+    if (node === root) return false;
+    if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(nameOf(node)) || node.hasAttribute('hidden')) return true;
     if (String(node.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
     return style.visibility === 'hidden' || style.display === 'none';
   };
-  const descendantText = (node, root) => {
-    if (!node) return '';
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+  const descendantText = (node, root, control, show) => {
+    if (!node || node === control) return '';
+    if (typeOf(node) === 3) return node.nodeValue || '';
+    if (typeOf(node) !== 1) return '';
     const tag = node.tagName || '';
-    const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
-    const style = node === root ? null : view.getComputedStyle(node);
-    const hidden = hiddenForName(node, root, style);
+    const style = node === root ? null : getComputedStyle(node);
     let text = '';
-    if (!hidden) {
+    if (show || !hiddenForName(node, root, style)) {
       const type = String(node.getAttribute('type') || '').toLowerCase();
-      if (tag === 'IMG') text = node.getAttribute('alt') || node.getAttribute('title') || '';
+      if (node !== root && node.getAttribute('aria-label')?.trim()) text = node.getAttribute('aria-label');
+      else if (tag === 'IMG') text = node.getAttribute('alt') || node.getAttribute('title') || '';
       else if (String(tag).toLowerCase() === 'svg') {
         const title = node.querySelector('title');
         text = title ? title.textContent || '' : node.getAttribute('title') || '';
@@ -68100,14 +67899,23 @@ const CSS_ROLE: &str = r#"
       } else if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type)) {
         text = node.value || node.getAttribute('title') || (type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : '');
       } else {
-        text = Array.from(node.childNodes || []).map(child => descendantText(child, root)).join('');
+        const assigned = tag === 'SLOT' ? node.assignedNodes?.() : null;
+        if (assigned?.length) {
+          for (const child of assigned) text += descendantText(child, root, control, show);
+        } else {
+          const nested = shadow(node);
+          for (const tree of nested && show ? [node, nested] : [nested || node]) {
+            for (let child = first(tree); child; child = next(child))
+              if (!child.assignedSlot) text += descendantText(child, root, control, show);
+          }
+        }
       }
     }
     if (node === root) return text;
     const display = style.display || 'inline';
     return display !== 'inline' || tag === 'BR' ? ` ${text} ` : text;
   };
-  const referencedText = (el, attribute) => {
+  const referencedText = (el, attribute, include) => {
     const doc = el.ownerDocument || document;
     const referencedControlText = node => {
       const tag = node && node.tagName || '';
@@ -68132,7 +67940,7 @@ const CSS_ROLE: &str = r#"
       return '';
     };
     const referencedNodeText = node => {
-      if (!node || node.nodeType !== 1) return '';
+      if (!node || typeOf(node) !== 1) return '';
       const controlText = referencedControlText(node);
       if (controlText) return controlText;
       const ariaLabel = node.getAttribute('aria-label');
@@ -68143,7 +67951,7 @@ const CSS_ROLE: &str = r#"
         const title = node.querySelector('title');
         return title ? title.textContent || '' : node.getAttribute('title') || '';
       }
-      return descendantText(node, node) || node.innerText || node.textContent || '';
+      return descendantText(node, node, null, include?.(node));
     };
     return String(el.getAttribute(attribute) || '')
       .split(/\s+/)
@@ -68151,7 +67959,10 @@ const CSS_ROLE: &str = r#"
       .map(id => referencedNodeText(doc.getElementById(id)))
       .join(' ');
   };
-  const explicitAccessibleName = el => normalize(referencedText(el, 'aria-labelledby') || el.getAttribute('aria-label') || '');
+  const explicitAccessibleName = (el, include) => normalize(referencedText(el, 'aria-labelledby', include) || el.getAttribute('aria-label') || '');
+"#;
+
+const CSS_ROLE: &str = r#"
   const presentationalRoleOf = el => {
     const role = explicitRoleOf(el);
     return role === 'none' || role === 'presentation' ? role : '';
@@ -68164,13 +67975,13 @@ const CSS_ROLE: &str = r#"
   const presentationalTableAncestorRoleOf = el => {
     const tag = el.tagName || '';
     if (!['THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH'].includes(tag)) return '';
-    let current = el.parentElement;
-    while (current && current.nodeType === 1) {
+    let current = parentOf(el);
+    while (current) {
       if ((current.tagName || '') === 'TABLE') {
         const role = presentationalRoleOf(current);
         return role && !presentationalTableConflictNativeRoleOf(current) ? role : '';
       }
-      current = current.parentElement;
+      current = parentOf(current);
     }
     return '';
   };
@@ -68178,7 +67989,7 @@ const CSS_ROLE: &str = r#"
     const tag = el.tagName || '';
     const type = String(el.getAttribute('type') || 'text').toLowerCase();
     if (tag === 'BUTTON') return 'button';
-    if (tag === 'A' && el.hasAttribute('href')) return 'link';
+    if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) return 'link';
     if (tag === 'IMG' || String(tag).toLowerCase() === 'svg') return el.hasAttribute('tabindex') || explicitAccessibleName(el) ? 'img' : '';
     if (tag === 'TABLE') return presentationalTableConflictNativeRoleOf(el);
     if (tag === 'SELECT') return el.multiple || Number(el.getAttribute('size') || 0) > 1 ? 'listbox' : 'combobox';
@@ -68195,18 +68006,17 @@ const CSS_ROLE: &str = r#"
     return '';
   };
   const hasScopedLandmarkAncestor = el => {
-    let current = el.parentElement;
-    while (current && current.nodeType === 1) {
+    let current = parentOf(el);
+    while (current) {
       const tag = current.tagName || '';
       if (['ARTICLE', 'ASIDE', 'MAIN', 'NAV', 'SECTION'].includes(tag)) return true;
       const role = explicitRoleOf(current);
       if (['article', 'complementary', 'main', 'navigation', 'region'].includes(role)) return true;
-      current = current.parentElement;
+      current = parentOf(current);
     }
     return false;
   };
   const computeLocatorRoleOf = el => {
-    if (!el || el.nodeType !== 1) return '';
     const explicit = explicitRoleOf(el);
     if (explicit === 'none' || explicit === 'presentation') {
       const nativeRole = presentationalConflictNativeRoleOf(el);
@@ -68221,7 +68031,7 @@ const CSS_ROLE: &str = r#"
     if (tablePresentationRole) return tablePresentationRole;
     if (tag === 'HTML') return 'document';
     if (tag === 'BUTTON') return 'button';
-    if (tag === 'A' && el.hasAttribute('href')) return 'link';
+    if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) return 'link';
     if (/^H[1-6]$/.test(tag)) return 'heading';
     if (tag === 'IMG') {
       if (el.hasAttribute('alt') && el.getAttribute('alt') === '') {
@@ -68288,46 +68098,55 @@ const CSS_ROLE: &str = r#"
     }
     return '';
   };
-  const locatorRoleCache = new WeakMap();
-  const locatorRoleOf = el => {
-    if (!el || el.nodeType !== 1) return '';
-    if (locatorRoleCache.has(el)) return locatorRoleCache.get(el);
-    const role = computeLocatorRoleOf(el);
-    locatorRoleCache.set(el, role);
-    return role;
-  };
+  const locatorRoleOf = el => el && typeOf(el) === 1 ? (data(el).role ??= computeLocatorRoleOf(el)) : '';
 "#;
 
 const CSS_DISABLED: &str = r#"
+  const ariaDisabledRoles = new Set('application button checkbox columnheader combobox composite grid gridcell group input link listbox menu menubar menuitem menuitemcheckbox menuitemradio option radio radiogroup row rowheader scrollbar searchbox select separator slider spinbutton switch tab tablist textbox toolbar tree treegrid treeitem'.split(' '));
   const disabledState = el => {
-    const tag = el.tagName || '';
-    const nativeDisableable = ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(tag);
-    if (nativeDisableable && typeof el.matches === 'function' && el.matches(':disabled')) return true;
-    const role = locatorRoleOf(el);
-    if (!role || role === 'none' || role === 'presentation') return false;
-    let current = el;
-    while (current && current.nodeType === 1) {
-      if (String(current.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return true;
-      current = current.parentElement;
+    if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(el.tagName) &&
+        nativeMatch.call(el, ':disabled')) return true;
+    if (!ariaDisabledRoles.has(locatorRoleOf(el))) return false;
+    for (let current = el; current; current = parentOf(current)) {
+      const value = current.getAttribute('aria-disabled')?.toLowerCase();
+      if (value === 'true' || value === 'false') return value === 'true';
     }
     return false;
   };
 "#;
 
 const CSS_VISIBLE_FOR_ROLE: &str = r#"
-  const visibleForRole = el => {
-    if (!el || !el.isConnected) return false;
-    if ((el.tagName || '') === 'OPTION') return el.parentElement ? visibleForRole(el.parentElement) : false;
-    return visible(el);
+  const ariaExcluded = el => {
+    const path = [];
+    let excluded = false;
+    for (let node = el; node; node = parentOf(node)) {
+      const entry = data(node);
+      if (entry.excluded !== undefined) { excluded = entry.excluded; break; }
+      path.push(entry);
+      const parent = parentNode(node);
+      if ((parent && typeOf(parent) === 1 && shadow(parent) && !node.assignedSlot) || getComputedStyle(node).display === 'none' ||
+          node.getAttribute('aria-hidden')?.toLowerCase() === 'true') { excluded = true; break; }
+    }
+    for (const entry of path) entry.excluded = excluded;
+    return excluded;
   };
+  const roleBox = el => {
+    const tag = nameOf(el);
+    if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(tag)) return false;
+    const style = getComputedStyle(el);
+    if (tag !== 'SLOT' && style.display === 'contents') return;
+    return (tag === 'SLOT' || (tag === 'OPTION' && el.closest('select')) || hasBox(el, style)) &&
+      !ariaExcluded(el);
+  };
+  const visibleForRole = el => collect(el, 'aria', roleBox, hasContents);
 "#;
 
 const CSS_LOCATOR: &str = r#"
-  const all = current => allIn(current, locatorRoot);
   const allIn = (current, root) => {
     root = root || document;
     if (!current || current.kind === 'css') {
-      return queryAllDeep(root, current ? current.selector : '*');
+      const elements = queryAllDeep(root, current ? current.selector : '*');
+      return current?.visible == null ? elements : elements.filter(el => visible(el) === current.visible);
     }
     if (current.kind === 'nth') {
       const elements = current.base ? allIn(current.base, root) : [root];
@@ -68352,19 +68171,27 @@ fn body_requires_full_locator_runtime(body: &str) -> bool {
 }
 
 const FULL_LOCATOR_START: &str = r#"
-  const normalize = value => String(value ?? '').replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim();
-  const includesText = (value, needle, exact) => {
-    const raw = String(value ?? '');
-    if (needle && typeof needle === 'object' && needle.kind === 'regex') {
-      try {
-        return new RegExp(String(needle.pattern || ''), String(needle.flags || '')).test(raw);
-      } catch (_) {
-        return false;
-      }
+  const regexCache = new WeakMap();
+  const regexFor = (needle, ignoreCase) => {
+    let re = regexCache.get(needle);
+    if (!re) {
+      let flags = needle.flags || '';
+      if (ignoreCase === false) flags = flags.replace(/i/g, '');
+      if (ignoreCase === true && !flags.includes('i')) flags += 'i';
+      re = new RegExp(needle.pattern, flags);
+      regexCache.set(needle, re);
     }
-    const left = normalize(raw);
+    re.lastIndex = 0;
+    return re;
+  };
+  const includesText = (value, needle, exact) => {
+    const record = typeof value === 'object' && value ? value.shared || value : null;
+    if (needle?.kind === 'regex') return regexFor(needle).test(record ? record.full : value ?? '');
+    const left = record ? (record.normalized ??= normalize(record.full)) : normalize(value);
     const right = normalize(needle);
-    return exact ? left === right : left.toLowerCase().includes(right.toLowerCase());
+    if (exact) return left === right;
+    const lower = record ? (record.lower ??= left.toLowerCase()) : left.toLowerCase();
+    return lower.includes(right.toLowerCase());
   };
   const includesRawText = (value, needle, exact) => {
     if (needle && typeof needle === 'object' && needle.kind === 'regex') {
@@ -68374,73 +68201,20 @@ const FULL_LOCATOR_START: &str = r#"
     const right = String(needle ?? '');
     return exact ? left === right : left.toLowerCase().includes(right.toLowerCase());
   };
-  const isEmptyStringTextMatcher = needle => (
-    typeof needle === 'string' && normalize(needle) === ''
-  );
-  const textCandidate = el => ![
-    'HTML', 'HEAD', 'BODY', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE',
-    'TITLE', 'META', 'LINK', 'BASE'
-  ].includes(el && el.tagName || '');
-  const visible = el => {
-    if (!el || !el.isConnected) return false;
-    if ((el.tagName || '') === 'OPTION') return el.parentElement ? visible(el.parentElement) : false;
-    const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-    const style = view.getComputedStyle(el);
-    if (style.visibility === 'hidden' || style.display === 'none') return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-  const visibleForRole = el => {
-    if (!el || !el.isConnected) return false;
-    if ((el.tagName || '') === 'OPTION') return el.parentElement ? visibleForRole(el.parentElement) : false;
-    const hiddenByClosedDetails = node => {
-      let current = node;
-      while (current && current.nodeType === 1) {
-        if (current !== node && (current.tagName || '') === 'DETAILS' && !current.open) {
-          const summary = Array.from(current.children || []).find(child => (child.tagName || '') === 'SUMMARY') || null;
-          if (!summary || (node !== summary && !summary.contains(node))) return true;
-        }
-        current = current.parentElement;
-      }
-      return false;
-    };
-    if (hiddenByClosedDetails(el)) return false;
-    let current = el;
-    while (current && current.nodeType === 1) {
-      if (current.hasAttribute('hidden')) return false;
-      if (String(current.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return false;
-      const view = (current.ownerDocument && current.ownerDocument.defaultView) || window;
-      const style = view.getComputedStyle(current);
-      if (style.visibility === 'hidden' || style.display === 'none') return false;
-      current = current.parentElement;
-    }
-    return true;
-  };
 "#;
 
 const FULL_LOCATOR_END: &str = r#"
-  const elementChildren = el => [
-    ...Array.from((el && el.children) || []),
-    ...Array.from((el && el.shadowRoot && el.shadowRoot.children) || []),
-  ];
-  const textCandidatesInScope = root => {
-    const elements = queryAllDeep(root, '*').filter(textCandidate);
-    if (root && root.nodeType === 1 && textCandidate(root) && !elements.includes(root)) {
-      return [root, ...elements];
-    }
-    return elements;
-  };
   const xpathAll = (selector, root) => {
     root = root || document;
     const doc = root.nodeType === 9 ? root : (root.ownerDocument || document);
     const context = root.nodeType === 9 ? doc : root;
     let expression = String(selector || '');
-    if (root.nodeType !== 9 && expression.startsWith('//')) expression = `.${expression}`;
+    if (root.nodeType !== 9 && expression.startsWith('/')) expression = `.${expression}`;
     const snapshot = doc.evaluate(expression, context, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
     const result = [];
     for (let index = 0; index < snapshot.snapshotLength; index++) {
       const node = snapshot.snapshotItem(index);
-      if (node && node.nodeType === 1) result.push(node);
+      if (node && typeOf(node) === 1) result.push(node);
     }
     return result;
   };
@@ -68451,103 +68225,35 @@ const FULL_LOCATOR_END: &str = r#"
       throw new Error(`Custom selector engine ${current.engine || ''} must define queryAll() or query()`);
     }
     if (typeof engine.queryAll === 'function') {
-      return Array.from(engine.queryAll(root, current.selector) || []).filter(node => node && node.nodeType === 1);
+      return [...new Set(Array.from(engine.queryAll(root, current.selector) || []))].filter(node => node && typeOf(node) === 1);
     }
     const node = engine.query(root, current.selector);
-    return node && node.nodeType === 1 ? [node] : [];
+    return node && typeOf(node) === 1 ? [node] : [];
   };
-  const referencedText = (el, attribute) => {
-    const doc = el.ownerDocument || document;
-    const referencedControlText = node => {
-      const tag = node.tagName || '';
-      const type = String(node.getAttribute('type') || '').toLowerCase();
-      if (tag === 'TEXTAREA') return node.value || node.textContent || '';
-      if (tag === 'SELECT') {
-        return Array.from(node.selectedOptions || [])
-          .map(option => option.label || option.innerText || option.textContent || '')
-          .join(' ');
-      }
-      if (tag === 'INPUT') {
-        if (type === 'image') return node.getAttribute('alt') || node.getAttribute('title') || node.value || '';
-        if (['button', 'submit', 'reset'].includes(type)) {
-          if (node.value) return node.value;
-          if (type === 'submit') return 'Submit';
-          if (type === 'reset') return 'Reset';
-          return '';
-        }
-        if (type === 'hidden') return '';
-        return node.value || '';
-      }
-      return '';
-    };
-    const referencedNodeText = node => {
-      if (!node || node.nodeType !== 1) return '';
-      const controlText = referencedControlText(node);
-      if (controlText) return controlText;
-      const ariaLabel = node.getAttribute('aria-label');
-      if (ariaLabel) return ariaLabel;
-      const tag = node.tagName || '';
-      if (tag === 'IMG') return node.getAttribute('alt') || node.getAttribute('title') || '';
-      if (String(tag).toLowerCase() === 'svg') {
-        const title = node.querySelector('title');
-        return title ? title.textContent || '' : node.getAttribute('title') || '';
-      }
-      return descendantText(node, node) || node.innerText || node.textContent || '';
-    };
-    return String(el.getAttribute(attribute) || '')
-      .split(/\s+/)
-      .filter(Boolean)
-      .map(id => {
-        const node = doc.getElementById(id);
-        return referencedNodeText(node);
-      })
-      .join(' ');
-  };
-  const hiddenForName = (node, root, style) => {
-    if (!node || node.nodeType !== 1 || node === root) return false;
-    if (node.hasAttribute('hidden')) return true;
-    if (String(node.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
-    return style.visibility === 'hidden' || style.display === 'none';
-  };
-  const descendantText = (node, root) => {
-    if (!node) return '';
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-    if (node.nodeType !== Node.ELEMENT_NODE) return '';
-    const tag = node.tagName || '';
-    const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
-    const style = node === root ? null : view.getComputedStyle(node);
-    const hidden = hiddenForName(node, root, style);
-    let text = '';
-    if (!hidden) {
-      const type = String(node.getAttribute('type') || '').toLowerCase();
-      if (tag === 'IMG') text = node.getAttribute('alt') || node.getAttribute('title') || '';
-      else if (String(tag).toLowerCase() === 'svg') {
-        const title = node.querySelector('title');
-        text = title ? title.textContent || '' : '';
-      } else if (explicitRoleOf(node) === 'img') {
-        text = node.getAttribute('aria-label') || node.getAttribute('title') || '';
-      } else if (tag === 'INPUT' && type === 'image') {
-        text = node.getAttribute('alt') || node.getAttribute('title') || 'Submit';
-      } else if (tag === 'INPUT' && type === 'file') {
-        text = 'Choose File';
-      } else if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type)) {
-        text = node.value || node.getAttribute('title') || (type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : '');
-      } else {
-        text = Array.from(node.childNodes || []).map(child => descendantText(child, root)).join('');
+  const labelsOf = el => {
+    if (!el.localName.includes('-'))
+      return /^(input|select|button|textarea|output|progress|meter)$/.test(el.localName) ? [...(el.labels || [])] : [];
+    const root = el.getRootNode();
+    const entry = data(root);
+    if (!entry.labels) {
+      entry.labels = new Map();
+      for (const label of query(root, 'label')) {
+        const control = label.control;
+        if (!control) continue;
+        if (!entry.labels.has(control)) entry.labels.set(control, []);
+        entry.labels.get(control).push(label);
       }
     }
-    if (node === root) return text;
-    const display = style.display || 'inline';
-    return display !== 'inline' || tag === 'BR' ? ` ${text} ` : text;
+    return entry.labels.get(el) || [];
   };
-  const explicitAccessibleName = el => normalize(referencedText(el, 'aria-labelledby') || el.getAttribute('aria-label') || '');
-  const computeAccessibleName = el => {
+  const computeAccessibleName = (el, includeHidden) => {
     const tag = el.tagName || '';
     const role = locatorRoleOf(el);
     if (role === 'term' || role === 'definition' || role === 'generic' || role === 'mark' || role === 'none' || role === 'presentation') return '';
+    const includeReference = node => includeHidden || !visibleForRole(node);
+    const explicit = explicitAccessibleName(el, includeReference);
+    if (explicit) return explicit;
     if (role === 'table') {
-      const explicit = explicitAccessibleName(el);
-      if (explicit) return explicit;
       if (tag === 'TABLE') {
         const caption = el.querySelector('caption');
         return normalize(caption ? caption.innerText || caption.textContent || '' : '');
@@ -68555,14 +68261,19 @@ const FULL_LOCATOR_END: &str = r#"
       return '';
     }
     if (role === 'group') {
-      const explicit = explicitAccessibleName(el);
-      if (explicit) return explicit;
       if (tag === 'FIELDSET') {
         const legend = el.querySelector('legend');
         return normalize(legend ? legend.innerText || legend.textContent || '' : '');
       }
       return '';
     }
+    const labels = labelsOf(el);
+    if (labels.length && !(tag === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)))
+      return normalize(labels.map(label => label.getAttribute('aria-label') || descendantText(label, label, el, includeReference(label))).join(' '));
+    if (tag === 'OPTION' || tag === 'OPTGROUP')
+      return normalize(el.getAttribute('label')) || normalize(descendantText(el, el, null, includeHidden)) ||
+        normalize(el.getAttribute('title'));
+    if (tag === 'AREA') return normalize(el.getAttribute('alt')) || normalize(el.getAttribute('title'));
     if ([
       'alert', 'alertdialog', 'application', 'article', 'banner', 'combobox',
       'complementary', 'contentinfo', 'dialog', 'directory', 'document', 'feed',
@@ -68570,25 +68281,14 @@ const FULL_LOCATOR_END: &str = r#"
       'menubar', 'menu', 'navigation', 'note', 'radiogroup', 'region',
       'rowgroup', 'scrollbar', 'search', 'separator', 'status', 'tablist',
       'tabpanel', 'timer', 'toolbar', 'tree', 'treegrid',
-    ].includes(role)) return explicitAccessibleName(el);
+    ].includes(role)) return '';
     if (role === 'figure') {
-      const explicit = explicitAccessibleName(el);
-      if (explicit) return explicit;
       const caption = el.querySelector('figcaption');
       if (caption) return normalize(caption.innerText || caption.textContent || '');
       return normalize(el.getAttribute('title') || '');
     }
-    if (role === 'math') {
-      const explicit = explicitAccessibleName(el);
-      if (explicit) return explicit;
-      return normalize(el.getAttribute('title') || '');
-    }
-    const explicitName =
-      explicitAccessibleName(el) ||
-      el.getAttribute('alt') ||
-      (el.labels && Array.from(el.labels).map(label => descendantText(label, label) || label.innerText || label.textContent).join(' ')) ||
-      '';
-    if (explicitName) return normalize(explicitName);
+    if (role === 'math') return normalize(el.getAttribute('title'));
+    if (el.getAttribute('alt')) return normalize(el.getAttribute('alt'));
     if (tag === 'FIELDSET') {
       const legend = el.querySelector('legend');
       return normalize(legend ? legend.innerText || legend.textContent || '' : '');
@@ -68617,188 +68317,17 @@ const FULL_LOCATOR_END: &str = r#"
     if (tag === 'TEXTAREA') {
       return normalize(el.getAttribute('title') || el.getAttribute('placeholder') || '');
     }
-    return normalize(el.value || descendantText(el, el) || el.getAttribute('title') || '');
+    return normalize(el.value || descendantText(el, el, null, includeHidden) || el.getAttribute('title') || '');
   };
-  const accessibleNameCache = new WeakMap();
-  const accessibleName = el => {
-    if (!el || el.nodeType !== 1) return '';
-    if (accessibleNameCache.has(el)) return accessibleNameCache.get(el);
-    const name = computeAccessibleName(el);
-    accessibleNameCache.set(el, name);
-    return name;
-  };
-  const knownRoles = new Set([
-    'alert', 'alertdialog', 'application', 'article', 'banner', 'blockquote', 'button',
-    'caption', 'cell', 'checkbox', 'code', 'columnheader', 'combobox', 'complementary',
-    'contentinfo', 'definition', 'deletion', 'dialog', 'directory', 'document', 'emphasis',
-    'feed', 'figure', 'form', 'generic', 'grid', 'gridcell', 'group', 'heading', 'img',
-    'insertion', 'link', 'list', 'listbox', 'listitem', 'log', 'main', 'mark', 'marquee', 'math',
-    'meter', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'navigation',
-    'none', 'note', 'option', 'paragraph', 'presentation', 'progressbar', 'radio',
-    'radiogroup', 'region', 'row', 'rowgroup', 'rowheader', 'scrollbar', 'search',
-    'searchbox', 'separator', 'slider', 'spinbutton', 'status', 'strong', 'subscript',
-    'superscript', 'switch', 'tab', 'table', 'tablist', 'tabpanel', 'term', 'textbox',
-    'time', 'timer', 'toolbar', 'tooltip', 'tree', 'treegrid', 'treeitem'
-  ]);
-  const explicitRoleOf = el => {
-    for (const token of String(el.getAttribute('role') || '').trim().split(/\s+/).filter(Boolean)) {
-      if (knownRoles.has(token)) return token;
-    }
-    return '';
-  };
-  const presentationalRoleOf = el => {
-    const role = explicitRoleOf(el);
-    return role === 'none' || role === 'presentation' ? role : '';
-  };
-  const presentationalTableConflictNativeRoleOf = el => {
-    if ((el.tagName || '') !== 'TABLE') return '';
-    if (!presentationalRoleOf(el)) return '';
-    return el.hasAttribute('tabindex') || explicitAccessibleName(el) ? 'table' : '';
-  };
-  const presentationalTableAncestorRoleOf = el => {
-    const tag = el.tagName || '';
-    if (!['THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH'].includes(tag)) return '';
-    let current = el.parentElement;
-    while (current && current.nodeType === 1) {
-      if ((current.tagName || '') === 'TABLE') {
-        const role = presentationalRoleOf(current);
-        return role && !presentationalTableConflictNativeRoleOf(current) ? role : '';
-      }
-      current = current.parentElement;
-    }
-    return '';
-  };
-  const presentationalConflictNativeRoleOf = el => {
-    const tag = el.tagName || '';
-    const type = String(el.getAttribute('type') || 'text').toLowerCase();
-    if (tag === 'BUTTON') return 'button';
-    if (tag === 'A' && el.hasAttribute('href')) return 'link';
-    if (tag === 'IMG' || String(tag).toLowerCase() === 'svg') {
-      return el.hasAttribute('tabindex') || explicitAccessibleName(el) ? 'img' : '';
-    }
-    if (tag === 'TABLE') return presentationalTableConflictNativeRoleOf(el);
-    if (tag === 'SELECT') return el.multiple || Number(el.getAttribute('size') || 0) > 1 ? 'listbox' : 'combobox';
-    if (tag === 'TEXTAREA') return 'textbox';
-    if (tag === 'INPUT') {
-      if (type === 'checkbox') return 'checkbox';
-      if (type === 'radio') return 'radio';
-      if (type === 'range') return 'slider';
-      if (type === 'search') return 'searchbox';
-      if (type === 'number') return 'spinbutton';
-      if (['button', 'submit', 'reset', 'image', 'file'].includes(type)) return 'button';
-      if (!['hidden', 'file', 'image'].includes(type)) return 'textbox';
-    }
-    return '';
-  };
-  const hasScopedLandmarkAncestor = el => {
-    let current = el.parentElement;
-    while (current && current.nodeType === 1) {
-      const tag = current.tagName || '';
-      if (['ARTICLE', 'ASIDE', 'MAIN', 'NAV', 'SECTION'].includes(tag)) return true;
-      const role = explicitRoleOf(current);
-      if (['article', 'complementary', 'main', 'navigation', 'region'].includes(role)) return true;
-      current = current.parentElement;
-    }
-    return false;
-  };
-  const computeLocatorRoleOf = el => {
-    if (!el || el.nodeType !== 1) return '';
-    const explicit = explicitRoleOf(el);
-    if (explicit === 'none' || explicit === 'presentation') {
-      const nativeRole = presentationalConflictNativeRoleOf(el);
-      if (nativeRole) return nativeRole;
-      if (explicitAccessibleName(el)) return '';
-      return explicit;
-    }
-    if (explicit) return explicit;
-    const tag = el.tagName || '';
-    const type = String(el.getAttribute('type') || 'text').toLowerCase();
-    const tablePresentationRole = presentationalTableAncestorRoleOf(el);
-    if (tablePresentationRole) return tablePresentationRole;
-    if (tag === 'HTML') return 'document';
-    if (tag === 'BUTTON') return 'button';
-    if (tag === 'A' && el.hasAttribute('href')) return 'link';
-    if (/^H[1-6]$/.test(tag)) return 'heading';
-    if (tag === 'IMG') {
-      if (el.hasAttribute('alt') && el.getAttribute('alt') === '') {
-        const nameSource = String(el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || el.getAttribute('title') || '').trim();
-        if (!nameSource && !el.hasAttribute('tabindex')) return '';
-      }
-      return 'img';
-    }
-    if (String(tag).toLowerCase() === 'svg') return 'img';
-    if (tag === 'FIGURE') return 'figure';
-    if (tag === 'DFN' || tag === 'DT') return 'term';
-    if (tag === 'DD') return 'definition';
-    if (String(tag).toLowerCase() === 'math') return 'math';
-    if (tag === 'MARK') return 'mark';
-    if (tag === 'HEADER') return hasScopedLandmarkAncestor(el) ? '' : 'banner';
-    if (tag === 'FOOTER') return hasScopedLandmarkAncestor(el) ? '' : 'contentinfo';
-    if (tag === 'ASIDE') return 'complementary';
-    if (tag === 'ARTICLE') return 'article';
-    if (tag === 'BLOCKQUOTE') return 'blockquote';
-    if (tag === 'CAPTION') return 'caption';
-    if (tag === 'CODE') return 'code';
-    if (tag === 'DEL') return 'deletion';
-    if (tag === 'EM') return 'emphasis';
-    if (tag === 'INS') return 'insertion';
-    if (tag === 'FORM') return explicitAccessibleName(el) ? 'form' : '';
-    if (tag === 'SECTION') return explicitAccessibleName(el) ? 'region' : '';
-    if (tag === 'UL' || tag === 'OL') return 'list';
-    if (tag === 'LI') return 'listitem';
-    if (tag === 'TABLE') return 'table';
-    if (['THEAD', 'TBODY', 'TFOOT'].includes(tag)) return 'rowgroup';
-    if (tag === 'TR') return 'row';
-    if (tag === 'TD') return 'cell';
-    if (tag === 'TH') {
-      const scope = String(el.getAttribute('scope') || '').toLowerCase();
-      if (scope === 'col' || scope === 'colgroup') return 'columnheader';
-      if (scope === 'row' || scope === 'rowgroup') return 'rowheader';
-      return el.closest('thead') ? 'columnheader' : 'rowheader';
-    }
-    if (tag === 'OPTION') return 'option';
-    if (tag === 'P') return 'paragraph';
-    if (tag === 'PROGRESS') return 'progressbar';
-    if (tag === 'METER') return 'meter';
-    if (tag === 'OUTPUT') return 'status';
-    if (tag === 'SEARCH') return 'search';
-    if (tag === 'STRONG') return 'strong';
-    if (tag === 'SUB') return 'subscript';
-    if (tag === 'SUP') return 'superscript';
-    if (tag === 'TIME') return 'time';
-    if (tag === 'HR') return 'separator';
-    if (tag === 'DETAILS' || tag === 'FIELDSET') return 'group';
-    if (tag === 'DIALOG') return 'dialog';
-    if (tag === 'NAV') return 'navigation';
-    if (tag === 'MAIN') return 'main';
-    if (tag === 'SELECT') return el.multiple || Number(el.getAttribute('size') || 0) > 1 ? 'listbox' : 'combobox';
-    if (tag === 'TEXTAREA') return 'textbox';
-    if (tag === 'INPUT') {
-      if (type === 'checkbox') return 'checkbox';
-      if (type === 'radio') return 'radio';
-      if (type === 'range') return 'slider';
-      if (type === 'search') return 'searchbox';
-      if (type === 'number') return 'spinbutton';
-      if (['button', 'submit', 'reset', 'image', 'file'].includes(type)) return 'button';
-      if (!['hidden', 'file', 'image'].includes(type)) return 'textbox';
-    }
-    return '';
-  };
-  const locatorRoleCache = new WeakMap();
-  const locatorRoleOf = el => {
-    if (!el || el.nodeType !== 1) return '';
-    if (locatorRoleCache.has(el)) return locatorRoleCache.get(el);
-    const role = computeLocatorRoleOf(el);
-    locatorRoleCache.set(el, role);
-    return role;
-  };
+  const accessibleName = (el, includeHidden = false) => el && typeOf(el) === 1
+    ? (data(el)[includeHidden ? 'hiddenName' : 'name'] ??= computeAccessibleName(el, includeHidden)) : '';
   const roleSelector = role => {
     if (role === 'none' || role === 'presentation') {
       return `[role~="${role}"],table[role~="${role}"] thead,table[role~="${role}"] tbody,table[role~="${role}"] tfoot,table[role~="${role}"] tr,table[role~="${role}"] td,table[role~="${role}"] th`;
     }
     const map = {
       button: 'button,input[type="button"],input[type="submit"],input[type="reset"],input[type="image"],input[type="file"],[role="button"]',
-      link: 'a[href],[role="link"]',
+      link: 'a[href],area[href],[role="link"]',
       textbox: 'textarea,input:not([type]),input[type="text"],input[type="email"],input[type="password"],input[type="url"],input[type="tel"],input[type="color"],input[type="date"],input[type="datetime-local"],input[type="month"],input[type="time"],input[type="week"],[role="textbox"]',
       checkbox: 'input[type="checkbox"],[role="checkbox"]',
       radio: 'input[type="radio"],[role="radio"]',
@@ -68853,13 +68382,6 @@ const FULL_LOCATOR_END: &str = r#"
     };
     return map[role] ? `${map[role]},[role]` : '[role]';
   };
-  const booleanAttribute = (el, property, attribute) => {
-    if (property in el) return !!el[property];
-    const value = String(el.getAttribute(attribute) || '').toLowerCase();
-    if (value === 'true') return true;
-    if (value === 'false') return false;
-    return null;
-  };
   const checkedStateForRoleFilter = el => {
     const tag = el.tagName || '';
     const type = String(el.getAttribute('type') || '').toLowerCase();
@@ -68882,27 +68404,6 @@ const FULL_LOCATOR_END: &str = r#"
     if (value === 'mixed') return 'mixed';
     return null;
   };
-  const disabledState = el => {
-    const tag = el.tagName || '';
-    const nativeDisableable = ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(tag);
-    if (nativeDisableable && typeof el.matches === 'function' && el.matches(':disabled')) return true;
-    const role = locatorRoleOf(el);
-    if (!role || role === 'none' || role === 'presentation') return false;
-    let current = el;
-    while (current && current.nodeType === 1) {
-      if (String(current.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return true;
-      current = current.parentElement;
-    }
-    return false;
-  };
-  const headingLevel = el => {
-    const match = /^H([1-6])$/.exec(el.tagName || '');
-    if (match) return Number(match[1]);
-    const raw = el.getAttribute('aria-level');
-    if (raw == null || String(raw).trim() === '') return 0;
-    const value = Number(raw);
-    return Number.isFinite(value) ? value : 0;
-  };
   const roleLevelValue = current => {
     const value = current.level;
     if (value == null) return null;
@@ -68924,114 +68425,116 @@ const FULL_LOCATOR_END: &str = r#"
     }
     throw new Error('"level" attribute must be compared to a number');
   };
-  const controlText = el => {
-    const tag = el && el.tagName;
-    if (tag === 'TEXTAREA') return el.value || el.textContent || '';
-    if (tag === 'INPUT' && ['button', 'submit'].includes(String(el.type || '').toLowerCase())) {
-      return el.value || '';
+  const skipText = node => ['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(nameOf(node)) ||
+    (node.ownerDocument.head && contains(node.ownerDocument.head, node));
+  const leafText = node => {
+    if (skipText(node)) return { full: '', immediate: [] };
+    if (node.localName === 'input' && node.namespaceURI === 'http://www.w3.org/1999/xhtml' &&
+        ['button', 'submit', 'reset'].includes(node.type))
+      return { full: node.value, immediate: [node.value] };
+  };
+  const joinText = node => {
+    const immediate = [];
+    let full = '', run = '', shared;
+    const append = child => {
+      const text = data(child).text;
+      if (!full && text.full) shared = text.shared || text;
+      full += text.full;
+    };
+    for (let child = first(node); child; child = next(child)) {
+      const type = typeOf(child);
+      if (type === 8) continue;
+      if (type === 3) {
+        run += child.nodeValue;
+        full += child.nodeValue;
+        continue;
+      }
+      if (run) immediate.push(run);
+      run = '';
+      if (type === 1) append(child);
     }
-    return '';
+    if (run) immediate.push(run);
+    const nested = textShadow(node);
+    if (nested) append(nested);
+    // A wrapper with no other text shares its child's normalized string.
+    return { full, immediate, shared: shared?.full.length === full.length ? shared : null };
   };
-  const selectorText = el => {
-    const control = controlText(el);
-    if (control) return control;
-    return (el && (el.textContent || el.innerText)) || '';
+  const textShadow = el => typeOf(el) === 1 && shadow(el);
+  const selectorText = node => collect(node, 'text', leafText, joinText, null, textShadow);
+  const textFilter = ({ text, exact, internal }, prune = false) => {
+    const re = text?.kind === 'regex';
+    if (re) regexFor(text);
+    const wanted = re ? '' : normalize(text);
+    const direct = exact && !internal && !re;
+    const matches = node => {
+      const value = selectorText(node);
+      if (!direct) return includesText(value, text, exact);
+      return value.immediate.length ? value.immediate.some(run => normalize(run) === wanted) : !wanted;
+    };
+    let missed;
+    return el => {
+      if (missed && contains(missed, el)) return false;
+      if (skipText(el) || !matches(el)) {
+        if (prune && !re && !exact) missed = el;
+        return false;
+      }
+      if (direct) return true;
+      for (let child = first(el); child; child = next(child))
+        if (typeOf(child) === 1 && matches(child)) return false;
+      return !shadow(el) || !matches(shadow(el));
+    };
   };
-  const directSelectorText = el => {
-    const control = controlText(el);
-    if (control) return control;
-    return Array.from((el && el.childNodes) || [])
-      .filter(node => node.nodeType === Node.TEXT_NODE)
-      .map(node => node.textContent || '')
-      .join(' ');
-  };
-  const subtreeText = node => {
-    if (!node) return '';
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-    if (node.nodeType !== Node.ELEMENT_NODE) return '';
-    const control = controlText(node);
-    if (control) return control;
-    return Array.from(node.childNodes || []).map(child => subtreeText(child)).filter(Boolean).join(' ');
-  };
-  const matchesTextPseudo = (el, matcher) => {
-    if (!matcher) return true;
-    const value = matcher.exact ? directSelectorText(el) : selectorText(el);
-    return includesText(value, matcher.text, matcher.exact);
-  };
-  const rectDistance = (left, right) => {
-    const dx = left.left > right.right ? left.left - right.right : right.left > left.right ? right.left - left.right : 0;
-    const dy = left.top > right.bottom ? left.top - right.bottom : right.top > left.bottom ? right.top - left.bottom : 0;
-    return Math.hypot(dx, dy);
-  };
-  const layoutScore = (candidate, anchor, kind) => {
-    const candidateCenterX = (candidate.left + candidate.right) / 2;
-    const candidateCenterY = (candidate.top + candidate.bottom) / 2;
-    const anchorCenterX = (anchor.left + anchor.right) / 2;
-    const anchorCenterY = (anchor.top + anchor.bottom) / 2;
-    if (kind === 'right_of') {
-      if (candidate.left < anchor.right) return null;
-      return (candidate.left - anchor.right) + Math.abs(candidateCenterY - anchorCenterY);
+  const layoutScore = (a, b, kind, limit) => {
+    if (kind === 'near') {
+      const gap = Math.max(a.left - b.right, b.left - a.right, 0) + Math.max(a.top - b.bottom, b.top - a.bottom, 0);
+      return gap <= limit ? gap : null;
     }
-    if (kind === 'left_of') {
-      if (candidate.right > anchor.left) return null;
-      return (anchor.left - candidate.right) + Math.abs(candidateCenterY - anchorCenterY);
-    }
-    if (kind === 'above') {
-      if (candidate.bottom > anchor.top) return null;
-      return (anchor.top - candidate.bottom) + Math.abs(candidateCenterX - anchorCenterX);
-    }
-    if (kind === 'below') {
-      if (candidate.top < anchor.bottom) return null;
-      return (candidate.top - anchor.bottom) + Math.abs(candidateCenterX - anchorCenterX);
-    }
-    if (kind === 'near') return rectDistance(candidate, anchor);
-    return null;
+    const horizontal = kind === 'left_of' || kind === 'right_of';
+    const gap = horizontal ? (kind === 'left_of' ? b.left - a.right : a.left - b.right)
+      : (kind === 'above' ? b.top - a.bottom : a.top - b.bottom);
+    if (gap < 0 || gap > limit) return null;
+    return gap + (horizontal
+      ? Math.max(0, a.top - b.top) + Math.max(0, b.bottom - a.bottom)
+      : Math.max(0, a.left - b.left) + Math.max(0, b.right - a.right));
   };
   const applyLayoutSelectors = (elements, layout, root) => {
     if (!layout || !layout.length) return elements;
-    let currentElements = elements;
+    let scored = elements.map(element => ({ element }));
     for (const condition of layout) {
       const kind = String(condition.kind || '');
       const defaultDistance = kind === 'near' ? 50 : Number.POSITIVE_INFINITY;
       const maxDistance = condition.distance == null ? defaultDistance : Number(condition.distance);
       const anchors = allIn(condition.selector, root)
-        .filter(anchor => visible(anchor))
-        .map(anchor => ({ element: anchor, rect: anchor.getBoundingClientRect() }))
-        .filter(anchor => anchor.rect.width > 0 && anchor.rect.height > 0);
-      const scored = [];
-      currentElements.forEach((element, ordinal) => {
-        if (!visible(element)) return;
+        .map(element => ({ element, rect: element.getBoundingClientRect() }));
+      scored = scored.filter(item => {
+        const element = item.element;
         const candidate = element.getBoundingClientRect();
-        if (candidate.width <= 0 || candidate.height <= 0) return;
         let best = null;
         for (const anchor of anchors) {
           if (anchor.element === element) continue;
-          const distance = rectDistance(candidate, anchor.rect);
-          if (distance > maxDistance) continue;
-          const score = layoutScore(candidate, anchor.rect, kind);
+          const score = layoutScore(candidate, anchor.rect, kind, maxDistance);
           if (score == null) continue;
           if (best == null || score < best) best = score;
+          if (best === 0) break;
         }
-        if (best != null) scored.push({ element, score: best, ordinal });
+        item.score = best;
+        return best != null;
       });
-      scored.sort((left, right) => (left.score - right.score) || (left.ordinal - right.ordinal));
-      currentElements = scored.map(item => item.element);
     }
-    return currentElements;
+    return scored.sort((a, b) => a.score - b.score).map(item => item.element);
   };
-  const all = current => allIn(current, locatorRoot);
   const allIn = (current, root) => {
     root = root || document;
+    for (const value of [current?.name, current?.value, current?.has_text, current?.has_not_text]) {
+      if (value?.kind === 'regex') regexFor(value);
+    }
     if (!current || current.kind === 'css') {
       let elements = queryAllDeep(root, current.selector);
       if (current && current.has_text != null) {
-        elements = elements.filter(el => includesText(subtreeText(el), current.has_text, false));
+        elements = elements.filter(el => !skipText(el) && includesText(selectorText(el), current.has_text, false));
       }
-      if (current && current.text_pseudo != null) {
-        elements = elements.filter(el => {
-          if (!matchesTextPseudo(el, current.text_pseudo)) return false;
-          return !elementChildren(el).some(child => matchesTextPseudo(child, current.text_pseudo));
-        });
+      if (elements.length && current && current.text_pseudo != null) {
+        elements = elements.filter(textFilter(current.text_pseudo));
       }
       if (current && current.visible != null) {
         elements = elements.filter(el => visible(el) === current.visible);
@@ -69060,33 +68563,21 @@ const FULL_LOCATOR_END: &str = r#"
       if (!frameDocument) return [];
       return allIn(current.inner || { kind: 'css', selector: '*' }, frameDocument);
     }
-    if (current.kind === 'text') {
-      const elements = textCandidatesInScope(root);
-      return elements.filter(el => {
-        if (!includesText(selectorText(el), current.text, current.exact)) return false;
-        return !elementChildren(el).some(child => includesText(selectorText(child), current.text, current.exact));
-      });
-    }
-    if (current.kind === 'text_selector') {
-      const elements = textCandidatesInScope(root);
-      return elements.filter(el => {
-        const text = current.exact ? directSelectorText(el) : selectorText(el);
-        if (!includesText(text, current.text, current.exact)) return false;
-        return !elementChildren(el).some(child => {
-          const childText = current.exact ? directSelectorText(child) : selectorText(child);
-          return includesText(childText, current.text, current.exact);
-        });
-      });
+    if (current.kind === 'text' || current.kind === 'text_selector') {
+      const matches = textFilter({ ...current, internal: current.kind === 'text' || current.internal }, true);
+      const elements = queryAllDeep(root, '*');
+      if (typeOf(root) === 1) elements.unshift(root);
+      return elements.filter(matches);
     }
     if (current.kind === 'invalid_role') {
       throw new Error(String(current.message || 'Role must not be empty'));
     }
     if (current.kind === 'role') {
       const expectedLevel = roleLevelValue(current);
-      return queryAllDeep(root, roleSelector(current.role)).filter(el => {
+      return queryAllDeep(root, roleSelector(current.role), false).filter(el => {
         if (locatorRoleOf(el) !== current.role) return false;
         if (!current.include_hidden && !visibleForRole(el)) return false;
-        if (current.name != null && !includesText(accessibleName(el), current.name, current.exact)) return false;
+        if (current.name != null && !includesText(accessibleName(el, current.include_hidden), current.name, current.exact)) return false;
         if (current.checked != null) {
           const checked = checkedStateForRoleFilter(el);
           if (current.checked === true && checked !== true) return false;
@@ -69115,14 +68606,12 @@ const FULL_LOCATOR_END: &str = r#"
       });
     }
     if (current.kind === 'test_id') {
-      const attr = current.attribute || 'data-testid';
-      return queryAllDeep(root, `[${attr}]`).filter(el => {
-        const value = el.getAttribute(attr);
-        if (current.value && typeof current.value === 'object' && current.value.kind === 'regex') {
-          return includesText(value, current.value, false);
-        }
-        return value === current.value;
-      });
+      const names = (current.attribute || 'data-testid').split(',');
+      const selector = names.map(name => `[${CSS.escape(name)}]`).join(',');
+      return queryAllDeep(root, selector, false).filter(el => names.some(name => {
+        const value = el.getAttribute(name);
+        return value !== null && includesRawText(value, current.value, true);
+      }));
     }
     if (current.kind === 'attribute') {
       const attr = current.attribute || '';
@@ -69151,65 +68640,37 @@ const FULL_LOCATOR_END: &str = r#"
       return queryAllDeep(root, '[title]').filter(el => includesRawText(el.getAttribute('title'), current.value, current.exact));
     }
     if (current.kind === 'label') {
-      const labelledByMatches = el => {
-        const doc = el.ownerDocument || document;
-        const labelledReferenceText = node => {
-          const tag = node && node.tagName || '';
-          const type = String(node && node.getAttribute('type') || '').toLowerCase();
-          if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type)) return node.value || '';
-          return node ? node.textContent || node.innerText || '' : '';
-        };
-        return String(el.getAttribute('aria-labelledby') || '')
-          .split(/\s+/)
-          .filter(Boolean)
-          .some(id => {
-            const node = doc.getElementById(id);
-            return node && includesText(labelledReferenceText(node), current.value, current.exact);
-          });
-      };
-      const nativeLabelMatches = el => {
-        if (!el.labels || !el.labels.length) return false;
-        return Array.from(el.labels).some(label => includesText(label.textContent || label.innerText || '', current.value, current.exact));
-      };
       return queryAllDeep(root, '*').filter(el => {
-        if (el.hasAttribute('aria-label') && includesText(el.getAttribute('aria-label'), current.value, current.exact)) return true;
-        if (el.hasAttribute('aria-labelledby') && labelledByMatches(el)) return true;
-        return nativeLabelMatches(el);
+        const refs = el.ariaLabelledByElements || (el.getAttribute('aria-labelledby') || '')
+          .split(/[ \t\n\f\r]+/).filter(Boolean).map(id => el.getRootNode().getElementById?.(id)).filter(Boolean);
+        const match = label => includesText(selectorText(label), current.value, current.exact);
+        if (refs.length) return refs.some(match);
+        const aria = el.getAttribute('aria-label');
+        return aria?.trim() ? includesText(aria, current.value, current.exact) : labelsOf(el).some(match);
       });
     }
     if (current.kind === 'descendant') {
-      const result = [];
-      for (const base of allIn(current.base, root)) {
-        for (const child of allIn(current.inner, base)) {
-          if (!result.includes(child)) result.push(child);
-        }
-      }
-      return result;
+      const result = new Set();
+      for (const base of allIn(current.base, root))
+        for (const child of allIn(current.inner, base)) result.add(child);
+      return [...result];
     }
     if (current.kind === 'filtered') {
       return allIn(current.base, root).filter(el => {
         if (current.has != null && allIn(current.has, el).length === 0) return false;
         if (current.has_not != null && allIn(current.has_not, el).length > 0) return false;
-        if (current.has_text != null && !includesText(subtreeText(el), current.has_text, false)) return false;
-        if (
-          current.has_not_text != null &&
-          !isEmptyStringTextMatcher(current.has_not_text) &&
-          includesText(subtreeText(el), current.has_not_text, false)
-        ) return false;
+        if (current.has_text && !includesText(selectorText(el), current.has_text, false)) return false;
+        if (current.has_not_text && includesText(selectorText(el), current.has_not_text, false)) return false;
         if (current.visible != null && visible(el) !== current.visible) return false;
         return true;
       });
     }
     if (current.kind === 'and') {
-      const right = allIn(current.right, root);
-      return allIn(current.left, root).filter(el => right.includes(el));
+      const left = new Set(allIn(current.left, root));
+      return allIn(current.right, root).filter(el => left.has(el));
     }
     if (current.kind === 'or') {
-      const result = [];
-      for (const el of [...allIn(current.left, root), ...allIn(current.right, root)]) {
-        if (!result.includes(el)) result.push(el);
-      }
-      return result;
+      return inDOMOrder([...allIn(current.left, root), ...allIn(current.right, root)]);
     }
     throw new Error(`Unsupported locator kind: ${current.kind}`);
   };
@@ -69256,24 +68717,42 @@ struct LocatorTemplate {
     helpers: Vec<&'static str>,
 }
 
+// A callback body has a single invocation line followed by the caller's expression.
+// Compile that expression outside the selector scope without eval (including under CSP).
+fn locator_invocation(body: &str) -> (&str, &str) {
+    body.strip_prefix("// locator callback\n")
+        .and_then(|source| source.split_once('\n'))
+        .unwrap_or((body, ""))
+}
+
 fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
-    if body_requires_full_locator_runtime(body)
-        || !serde_json::from_str::<Value>(locator_json)
-            .ok()
-            .is_some_and(|spec| simple_css_locator_spec(&spec))
-    {
+    let (body, _) = locator_invocation(body);
+    let spec = serde_json::from_str::<Value>(locator_json).ok();
+    let Some(mut css) = spec
+        .as_ref()
+        .filter(|s| simple_css_locator_spec(s) && !body_requires_full_locator_runtime(body))
+    else {
         return LocatorTemplate {
             kind: FULL_LOCATOR_KIND,
             helpers: vec![
-                FULL_LOCATOR_START,
                 SHADOW_PIERCING_QUERY_HELPER,
+                CSS_VISIBLE,
+                CSS_VISIBLE_FOR_ROLE,
+                CSS_ACCESSIBILITY,
+                CSS_ROLE,
+                CSS_ROLE_ATTRIBUTES,
+                CSS_DISABLED,
+                FULL_LOCATOR_START,
                 FULL_LOCATOR_END,
             ],
         };
-    }
+    };
 
+    while let Some(base) = css.get("base") {
+        css = base;
+    }
     let visible_for_role = body.contains("visibleForRole(");
-    let visible = visible_for_role || body.contains("visible(");
+    let visible = visible_for_role || css.get("visible").is_some() || body.contains("visible(");
     let disabled = body.contains("disabledState(");
     let role = disabled || visible_for_role || body.contains("locatorRoleOf(");
     let common = body_can_use_fast_common_accessibility(body);
@@ -69281,12 +68760,11 @@ fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
     if visible {
         helpers.push(CSS_VISIBLE);
     }
+    if common || role {
+        helpers.push(CSS_ACCESSIBILITY);
+    }
     if common {
-        helpers.push(if role {
-            CSS_ROLE_ATTRIBUTES
-        } else {
-            CSS_ACCESSIBILITY
-        });
+        helpers.push(CSS_ROLE_ATTRIBUTES);
     }
     if role {
         helpers.push(CSS_ROLE);
@@ -69316,6 +68794,7 @@ struct LocatorRuntime {
     bit: u32,
     installer: String,
     declarations: String,
+    inline: String,
 }
 
 impl LocatorTemplate {
@@ -69325,43 +68804,52 @@ impl LocatorTemplate {
         RUNTIMES[self.kind].get_or_init(|| {
             let kind = self.kind;
             let source = self.helpers.concat();
-            // Top-level declarations in these fragments start at two spaces.
-            let names = source
-                .lines()
-                .filter_map(|line| {
-                    let declaration = line
-                        .strip_prefix("  const ")
-                        .or_else(|| line.strip_prefix("  let "))
-                        .or_else(|| line.strip_prefix("  function "))?;
-                    Some(
-                        parse_js_identifier_prefix(declaration.trim_start())
-                            .expect("locator binding"),
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+            // Expose only the operations used outside the selector closure.
+            let mut names = String::from("all,parentOf");
+            for (helper, exports) in [
+                (CSS_VISIBLE, ",visible,observe,resetObservation"),
+                (CSS_ACCESSIBILITY, ",normalize,referencedText,typeOf"),
+                (CSS_ROLE_ATTRIBUTES, ",headingLevel,booleanAttribute"),
+                (CSS_ROLE, ",locatorRoleOf"),
+                (CSS_DISABLED, ",disabledState,lightParent,shadow,slotOf"),
+                (CSS_VISIBLE_FOR_ROLE, ",visibleForRole"),
+                (FULL_LOCATOR_START, ",regexFor"),
+                (
+                    FULL_LOCATOR_END,
+                    ",accessibleName,selectorText,findStrictFrameViolation,frameElementsFor",
+                ),
+            ] {
+                if self.helpers.contains(&helper) {
+                    names.push_str(exports);
+                }
+            }
             // Only compact internal fragments with explicit semicolons and
             // whole-line comments. Keep the installer on the wrapper's first line.
             let helpers = source
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.starts_with("//"))
-                .collect::<Vec<_>>()
-                .join(" ");
+                .collect::<String>();
             // CDP supplies just the holder. The unused second parameter's
             // initializer runs outside the wrapper body and cannot capture its
             // result, selector or DOM nodes. Empty patterns add no bindings.
-            let installer = format!(
-                "{{}},{{}}=((this.locators??={{__proto__:null}})[{kind}]??=(locatorRoot)=>{{{helpers}return {{__proto__:null,{names}}};}})"
-            );
-            let padding = "\n".repeat(source.matches('\n').count());
+            let access = if kind == 0 { "" } else { LOCATOR_NODE_ACCESS };
+            let text = if kind == 0 || kind == 2 {
+                ""
+            } else {
+                LOCATOR_TEXT_ACCESS
+            };
+            let setup = [LOCATOR_ANCESTORS, LOCATOR_DOM, access, text].concat().replace('\n', "");
+            let factory = format!("(()=>{{{setup}return locatorRoot=>{{{helpers}return {{__proto__:null,{names}}};}};}})()");
+            let installer = format!("{{}},{{}}=((this.locators??={{__proto__:null}})[{kind}]??={factory})");
             let declarations = format!(
-                "  const {{{names}}}=__rustwright_evaluate_wrapper__.arguments[0].locators[{kind}](locatorRoot);{padding}"
+                "  const {{{names}}}=__rustwright_evaluate_wrapper__.arguments[0].locators[{kind}](locatorRoot);\n"
             );
             LocatorRuntime {
                 bit: 1u32 << kind,
                 installer,
                 declarations,
+                inline: format!("  const {{{names}}}=({factory})(locatorRoot);\n"),
             }
         })
     }
@@ -69374,8 +68862,10 @@ impl LocatorTemplate {
         locator_root: &str,
         runtime: Option<&LocatorRuntime>,
     ) -> String {
+        let (body, callback) = locator_invocation(body);
+        let parameter = if callback.is_empty() { "" } else { "callback" };
         let mut script = format!(
-            "\n(() => {{\n  const spec = {locator_json};\n  const index = {index};\n  const locatorRoot = {locator_root};\n"
+            "\n(({parameter}) => {{\n  const spec = {locator_json};\n  const index = {index};\n  const locatorRoot = {locator_root};\n"
         );
         let strict_frame = if self.kind == FULL_LOCATOR_KIND {
             "findStrictFrameViolation(spec, locatorRoot)"
@@ -69387,12 +68877,10 @@ impl LocatorTemplate {
         if let Some(runtime) = runtime {
             script.push_str(&runtime.declarations);
         } else {
-            for helper in &self.helpers {
-                script.push_str(helper);
-            }
+            script.push_str(&self.runtime().inline);
         }
         script.push_str(&format!(
-            "  const strictFrameViolation = {strict_frame};\n  const matches = all(spec);\n  const el = matches[index] || null;\n  {body}\n}})()\n"
+            "  const strictFrameViolation = {strict_frame};\n  const matches = all(spec);\n  const el = matches[index] || null;\n  {body}\n}})({callback})\n"
         ));
         script
     }
@@ -69471,7 +68959,9 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
         "_LOCATOR_TARGET_STATE_TEMPLATE",
         LOCATOR_TARGET_STATE_TEMPLATE,
     )?;
+    module.add("_LOCATOR_ANCESTORS", LOCATOR_ANCESTORS)?;
     module.add("_LOCATOR_FILL_TEMPLATE", LOCATOR_FILL_TEMPLATE)?;
+    module.add("_LOCATOR_INNER_TEXT", LOCATOR_INNER_TEXT)?;
     Ok(())
 }
 
