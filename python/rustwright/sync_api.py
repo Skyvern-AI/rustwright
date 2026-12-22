@@ -3418,6 +3418,66 @@ def _normalize_screenshot_scale(method: str, value: Any) -> str:
     return normalized
 
 
+_SCREENSHOT_MASK = """(elements, { marker, color }) => {
+  const boxes = elements.map(el => el.getBoundingClientRect()).filter(r => r.width > 0 && r.height > 0);
+  if (!boxes.length) return false;
+  const doc = elements[0].ownerDocument;
+  const root = doc.createElement('div');
+  root.setAttribute(marker, '');
+  root.setAttribute('aria-hidden', 'true');
+  const reset = `all:initial!important; position:absolute!important; display:block!important;
+    visibility:visible!important; opacity:1!important; transform:none!important;
+    clip-path:none!important; filter:none!important; pointer-events:none!important;
+    margin:0!important; padding:0!important; border:0!important; forced-color-adjust:none!important;`;
+  root.style.cssText = reset + `inset:0 auto auto 0!important; width:0!important; height:0!important;
+    overflow:visible!important; background:transparent!important; z-index:2147483647!important;`;
+  if (root.showPopover) root.setAttribute('popover', 'manual');
+  doc.documentElement.appendChild(root);
+  try {
+    if (root.showPopover) root.showPopover();
+    const origin = root.getBoundingClientRect();
+    for (const box of boxes) {
+      const overlay = doc.createElement('div');
+      overlay.style.cssText = reset + `left:${box.x - origin.x}px!important; top:${box.y - origin.y}px!important;
+        width:${box.width}px!important; height:${box.height}px!important;`;
+      overlay.style.setProperty('background-color', color, 'important');
+      root.appendChild(overlay);
+    }
+    return true;
+  } catch (error) {
+    root.remove();
+    throw error;
+  }
+}"""
+
+
+_SCREENSHOT_ANIMATIONS = """() => {
+  for (const animation of document.getAnimations({ subtree: true })) {
+    try {
+      const iterations = animation.effect?.getTiming()?.iterations ?? 1;
+      if (Number.isFinite(iterations)) animation.finish();
+      else animation.cancel();
+    } catch (_) {
+      try { animation.cancel(); } catch (_) {}
+    }
+  }
+}"""
+
+
+_SCREENSHOT_STYLE = """(_, { marker, source }) => {
+  const style = document.createElement('style');
+  style.setAttribute(marker, '');
+  style.textContent = source;
+  (document.head || document.documentElement).appendChild(style);
+  return true;
+}"""
+
+
+_SCREENSHOT_CLEANUP = """marker => {
+  for (const node of document.querySelectorAll(`[${marker}]`)) node.remove();
+}"""
+
+
 _PDF_PAPER_FORMATS = {
     "letter": {"width": 8.5, "height": 11},
     "legal": {"width": 8.5, "height": 14},
@@ -4431,17 +4491,26 @@ def _selector_spec_has_frame_in_composite(value: Any) -> bool:
     return False
 
 
-def _frame_scope_spec_from_element_spec(spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    spec = _unwrap_nth_selector_spec(spec)
-    if spec.get("kind") != "frame":
+def _leading_frame_spec(spec: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(spec, dict):
         return None
-    scoped = dict(spec)
-    inner = scoped.get("inner")
-    if isinstance(inner, dict) and inner.get("kind") == "frame":
-        scoped["inner"] = _frame_scope_spec_from_element_spec(inner) or {"kind": "css", "selector": "*"}
-    else:
-        scoped["inner"] = {"kind": "css", "selector": "*"}
-    return scoped
+    current = _unwrap_nth_selector_spec(spec)
+    if current.get("kind") == "frame":
+        return current
+    if current.get("kind") in {"descendant", "filtered"}:
+        return _leading_frame_spec(current.get("base"))
+    if current.get("kind") in {"and", "or"}:
+        # Selector validation requires both operands to share a frame.
+        return _leading_frame_spec(current.get("left"))
+    return None
+
+
+def _frame_scope_spec_from_element_spec(spec: Any) -> Optional[Dict[str, Any]]:
+    frame = _leading_frame_spec(spec)
+    if frame is None:
+        return None
+    inner = _frame_scope_spec_from_element_spec(frame.get("inner"))
+    return {**frame, "inner": inner or {"kind": "css", "selector": "*"}}
 
 
 def _content_frame_spec_from_element_locator(
@@ -4486,22 +4555,11 @@ def _parent_frame_spec_from_frame_spec(frame_spec: Optional[Dict[str, Any]]) -> 
     return parent
 
 
-def _leading_frame_spec_for_point_translation(spec: Any) -> Optional[Dict[str, Any]]:
-    if not isinstance(spec, dict):
-        return None
-    current = _unwrap_nth_selector_spec(spec)
-    if current.get("kind") == "frame":
-        return current
-    if current.get("kind") in {"descendant", "filtered"}:
-        return _leading_frame_spec_for_point_translation(current.get("base"))
-    return None
-
-
 def _frame_owner_specs_for_point_translation(
     spec: Any,
     parent_scope: Optional[Dict[str, Any]] = None,
 ) -> list[tuple[Dict[str, Any], int]]:
-    current = _leading_frame_spec_for_point_translation(spec)
+    current = _leading_frame_spec(spec)
     if current is None:
         return []
 
@@ -16714,8 +16772,12 @@ class Page(_CDPSessionOwner):
         # frame at this position now. That frame is a different frame, so it
         # gets an object of its own.
         if frame is None or (live and frame._detached):
-            selector = frame_spec.get("frame_selector") if frame_spec.get("kind") == "frame" else None
-            index = frame_spec.get("frame_index") if frame_spec.get("kind") == "frame" else None
+            # The parent already scopes the lookup of the frame element.
+            owner = frame_spec
+            while isinstance(owner.get("inner"), dict) and owner["inner"].get("kind") == "frame":
+                owner = owner["inner"]
+            selector = owner.get("frame_selector")
+            index = owner.get("frame_index")
             frame = Frame(
                 self,
                 frame_selector=None if selector is None else str(selector),
@@ -20200,178 +20262,25 @@ class Page(_CDPSessionOwner):
         timeout = _default_timeout_for_method(self, timeout, method="Page.input_value")
         return self._selector_locator(selector, {"strict": strict}).input_value(timeout=timeout)
 
-    def _screenshot_mask_locators(self, mask: Any) -> list["Locator"]:
-        if mask is None:
-            return []
-        if isinstance(mask, Locator):
-            candidates = [mask]
-        elif isinstance(mask, ElementHandle):
-            locator = mask._live_locator("screenshot mask", require_attached=False)
-            candidates = [] if locator is None else [locator]
-        elif isinstance(mask, Iterable) and not isinstance(mask, (str, bytes, bytearray)):
-            candidates = list(mask)
-        else:
-            raise Error("Page.screenshot: mask must be a sequence of Locator")
-
-        locators: list[Locator] = []
-        for item in candidates:
-            if isinstance(item, Locator):
-                locator = item
-            elif isinstance(item, ElementHandle):
-                locator = item._live_locator("screenshot mask", require_attached=False)
-                if locator is None:
-                    continue
-            else:
-                raise Error("Page.screenshot: mask must be a sequence of Locator")
-            if locator._page is not self:
-                raise Error("Page.screenshot: mask locator must belong to the same page")
-            locators.append(locator)
-        return locators
-
-    def _try_install_fast_simple_css_screenshot_mask(
-        self,
-        locators: list["Locator"],
-        mask_color: Any,
-    ) -> Any:
-        if getattr(self, "_locator_handlers", None):
-            return _MISSING
-        payload_locators: list[dict[str, Any]] = []
-        for locator in locators:
-            payload = locator._simple_css_indexed_read_payload()
-            if payload is None:
-                return _MISSING
-            payload_locators.append(payload)
-        fallback_marker = "__RUSTWRIGHT_SIMPLE_CSS_SCREENSHOT_MASK_FALLBACK__"
-        marker = _page_internal_global("screenshotMask")
-        try:
-            _call_with_method_prefix(
-                "Page.screenshot",
-                self._core.evaluate,
-                f"""(payload) => {{
-                const marker = {json.dumps(fallback_marker)};
-                const allElements = document.querySelectorAll('*');
-                for (let index = 0; index < allElements.length; index += 1) {{
-                  if (allElements[index].shadowRoot) throw new Error(marker);
-                }}
-                const root = document.createElement('div');
-                root.id = String(payload.marker || '');
-                root.setAttribute('data-rustwright-screenshot-mask', String(payload.marker || ''));
-                root.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
-                for (const locator of payload.locators || []) {{
-                  const matches = Array.from(document.querySelectorAll(String(locator.selector || '')));
-                  let targets = matches;
-                  if (locator.explicit_index) {{
-                    let targetIndex = Number(locator.index || 0);
-                    if (targetIndex < 0) targetIndex = matches.length + targetIndex;
-                    targets = matches[targetIndex] ? [matches[targetIndex]] : [];
-                  }}
-                  for (const el of targets) {{
-                    const rect = el.getBoundingClientRect();
-                    const width = Number(rect.width || 0);
-                    const height = Number(rect.height || 0);
-                    if (width <= 0 || height <= 0) continue;
-                    const overlay = document.createElement('div');
-                    overlay.style.position = 'absolute';
-                    overlay.style.left = `${{rect.x + window.scrollX}}px`;
-                    overlay.style.top = `${{rect.y + window.scrollY}}px`;
-                    overlay.style.width = `${{Math.max(width, 1)}}px`;
-                    overlay.style.height = `${{Math.max(height, 1)}}px`;
-                    overlay.style.background = payload.color;
-                    root.appendChild(overlay);
-                  }}
-                }}
-                document.documentElement.appendChild(root);
-                return true;
-                }}""",
-                json_module_dumps({"locators": payload_locators, "color": str(mask_color or "#ff00ff"), "marker": marker}),
-                self._default_timeout,
-            )
-            return _ScreenshotMaskCleanupHandle(self, marker)
-        except Error as exc:
-            if fallback_marker in str(exc):
-                return _MISSING
-            raise
-
-    def _install_screenshot_mask(
-        self,
-        mask: Any,
-        mask_color: Any,
-        *,
-        timeout: Optional[float],
-    ) -> Any:
-        locators = self._screenshot_mask_locators(mask)
-        if not locators:
-            return None
-        fast_mask = self._try_install_fast_simple_css_screenshot_mask(locators, mask_color)
-        if fast_mask is not _MISSING:
-            return fast_mask
-        boxes: list[dict[str, float]] = []
-        for locator in locators:
-            for index in range(locator.count()):
-                box = locator.nth(index).bounding_box(timeout=timeout)
-                if box is None:
-                    continue
-                width = float(box.get("width") or 0)
-                height = float(box.get("height") or 0)
-                if width <= 0 or height <= 0:
-                    continue
-                boxes.append(
-                    {
-                        "x": float(box.get("x") or 0),
-                        "y": float(box.get("y") or 0),
-                        "width": width,
-                        "height": height,
-                    }
-                )
-        if not boxes:
-            return None
-        return self.evaluate_handle(
-            """(payload) => {
-            const root = document.createElement('div');
-            root.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
-            for (const box of payload.boxes) {
-              const overlay = document.createElement('div');
-              overlay.style.position = 'absolute';
-              overlay.style.left = `${box.x + window.scrollX}px`;
-              overlay.style.top = `${box.y + window.scrollY}px`;
-              overlay.style.width = `${Math.max(box.width, 1)}px`;
-              overlay.style.height = `${Math.max(box.height, 1)}px`;
-              overlay.style.background = payload.color;
-              root.appendChild(overlay);
-            }
-            document.documentElement.appendChild(root);
-            return root;
-            }""",
-            {"boxes": boxes, "color": str(mask_color or "#ff00ff")},
-        )
-
     def _normalize_screenshot_clip(
         self,
         clip: Any,
         *,
         method: str,
-        full_page: bool,
-        scale: str,
-    ) -> Optional[dict[str, Any]]:
-        device_scale = float(self._device_scale_factor or 1.0)
-        if clip is not None:
-            if not isinstance(clip, dict):
-                raise Error(f"{method}: clip: expected object, got {_playwright_type_name(clip)}")
-            normalized = {
-                "x": _normalize_float_option(clip.get("x"), method=method, name="clip.x"),
-                "y": _normalize_float_option(clip.get("y"), method=method, name="clip.y"),
-                "width": _normalize_float_option(clip.get("width"), method=method, name="clip.width"),
-                "height": _normalize_float_option(clip.get("height"), method=method, name="clip.height"),
-                "scale": (1.0 / device_scale) if scale == "css" and device_scale else 1.0,
-            }
-            return normalized
-        if scale != "css":
+    ) -> Optional[dict[str, float]]:
+        if clip is None:
             return None
+        if not isinstance(clip, dict):
+            raise Error(f"{method}: clip: expected object, got {_playwright_type_name(clip)}")
         return {
-            "__rustwrightClip": "cssViewport",
-            "fullPage": bool(full_page),
-            "scale": (1.0 / device_scale) if device_scale else 1.0,
+            field: _normalize_float_option(clip.get(field), method=method, name=f"clip.{field}")
+            for field in ("x", "y", "width", "height")
         }
+
+    def _screenshot_viewport(self) -> Optional[tuple[int, int, float]]:
+        if self._viewport_size is None:
+            return None
+        return self._viewport_size["width"], self._viewport_size["height"], self._device_scale_factor
 
     def screenshot(
         self,
@@ -20422,7 +20331,7 @@ class Page(_CDPSessionOwner):
 
     def _screenshot(
         self,
-        document_cursor: Optional[int],
+        target: Optional[Union["Locator", "ElementHandle"]],
         *,
         path: Optional[str] = None,
         full_page: bool = False,
@@ -20438,139 +20347,129 @@ class Page(_CDPSessionOwner):
         caret: Optional[str] = None,
         scale: Optional[str] = None,
     ) -> bytes:
+        started = time.monotonic()
+        method = "Page.screenshot"
+        if target is not None:
+            method = "ElementHandle.screenshot" if isinstance(target, ElementHandle) else "Locator.screenshot"
+        timeout_ms = _default_timeout_for_method(self, timeout, method=method)
+        deadline = started + timeout_ms / 1000 if timeout_ms > 0 else None
+
+        def remaining(*, cleanup: bool = False) -> float:
+            if deadline is None:
+                return 5_000 if cleanup else timeout_ms
+            ms = (deadline - time.monotonic()) * 1000
+            if ms <= 0 and not cleanup:
+                raise _method_timeout_error(method, timeout_ms)
+            return max(0.0, ms)
+
         if self._closed:
-            raise TargetClosedError(f"Page.screenshot: {_TARGET_CLOSED_MESSAGE}")
-        if document_cursor is None:
-            document_cursor = self._screenshot_document_cursor()
-        normalized_path = _normalize_path_arg(path)
-        normalized_full_page = False if full_page is None else _normalize_boolean_option(
-            full_page,
-            method="Page.screenshot",
-            name="full_page",
-        )
-        normalized_omit_background = None if omit_background is None else _normalize_boolean_option(
-            omit_background,
-            method="Page.screenshot",
-            name="omit_background",
-        )
-        normalized_timeout = self._default_timeout if timeout is None else _validate_timeout_value(
-            timeout,
-            method="Page.screenshot",
-        )
-        normalized_style = None if style is None else _normalize_string_option(
-            style,
-            method="Page.screenshot",
-            name="style",
-        )
-        normalized_mask_color = None if mask_color is None else _normalize_string_option(
-            mask_color,
-            method="Page.screenshot",
-            name="mask_color",
-        )
-        raw_mask = mask
-        raw_animations = animations
-        raw_caret = caret
-        if raw_animations is not None and raw_animations not in {"disabled", "allow"}:
-            raise Error("Page.screenshot: animations: expected one of (disabled|allow)")
-        if raw_caret is not None and raw_caret not in {"hide", "initial"}:
-            raise Error("Page.screenshot: caret: expected one of (hide|initial)")
-        image_type, normalized_quality = _normalize_screenshot_options(
-            method="Page.screenshot",
-            path=normalized_path,
-            image_type=type,
-            quality=quality,
-        )
-        raw_scale = scale
-        normalized_scale = _normalize_screenshot_scale("Page.screenshot", raw_scale)
-        normalized_clip = self._normalize_screenshot_clip(
-            clip,
-            method="Page.screenshot",
-            full_page=normalized_full_page,
-            scale=normalized_scale,
-        )
-        style_handle = None
-        mask_handle = None
+            raise TargetClosedError(f"{method}: {_TARGET_CLOSED_MESSAGE}")
+        document_cursor = self._screenshot_document_cursor()
+        path = _normalize_path_arg(path)
+        full_page = False if full_page is None else _normalize_boolean_option(full_page, method=method, name="full_page")
+        if omit_background is not None:
+            omit_background = _normalize_boolean_option(omit_background, method=method, name="omit_background")
+        if style is not None:
+            style = _normalize_string_option(style, method=method, name="style")
+        if mask_color is not None:
+            mask_color = _normalize_string_option(mask_color, method=method, name="mask_color")
+        if animations is not None and animations not in {"disabled", "allow"}:
+            raise Error(f"{method}: animations: expected one of (disabled|allow)")
+        if caret is not None and caret not in {"hide", "initial"}:
+            raise Error(f"{method}: caret: expected one of (hide|initial)")
+        image_type, quality = _normalize_screenshot_options(method=method, path=path, image_type=type, quality=quality)
+        scale = _normalize_screenshot_scale(method, scale)
+        clip = self._normalize_screenshot_clip(clip, method=method)
+        element_scroll = None
+        cleanup_frames: set[str] = set()
+        marker = None
+        data = None
+
+        def prepare(locator: Locator, script: str, **payload: Any) -> None:
+            nonlocal marker
+            if marker is None:
+                marker = "data-" + os.urandom(16).hex()
+            locator._prepare_screenshot(
+                script,
+                {"marker": marker, **payload},
+                method=method,
+                timeout=remaining(),
+                remember_frame=cleanup_frames.add,
+            )
+
         try:
-            if raw_animations == "disabled":
-                self.evaluate(
-                    """() => {
-                    for (const animation of document.getAnimations({ subtree: true })) {
-                      try {
-                        const timing = animation.effect && animation.effect.getTiming
-                          ? animation.effect.getTiming()
-                          : {};
-                        const iterations = Number(timing.iterations ?? 1);
-                        if (!Number.isFinite(iterations)) {
-                          animation.cancel();
-                          continue;
-                        }
-                        animation.finish();
-                      } catch (_) {
-                        try { animation.cancel(); } catch (_) {}
-                      }
-                    }
-                    }"""
-            )
-            style_sources = []
-            if normalized_style is not None:
-                style_sources.append(normalized_style)
-            if raw_caret == "hide":
-                style_sources.append("* { caret-color: transparent !important; }")
-            if style_sources:
-                style_marker = _page_internal_global("screenshotStyle")
-                _call_with_method_prefix(
-                    "Page.screenshot",
-                    self._core.evaluate,
-                    """(payload) => {
-                    const style = document.createElement('style');
-                    style.id = String(payload.marker || '');
-                    style.setAttribute('data-rustwright-screenshot-style', String(payload.marker || ''));
-                    style.textContent = String(payload.source || '');
-                    (document.head || document.documentElement).appendChild(style);
-                    return true;
-                    }""",
-                    json_module_dumps({"marker": style_marker, "source": "\n".join(style_sources)}),
-                    normalized_timeout,
+            if target is not None:
+                if isinstance(target, ElementHandle):
+                    target = target._live_locator("screenshot", timeout=remaining())
+                    assert target is not None
+                state = target._wait_for_single(
+                    "screenshot",
+                    state="visible",
+                    timeout=remaining(),
+                    scroll=True,
+                    require_stable=True,
+                    stable_position_required=False,
                 )
-                style_handle = _ScreenshotStyleCleanupHandle(self, style_marker)
-            mask_handle = self._install_screenshot_mask(
-                raw_mask,
-                normalized_mask_color,
-                timeout=normalized_timeout,
-            )
-            data = _call(
+                box = state.get("rect")
+                if not isinstance(box, dict):
+                    raise Error("No bounding box for locator screenshot")
+                clip = {key: box[key] for key in ("x", "y", "width", "height")}
+                element_scroll = (box["scrollX"], box["scrollY"])
+            if animations == "disabled":
+                prepare(self.locator(":root"), _SCREENSHOT_ANIMATIONS)
+            if caret == "hide":
+                style = (style or "") + "\n* { caret-color: transparent !important; }"
+            if style is not None:
+                prepare(self.locator(":root"), _SCREENSHOT_STYLE, source=style)
+            if mask is not None:
+                if isinstance(mask, (Locator, ElementHandle)):
+                    mask = [mask]
+                if not isinstance(mask, Iterable) or isinstance(mask, (str, bytes, bytearray)):
+                    raise Error("mask must be a sequence of Locator")
+                for item in mask:
+                    if isinstance(item, ElementHandle):
+                        item = item._live_locator("screenshot", require_attached=False, timeout=remaining())
+                        if item is None:
+                            continue
+                    if not isinstance(item, Locator):
+                        raise Error("mask must be a sequence of Locator")
+                    if item._page is not self:
+                        raise Error("mask locator must belong to the same page")
+                    if _detached_frame_message_from_spec(item._spec) is None:
+                        prepare(item, _SCREENSHOT_MASK, color=mask_color or "#ff00ff")
+            data = _call_with_method_prefix(
+                method,
                 self._core.screenshot,
-                normalized_path,
-                normalized_full_page,
-                None if normalized_clip is None else json.dumps(normalized_clip, separators=(",", ":")),
-                normalized_timeout,
+                path,
+                full_page,
+                None if clip is None else _json(clip),
+                remaining(),
                 image_type,
-                normalized_quality,
-                normalized_omit_background,
+                quality,
+                omit_background,
                 document_cursor,
+                scale,
+                self._screenshot_viewport(),
+                self._has_touch,
+                element_scroll,
             )
+        except TimeoutError as exc:
+            _, separator, log = str(exc).partition("\n")
+            error = TimeoutError(f"{_method_timeout_error(method, timeout_ms)}{separator}{log}")
+            raise _copy_wire_error_metadata(exc, error) from None
+        except Error as exc:
+            detail = str(exc).removeprefix(f"{method}: ")
+            detail = re.sub(r"^(?:Page|Frame|Locator|ElementHandle)\.\w+: ", "", detail, count=1)
+            message = f"{method}: {detail}"
+            if message == str(exc):
+                raise
+            raise _copy_wire_error_metadata(exc, exc.__class__(message)) from None
         finally:
-            if mask_handle is not None:
-                try:
-                    mask_handle.evaluate("(root) => root.remove()")
-                except Error:
-                    pass
-                try:
-                    mask_handle.dispose()
-                except Error:
-                    pass
-            if style_handle is not None:
-                try:
-                    style_handle.evaluate("(style) => style.remove()")
-                except Error:
-                    pass
-                try:
-                    style_handle.dispose()
-                except Error:
-                    pass
-        if isinstance(data, bytes):
-            return data
-        return base64.b64decode(data)
+            if cleanup_frames:
+                wait_ms = 0 if data is None else remaining(cleanup=True)
+                cleanup = f"({_SCREENSHOT_CLEANUP})({json.dumps(marker)})"
+                self._core.clear_screenshot(list(cleanup_frames), cleanup, wait_ms)
+        return data if isinstance(data, bytes) else base64.b64decode(data)
 
     def pdf(
         self,
@@ -22410,56 +22309,6 @@ class Page(_CDPSessionOwner):
                     self._worker_thread = None
 
 
-class _ScreenshotMaskCleanupHandle:
-    def __init__(self, page: "Page", marker: str):
-        self._page = page
-        self._marker = marker
-        self._removed = False
-
-    def evaluate(self, expression: str) -> None:
-        if self._removed:
-            return
-        self._removed = True
-        _call_with_method_prefix(
-            "Page.screenshot",
-            self._page._core.evaluate,
-            """(marker) => {
-            const root = document.getElementById(String(marker));
-            if (root && root.getAttribute('data-rustwright-screenshot-mask') === String(marker)) root.remove();
-            }""",
-            json_module_dumps(self._marker),
-            self._page._default_timeout,
-        )
-
-    def dispose(self) -> None:
-        return None
-
-
-class _ScreenshotStyleCleanupHandle:
-    def __init__(self, page: "Page", marker: str):
-        self._page = page
-        self._marker = marker
-        self._removed = False
-
-    def evaluate(self, expression: str) -> None:
-        if self._removed:
-            return
-        self._removed = True
-        _call_with_method_prefix(
-            "Page.screenshot",
-            self._page._core.evaluate,
-            """(marker) => {
-            const style = document.getElementById(String(marker));
-            if (style && style.getAttribute('data-rustwright-screenshot-style') === String(marker)) style.remove();
-            }""",
-            json_module_dumps(self._marker),
-            self._page._default_timeout,
-        )
-
-    def dispose(self) -> None:
-        return None
-
-
 class Locator(_EventEmitter):
     def __init__(
         self,
@@ -23101,6 +22950,8 @@ return true;
         )
         if isinstance(result, dict) and result.get("ok"):
             box = result.get("box")
+            if box is None:
+                return None
             if isinstance(box, dict):
                 return {
                     "x": float(box.get("x") or 0),
@@ -23245,6 +23096,7 @@ return null;
         scroll: bool = False,
         stable: bool = False,
         receives_events: bool = False,
+        project_rect: bool = False,
         stable_position_required: bool = True,
         action_position: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
@@ -23262,6 +23114,8 @@ return null;
                 "y": float(action_position.get("y", 0)),
             },
         }
+        if project_rect:
+            options["project_rect"] = True
         result = _call(
             self._page._core.locator_probe_state,
             _json(self._spec),
@@ -23381,6 +23235,7 @@ return null;
                 last_info = self._target_state(
                     command_timeout,
                     scroll=scroll or state in {"actionable", "scrollable"},
+                    project_rect=action in {"screenshot", "read bounding box"},
                     stable=requires_stable,
                     receives_events=state == "actionable",
                     stable_position_required=stable_position_required,
@@ -23416,8 +23271,11 @@ return null;
             _sleep_until_next_poll(deadline)
 
         count = int(last_info.get("count") or 0)
-        if action == "screenshot" and last_info.get("visible") and not self._screenshot_box(last_info):
-            raise TimeoutError("Node is either not visible or not an HTMLElement")
+        if action == "screenshot":
+            reason = "no element matched" if not count else "element is not visible"
+            if last_info.get("visible") and self._screenshot_box(last_info):
+                reason = "element is not stable"
+            raise TimeoutError(f"{_method_timeout_error(method, timeout_ms)}\nCall log:\n  - {reason}")
         detail = "no element matched" if count == 0 else f"last state was {last_info}"
         raise TimeoutError(
             f"timed out waiting for locator to be {state} while trying to {action}; {detail}"
@@ -23603,6 +23461,15 @@ return null;
             self._locator_callback(expression, arg_json, many=True),
             method=method,
         )
+
+    def _prepare_screenshot(
+        self, expression: str, arg: Any, *, method: str, timeout: float,
+        remember_frame: Callable[[str], None],
+    ) -> None:
+        self._raise_if_invalid_selector_argument(method)
+        self._raise_if_frame_locator_in_composite(method)
+        body = self._locator_callback(expression, json.dumps(arg), many=True)
+        _call(self._page._core.prepare_screenshot, _json(self._spec), body, timeout, remember_frame)
 
     def evaluate_all(self, expression: str, arg: Any = None) -> Any:
         return self._evaluate_all_with_method(
@@ -23911,8 +23778,7 @@ return true;
             x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
         else:
             x, y = box["x"] + float(position.get("x", 0)), box["y"] + float(position.get("y", 0))
-        offset_x, offset_y = self._frame_viewport_offset(timeout=timeout)
-        return x + offset_x, y + offset_y
+        return x, y
 
     def _mouse_point_from_target_state(
         self,
@@ -23955,9 +23821,10 @@ return true;
                 """
 if (!el) return null;
 const rect = el.getBoundingClientRect();
+const style = el.ownerDocument.defaultView.getComputedStyle(el);
 return {
-  x: rect.x + (Number(el.clientLeft) || 0),
-  y: rect.y + (Number(el.clientTop) || 0)
+  x: rect.x + el.clientLeft + parseFloat(style.paddingLeft),
+  y: rect.y + el.clientTop + parseFloat(style.paddingTop)
 };
 """,
                 timeout,
@@ -25263,15 +25130,11 @@ return { ok: false };
         fast_box = self._try_fast_simple_css_bounding_box(timeout=timeout)
         if fast_box is not _MISSING:
             return fast_box
-        self._wait_for_single("read bounding box", state="attached", timeout=timeout)
-        return self._eval(
-            """
-if (!el) return null;
-const rect = el.getBoundingClientRect();
-return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-""",
-            timeout,
-        )
+        state = self._wait_for_single("read bounding box", state="attached", timeout=timeout)
+        rect = state.get("rect")
+        if not state.get("has_layout") or not isinstance(rect, dict):
+            return None
+        return {key: float(rect[key]) for key in ("x", "y", "width", "height")}
 
     def scroll_into_view_if_needed(self, *, timeout: Optional[float] = None) -> None:
         self._wait_for_single("scroll into view", state="scrollable", timeout=timeout)
@@ -25348,28 +25211,8 @@ return true;
         mask_color: Optional[str] = None,
         style: Optional[str] = None,
     ) -> bytes:
-        # The clip below is from the layout of the current document.
-        document_cursor = self._page._screenshot_document_cursor()
-        state = self._wait_for_single(
-            "screenshot",
-            state="visible",
-            timeout=timeout,
-            scroll=True,
-            require_stable=True,
-            stable_position_required=False,
-        )
-        box = self._screenshot_box(state)
-        if not box:
-            raise Error("Node is either not visible or not an HTMLElement")
-        clip = {
-            "x": float(box["x"]),
-            "y": float(box["y"]),
-            "width": float(box["width"]),
-            "height": float(box["height"]),
-            "scale": 1.0,
-        }
         return self._page._screenshot(
-            document_cursor,
+            self,
             timeout=timeout,
             type=type,
             path=path,
@@ -25381,7 +25224,6 @@ return true;
             mask=mask,
             mask_color=mask_color,
             style=style,
-            clip=clip,
         )
 
     def highlight(self) -> None:
@@ -25496,13 +25338,13 @@ class ElementHandle(_EventEmitter):
         if self._disposed or (self._handle is not None and self._handle._disposed):
             raise TargetClosedError(f"ElementHandle.{method}: {_TARGET_CLOSED_MESSAGE}")
 
-    def _remote_element_snapshot(self, method: str) -> Optional[dict[str, Any]]:
+    def _remote_element_snapshot(self, method: str, timeout: Optional[float]) -> Optional[dict[str, Any]]:
         self._ensure_not_disposed(method)
         if self._handle is None:
             return None
         if self._handle._disposed:
             raise TargetClosedError(f"ElementHandle.{method}: {_TARGET_CLOSED_MESSAGE}")
-        snapshot = self._handle.evaluate(
+        snapshot = self._handle._evaluate_with_method(
             "(node) => {" + _rustwright._LOCATOR_ANCESTORS + """
             const isElement = !!node && typeOf(node) === 1 && typeof node.tagName === 'string';
             if (!isElement) return { is_element: false, attached: false, selector: null };
@@ -25521,14 +25363,18 @@ class ElementHandle(_EventEmitter):
                 current = parentOf(current);
             }
             return { is_element: true, attached: !!node.isConnected, selector: parts.join(' > ') };
-            }"""
+            }""",
+            method="JSHandle.evaluate" if timeout is None else f"ElementHandle.{method}",
+            timeout_ms=timeout,
         )
         if not isinstance(snapshot, dict) or not snapshot.get("is_element"):
             raise Error(f"ElementHandle.{method}: JSHandle is not an Element")
         return snapshot
 
-    def _live_locator(self, method: str, *, require_attached: bool = True) -> Optional[Locator]:
-        snapshot = self._remote_element_snapshot(method)
+    def _live_locator(
+        self, method: str, *, require_attached: bool = True, timeout: Optional[float] = None,
+    ) -> Optional[Locator]:
+        snapshot = self._remote_element_snapshot(method, timeout)
         if snapshot is None:
             return self._locator
         if not snapshot.get("attached"):
@@ -25538,7 +25384,11 @@ class ElementHandle(_EventEmitter):
         selector = snapshot.get("selector")
         if not selector:
             raise Error(f"ElementHandle.{method}: Element is not attached to the DOM")
-        return self.owner_frame().locator(str(selector))
+        owner = self.owner_frame()
+        if timeout is not None:
+            # The snapshot already checked attachment within the screenshot deadline.
+            return Locator(owner.page, owner._wrap_spec(_selector_spec(str(selector))))
+        return owner.locator(str(selector))
 
     def as_element(self) -> "ElementHandle":
         return self
@@ -26235,9 +26085,8 @@ class ElementHandle(_EventEmitter):
         mask_color: Optional[str] = None,
         style: Optional[str] = None,
     ) -> bytes:
-        locator = self._live_locator("screenshot")
-        assert locator is not None
-        return locator.screenshot(
+        return self._locator._page._screenshot(
+            self,
             timeout=timeout,
             type=type,
             path=path,
@@ -26266,15 +26115,20 @@ class ElementHandle(_EventEmitter):
         return self.evaluate("(el) => el")
 
     def content_frame(self) -> Optional[Frame]:
-        is_frame_element = bool(self._locator.evaluate("(el) => ['IFRAME', 'FRAME'].includes(el.tagName || '')"))
-        if not is_frame_element:
+        # A handle returned by evaluate_handle can have a wildcard locator.
+        locator = self._live_locator("content_frame", require_attached=False)
+        if locator is None:
             return None
-        frame_index = int(
-            self._locator.evaluate(
-                "(el) => Array.from(el.ownerDocument.querySelectorAll('iframe,frame')).indexOf(el)"
-            )
+        frame_index = _call_with_method_prefix(
+            "ElementHandle.content_frame",
+            locator._page._core.locator_frame_index,
+            _json(locator._spec),
+            locator._index,
+            locator._page._default_timeout,
         )
-        frame_spec = _content_frame_spec_from_element_locator(self._locator, canonical_frame_index=frame_index)
+        if frame_index < 0:
+            return None
+        frame_spec = _content_frame_spec_from_element_locator(locator, canonical_frame_index=frame_index)
         if frame_spec is None:
             return None
         frame = self._locator._page._frame_from_spec(frame_spec, live=True)

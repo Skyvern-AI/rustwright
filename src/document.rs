@@ -32,6 +32,7 @@ impl PageInner {
                 Some(state.session_frames.get(session)?.clone())
             };
             let target = LocatorSessionResolution {
+                frame_scope: None,
                 session_id: session.clone(),
                 frame_id: Some(id),
                 ownership_generation: state.frame_ownership_generation,

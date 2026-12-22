@@ -4,8 +4,6 @@ use napi::bindgen_prelude::{
 use napi::{Error, Result, Status};
 use napi_derive::napi;
 use rustwright_core as rw;
-use serde::Deserialize;
-use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -390,17 +388,11 @@ pub struct Page {
     inner: rw::RustwrightPage,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, serde::Deserialize)]
 struct ScreenshotOptions {
-    path: Option<String>,
-    full_page: Option<bool>,
-    clip: Option<Value>,
-    timeout: Option<f64>,
-    #[serde(rename = "type")]
-    image_type: Option<String>,
     quality: Option<String>,
-    omit_background: Option<bool>,
+    #[serde(flatten)]
+    options: rw::ScreenshotOptions,
 }
 
 #[napi]
@@ -577,18 +569,8 @@ impl Page {
             _ => ScreenshotOptions::default(),
         };
         let page = self.inner.clone();
-        let clip_json = options.clip.map(|clip| clip.to_string());
         let bytes = run_blocking(move || {
-            page.screenshot_with_quality(
-                options.path.as_deref(),
-                options.full_page,
-                clip_json.as_deref(),
-                options.timeout,
-                options.image_type.as_deref(),
-                options.quality.as_deref(),
-                options.omit_background,
-                None,
-            )
+            page.screenshot_with_quality(options.options, options.quality.as_deref(), None)
         })
         .await?
         .map_err(|err| match err {

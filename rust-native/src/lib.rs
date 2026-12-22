@@ -1464,15 +1464,17 @@ impl Page {
         options: ScreenshotOptions,
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<u8>> {
-        let clip_json = options.clip.map(|value| value.to_string());
-        self.inner.screenshot_with_cancel(
-            options.path.as_deref(),
-            options.full_page,
-            clip_json.as_deref(),
-            options.timeout,
-            options.image_type.as_deref(),
-            options.quality,
-            options.omit_background,
+        self.inner.screenshot_with_options(
+            rustwright_core::ScreenshotOptions {
+                path: options.path,
+                full_page: options.full_page,
+                clip: options.clip,
+                timeout: options.timeout,
+                image_type: options.image_type,
+                quality: options.quality,
+                omit_background: options.omit_background,
+                scale: None,
+            },
             cancel,
         )
     }

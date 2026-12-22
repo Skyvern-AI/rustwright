@@ -70,6 +70,7 @@ export namespace errors {
 export interface ScreenshotOptions {
   path?: string;
   fullPage?: boolean;
+  scale?: 'css' | 'device';
   clip?: { x: number; y: number; width: number; height: number; scale?: number };
   timeout?: number;
   type?: 'png' | 'jpeg' | 'webp';
