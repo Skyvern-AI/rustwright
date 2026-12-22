@@ -5819,7 +5819,7 @@ def test_browser_cdp_session_sends_browser_command(browser):
     assert "product" in version
     assert "userAgent" in version
     session.detach()
-    with pytest.raises(Error, match="detached"):
+    with pytest.raises(Error, match="CDPSession.send: Target page, context or browser has been closed"):
         session.send("Browser.getVersion")
 
 
@@ -5928,6 +5928,265 @@ def test_cdp_session_dispatches_page_protocol_events(page):
     event = wait_until(lambda: events)[0]
     assert event["type"] == "log"
     assert [arg.get("value") for arg in event["args"]] == ["cdp-event", 42]
+
+
+def test_cdp_session_dispatches_events_in_wire_order_before_send_returns(page):
+    session = page.context.new_cdp_session(page.main_frame)
+    session.send("Runtime.enable")
+    session.send("Runtime.addBinding", {"name": "report"})
+    seen = []
+    session.on("Runtime.consoleAPICalled", lambda event: seen.append(event["args"][0]["value"]))
+    session.on("Runtime.bindingCalled", lambda event: seen.append(event["payload"]))
+    session.on("event", lambda event: seen.append(event["method"]))
+    session.send("Runtime.evaluate", {"expression": "console.log('first'); report('second')"}, timeout=5000)
+    assert seen == ["first", "Runtime.consoleAPICalled", "second", "Runtime.bindingCalled"]
+
+    def fail(_event):
+        raise ValueError("listener failed")
+
+    session.once("Runtime.bindingCalled", fail)
+    session.send("Runtime.evaluate", {"expression": "report('failure')"})
+    assert seen.count("Runtime.bindingCalled") == 1
+    with pytest.raises(ValueError, match="listener failed"):
+        session.send("Runtime.evaluate", {"expression": "report('must not run')"})
+    assert "must not run" not in seen
+    assert session.send("Runtime.evaluate", {"expression": "42"})["result"]["value"] == 42
+
+    order = []
+
+    def detach(_event):
+        order.append("method")
+        session.detach()
+        order.append("resumed")
+
+    session.once("Runtime.bindingCalled", detach)
+    session.on("event", lambda event: order.append("generic") if event["method"] == "Runtime.bindingCalled" else None)
+    session.on("close", lambda: order.append("close"))
+    page.evaluate("report('detach')")
+    wait_until(lambda: "resumed" in order)
+    assert order == ["method", "generic", "close", "resumed"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_collect_browser_with_idle_cdp_listener(asynchronous):
+    _run_rustwright_subprocess(f"""
+import asyncio, gc, weakref
+from rustwright.sync_api import sync_playwright
+from rustwright.async_api import async_playwright
+
+async def run():
+    p = await async_playwright().start()
+    browser = await p.chromium.launch()
+    session = await browser.new_browser_cdp_session()
+    session.on("event", lambda event: None)
+    await asyncio.sleep(0)  # Let the reader start its native wait.
+    ref = weakref.ref(browser._sync)
+    del session, browser, p
+    gc.collect()
+    assert ref() is None
+
+if {asynchronous}:
+    asyncio.run(run())
+else:
+    p = sync_playwright().start()
+    browser = p.chromium.launch()
+    session = browser.new_browser_cdp_session()
+    session.on("event", lambda event: None)
+    session.send("Browser.getVersion")
+    ref = weakref.ref(browser)
+    del session, browser, p
+    gc.collect()
+    assert ref() is None
+print("collected")
+""", "collected")
+
+
+def test_browser_cdp_sessions_discover_existing_targets_independently():
+    async def run():
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as p:
+            async with await p.chromium.launch() as browser:
+                await browser.new_page()
+                first = await browser.new_browser_cdp_session()
+                second = await browser.new_browser_cdp_session()
+                closed = []
+                for session in (first, second):
+                    session.on("close", closed.append)
+                    targets = []
+                    session.on("Target.targetCreated", targets.append)
+                    await session.send("Target.setDiscoverTargets", {"discover": True})
+                    assert any(event["targetInfo"]["type"] == "page" for event in targets)
+                await first.detach()
+                await second.detach()
+                assert closed == [first, second]
+
+    asyncio.run(run())
+
+
+def test_cdp_slow_handler_finishes_before_reply(page, http_server):
+    session = page.context.new_cdp_session(page)
+    session.send("Runtime.enable")
+    seen = []
+
+    def log(event):
+        time.sleep(0.2)
+        seen.append(event["args"][0]["value"])
+
+    session.on("Runtime.consoleAPICalled", log)
+    session.send("Runtime.evaluate", {"expression": "console.log(1); console.log(2)"})
+    assert seen == [1, 2]
+    session.remove_listener("Runtime.consoleAPICalled", log)
+
+    page.goto(f"{http_server}/page")
+    fetch = page.context.new_cdp_session(page)
+    paused = []
+
+    def respond(event):
+        paused.append(event["request"]["url"])
+        fetch.send("Fetch.continueRequest", {"requestId": event["requestId"]}, timeout=5000)
+
+    def navigate(_event):
+        seen.append(page.evaluate("fetch('/json').then(r => r.status)"))
+        seen.append(page.goto(f"{http_server}/json", timeout=5000).status)
+
+    fetch.on("Fetch.requestPaused", respond)
+    fetch.send("Fetch.enable", {"patterns": [{"urlPattern": "*/json"}]})
+    session.once("Runtime.consoleAPICalled", navigate)
+    page.evaluate("console.log('start')")
+    wait_until(lambda: len(seen) == 4, timeout=10)
+    assert seen == [1, 2, 201, 201]
+    assert paused == [f"{http_server}/json"] * 2
+    fetch.detach()
+    session.detach()
+
+
+def test_cdp_handler_can_wait_for_a_binding_on_the_same_session(page):
+    session = page.context.new_cdp_session(page)
+    session.send("Runtime.enable")
+    session.send("Runtime.addBinding", {"name": "report"})
+    results = []
+
+    def log(event):
+        reply = session.send("Runtime.evaluate", {
+            "expression": "new Promise(resolve => { window.finish = resolve; report('ready') })",
+            "awaitPromise": True,
+        }, timeout=5000)
+        results.append(reply["result"]["value"])
+
+    session.on("Runtime.consoleAPICalled", log)
+    session.on("Runtime.bindingCalled", lambda event: session.send("Runtime.evaluate", {"expression": "finish(42)"}))
+    session.send("Runtime.evaluate", {"expression": "console.log('start')"})
+    assert wait_until(lambda: results) == [42]
+    session.remove_listener("Runtime.consoleAPICalled", log)
+
+    order = []
+    completed = threading.Event()
+
+    def first(_event):
+        order.append("first")
+        reply = session.send("Runtime.evaluate", {
+            "expression": "new Promise(resolve => { window.complete = resolve })",
+            "awaitPromise": True,
+        }, timeout=5000)
+        order.append(reply["result"]["value"])
+        completed.set()
+
+    def second(_event):
+        order.append("second")
+        session.send("Runtime.evaluate", {"expression": "complete('finished')"}, timeout=5000)
+
+    session.once("Runtime.consoleAPICalled", first)
+    session.once("Runtime.consoleAPICalled", second)
+    page.evaluate("console.log('two handlers')")
+    assert completed.wait(6)
+    assert order == ["first", "second", "finished"]
+
+    signal, resumed, returned = threading.Event(), threading.Event(), threading.Event()
+
+    def wait_for_second(_event):
+        thread = threading.current_thread()
+        assert page.evaluate("42") == 42
+        assert signal.wait(5)
+        assert threading.current_thread() is thread
+        resumed.set()
+
+    def wait_for_first(_event):
+        signal.set()
+        assert resumed.wait(5)
+        returned.set()
+
+    session.once("Runtime.consoleAPICalled", wait_for_second)
+    session.once("Runtime.consoleAPICalled", wait_for_first)
+    page.evaluate("console.log('resume while the second handler waits')")
+    assert returned.wait(6)
+
+    other = page.context.new_cdp_session(page)
+    other.send("Runtime.enable")
+    other.send("Runtime.addBinding", {"name": "otherBinding"})
+    seen = []
+
+    def begin(event):
+        reply = other.send("Runtime.evaluate", {
+            "expression": "new Promise(resolve => { window.done = resolve; otherBinding('ready') })",
+            "awaitPromise": True,
+        }, timeout=5000)
+        seen.append(reply["result"]["value"])
+
+    def answer(event):
+        session.send("Runtime.evaluate", {"expression": "done(17)"}, timeout=5000)
+
+    session.once("Runtime.consoleAPICalled", begin)
+    other.once("Runtime.bindingCalled", answer)
+    page.evaluate("console.log('across sessions')")
+    assert wait_until(lambda: seen) == [17]
+    other.detach()
+    session.detach()
+
+
+def test_cdp_large_event_behind_blocked_handler(page):
+    session = page.context.new_cdp_session(page)
+    session.send("Runtime.enable")
+    entered, release = threading.Event(), threading.Event()
+    seen = []
+
+    def log(event):
+        entered.set()
+        release.wait()
+        seen.append(event["args"][0]["value"])
+
+    session.on("Runtime.consoleAPICalled", log)
+    try:
+        page.evaluate("console.log('first')")
+        assert entered.wait(5)
+        page.evaluate("console.log('x'.repeat(131072))")
+    finally:
+        release.set()
+    session.detach()
+    assert seen == ["first", "x" * 131072]
+
+
+def test_async_cdp_cancel_pending_send_then_detach():
+    async def run():
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as p:
+            async with await p.chromium.launch() as browser:
+                page = await browser.new_page()
+                session = await page.context.new_cdp_session(page)
+                await session.send("Runtime.enable")
+                entered = asyncio.Event()
+                session.on("Runtime.consoleAPICalled", lambda event: entered.set())
+                task = asyncio.create_task(session.send("Runtime.evaluate", {
+                    "expression": "console.log('ready'); new Promise(() => {})", "awaitPromise": True,
+                }))
+                await asyncio.wait_for(entered.wait(), 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                await asyncio.wait_for(session.detach(), 5)
+
+    asyncio.run(run())
 
 
 def test_browser_cdp_session_dispatches_browser_protocol_events(browser):
@@ -6908,7 +7167,7 @@ def test_user_cdp_session_detach_does_not_break_page_reload(page, http_server):
     assert response.status == 201
     assert response.url == f"{http_server}/json"
     assert page.evaluate("() => location.pathname") == "/json"
-    with pytest.raises(Error, match="detached"):
+    with pytest.raises(Error, match="CDPSession.send: Target page, context or browser has been closed"):
         session.send("Runtime.evaluate", {"expression": "1+1"})
 
 
@@ -35921,23 +36180,46 @@ def test_async_cancelled_omit_background_screenshot_restores_page_background():
     asyncio.run(run())
 
 
+class _YieldBarrier:
+    async def __call__(self, operation):
+        self.loop = asyncio.get_running_loop()
+        self.entered = asyncio.Event()
+        self.release_task = asyncio.Event()
+        self.release_thread = threading.Event()
+        task = asyncio.create_task(operation())
+        try:
+            await asyncio.wait_for(self.entered.wait(), 5)
+            assert not task.done()
+        finally:
+            self.release_thread.set()
+            self.release_task.set()
+        return await task
+
+    def block_thread(self):
+        self.loop.call_soon_threadsafe(self.entered.set)
+        assert self.release_thread.wait(5)
+
+    async def block_task(self):
+        self.entered.set()
+        await self.release_task.wait()
+
+
 def test_async_browser_context_state_and_cdp_methods_yield_event_loop():
+    assert_yields = _YieldBarrier()
+
     class SlowContext:
         def __init__(self):
             self.calls = []
             self.cookies_result = [{"name": "sid", "value": "1"}]
             self.storage_state_result = {"cookies": [], "origins": []}
-            self.cdp_session_result = object()
 
         def _record(self, call_name, *args, **kwargs):
-            time.sleep(0.08)
+            assert_yields.block_thread()
             self.calls.append((call_name, args, kwargs, threading.current_thread().ident))
             if call_name == "cookies":
                 return self.cookies_result
             if call_name == "storage_state":
                 return self.storage_state_result
-            if call_name == "new_cdp_session":
-                return self.cdp_session_result
             return None
 
         def add_init_script(self, *args, **kwargs):
@@ -35991,22 +36273,31 @@ def test_async_browser_context_state_and_cdp_methods_yield_event_loop():
         def unroute_all(self, *args, **kwargs):
             return self._record("unroute_all", *args, **kwargs)
 
-        def new_cdp_session(self, *args, **kwargs):
-            return self._record("new_cdp_session", *args, **kwargs)
+        def _cdp_target(self, page):
+            return getattr(page, "_page", page), getattr(page, "_frame_id", None)
 
         def route_web_socket(self, *args, **kwargs):
             return self._record("route_web_socket", *args, **kwargs)
 
-    class AsyncPageLike:
-        _sync = object()
+    class NativePage:
+        delivery_key = 1
+        interest = None
 
-    async def assert_yields(operation):
-        started_at = time.perf_counter()
-        task = asyncio.create_task(operation())
-        await asyncio.sleep(0.03)
-        assert time.perf_counter() - started_at < 0.2
-        assert not task.done()
-        return await task
+        def end_reason(self):
+            return None
+
+        def __init__(self):
+            self._core = self
+            self._owned_cdp_sessions = []
+            self.calls = []
+
+        def claim(self):
+            self.calls.append(("claim", self._owned_cdp_sessions[-1]._owner_page))
+
+        async def new_cdp_session_async(self, frame):
+            self.calls.append(("attach", frame))
+            await assert_yields.block_task()
+            return self
 
     async def run() -> None:
         from playwright.async_api import BrowserContext
@@ -36034,7 +36325,16 @@ def test_async_browser_context_state_and_cdp_methods_yield_event_loop():
         await assert_yields(lambda: context.route_from_har("fixture.har", url="**/*", not_found="fallback"))
         await assert_yields(lambda: context.unroute("**/*", route_handler))
         await assert_yields(lambda: context.unroute_all(behavior="ignoreErrors"))
-        assert await assert_yields(lambda: context.new_cdp_session(AsyncPageLike())) is sync_context.cdp_session_result
+        page = NativePage()
+        session = await assert_yields(lambda: context.new_cdp_session(page))
+        assert session._sync._core is page
+        from rustwright.sync_api import Frame as SyncFrame
+        from playwright.async_api import Frame
+        frame = Frame(SyncFrame(page, frame_id="child"))
+        child = await assert_yields(lambda: context.new_cdp_session(frame))
+        assert child._sync._owner_page is page
+        assert page.calls == [("attach", None), ("claim", page), ("attach", "child"), ("claim", page)]
+        assert page._owned_cdp_sessions == [session._sync, child._sync]
         await assert_yields(lambda: context.route_web_socket("**/*", websocket_handler))
 
         assert [name for name, *_ in sync_context.calls] == [
@@ -36055,7 +36355,6 @@ def test_async_browser_context_state_and_cdp_methods_yield_event_loop():
             "route_from_har",
             "unroute",
             "unroute_all",
-            "new_cdp_session",
             "route_web_socket",
         ]
         assert all(thread_id != event_loop_thread for *_, thread_id in sync_context.calls)
@@ -36165,6 +36464,8 @@ def test_async_skyvern_page_artifact_input_helpers_yield_event_loop():
 
 
 def test_async_skyvern_artifact_cdp_frame_helpers_yield_event_loop():
+    assert_yields = _YieldBarrier()
+
     class SlowMethods:
         def __init__(self, prefix, calls, results=None):
             self.prefix = prefix
@@ -36172,46 +36473,66 @@ def test_async_skyvern_artifact_cdp_frame_helpers_yield_event_loop():
             self.results = results or {}
 
         def _record(self, call_name, *args, **kwargs):
-            time.sleep(0.08)
+            assert_yields.block_thread()
             self.calls.append((f"{self.prefix}.{call_name}", args, kwargs, threading.current_thread().ident))
             return self.results.get(call_name)
 
         def __getattr__(self, name):
             return lambda *args, **kwargs: self._record(name, *args, **kwargs)
 
-    async def assert_yields(operation):
-        started_at = time.perf_counter()
-        task = asyncio.create_task(operation())
-        await asyncio.sleep(0.03)
-        assert time.perf_counter() - started_at < 0.2
-        assert not task.done()
-        return await task
+    class NativeSession:
+        delivery_key = 1
+        interest = None
+
+        def end_reason(self):
+            return None
+
+        def __init__(self):
+            self.calls = []
+
+        def claim(self):
+            self.calls.append(("claim",))
+
+        async def browser_cdp_session_async(self):
+            self.calls.append(("attach",))
+            await assert_yields.block_task()
+            return self
+
+        async def send_async(self, method, params, timeout):
+            self.calls.append(("send", method, json.loads(params), timeout))
+            if method == "Test.timeout":
+                raise RuntimeError("timed out after 1 ms")
+            await assert_yields.block_task()
+            return '{"ok": true}'
+
+        async def detach_async(self):
+            self.calls.append(("detach",))
+            await assert_yields.block_task()
 
     async def run() -> None:
         from playwright.async_api import Browser, CDPSession, Dialog, Download, FileChooser, Frame, JSHandle
         from rustwright.async_api import AsyncTracing
 
         calls = []
-        browser_cdp = object()
         browser_bind = object()
         frame_element = object()
 
         dialog = Dialog(SlowMethods("dialog", calls))
         download = Download(SlowMethods("download", calls, {"path": Path("/tmp/download.bin"), "failure": None}))
         file_chooser = FileChooser(SlowMethods("filechooser", calls))
-        cdp = CDPSession(SlowMethods("cdp", calls, {"send": {"ok": True}}))
         tracing = AsyncTracing(SlowMethods("tracing", calls))
         browser = Browser(
             SlowMethods(
                 "browser",
                 calls,
                 {
-                    "new_browser_cdp_session": browser_cdp,
                     "stop_tracing": b"trace",
                     "bind": browser_bind,
                 },
             )
         )
+        browser._sync._core = NativeSession()
+        browser._sync._owned_cdp_sessions = []
         frame = Frame(
             SlowMethods(
                 "frame",
@@ -36239,15 +36560,35 @@ def test_async_skyvern_artifact_cdp_frame_helpers_yield_event_loop():
         await assert_yields(download.delete)
         await assert_yields(download.cancel)
         await assert_yields(lambda: file_chooser.set_files("/tmp/upload.txt"))
+        cdp = await assert_yields(browser.new_browser_cdp_session)
+        assert isinstance(cdp, CDPSession)
         assert await assert_yields(lambda: cdp.send("Runtime.enable", {"includeCommandLineAPI": True})) == {"ok": True}
+        from datetime import timedelta
+
+        await assert_yields(lambda: cdp.send("Test.delay", timeout=timedelta(milliseconds=1001)))
+        with pytest.raises(TimeoutError, match=r"Timeout 0\.5ms exceeded"):
+            await cdp.send("Test.timeout", timeout=0.5)
+        for invalid in (math.nan, math.inf, -math.inf):
+            with pytest.raises(Error, match="Out of range float values are not JSON compliant"):
+                await cdp.send("Test.invalid", timeout=invalid)
+        assert cdp._sync._owner is browser._sync
+        assert browser._sync._owned_cdp_sessions == [cdp._sync]
         await assert_yields(cdp.detach)
+        assert browser._sync._owned_cdp_sessions == []
+        assert browser._sync._core.calls == [
+            ("attach",),
+            ("claim",),
+            ("send", "Runtime.enable", {"includeCommandLineAPI": True}, 0),
+            ("send", "Test.delay", {}, 1001),
+            ("send", "Test.timeout", {}, 0.5),
+            ("detach",),
+        ]
         await assert_yields(lambda: tracing.start(snapshots=True))
         await assert_yields(lambda: tracing.stop(path="/tmp/trace.zip"))
         await assert_yields(lambda: tracing.start_chunk(title="chunk"))
         await assert_yields(lambda: tracing.stop_chunk(path="/tmp/chunk.zip"))
         await assert_yields(lambda: tracing.group("group", location={"file": "test.py"}))
         await assert_yields(tracing.group_end)
-        assert await assert_yields(browser.new_browser_cdp_session) is browser_cdp
         await assert_yields(lambda: browser.start_tracing(path="/tmp/browser.trace", screenshots=True))
         assert await assert_yields(browser.stop_tracing) == b"trace"
         assert await assert_yields(lambda: browser.bind("debug", port=9222)) is browser_bind
@@ -36272,15 +36613,12 @@ def test_async_skyvern_artifact_cdp_frame_helpers_yield_event_loop():
             "download.delete",
             "download.cancel",
             "filechooser.set_files",
-            "cdp.send",
-            "cdp.detach",
             "tracing.start",
             "tracing.stop",
             "tracing.start_chunk",
             "tracing.stop_chunk",
             "tracing.group",
             "tracing.group_end",
-            "browser.new_browser_cdp_session",
             "browser.start_tracing",
             "browser.stop_tracing",
             "browser.bind",
@@ -37982,8 +38320,12 @@ def test_remove_listener_cancels_page_and_context_once_by_original_callback(page
 
     page.on("console", duplicate_page_console)
     page.on("console", duplicate_page_console)
+    dispatched = threading.Event()
+    page.once("console", lambda _: dispatched.set())
     page.evaluate("() => console.log('deduped-page-listener')")
-    assert wait_until(lambda: duplicate_page_seen) == ["deduped-page-listener"]
+    assert dispatched.wait(5)
+    assert duplicate_page_seen == ["deduped-page-listener"]
+    page.remove_listener("console", duplicate_page_console)
 
     duplicate_context_seen: list[str] = []
 
@@ -37992,8 +38334,38 @@ def test_remove_listener_cancels_page_and_context_once_by_original_callback(page
 
     page.context.on("console", duplicate_context_console)
     page.context.on("console", duplicate_context_console)
+    dispatched = threading.Event()
+    page.context.once("console", lambda _: dispatched.set())
     page.evaluate("() => console.log('deduped-context-listener')")
-    assert wait_until(lambda: duplicate_context_seen) == ["deduped-context-listener"]
+    assert dispatched.wait(5)
+    assert duplicate_context_seen == ["deduped-context-listener"]
+    page.context.remove_listener("console", duplicate_context_console)
+
+    session = page.context.new_cdp_session(page)
+    session.send("Runtime.enable")
+    event = "Runtime.consoleAPICalled"
+    duplicates = []
+    once = []
+    finished = threading.Event()
+
+    def nested(message):
+        if message["args"][0]["value"] == 1:
+            session.send("Runtime.evaluate", {"expression": "console.log(2)"}, timeout=5000)
+            finished.set()
+
+    session.on(event, nested)
+    session.once(event, lambda message: once.append(message["args"][0]["value"]))
+    session.on(event, duplicates.append)
+    session.on(event, duplicates.append)
+    session.send("Runtime.evaluate", {"expression": "console.log(1)"})
+    assert finished.wait(5)
+    session.send("Runtime.evaluate", {"expression": "0"})
+    assert once == [1]
+    assert [item["args"][0]["value"] for item in duplicates] == [1, 1, 2, 2]
+    session.remove_listener(event, duplicates.append)
+    session.send("Runtime.evaluate", {"expression": "console.log(3)"})
+    assert len(duplicates) == 5
+    session.detach()
 
 
 def test_context_dialog_event_can_accept_prompt(browser):
@@ -42946,14 +43318,16 @@ def test_async_event_handlers_dedupe_and_remove_once_by_original_callback():
 
             page_seen: list[str] = []
 
-            async def page_console(message):
-                await asyncio.sleep(0)
+            def page_console(message):
                 page_seen.append(message.text)
 
             page.on("console", page_console)
             page.on("console", page_console)
+            dispatched = asyncio.Event()
+            page.once("console", lambda _: dispatched.set())
             await page.evaluate("() => console.log('async-deduped-page')")
-            assert await wait_until_async(lambda: page_seen) == ["async-deduped-page"]
+            await asyncio.wait_for(dispatched.wait(), 5)
+            assert page_seen == ["async-deduped-page"]
             page.remove_listener("console", page_console)
 
             page_once_seen: list[str] = []
@@ -42977,14 +43351,16 @@ def test_async_event_handlers_dedupe_and_remove_once_by_original_callback():
 
             context_seen: list[str] = []
 
-            async def context_console(message):
-                await asyncio.sleep(0)
+            def context_console(message):
                 context_seen.append(message.text)
 
             context.on("console", context_console)
             context.on("console", context_console)
+            dispatched = asyncio.Event()
+            context.once("console", lambda _: dispatched.set())
             await page.evaluate("() => console.log('async-deduped-context')")
-            assert await wait_until_async(lambda: context_seen) == ["async-deduped-context"]
+            await asyncio.wait_for(dispatched.wait(), 5)
+            assert context_seen == ["async-deduped-context"]
             context.remove_listener("console", context_console)
 
             context_once_seen: list[str] = []
@@ -43006,6 +43382,23 @@ def test_async_event_handlers_dedupe_and_remove_once_by_original_callback():
             await page.wait_for_timeout(100)
             assert context_once_seen == ["async-kept-context-once"]
 
+            session = await context.new_cdp_session(page)
+            await session.send("Runtime.enable")
+            calls = []
+            event = "Runtime.consoleAPICalled"
+            shared = []
+            session.on(event, shared.append)
+            session.once(event, shared.append)
+            session.on(event, calls.append)
+            session.on(event, lambda _: calls.append("middle"))
+            session.once(event, lambda _: calls.append("once"))
+            session.on(event, calls.append)
+            session.remove_listener(event, calls.append)
+            await session.send("Runtime.evaluate", {"expression": "console.log(1); console.log(2)"})
+            assert [c["args"][0]["value"] for c in shared] == [1, 1, 2]
+            assert [c if isinstance(c, str) else c["args"][0]["value"] for c in calls] == [
+                1, "middle", "once", 2, "middle",
+            ]
             await browser.close()
 
     asyncio.run(run())
@@ -49685,6 +50078,7 @@ def test_async_context_tracing_writes_trace_zip(tmp_path: Path):
             page = await context.new_page()
 
             await context.tracing.start(sources=True)
+            assert not browser._sync._owned_cdp_sessions
             await page.set_content("<title>Async Trace</title><main>trace</main>")
             await page.evaluate("() => document.body.dataset.traced = 'yes'")
             await context.tracing.stop(path=trace_path)
