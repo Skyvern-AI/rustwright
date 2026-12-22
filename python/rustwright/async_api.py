@@ -3717,12 +3717,7 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
             image_type=type,
             quality=quality,
         )
-        normalized_clip = self._sync._normalize_screenshot_clip(
-            clip,
-            method="Page.screenshot",
-            full_page=normalized_full_page,
-            scale="device",
-        )
+        normalized_clip = self._sync._normalize_screenshot_clip(clip, method="Page.screenshot")
         return await _await_native_method(
             "Page.screenshot",
             self._sync._core.screenshot_async(
@@ -3735,6 +3730,8 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
                 image_type,
                 normalized_quality,
                 normalized_omit_background,
+                self._sync._screenshot_viewport(),
+                self._sync._has_touch,
             )
         )
 
