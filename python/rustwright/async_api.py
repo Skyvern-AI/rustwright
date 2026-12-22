@@ -143,7 +143,6 @@ from ._async_generated import (
 )
 
 
-_DEFAULT_ASYNCIO_TO_THREAD = asyncio.to_thread
 _ASYNC_CLOSE_OWNER: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "_rustwright_async_close_owner", default=None
 )
@@ -201,6 +200,19 @@ def async_executor_info() -> dict[str, Any]:
         "owned": owns_executor,
         "max_workers": getattr(executor, "_max_workers", None),
     }
+
+
+def _copy_worker_outcome(source: asyncio.Future[Any], target: asyncio.Future[Any]) -> None:
+    if target.cancelled():
+        return
+    if source.cancelled():
+        target.cancel()
+    elif (error := source.exception()) is not None:
+        target.set_exception(error)
+    else:
+        target.set_result(source.result())
+
+
 async def _run_sync_call(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
     with _ASYNC_EXECUTOR_LOCK:
         executor = _ASYNC_EXECUTOR
@@ -224,13 +236,24 @@ async def _run_sync_call(func: Callable[..., Any], /, *args: Any, **kwargs: Any)
                     owner._rustwright_async_close_sync_owner = None
                     condition.notify_all()
 
-    if executor is None:
-        return await _DEFAULT_ASYNCIO_TO_THREAD(call)
-
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
     wrapped_call = functools.partial(ctx.run, call)
-    return await loop.run_in_executor(executor, wrapped_call)
+    future = loop.run_in_executor(executor, wrapped_call)
+    try:
+        if future.done():
+            # CPython 3.13.12+ and 3.14.3+ can complete executor futures inline.
+            # Requeue the outcome so the worker's event callbacks run first.
+            source = future
+            if not source.cancelled():
+                # The loop may close before the copy runs.
+                source.exception()
+            future = loop.create_future()
+            loop.call_soon(_copy_worker_outcome, source, future)
+            del source
+        return await future
+    finally:
+        del future
 
 
 async def _await_native(awaitable: Any) -> Any:
