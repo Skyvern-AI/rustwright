@@ -4,6 +4,13 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- The remote-browser guide (`docs/REMOTE_BROWSERS.md`) now has an example for a
+  hosted browser endpoint: a complete `wss://` URL with a path and a query goes
+  to `connect_over_cdp()` unchanged, and the token stays in an environment
+  variable. Thanks to @laotoutou
+
 ### Changed
 
 - Python: `page.console_messages()` returns up to the last 200 messages and

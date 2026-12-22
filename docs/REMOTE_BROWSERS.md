@@ -20,6 +20,27 @@ async with async_playwright() as playwright:
     browser = await playwright.chromium.connect_over_cdp("http://browser:9222")
 ```
 
+A hosted browser service often gives a complete `wss://` URL with its own path
+and query, for example an access token. Pass that URL to `connect_over_cdp()`
+unchanged. Read it from an environment variable, so that the token is not in
+the source code:
+
+```python
+import os
+
+from rustwright.sync_api import sync_playwright
+
+with sync_playwright() as playwright:
+    browser = playwright.chromium.connect_over_cdp(os.environ["CDP_WS_URL"])
+    context = browser.contexts[0]
+    page = context.pages[0] if context.pages else context.new_page()
+    page.goto("https://example.com")
+    print(page.title())
+```
+
+If the connection fails, the error message of Rustwright does not contain the
+query of the URL (see [Troubleshooting](#troubleshooting)).
+
 `BrowserType.connect()` is intentionally unsupported. It rejects every endpoint
 before network I/O. This is a breaking change for Rustwright 0.3.0. Replace:
 
