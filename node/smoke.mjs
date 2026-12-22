@@ -50,6 +50,7 @@ function isTimeout(error, message) {
 
 // Navigation calls, waiters, and the TimeoutError of each call that runs out of time.
 async function checkNavigation(browser) {
+  check(/^\d+\./.test(browser.version()), 'version() must start with the major version number');
   const site = await listen('site');
   const page = await browser.newPage();
   try {
@@ -352,6 +353,26 @@ try {
   const after = await page.textContent('#message');
   const value = await page.evaluate(() => document.querySelector('#name').value);
   const screenshot = await page.screenshot({ path: screenshotPath });
+  const background = await context.newPage({ background: true });
+  await background.evaluate(() => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    host.attachShadow({ mode: 'open' }).innerHTML = '<span>inside</span>';
+  });
+  check(!(await background.content()).includes('<span>inside</span>'), 'default content must omit shadow roots');
+  const shadow = await background.content({ includeShadow: true });
+  check(shadow.includes('<template shadowrootmode="open"><span>inside</span></template>'), 'open shadow root missing');
+  const webp = await background.screenshot({ type: 'webp', quality: undefined });
+  check(webp.toString('ascii', 0, 4) === 'RIFF' && webp.toString('ascii', 8, 12) === 'WEBP', 'invalid WebP header');
+  for (const [quality, expected] of [
+    [null, 'object'], [true, 'boolean'], ['80', 'string'], [4.5, 'float 4.5'], [NaN, 'float NaN']
+  ]) {
+    const error = await messageOfFailure(background.screenshot({ type: 'webp', quality }));
+    check(error === 'quality: expected integer, got ' + expected, 'unexpected quality error: ' + error);
+  }
+  const invalid = await messageOfFailure(background.screenshot({ type: 'webp', quality: 101 }));
+  check(invalid.includes('Expected options.quality to be between 0 and 100'), 'out-of-range quality was accepted');
+  await background.close();
   const contextPages = context.pages().length;
   await context.close();
   await checkContexts(browser);

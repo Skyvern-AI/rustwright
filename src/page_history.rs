@@ -117,7 +117,7 @@ impl Record {
                     ]),
                     text,
                 };
-                (Kind::Error, key, params.clone())
+                (Kind::Error, key, super::page_error_payload(event)?)
             }
             _ => return None,
         };

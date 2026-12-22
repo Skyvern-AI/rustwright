@@ -3,6 +3,7 @@
 
 export declare class Browser {
   close(): Promise<void>
+  version(): string
   wsEndpoint(): string
   isConnected(): boolean
   newContext(optionsJson?: string | undefined | null): Promise<BrowserContext>
@@ -10,7 +11,7 @@ export declare class Browser {
 }
 
 export declare class BrowserContext {
-  newPage(): Promise<Page>
+  newPage(background?: boolean | undefined | null): Promise<Page>
   pages(timeout?: number | undefined | null): Promise<Array<Page>>
   cookies(urls: Array<string>): Promise<string>
   cookiesForClear(): Promise<string>
@@ -54,6 +55,7 @@ export declare class Page {
   watchNavigations(timeout?: number | undefined | null): NavigationWatcher
   click(selector: string, timeout?: number | undefined | null): Promise<void>
   fill(selector: string, value: string, timeout?: number | undefined | null): Promise<void>
+  content(includeShadow?: boolean | undefined | null): Promise<string>
   title(timeout?: number | undefined | null): Promise<string>
   textContent(selector: string, timeout?: number | undefined | null): Promise<string | null>
   evaluate(expression: string, argJson?: string | undefined | null, timeout?: number | undefined | null): Promise<string>

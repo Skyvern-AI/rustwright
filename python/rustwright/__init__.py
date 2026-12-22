@@ -28,6 +28,7 @@ if _TYPE_CHECKING:
         TimeoutError,
         UnknownOutcomeError,
         Video,
+        WebStorage,
         expect,
         sync_playwright,
     )
@@ -53,6 +54,7 @@ __all__ = [
     "TimeoutError",
     "UnknownOutcomeError",
     "Video",
+    "WebStorage",
     "backend_marker",
     "enable_playwright_compat",
     "expect",

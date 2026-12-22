@@ -37,13 +37,13 @@ swap is a one-line import change:
 
 Currently bridged: `chromium.launch()`, `chromium.connectOverCDP()`,
 `browser.newContext()`, `browser.newPage()`, `browser.contexts()`,
-`browser.isConnected()`, `browser.close()`, `context.newPage()`,
+`browser.isConnected()`, `browser.version()`, `browser.close()`, `context.newPage()`,
 `context.pages()`, `context.cookies()`, `context.addCookies()`,
 `context.clearCookies()`, `context.setOffline()`, `context.close()`,
 `page.goto()`, `page.reload()`, `page.goBack()`, `page.goForward()`,
 `page.url()`, `page.waitForLoadState()`, `page.waitForURL()`,
 `page.waitForTimeout()`, `page.click()`, `page.fill()`, `page.title()`,
-`page.textContent()`, `page.evaluate()`, `page.screenshot()`,
+`page.content()`, `page.textContent()`, `page.evaluate()`, `page.screenshot()`,
 `page.context()`, `page.close()`, and `errors.TimeoutError`.
 Not yet bridged: most context options, routes, downloads, tracing, workers,
 event waiters, JS handles, locators as first-class objects, Firefox, and WebKit.

@@ -55,6 +55,7 @@ ASYNC_TO_SYNC_CLASS = {
     "AsyncAPIRequest": "APIRequest",
     "AsyncAPIRequestContext": "APIRequestContext",
     "AsyncWebSocketRoute": "WebSocketRoute",
+    "AsyncWebStorage": "WebStorage",
     "AsyncWorker": "Worker",
 }
 
@@ -94,6 +95,7 @@ GENERATED_METHODS = {
     "AsyncAPIRequest": ("new_context",),
     "AsyncAPIRequestContext": ("storage_state", "dispose"),
     "AsyncWebSocketRoute": ("close",),
+    "AsyncWebStorage": ("items", "get_item", "set_item", "remove_item", "clear"),
     "AsyncWorker": ("evaluate", "evaluate_handle"),
 }
 
@@ -704,7 +706,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Pattern, Union
 
-from .sync_api import DebuggerLocation
+from .sync_api import DebuggerLocation, WebStorageItem
 
 
 async def _generated_run_sync_call(func: Any, /, *args: Any, **kwargs: Any) -> Any:

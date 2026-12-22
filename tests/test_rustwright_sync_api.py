@@ -2295,6 +2295,8 @@ def slow_attach_cdp_server():
         method = command.get("method")
         if method == "Target.getBrowserContexts":
             return {"browserContextIds": []}
+        if method == "Target.createBrowserContext":
+            return {"browserContextId": f"context-{command['id']}"}
         if method == "Target.getTargets":
             return {"targetInfos": list(state.get("target_infos", []))}
         if method == "Target.createTarget":
@@ -2306,7 +2308,11 @@ def slow_attach_cdp_server():
                 return {"sessionId": f"reader-{command['id']}"}
             target_id = command.get("params", {}).get("targetId")
             return {"sessionId": f"session-{target_id}"}
+        if method == "Page.createIsolatedWorld" and "document_html" in state:
+            return {"executionContextId": 71}
         if method == "Runtime.evaluate":
+            if command["params"].get("contextId") == 71 and "document_html" in state:
+                return {"result": {"type": "string", "value": state["document_html"]}}
             expression = str(command.get("params", {}).get("expression") or "")
             if "document.querySelectorAll('iframe,frame')" in expression:
                 entries = (
@@ -2403,6 +2409,14 @@ def slow_attach_cdp_server():
                 session = command.get("sessionId", "")
                 private = session == "tracking" or session.startswith("reader-")
                 state["private_commands" if private else "commands"].append(command)
+                if (
+                    state.get("destroy_world")
+                    and command["method"] == "Runtime.evaluate"
+                    and command["params"].get("contextId") == 71
+                ):
+                    error = {"code": -32000, "message": "Execution context was destroyed."}
+                    emit({"id": command["id"], "error": error})
+                    continue
                 if command.get("method") == "Target.createTarget":
                     target_counter += 1
                 result = result_for(command, target_counter)
@@ -4609,6 +4623,10 @@ def test_page_close_owned_context_only_for_browser_new_page(playwright):
     try:
         owned_page = browser.new_page()
         owned_context = owned_page.context
+        with pytest.raises(Error, match=r"^Please use browser\.new_context\(\)$"):
+            owned_context.new_page(background=True)
+        with pytest.raises(Error, match=r"^Please use browser\.new_context\(\)$"):
+            owned_context.new_page(background="yes")
         owned_context_close_events = []
         owned_context.on("close", owned_context_close_events.append)
         owned_page.close()
@@ -5814,6 +5832,9 @@ def test_browser_cdp_session_send_after_browser_close_matches_playwright(page):
 def test_browser_version_and_type_are_playwright_style_properties(browser):
     assert re.fullmatch(r"\d+(?:\.\d+){3}", browser.version)
     assert browser.browser_type.name == "chromium"
+    version = browser.version
+    browser.close()
+    assert browser.version == version
 
 
 def test_context_cdp_session_sends_page_command(page):
@@ -11643,10 +11664,13 @@ def test_page_route_from_har_update_records_on_page_close(page, http_server, tmp
 
 
 def test_set_content_and_content(page):
-    page.set_content("<html><head><title>Set</title></head><body><main id='app'>Ready</main></body></html>")
+    root = '<html lang="en"><head><title>Set</title></head><body><main id="app">Ready</main></body></html>'
+    page.set_content(f"<!DOCTYPE html><!--before-->{root}<!--after-->")
 
     assert page.title() == "Set"
-    assert "Ready" in page.content()
+    page.set_default_timeout(1)
+    assert page.content() == page.main_frame.content() == f"<!DOCTYPE html>{root}"
+    assert page.content(include_shadow=True) == page.content()
 
 
 def test_set_content_replaces_non_html_documents_and_discovers_frames(page, http_server):
@@ -20308,7 +20332,10 @@ def test_page_clock_controls_date_and_timers(page):
     timer_page.close()
 
 
-def test_clock_auto_install_before_explicit_install_matches_playwright(page):
+def test_clock_auto_install_before_explicit_install_matches_playwright(browser, request):
+    context = browser.new_context()
+    request.addfinalizer(context.close)
+    page = context.new_page()
     page.clock.resume()
     resumed = page.evaluate(
         """() => ({
@@ -20323,7 +20350,7 @@ def test_clock_auto_install_before_explicit_install_matches_playwright(page):
     assert_near(resumed["perf"], resumed["now"], 100)
     assert_near(resumed["origin"], 0, 100)
 
-    pause_page = page.context.new_page()
+    pause_page = context.new_page()
     try:
         pause_page.clock.pause_at("2020-01-01T00:00:00Z")
         paused = pause_page.evaluate(
@@ -20343,7 +20370,7 @@ def test_clock_auto_install_before_explicit_install_matches_playwright(page):
     finally:
         pause_page.close()
 
-    fast_forward_page = page.context.new_page()
+    fast_forward_page = context.new_page()
     try:
         fast_forward_page.clock.fast_forward(1000)
         fast_forwarded = fast_forward_page.evaluate(
@@ -20355,7 +20382,7 @@ def test_clock_auto_install_before_explicit_install_matches_playwright(page):
     finally:
         fast_forward_page.close()
 
-    run_for_page = page.context.new_page()
+    run_for_page = context.new_page()
     try:
         run_for_page.clock.run_for(1000)
         advanced = run_for_page.evaluate(
@@ -20367,7 +20394,7 @@ def test_clock_auto_install_before_explicit_install_matches_playwright(page):
     finally:
         run_for_page.close()
 
-    system_page = page.context.new_page()
+    system_page = context.new_page()
     try:
         system_page.clock.set_system_time("2020-01-01T00:00:00Z")
         system_time = system_page.evaluate(
@@ -20379,7 +20406,7 @@ def test_clock_auto_install_before_explicit_install_matches_playwright(page):
     finally:
         system_page.close()
 
-    fixed_page = page.context.new_page()
+    fixed_page = context.new_page()
     try:
         fixed_page.clock.set_fixed_time("2021-02-03T04:05:06Z")
         fixed_time = fixed_page.evaluate(
@@ -21208,7 +21235,7 @@ def test_frame_goto_returns_navigation_response(page, http_server):
 
 
 def test_frame_locator_scopes_locators_to_iframe_content(page):
-    child = '<button id="inside" title="Frame title action">Inside</button><div data-testid="marker">Frame Marker</div>'
+    child = '<!DOCTYPE html><button id="inside" title="Frame title action">Inside</button><div data-testid="marker">Frame Marker</div>'
     page.set_content(
         f"""
         <button id="outside">Outside</button>
@@ -21225,6 +21252,11 @@ def test_frame_locator_scopes_locators_to_iframe_content(page):
     from_locator = page.locator("#child-frame").content_frame
     assert from_locator is not None
     assert from_locator.locator("button").inner_text() == "Inside"
+    frame = page.frames[1]
+    frame.evaluate("document.body.attachShadow({mode: 'open'}).innerHTML = '<span>shadow</span>'")
+    assert frame.content().startswith("<!DOCTYPE html><html>")
+    assert "<span>shadow</span>" not in frame.content()
+    assert '<template shadowrootmode="open"><span>shadow</span></template>' in frame.content(include_shadow=True)
 
 
 def test_frame_locator_actions_resolve_in_the_child_frame_realm(page):
@@ -22827,6 +22859,7 @@ def test_page_route_web_socket_mocks_browser_socket(page):
 
     def handler(route):
         assert route.url == "ws://example.test/mock"
+        assert route.protocols == []
         route.send("server-ready")
 
         def on_message(message):
@@ -22996,7 +23029,9 @@ def test_route_web_socket_connect_to_server_proxies_messages(page, websocket_ser
     ws_url, connections = websocket_server
 
     def handler(route):
-        route.connect_to_server()
+        assert route.protocols == ["fallback", "chat"]
+        server = route.connect_to_server()
+        assert server.protocols == route.protocols
 
     page.route_web_socket("**/socket?proxy", handler)
     page.set_content("<main>proxy websocket</main>")
@@ -23404,6 +23439,16 @@ def test_context_service_workers_block_prevents_registration(browser, http_serve
         assert page.evaluate("async () => (await navigator.serviceWorker.getRegistrations()).length") == 0
         assert context.service_workers == []
         assert seen == []
+
+        errors = []
+        page.on("pageerror", errors.append)
+        page.set_content('<iframe sandbox="allow-scripts" srcdoc="<p>Preview</p>"></iframe>')
+        expect(page.frame_locator("iframe").locator("p")).to_have_text("Preview")
+        # Wait for the same listener to receive a later error before inspecting the list.
+        marker = "sandbox check complete"
+        page.evaluate("message => setTimeout(() => { throw new Error(message); }, 0)", marker)
+        assert wait_until(lambda: errors and str(errors[-1]) == marker)
+        assert [str(error) for error in errors] == [marker]
     finally:
         context.close()
 
@@ -27347,6 +27392,10 @@ def test_context_tracks_pages_and_options(browser):
     assert page.viewport_size == {"width": 500, "height": 300}
     assert page.evaluate("({ width: innerWidth, height: innerHeight })") == {"width": 500, "height": 300}
     assert page.evaluate("({ width: screen.width, height: screen.height })") == {"width": 500, "height": 300}
+    background = context.new_page(background=True)
+    background.set_content('<button onclick="this.textContent = 1">Click</button>')
+    background.locator("button").click()
+    assert background.locator("button").inner_text() == "1"
     context.close()
 
 
@@ -28596,6 +28645,32 @@ def test_context_cookies_filter_urls_and_clear_with_filters(browser, http_server
     context.close()
 
 
+def test_page_web_storage(page, http_server, direct_http_server):
+    local, session = page.local_storage, page.session_storage
+    assert page.local_storage is local and page.session_storage is session
+    page.goto(f"{http_server}/page")
+    page.evaluate("Storage.prototype.getItem = () => 'overridden'")
+    for storage, value in ((local, "local"), (session, "session")):
+        assert storage.get_item("missing") is None
+        storage.set_item("key", "")
+        assert storage.get_item("key") == ""
+        storage.set_item("key", value)
+        storage.set_item("other", "quoted ' value")
+        storage.remove_item("other")
+        assert storage.items() == [{"name": "key", "value": value}]
+    port, _ = direct_http_server
+    page.goto(f"http://127.0.0.1:{port}/")
+    assert local.items() == session.items() == []
+    page.goto(f"{http_server}/page")
+    assert local.get_item("key") == "local"
+    assert session.get_item("key") == "session"
+    local.clear()
+    assert local.items() == []
+    assert session.get_item("key") == "session"
+    session.clear()
+    assert session.items() == []
+
+
 def test_context_storage_state_includes_cookies_and_local_storage(browser, http_server, tmp_path: Path):
     context = browser.new_context()
     page = context.new_page()
@@ -29674,6 +29749,7 @@ def test_css_shadow_piercing_reaches_nested_open_roots_but_not_closed_roots(page
         """
     )
     assert page.evaluate("window.__closedRootHasTarget") is True
+    assert "shadowrootmode" not in page.content(include_shadow=True)
     assert {
         "unanchored": page.locator(selector).count(),
         "descendant": page.locator(f".host {selector}").count(),
@@ -29696,6 +29772,8 @@ def test_css_shadow_piercing_reaches_nested_open_roots_but_not_closed_roots(page
         "descendant": page.locator(f".host {selector}").count(),
         "chained": page.locator(".host").locator(selector).count(),
     } == {"unanchored": 1, "descendant": 1, "chained": 1}
+    assert "shadowrootmode" not in page.content()
+    assert page.content(include_shadow=True).count('<template shadowrootmode="open">') == 2
 
 
 def test_css_shadow_piercing_preserves_direct_child_combinators(page):
@@ -30439,9 +30517,49 @@ def test_screenshot_type_quality_and_path_extension_match_playwright(page, tmp_p
         "Page.screenshot: options.quality is unsupported for the png screenshots"
     )
 
+    assert page.screenshot(path=tmp_path / "image.JPE").startswith(b"\xff\xd8")
+    for name, mime in (("bad.foo", "null"), ("no-extension", "null"), ("bad.txt", "text/plain")):
+        with pytest.raises(Error) as exc_info:
+            page.screenshot(path=tmp_path / name)
+        assert exc_info.value.message == f'path: unsupported mime type "{mime}"'
     with pytest.raises(Error) as exc_info:
-        page.screenshot(path=str(tmp_path / "bad.foo"))
-    assert str(exc_info.value).splitlines()[0].startswith("Unsupported screenshot mime type for path")
+        page.screenshot(type="gif")
+    assert exc_info.value.message == "type: expected one of (png|jpeg|webp)"
+
+
+def test_webp_screenshots(page, tmp_path: Path):
+    page.set_content('<div style="width:80px;height:60px;background:red"></div>')
+    locator = page.locator("div")
+    handle = locator.element_handle()
+    assert handle is not None
+    for target, directory, options, expected in (
+        (page, "page", {}, b"VP8L"),
+        (page, "transparent", {"type": "webp", "omit_background": True}, b"VP8L"),
+        (locator, "locator", {"type": "webp"}, b"VP8L"),
+        (handle, "handle", {"quality": 100}, b"VP8L"),
+        (page, "lossy", {"quality": 0}, b"VP8 "),
+    ):
+        path = tmp_path / directory / "nested" / "capture.webp"
+        data = target.screenshot(path=path, **options)
+        assert path.read_bytes() == data
+        assert data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+        assert int.from_bytes(data[4:8], "little") + 8 == len(data)
+        offset = 12
+        chunks = []
+        while offset < len(data):
+            assert offset + 8 <= len(data)
+            chunks.append(data[offset:offset + 4])
+            size = int.from_bytes(data[offset + 4:offset + 8], "little")
+            offset += 8 + size + size % 2
+        assert offset == len(data)
+        assert [chunk for chunk in chunks if chunk in (b"VP8L", b"VP8 ")] == [expected]
+    for quality, expected in ((True, "boolean"), ("80", "string"), (3.5, "float 3.5")):
+        with pytest.raises(Error) as exc_info:
+            page.screenshot(type="webp", quality=quality)
+        assert exc_info.value.message == f"quality: expected integer, got {expected}"
+    for quality in (-1, 101, 10**100, -(10**100)):
+        with pytest.raises(Error, match="Expected options.quality to be between 0 and 100"):
+            page.screenshot(type="webp", quality=quality)
 
 
 def test_screenshot_scale_and_clip_match_playwright(browser):
@@ -34703,6 +34821,12 @@ def test_async_page_close_owned_context_only_for_browser_new_page():
             browser = await p.chromium.launch(headless=True)
             owned_page = await browser.new_page()
             owned_context = owned_page.context
+            with pytest.raises(Error, match=r"^Please use browser\.new_context\(\)$"):
+                await owned_context.new_page()
+            with pytest.raises(Error, match=r"^Please use browser\.new_context\(\)$"):
+                await owned_context.new_page(background="yes")
+            assert owned_page.local_storage is owned_page.local_storage
+            assert owned_page.session_storage is owned_page.session_storage
             owned_context_close_events = []
             owned_context.on("close", owned_context_close_events.append)
             await owned_page.close()
@@ -34830,8 +34954,7 @@ def test_async_unrelated_new_page_is_not_blocked_by_slow_attach(slow_attach_cdp_
 
 
 def test_fake_cdp_frame_lookup_preserves_fresh_routable_metadata(slow_attach_cdp_server):
-    # This synthetic transport test covers metadata precedence only. The forced-site-isolation
-    # process-swap test above is the real Chromium detach/adoption proof.
+    # The fake transport checks frame metadata and the commands sent to each session.
     endpoint, state = slow_attach_cdp_server
     adopted_url = "https://adopted.example.test/window"
     fresh_url = "https://fresh.example.test/navigated"
@@ -34848,6 +34971,9 @@ def test_fake_cdp_frame_lookup_preserves_fresh_routable_metadata(slow_attach_cdp
     with sync_playwright() as playwright:
         browser = playwright.chromium.connect_over_cdp(endpoint)
         page = browser.new_page()
+        version_reads = sum(cmd["method"] == "Browser.getVersion" for cmd in state["commands"])
+        assert browser.version == "120.0.0.0"
+        assert sum(cmd["method"] == "Browser.getVersion" for cmd in state["commands"]) == version_reads
         state["frame_owner_present"] = True
         state["withhold_iframe_file_chooser"] = True
         state["emit"](
@@ -34931,9 +35057,31 @@ def test_fake_cdp_frame_lookup_preserves_fresh_routable_metadata(slow_attach_cdp
         assert page.frame(url=stale_url) is None
         assert page.frame(name="stale-target-name") is None
 
+        state["document_html"] = "<html><head></head><body></body></html>"
+        start = len(state["commands"])
+        assert adopted.content() == state["document_html"]
+        assert adopted.content(include_shadow=True) == state["document_html"]
+        reads = {"Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate"}
+        methods = [
+            cmd["method"] for cmd in state["commands"][start:]
+            if cmd.get("sessionId") == "metadata-child-session" and cmd["method"] in reads
+        ]
+        assert methods == ["Page.createIsolatedWorld", "Runtime.evaluate", "Runtime.evaluate"]
         state["withhold_iframe_file_chooser"] = False
         for command in state["withheld_commands"]:
             state["respond"](command)
+
+        state["destroy_world"] = True
+        with pytest.raises(Error, match="Unable to retrieve content because the page is navigating and changing the content"):
+            page.content()
+        start = len(state["commands"])
+        with pytest.raises(Error, match="Execution context was destroyed"):
+            page.local_storage.set_item("key", "value")
+        writes = [
+            cmd for cmd in state["commands"][start:]
+            if cmd["method"] == "Runtime.evaluate" and cmd["params"].get("contextId") == 71
+        ]
+        assert len(writes) == 1
         browser.close()
 
 
@@ -35024,6 +35172,17 @@ def test_async_cancelled_create_target_response_closes_orphan_and_normal_page_su
             ]
             assert delivered_closes == []
 
+            context = await browser.new_context()
+            background = await context.new_page(background=True)
+            creates = [cmd["params"] for cmd in state["commands"] if cmd["method"] == "Target.createTarget"]
+            assert "background" not in creates[-2]
+            assert creates[-1]["background"] is True
+            await background.bring_to_front()
+            assert any(
+                cmd["method"] == "Page.bringToFront" and cmd.get("sessionId") == f"session-{background._sync._target_id}"
+                for cmd in state["commands"]
+            )
+            await background.close()
             await page.close()
             await browser.close()
 
@@ -37882,9 +38041,16 @@ def test_context_weberror_event_wraps_page_error(browser):
 
     context.on("weberror", lambda web_error: seen.append(web_error))
     with context.expect_event("weberror", lambda web_error: "context boom" in str(web_error.error)) as error_info:
-        page.evaluate("() => setTimeout(() => { throw new Error('context boom'); }, 0)")
+        page.set_content(
+            "<script>\nsetTimeout(() => { throw new Error('context boom'); }, 0);\n//# sourceURL=boom.js\n</script>"
+        )
 
     web_error = error_info.value
+    assert web_error.location["url"].endswith("boom.js")
+    assert web_error.location["line"] == 1
+    assert web_error.location["column"] > 0
+    web_error.location["line"] = 99
+    assert web_error.location["line"] == 1
     assert web_error.error.args == ("context boom",)
     assert web_error.page is page
     assert wait_until(lambda: [item for item in seen if "context boom" in str(item.error)])[0].page is page

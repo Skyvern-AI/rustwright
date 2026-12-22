@@ -325,6 +325,17 @@ class SourceLocation(TypedDict):
     columnNumber: int
 
 
+class WebStorageItem(TypedDict):
+    name: str
+    value: str
+
+
+class WebErrorLocation(TypedDict):
+    url: str
+    line: int
+    column: int
+
+
 class DebuggerLocation(TypedDict, total=False):
     file: str
     line: Optional[int]
@@ -351,6 +362,8 @@ for _typed_dict in (
     PdfMargins,
     ResourceTiming,
     SourceLocation,
+    WebStorageItem,
+    WebErrorLocation,
     DebuggerLocation,
     DebuggerPausedDetails,
 ):
@@ -359,7 +372,12 @@ for _typed_dict in (
 
 _SERVICE_WORKERS_BLOCK_SCRIPT = """
 void function() {
-  const container = navigator.serviceWorker;
+  let container;
+  try {
+    container = navigator.serviceWorker;
+  } catch {
+    return;
+  }
   if (!container) return;
   const pending = function() { return new Promise(() => {}); };
   const noRegistrations = function() { return Promise.resolve([]); };
@@ -3363,19 +3381,6 @@ def _ensure_parent_directory(path: str | bytes | Path) -> None:
             pass
 
 
-def _screenshot_type_from_path(path: Optional[str]) -> Optional[str]:
-    if path is None:
-        return None
-    suffix = Path(path).suffix.lower()
-    if suffix == ".png":
-        return "png"
-    if suffix in {".jpg", ".jpeg"}:
-        return "jpeg"
-    if suffix:
-        raise Error(f'Unsupported screenshot mime type for path "{path}": None')
-    return None
-
-
 def _normalize_screenshot_options(
     *,
     method: str,
@@ -3383,17 +3388,19 @@ def _normalize_screenshot_options(
     image_type: Optional[str],
     quality: Any,
 ) -> tuple[str, Optional[int]]:
-    normalized_type = str(image_type or _screenshot_type_from_path(path) or "png")
-    if normalized_type not in {"png", "jpeg"}:
-        raise Error(f"{method}: type: expected one of (png|jpeg)")
-    if quality is None:
-        return normalized_type, None
-    normalized_quality = _normalize_integer_option(quality, method=method, name="quality")
-    if normalized_type == "png":
-        raise Error(f"{method}: options.quality is unsupported for the png screenshots")
-    if normalized_quality < 0 or normalized_quality > 100:
-        raise Error(f"{method}: Expected options.quality to be between 0 and 100 (inclusive), got {normalized_quality}")
-    return normalized_type, normalized_quality
+    if quality is not None:
+        if isinstance(quality, bool) or not isinstance(quality, (int, float)):
+            raise Error(f"quality: expected integer, got {_playwright_type_name(quality)}")
+        try:
+            quality = str(quality)
+        except ValueError:
+            # Python can limit the number of digits in an integer converted to decimal.
+            quality = "integer too large to display"
+    result = _call(_rustwright._screenshot_options, method, path, str(image_type) if image_type else None, quality)
+    if result is None:
+        mime = _api.mimetypes.guess_type(str(path))[0]
+        raise Error(f'path: unsupported mime type "{mime or "null"}"')
+    return result
 
 
 def _normalize_screenshot_scale(method: str, value: Any) -> str:
@@ -4268,6 +4275,43 @@ class Debugger(_EventEmitter):
         self.resume()
 
 
+class WebStorage:
+    """Access the current main document's local or session storage."""
+
+    def __init__(self, page: "Page", *, session: bool):
+        self._page = page
+        self._session = session
+
+    def _call(self, operation: str, name: str = "", value: str = "") -> Any:
+        method = f"WebStorage.{operation}"
+        name = _normalize_string_option(name, method=method, name="name")
+        value = _normalize_string_option(value, method=method, name="value")
+        result = _call_with_method_prefix(
+            method, self._page._core.web_storage, self._session, operation, name, value
+        )
+        return json.loads(result)
+
+    def items(self) -> list[WebStorageItem]:
+        """Return all stored name and value pairs."""
+        return self._call("items")
+
+    def get_item(self, name: str) -> Optional[str]:
+        """Return the stored value, or None if the name is absent."""
+        return self._call("get_item", name)
+
+    def set_item(self, name: str, value: str) -> None:
+        """Set or replace a stored value."""
+        self._call("set_item", name, value)
+
+    def remove_item(self, name: str) -> None:
+        """Remove the item if it exists."""
+        self._call("remove_item", name)
+
+    def clear(self) -> None:
+        """Remove all items."""
+        self._call("clear")
+
+
 class WebError(_EventEmitter):
     def __init__(self, error: Error, page: Optional["Page"] = None):
         self._error = error
@@ -4276,6 +4320,11 @@ class WebError(_EventEmitter):
     @property
     def error(self) -> Error:
         return self._error
+
+    @property
+    def location(self) -> WebErrorLocation:
+        """Return the URL and zero-based line and column of the error."""
+        return self._error._location.copy()
 
     @property
     def page(self) -> Optional["Page"]:
@@ -8421,6 +8470,7 @@ def _page_error_from_payload(payload: dict[str, Any]) -> Error:
     description = exception.get("description") or exception.get("value") or details.get("text") or "Page error"
     text = _page_error_message_from_description(description)
     error = Error(text)
+    setattr(error, "_location", payload["location"])
     setattr(error, "stack", str(description))
     setattr(error, "name", str(exception.get("className") or "Error"))
     return error
@@ -11995,6 +12045,7 @@ class Browser:
         except Exception:
             context.close()
             raise
+        context._owned_by_page = True
         page._owns_context = True
         page._rustwright_sync_close_default_context_cleaned = False
         return page
@@ -13372,6 +13423,7 @@ class BrowserContext:
         self._base_url = _option_value(self._options, "base_url", "baseURL") or None
         self._slow_mo_ms = browser._slow_mo_ms if browser is not None else 0.0
         self._pages: list[Page] = []
+        self._owned_by_page = False
         self._init_scripts: list[str] = []
         self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
         self._routes: list[_RouteRegistration] = []
@@ -13611,11 +13663,13 @@ class BrowserContext:
     def debugger(self) -> Debugger:
         return self._debugger
 
-    def new_page(self) -> "Page":
-        return self._new_page(method="BrowserContext.new_page")
-
+    def new_page(self, *, background: Optional[bool] = None) -> "Page":
+        """Open a new page. Set background to True to keep the current tab selected."""
+        return self._new_page(method="BrowserContext.new_page", background=background)
 
     def _begin_page_creation(self, *, method: str) -> None:
+        if self._owned_by_page:
+            raise Error("Please use browser.new_context()")
         current_thread = threading.get_ident()
         browser_condition = getattr(self._browser, "_rustwright_sync_close_condition", None)
         if browser_condition is not None:
@@ -13696,19 +13750,20 @@ class BrowserContext:
             self._rustwright_sync_close_error = None
             return True
 
-    def _new_page(self, *, method: str) -> "Page":
+    def _new_page(self, *, method: str, background: Optional[bool] = None) -> "Page":
         self._begin_page_creation(method=method)
         page: Optional[Page] = None
         registered = False
         try:
+            options = {"background": True} if _normalize_action_boolean(background, method=method, name="background") else {}
             if self._core is None:
                 if self._browser is None:
                     raise Error("persistent context is not attached to a browser")
-                core = _call(self._browser._core.new_page)
+                core = _call(self._browser._core.new_page, **options)
                 self._remember_persistent_context_id_from_core(core)
                 page = Page(core, context=self)
             else:
-                page = Page(_call(self._core.new_page), context=self)
+                page = Page(_call(self._core.new_page, **options), context=self)
             page._apply_options(self._options, method=method, fresh_page=True)
             if self._core is None and self._browser is not None:
                 self._install_default_context_proxy_route(page)
@@ -15362,8 +15417,16 @@ class Frame(_EventEmitter):
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.dispatch_event")
         self._selector_locator(selector, {"strict": strict}).dispatch_event(type, event_init, timeout=timeout)
 
-    def content(self) -> str:
-        return str(self.evaluate("() => document.documentElement.outerHTML"))
+    def content(self, *, include_shadow: Optional[bool] = None) -> str:
+        """Return the frame HTML, optionally including open shadow roots as templates."""
+        shadow = _normalize_action_boolean(include_shadow, method="Frame.content", name="include_shadow")
+        if self._detached:
+            raise Error("Frame.content: Frame was detached")
+        path = None if self._is_main or self._frame_id else _json(self._wrap_spec(_selector_spec(":root")))
+        return _call_with_method_prefix(
+            "Frame.content", self._page._core.content, bool(shadow),
+            None if self._is_main else self._frame_id, path,
+        )
 
     def title(self) -> str:
         return str(self.evaluate("() => document.title"))
@@ -16526,6 +16589,16 @@ class Page:
     @property
     def viewport_size(self) -> Optional[dict[str, int]]:
         return None if self._viewport_size is None else dict(self._viewport_size)
+
+    @functools.cached_property
+    def local_storage(self) -> WebStorage:
+        """Access local storage for the current origin."""
+        return WebStorage(self, session=False)
+
+    @functools.cached_property
+    def session_storage(self) -> WebStorage:
+        """Access session storage for the current origin and tab."""
+        return WebStorage(self, session=True)
 
     @property
     def main_frame(self) -> Frame:
@@ -19337,8 +19410,10 @@ class Page:
             raise TargetClosedError(f"Page.title: {_TARGET_CLOSED_MESSAGE}")
         return _call_with_method_prefix("Page.title", self._core.title, self._default_timeout)
 
-    def content(self) -> str:
-        return _call(self._core.content, self._default_timeout)
+    def content(self, *, include_shadow: Optional[bool] = None) -> str:
+        """Return the page HTML, optionally including open shadow roots as templates."""
+        shadow = _normalize_action_boolean(include_shadow, method="Page.content", name="include_shadow")
+        return _call_with_method_prefix("Page.content", self._core.content, bool(shadow))
 
     def locator(
         self,
@@ -20214,11 +20289,11 @@ class Page:
     def screenshot(
         self,
         *,
-        path: Optional[str] = None,
+        path: Optional[Union[str, Path]] = None,
         full_page: bool = False,
         clip: Optional[dict[str, float]] = None,
         timeout: Optional[float] = None,
-        type: Optional[str] = None,
+        type: Optional[Literal["jpeg", "png", "webp"]] = None,
         quality: Optional[int] = None,
         omit_background: Optional[bool] = None,
         style: Optional[str] = None,
@@ -20228,6 +20303,7 @@ class Page:
         caret: Optional[str] = None,
         scale: Optional[str] = None,
     ) -> bytes:
+        """Capture a PNG, JPEG, or WebP image. WebP is lossless at the default quality of 100."""
         return self._screenshot(
             None,
             path=path,
@@ -20534,7 +20610,7 @@ class Page:
             self._context._pages.remove(self)
 
     def bring_to_front(self) -> None:
-        self.evaluate("() => window.focus()")
+        _call_with_method_prefix("Page.bring_to_front", self._core.bring_to_front)
 
     def opener(self) -> Optional["Page"]:
         return self._opener
@@ -25151,8 +25227,8 @@ return true;
         self,
         *,
         timeout: Optional[float] = None,
-        type: Optional[str] = None,
-        path: Optional[str] = None,
+        type: Optional[Literal["jpeg", "png", "webp"]] = None,
+        path: Optional[Union[str, Path]] = None,
         quality: Optional[int] = None,
         omit_background: Optional[bool] = None,
         animations: Optional[str] = None,
@@ -26038,8 +26114,8 @@ class ElementHandle(_EventEmitter):
         self,
         *,
         timeout: Optional[float] = None,
-        type: Optional[str] = None,
-        path: Optional[str] = None,
+        type: Optional[Literal["jpeg", "png", "webp"]] = None,
+        path: Optional[Union[str, Path]] = None,
         quality: Optional[int] = None,
         omit_background: Optional[bool] = None,
         animations: Optional[str] = None,
@@ -27182,6 +27258,10 @@ class _WebSocketServerRoute(_EventEmitter):
         return self._url
 
     @property
+    def protocols(self) -> list[str]:
+        return list(self._protocols)
+
+    @property
     def protocol(self) -> str:
         return self._protocol
 
@@ -27346,6 +27426,11 @@ class WebSocketRoute(_EventEmitter):
     @property
     def url(self) -> str:
         return self._url
+
+    @property
+    def protocols(self) -> list[str]:
+        """Return the subprotocols the page requested, in order."""
+        return list(self._protocols)
 
     def connect_to_server(self) -> "WebSocketRoute":
         if self._server_route is None:
@@ -28959,10 +29044,13 @@ __all__ = [
     "Video",
     "ViewportSize",
     "WebError",
+    "WebErrorLocation",
     "expect",
     "sync_playwright",
     "WebSocket",
     "WebSocketRoute",
+    "WebStorage",
+    "WebStorageItem",
     "Worker",
     "backend_marker",
 ]

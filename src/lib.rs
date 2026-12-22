@@ -44,6 +44,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream};
 
+mod document;
 mod document_state;
 use document_state::{Documents, LoadState, NavigationKind, PageDocuments};
 #[cfg(any(feature = "python", test))]
@@ -3651,7 +3652,7 @@ mod tests {
             profile_dir: Mutex::new(None),
             owned: false,
             ws_endpoint: "ws://test.invalid".to_string(),
-            stealth_user_agent_override: Mutex::new(None),
+            identity: tokio::sync::OnceCell::new(),
             keyboard_platform: BrowserKeyboardPlatformState::default(),
             single_process_fallback: false,
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -5933,7 +5934,7 @@ multiline-compatible = """4.5.6"""
             profile_dir: Mutex::new(None),
             owned: false,
             ws_endpoint: "ws://test.invalid".to_string(),
-            stealth_user_agent_override: Mutex::new(None),
+            identity: tokio::sync::OnceCell::new(),
             keyboard_platform: BrowserKeyboardPlatformState::default(),
             single_process_fallback: false,
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -6093,7 +6094,7 @@ multiline-compatible = """4.5.6"""
             profile_dir: Mutex::new(None),
             owned: false,
             ws_endpoint: "ws://test.invalid".to_string(),
-            stealth_user_agent_override: Mutex::new(None),
+            identity: tokio::sync::OnceCell::new(),
             keyboard_platform: BrowserKeyboardPlatformState::default(),
             single_process_fallback: false,
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -6784,7 +6785,7 @@ multiline-compatible = """4.5.6"""
             profile_dir: Mutex::new(None),
             owned: false,
             ws_endpoint: "ws://test.invalid".to_string(),
-            stealth_user_agent_override: Mutex::new(None),
+            identity: tokio::sync::OnceCell::new(),
             keyboard_platform: BrowserKeyboardPlatformState::default(),
             single_process_fallback: false,
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -9882,7 +9883,7 @@ multiline-compatible = """4.5.6"""
                 profile_dir: Mutex::new(None),
                 owned: false,
                 ws_endpoint: "ws://test.invalid".to_string(),
-                stealth_user_agent_override: Mutex::new(None),
+                identity: tokio::sync::OnceCell::new(),
                 keyboard_platform: BrowserKeyboardPlatformState::default(),
                 single_process_fallback: false,
                 lifecycle: Arc::new(CloseLifecycle::new()),
@@ -9954,7 +9955,7 @@ multiline-compatible = """4.5.6"""
             profile_dir: Mutex::new(None),
             owned: false,
             ws_endpoint: "ws://test.invalid".to_string(),
-            stealth_user_agent_override: Mutex::new(None),
+            identity: tokio::sync::OnceCell::new(),
             keyboard_platform: BrowserKeyboardPlatformState::default(),
             single_process_fallback: false,
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -10609,7 +10610,7 @@ multiline-compatible = """4.5.6"""
             profile_dir: Mutex::new(None),
             owned: false,
             ws_endpoint: "ws://test.invalid".to_string(),
-            stealth_user_agent_override: Mutex::new(None),
+            identity: tokio::sync::OnceCell::new(),
             keyboard_platform: BrowserKeyboardPlatformState::default(),
             single_process_fallback: false,
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -10782,7 +10783,7 @@ multiline-compatible = """4.5.6"""
             profile_dir: Mutex::new(None),
             owned: false,
             ws_endpoint: "ws://test.invalid".to_string(),
-            stealth_user_agent_override: Mutex::new(None),
+            identity: tokio::sync::OnceCell::new(),
             keyboard_platform: BrowserKeyboardPlatformState::default(),
             single_process_fallback: false,
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -13455,7 +13456,7 @@ multiline-compatible = """4.5.6"""
             profile_dir: Mutex::new(None),
             owned: false,
             ws_endpoint: "ws://test.invalid".to_string(),
-            stealth_user_agent_override: Mutex::new(None),
+            identity: tokio::sync::OnceCell::new(),
             keyboard_platform: BrowserKeyboardPlatformState::default(),
             single_process_fallback: false,
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -14084,6 +14085,158 @@ return this.dataset.mainWorldOverride === "observed";
         })
         .await
         .expect("locator calls must finish");
+    }
+
+    #[tokio::test]
+    async fn document_resolution_does_not_read_the_parent_of_a_removed_frame() {
+        let mut harness = navigation_test_harness(16);
+        let page = Arc::clone(&harness.page);
+        start_page_frame_cache_tracking_without_listener(&page, 0, "page-session");
+        let path = json!({
+            "kind": "frame", "frame_selector": "#outer",
+            "inner": {"kind": "frame", "frame_selector": "#removed",
+                      "inner": {"kind": "css", "selector": ":root"}}
+        })
+        .to_string();
+        let timeout = Duration::from_secs(2);
+        let calls = async {
+            assert_eq!(
+                page.document_content(None, None, false, timeout)
+                    .await
+                    .unwrap(),
+                "main"
+            );
+            for (id, selector) in [(Some("removed"), None), (None, Some(path.as_str()))] {
+                let result = page.document_content(id, selector, true, timeout).await;
+                assert!(
+                    matches!(result, Err(RwError::Message(message)) if message == "Frame was detached")
+                );
+            }
+        };
+        let replies = async {
+            let tree = json!({"frameTree": {"frame": {"id": "main-frame"}, "childFrames": [
+                {"frame": {"id": "outer", "parentId": "main-frame"}}
+            ]}});
+            harness.reply_next("Page.getFrameTree", tree.clone()).await;
+            let first = harness.next_command("Page.createIsolatedWorld").await;
+            // An unrelated attachment changes ownership before the world is ready.
+            harness.page.frame_state.lock().unwrap().record_frame(
+                "sibling".into(),
+                Some("main-frame".into()),
+                None,
+                None,
+                "page-session".into(),
+            );
+            harness.reply(&first, json!({"executionContextId": 11}));
+            harness
+                .reply_next(
+                    "Page.createIsolatedWorld",
+                    json!({"executionContextId": 12}),
+                )
+                .await;
+            let read = harness.next_command("Runtime.evaluate").await;
+            assert_eq!(read["params"]["contextId"], 12);
+            harness.reply(
+                &read,
+                json!({"result": {"type": "string", "value": "main"}}),
+            );
+
+            harness.reply_next("Page.getFrameTree", tree).await;
+            harness.reply_frame_owner("outer", true).await;
+            let outer = harness.next_command("Page.createIsolatedWorld").await;
+            assert_eq!(outer["params"]["frameId"], "outer");
+            harness.reply(&outer, json!({"executionContextId": 13}));
+            harness
+                .reply_next_runtime_evaluation(
+                    json!({"result": {"type": "object", "subtype": "null", "value": null}}),
+                )
+                .await;
+        };
+        tokio::time::timeout(timeout, async { tokio::join!(calls, replies) })
+            .await
+            .expect("a missing child must fail without reading its parent");
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
+    async fn document_calls_retry_a_missing_world_but_never_replay_an_interrupted_write() {
+        let mut harness = navigation_test_harness(8);
+        warm_main_frame_cache(&harness.page);
+        let page = Arc::clone(&harness.page);
+        assert!(page.frame_state.lock().unwrap().cache_execution_context(
+            "main-frame",
+            "page-session",
+            json!(11),
+        ));
+
+        let html = "<!DOCTYPE html><html><head></head><body>new</body></html>";
+        let calls = async {
+            let content = page
+                .document_content(None, None, false, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(content, html);
+            let write = page.web_storage(false, "set_item", "key", "value").await;
+            assert!(matches!(write, Err(RwError::ExecutionContextDestroyed)));
+            let clear = page.web_storage(false, "clear", "", "").await;
+            assert!(
+                matches!(clear, Err(RwError::Cdp { message, .. }) if message == "Session detached")
+            );
+            page.target_closed.store(true, Ordering::SeqCst);
+            let closed = page.web_storage(false, "items", "", "").await;
+            assert!(matches!(
+                closed,
+                Err(RwError::TargetClosed(TargetClosedKind::Page))
+            ));
+        };
+        let replies = async {
+            for (old, new) in [(11, 12), (12, 13)] {
+                let refused = harness.next_command("Runtime.evaluate").await;
+                assert_eq!(refused["params"]["contextId"], old);
+                harness.reply_error(&refused, "Cannot find context with specified id");
+                let world = harness.next_command("Page.createIsolatedWorld").await;
+                assert_eq!(world["params"]["frameId"], "main-frame");
+                assert_eq!(world["params"]["worldName"], FRAME_UTILITY_WORLD_NAME);
+                harness.reply(&world, json!({"executionContextId": new}));
+
+                let retried = harness.next_command("Runtime.evaluate").await;
+                assert_eq!(retried["params"]["contextId"], new);
+                assert_eq!(
+                    retried["params"]["expression"],
+                    refused["params"]["expression"]
+                );
+                if new == 12 {
+                    harness.reply(
+                        &retried,
+                        json!({"result": {"type": "string", "value": html}}),
+                    );
+                } else {
+                    assert!(retried["params"]["expression"]
+                        .as_str()
+                        .unwrap()
+                        .contains("setItem"));
+                    harness.reply_error(&retried, "Execution context was destroyed.");
+                }
+            }
+            harness
+                .reply_next(
+                    "Page.createIsolatedWorld",
+                    json!({"executionContextId": 14}),
+                )
+                .await;
+            let clear = harness.next_command("Runtime.evaluate").await;
+            assert!(clear["params"]["expression"]
+                .as_str()
+                .unwrap()
+                .contains("clear()"));
+            harness.reply_error(&clear, "Session detached");
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(calls, replies)
+        })
+        .await
+        .expect("document calls must finish without another evaluation");
+        assert!(harness.try_next_command_any().is_none());
     }
 
     #[tokio::test]
@@ -15475,12 +15628,12 @@ return this.dataset.mainWorldOverride === "observed";
     async fn transient_prearm_timeout_retries_registration_and_later_locator_succeeds() {
         let mut harness = navigation_test_harness(32);
         warm_main_frame_cache(&harness.page);
-        *harness
+        harness
             .page
             .browser
-            .stealth_user_agent_override
-            .lock()
-            .unwrap() = Some(Value::Null);
+            .identity
+            .set(BrowserIdentity::default())
+            .unwrap();
 
         let registration_page = Arc::clone(&harness.page);
         let resolution_page = Arc::clone(&harness.page);
@@ -17987,12 +18140,12 @@ return this.dataset.mainWorldOverride === "observed";
         let mut harness = navigation_test_harness(4096);
         start_page_frame_cache_tracking(&harness.page, 0, "page-session");
         warm_main_frame_cache(&harness.page);
-        *harness
+        harness
             .page
             .browser
-            .stealth_user_agent_override
-            .lock()
-            .unwrap() = Some(Value::Null);
+            .identity
+            .set(BrowserIdentity::default())
+            .unwrap();
 
         harness.emit(json!({
             "sessionId": "page-session",
@@ -18248,12 +18401,12 @@ return this.dataset.mainWorldOverride === "observed";
         let mut harness = navigation_test_harness(16);
         start_page_frame_cache_tracking_without_listener(&harness.page, 0, "page-session");
         warm_main_frame_cache(&harness.page);
-        *harness
+        harness
             .page
             .browser
-            .stealth_user_agent_override
-            .lock()
-            .unwrap() = Some(Value::Null);
+            .identity
+            .set(BrowserIdentity::default())
+            .unwrap();
         harness.emit(json!({
             "sessionId": "page-session",
             "method": "Target.attachedToTarget",
@@ -32099,6 +32252,12 @@ async fn settle_write_status(
     }
 }
 
+#[derive(Debug, Default)]
+struct BrowserIdentity {
+    version: String,
+    user_agent_override: Value,
+}
+
 struct BrowserInner {
     runtime: OwnedRuntime,
     client: Arc<CdpClient>,
@@ -32107,7 +32266,7 @@ struct BrowserInner {
     profile_dir: Mutex<Option<TempDir>>,
     owned: bool,
     ws_endpoint: String,
-    stealth_user_agent_override: Mutex<Option<Value>>,
+    identity: tokio::sync::OnceCell<BrowserIdentity>,
     keyboard_platform: BrowserKeyboardPlatformState,
     single_process_fallback: bool,
     lifecycle: Arc<CloseLifecycle>,
@@ -32467,6 +32626,54 @@ where
 }
 
 impl BrowserInner {
+    async fn browser_identity(
+        &self,
+        queued: Option<PendingBrowserVersion>,
+    ) -> RwResult<&BrowserIdentity> {
+        self.identity
+            .get_or_try_init(|| async move {
+                let reply = match queued {
+                    Some(pending) => {
+                        pending
+                            .command?
+                            .wait_with_deadline(pending.deadline)
+                            .await?
+                    }
+                    None => {
+                        self.client
+                            .send(
+                                "Browser.getVersion",
+                                json!({}),
+                                None,
+                                Duration::from_secs(5),
+                            )
+                            .await?
+                    }
+                };
+                self.keyboard_platform.set_once_from_version(&reply);
+                let product = reply["product"].as_str().unwrap_or_default();
+                Ok(BrowserIdentity {
+                    version: product
+                        .split_once('/')
+                        .map_or(product, |(_, version)| version)
+                        .to_owned(),
+                    user_agent_override: reply["userAgent"]
+                        .as_str()
+                        .map(stealth_identity_override)
+                        .unwrap_or(Value::Null),
+                })
+            })
+            .await
+    }
+
+    fn version(&self) -> RwResult<String> {
+        let identity = match self.identity.get() {
+            Some(identity) => identity,
+            None => self.block_on(self.browser_identity(None))?,
+        };
+        Ok(identity.version.clone())
+    }
+
     fn ensure_open(&self) -> RwResult<()> {
         if self.lifecycle.is_closing_or_closed() {
             return Err(RwError::Closed);
@@ -36658,7 +36865,7 @@ impl PyBrowser {
     fn new_page_async(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let browser = Arc::clone(&self.inner);
         let runtime = browser.runtime.handle().clone();
-        let creation = runtime.spawn(create_page_async(browser, None));
+        let creation = runtime.spawn(create_page_async(browser, None, false));
         let creation_abort = creation.abort_handle();
         python_future_on(
             py,
@@ -36673,8 +36880,9 @@ impl PyBrowser {
         )
     }
 
-    fn new_page(&self) -> PyResult<PyPage> {
-        create_page(Arc::clone(&self.inner), None).map_err(py_err)
+    #[pyo3(signature = (background=false))]
+    fn new_page(&self, background: bool) -> PyResult<PyPage> {
+        create_page(Arc::clone(&self.inner), None, background).map_err(py_err)
     }
 
     #[pyo3(signature = (options_json=None))]
@@ -36754,25 +36962,7 @@ impl PyBrowser {
     }
 
     fn version(&self) -> PyResult<String> {
-        let browser = Arc::clone(&self.inner);
-        let result = browser
-            .block_on(async {
-                browser
-                    .client
-                    .send(
-                        "Browser.getVersion",
-                        json!({}),
-                        None,
-                        Duration::from_secs(5),
-                    )
-                    .await
-            })
-            .map_err(py_err)?;
-        let product = result["product"].as_str().unwrap_or_default();
-        Ok(product
-            .split_once('/')
-            .map_or(product, |(_, version)| version)
-            .to_string())
+        self.inner.version().map_err(py_err)
     }
 
     #[getter]
@@ -36881,19 +37071,22 @@ impl PyBrowserContext {
         self.inner.context_id.clone()
     }
 
-    fn new_page(&self) -> PyResult<PyPage> {
+    #[pyo3(signature = (background=false))]
+    fn new_page(&self, background: bool) -> PyResult<PyPage> {
         create_page(
             Arc::clone(&self.inner.browser),
             self.inner.context_id.clone(),
+            background,
         )
         .map_err(py_err)
     }
 
-    fn new_page_async(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (background=false))]
+    fn new_page_async(&self, py: Python<'_>, background: bool) -> PyResult<Py<PyAny>> {
         let browser = Arc::clone(&self.inner.browser);
         let runtime = browser.runtime.handle().clone();
         let context_id = self.inner.context_id.clone();
-        let creation = runtime.spawn(create_page_async(browser, context_id));
+        let creation = runtime.spawn(create_page_async(browser, context_id, background));
         let creation_abort = creation.abort_handle();
         python_future_on(
             py,
@@ -41706,6 +41899,82 @@ fn screenshot_clip_number(value: &Value, field: &str) -> RwResult<f64> {
         .ok_or_else(|| RwError::Message(format!("screenshot viewport clip missing {field}")))
 }
 
+fn screenshot_format<'a>(
+    path: Option<&str>,
+    image_type: Option<&'a str>,
+) -> RwResult<Option<&'a str>> {
+    match image_type {
+        Some(kind @ ("png" | "jpeg" | "webp")) => Ok(Some(kind)),
+        Some(_) => Err(RwError::InvalidInput(
+            "type: expected one of (png|jpeg|webp)".into(),
+        )),
+        None => Ok(match path {
+            None | Some("") => Some("png"),
+            Some(path) => match path
+                .rsplit_once('.')
+                .map(|(_, ext)| ext.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("jpg" | "jpeg" | "jpe") => Some("jpeg"),
+                Some("webp") => Some("webp"),
+                Some("png") => Some("png"),
+                _ => None,
+            },
+        }),
+    }
+}
+
+fn screenshot_quality(format: &str, quality: Option<&str>) -> RwResult<Option<u32>> {
+    let Some(value) = quality else {
+        return Ok(match format {
+            "webp" => Some(100),
+            "jpeg" => Some(80),
+            _ => None,
+        });
+    };
+    let number = value.parse::<f64>().unwrap_or(f64::INFINITY);
+    if (number.is_finite() && number.fract() != 0.0)
+        || matches!(
+            value,
+            "NaN" | "Infinity" | "-Infinity" | "nan" | "inf" | "-inf"
+        )
+    {
+        return Err(RwError::InvalidInput(format!(
+            "quality: expected integer, got float {value}"
+        )));
+    }
+    if format == "png" {
+        return Err(RwError::Message(
+            "options.quality is unsupported for the png screenshots".into(),
+        ));
+    }
+    if !(0.0..=100.0).contains(&number) {
+        return Err(RwError::Message(format!(
+            "Expected options.quality to be between 0 and 100 (inclusive), got {value}"
+        )));
+    }
+    Ok(Some(number as u32))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (method, path, image_type, quality))]
+fn _screenshot_options(
+    method: &str,
+    path: Option<&str>,
+    image_type: Option<&str>,
+    quality: Option<&str>,
+) -> PyResult<Option<(String, Option<u32>)>> {
+    let Some(format) = screenshot_format(path, image_type).map_err(py_err)? else {
+        return Ok(None);
+    };
+    let quality = screenshot_quality(format, quality).map_err(|err| match err {
+        RwError::Message(message) => PyValueError::new_err(format!("{method}: {message}")),
+        other => py_err(other),
+    })?;
+    Ok(Some((format.to_owned(), quality)))
+}
+
 fn screenshot_capture_params_json(
     image_type: &str,
     capture_beyond_viewport: bool,
@@ -46439,43 +46708,47 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .unwrap_or_default())
     }
 
-    #[pyo3(signature = (timeout_ms=None))]
-    fn content(&self, timeout_ms: Option<f64>) -> PyResult<String> {
-        let page = Arc::clone(&self.inner);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                let document = client
-                    .send(
-                        "DOM.getDocument",
-                        json!({ "depth": 0, "pierce": true }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                let node_id = document
-                    .pointer("/root/nodeId")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| {
-                        RwError::Message("CDP did not return a document node id".to_string())
-                    })?;
-                let outer = client
-                    .send(
-                        "DOM.getOuterHTML",
-                        json!({ "nodeId": node_id }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                Ok(outer
-                    .get("outerHTML")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .unwrap_or_default())
-            })
+    fn bring_to_front(&self) -> PyResult<()> {
+        let page = &self.inner;
+        page.browser
+            .block_on(page.browser.client.send(
+                "Page.bringToFront",
+                json!({}),
+                Some(&page.session_id),
+                DISABLED_ACTION_TIMEOUT,
+            ))
+            .map(|_| ())
+            .map_err(py_err)
+    }
+
+    #[pyo3(signature = (include_shadow=false, frame_id=None, frame_path=None))]
+    fn content(
+        &self,
+        include_shadow: bool,
+        frame_id: Option<&str>,
+        frame_path: Option<&str>,
+    ) -> PyResult<String> {
+        self.inner
+            .browser
+            .block_on(self.inner.document_content(
+                frame_id,
+                frame_path,
+                include_shadow,
+                DISABLED_ACTION_TIMEOUT,
+            ))
+            .map_err(py_err)
+    }
+
+    fn web_storage(
+        &self,
+        session: bool,
+        operation: &str,
+        name: &str,
+        value: &str,
+    ) -> PyResult<String> {
+        self.inner
+            .browser
+            .block_on(self.inner.web_storage(session, operation, name, value))
             .map_err(py_err)
     }
 
@@ -49680,7 +49953,7 @@ fn launch_chromium_with_options_cancellation(
                 profile_dir: Mutex::new(profile_dir),
                 owned: true,
                 ws_endpoint,
-                stealth_user_agent_override: Mutex::new(None),
+                identity: tokio::sync::OnceCell::new(),
                 keyboard_platform: BrowserKeyboardPlatformState::default(),
                 single_process_fallback,
                 lifecycle: Arc::new(CloseLifecycle::new()),
@@ -49946,7 +50219,7 @@ fn connect_browser_over_cdp_cancelable(
         profile_dir: Mutex::new(None),
         owned: false,
         ws_endpoint,
-        stealth_user_agent_override: Mutex::new(None),
+        identity: tokio::sync::OnceCell::new(),
         keyboard_platform: BrowserKeyboardPlatformState::default(),
         single_process_fallback: false,
         lifecycle: Arc::new(CloseLifecycle::new()),
@@ -50022,7 +50295,7 @@ impl RustwrightNavigationHarness {
             profile_dir: Mutex::new(None),
             owned: false,
             ws_endpoint: "ws://test.invalid".to_owned(),
-            stealth_user_agent_override: Mutex::new(None),
+            identity: tokio::sync::OnceCell::new(),
             keyboard_platform: BrowserKeyboardPlatformState::default(),
             single_process_fallback: false,
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -50756,7 +51029,7 @@ impl RustwrightBrowser {
 
     pub fn new_page_with_cancel(&self, cancel: Option<&CancelToken>) -> RwResult<RustwrightPage> {
         self.inner.ensure_open()?;
-        let page = create_page_raw_cancelable(Arc::clone(&self.inner), None, cancel)?;
+        let page = create_page_raw_cancelable(Arc::clone(&self.inner), None, false, cancel)?;
         // The page is in the default context and gets its offline mode.
         deliver_context_page(&self.default_context, page)
     }
@@ -50859,6 +51132,10 @@ impl RustwrightBrowser {
 
     pub fn is_owned(&self) -> bool {
         self.inner.owned
+    }
+
+    pub fn version(&self) -> RwResult<String> {
+        self.inner.version()
     }
 
     pub fn ws_endpoint(&self) -> String {
@@ -51012,10 +51289,15 @@ impl RustwrightBrowserContext {
 
     /// Opens a page in this context. The page starts offline if the context is offline.
     pub fn new_page(&self) -> RwResult<RustwrightPage> {
+        self.new_page_with_background(false)
+    }
+
+    pub fn new_page_with_background(&self, background: bool) -> RwResult<RustwrightPage> {
         self.ensure_open()?;
         let page = create_page_raw_cancelable(
             Arc::clone(&self.inner.browser),
             self.inner.context_id.clone(),
+            background,
             None,
         )?;
         deliver_context_page(&self.state, page)
@@ -52079,6 +52361,15 @@ impl RustwrightPage {
         ))
     }
 
+    pub fn content(&self, include_shadow: bool) -> RwResult<String> {
+        self.inner.browser.block_on(self.inner.document_content(
+            None,
+            None,
+            include_shadow,
+            DISABLED_ACTION_TIMEOUT,
+        ))
+    }
+
     pub fn title(&self, timeout_ms: Option<f64>) -> RwResult<String> {
         let json = self.evaluate_expression("document.title", timeout_ms)?;
         Ok(serde_json::from_str::<Value>(&json)
@@ -52726,12 +53017,40 @@ return waitForScrollSettle();
         omit_background: Option<bool>,
         cancel: Option<&CancelToken>,
     ) -> RwResult<Vec<u8>> {
+        self.screenshot_with_quality(
+            path,
+            full_page,
+            clip_json,
+            timeout_ms,
+            image_type,
+            quality.map(|q| q.to_string()).as_deref(),
+            omit_background,
+            cancel,
+        )
+    }
+
+    /// Accept a number before narrowing it to the integer sent to Chromium.
+    #[allow(clippy::too_many_arguments)]
+    pub fn screenshot_with_quality(
+        &self,
+        path: Option<&str>,
+        full_page: Option<bool>,
+        clip_json: Option<&str>,
+        timeout_ms: Option<f64>,
+        image_type: Option<&str>,
+        quality: Option<&str>,
+        omit_background: Option<bool>,
+        cancel: Option<&CancelToken>,
+    ) -> RwResult<Vec<u8>> {
         let timeout_ms = self.resolve_timeout(timeout_ms, false);
         let page = Arc::clone(&self.inner);
         let path = path.map(ToString::to_string);
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let capture_beyond_viewport = full_page.unwrap_or(false);
-        let image_type = image_type.unwrap_or("png").to_string();
+        let format = screenshot_format(path.as_deref(), image_type)?
+            .ok_or_else(|| RwError::InvalidInput("Unsupported screenshot file extension".into()))?;
+        let quality = screenshot_quality(format, quality)?;
+        let image_type = format.to_owned();
         let clip = match clip_json {
             Some(value) => Some(serde_json::from_str::<Value>(value)?),
             None => None,
@@ -54365,30 +54684,39 @@ fn unquote_selector_argument(value: &str) -> String {
 }
 
 #[cfg(feature = "python")]
-fn create_page(browser: Arc<BrowserInner>, context_id: Option<String>) -> RwResult<PyPage> {
+fn create_page(
+    browser: Arc<BrowserInner>,
+    context_id: Option<String>,
+    background: bool,
+) -> RwResult<PyPage> {
     let browser_for_task = Arc::clone(&browser);
     browser
-        .block_on(create_page_async(browser_for_task, context_id))
+        .block_on(create_page_async(browser_for_task, context_id, background))
         .map(|inner| PyPage { inner })
 }
 
 fn create_page_raw_cancelable(
     browser: Arc<BrowserInner>,
     context_id: Option<String>,
+    background: bool,
     cancel: Option<&CancelToken>,
 ) -> RwResult<Arc<PageInner>> {
     let browser_for_task = Arc::clone(&browser);
     browser.block_on_raw(cancelable(
         cancel.cloned(),
-        create_page_async(browser_for_task, context_id),
+        create_page_async(browser_for_task, context_id, background),
     ))
 }
 
 async fn create_page_async(
     browser: Arc<BrowserInner>,
     context_id: Option<String>,
+    background: bool,
 ) -> RwResult<Arc<PageInner>> {
     let mut params = json!({ "url": "about:blank" });
+    if background {
+        params["background"] = json!(true);
+    }
     if let Some(context_id) = &context_id {
         params["browserContextId"] = Value::String(context_id.clone());
     } else {
@@ -55101,11 +55429,14 @@ async fn initialize_new_page_session(
         );
         (overrides, scripts, auto_attach)
     };
-    let cached = browser.stealth_user_agent_override.lock().unwrap().clone();
-    let queued = cached.map(enqueue_identity);
-    let version = queued
-        .is_none()
-        .then(|| client.enqueue("Browser.getVersion", json!({}), None, timeout));
+    let queued = browser
+        .identity
+        .get()
+        .map(|identity| enqueue_identity(identity.user_agent_override.clone()));
+    let version = queued.is_none().then(|| PendingBrowserVersion {
+        command: client.enqueue("Browser.getVersion", json!({}), None, timeout),
+        deadline: None,
+    });
 
     // Commands are queued early. Each phase measures its own waits.
     // wait() starts each command's timeout within the outer attachment deadline.
@@ -55136,24 +55467,8 @@ async fn initialize_new_page_session(
             let (overrides, scripts, auto_attach) = if let Some(commands) = queued {
                 commands
             } else {
-                let version = version.expect("a cache miss queues Browser.getVersion");
-                // Another page may have populated the cache during the earlier waits.
-                let cached = browser.stealth_user_agent_override.lock().unwrap().clone();
-                let identity = if let Some(identity) = cached {
-                    drop(version);
-                    identity
-                } else {
-                    let version = version?.wait().await?;
-                    browser.keyboard_platform.set_once_from_version(&version);
-                    let identity = version
-                        .get("userAgent")
-                        .and_then(Value::as_str)
-                        .map(stealth_identity_override)
-                        .unwrap_or(Value::Null);
-                    *browser.stealth_user_agent_override.lock().unwrap() = Some(identity.clone());
-                    identity
-                };
-                enqueue_identity(identity)
+                let identity = browser.browser_identity(version).await?;
+                enqueue_identity(identity.user_agent_override.clone())
             };
             if let Some(commands) = overrides {
                 for command in commands {
@@ -55181,7 +55496,7 @@ async fn initialize_new_page_session(
 
 struct PendingBrowserVersion {
     command: RwResult<QueuedCdpCommand>,
-    deadline: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
 }
 
 async fn initialize_attached_page_session(
@@ -55232,15 +55547,11 @@ async fn finish_attached_page_session_initialization(
     }
     let chooser = enqueue_file_chooser_intercept(client, session_id, timeout)?;
     let chooser_deadline = tokio::time::Instant::now() + timeout;
-    let cold = browser
-        .stealth_user_agent_override
-        .lock()
-        .unwrap()
-        .is_none();
+    let cold = browser.identity.get().is_none();
     // Defer even an enqueue error until the chooser succeeds and we recheck the cache.
     let version = cold.then(|| PendingBrowserVersion {
         command: client.enqueue("Browser.getVersion", json!({}), None, timeout),
-        deadline: tokio::time::Instant::now() + timeout,
+        deadline: Some(tokio::time::Instant::now() + timeout),
     });
     chooser.wait_with_deadline(Some(chooser_deadline)).await?;
     Ok(version)
@@ -57609,6 +57920,14 @@ fn record_page_observation_event_with_ownership(
     }
 }
 
+fn frame_location(frame: &Value) -> RustwrightConsoleLocation {
+    RustwrightConsoleLocation {
+        url: frame["url"].as_str().unwrap_or_default().to_owned(),
+        line_number: frame["lineNumber"].as_u64().unwrap_or_default(),
+        column_number: frame["columnNumber"].as_u64().unwrap_or_default(),
+    }
+}
+
 fn native_console_record_from_event(event: &Value) -> Option<RustwrightConsoleRecord> {
     let params = event.get("params")?;
     let remote_args = params
@@ -57629,18 +57948,6 @@ fn native_console_record_from_event(event: &Value) -> Option<RustwrightConsoleRe
     let call_frames = params
         .pointer("/stackTrace/callFrames")
         .and_then(Value::as_array);
-    let frame_location = |frame: &Value| RustwrightConsoleLocation {
-        url: frame
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        line_number: frame.get("lineNumber").and_then(Value::as_u64).unwrap_or(0),
-        column_number: frame
-            .get("columnNumber")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    };
     let location = call_frames
         .and_then(|frames| frames.first())
         .map(frame_location);
@@ -57828,7 +58135,7 @@ mod native_console_record_tests {
             profile_dir: Mutex::new(None),
             owned: false,
             ws_endpoint: "ws://test.invalid".to_string(),
-            stealth_user_agent_override: Mutex::new(None),
+            identity: tokio::sync::OnceCell::new(),
             keyboard_platform: BrowserKeyboardPlatformState::default(),
             single_process_fallback: false,
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -59176,41 +59483,12 @@ async fn install_stealth_defaults_with_version(
     session_id: &str,
     version: Option<PendingBrowserVersion>,
 ) -> RwResult<()> {
-    let cached_override = browser.stealth_user_agent_override.lock().unwrap().clone();
-    let user_agent_override = if let Some(cached_override) = cached_override {
-        drop(version);
-        cached_override
-    } else {
-        let version = if let Some(pending) = version {
-            pending
-                .command?
-                .wait_with_deadline(Some(pending.deadline))
-                .await?
-        } else {
-            browser
-                .client
-                .send(
-                    "Browser.getVersion",
-                    json!({}),
-                    None,
-                    Duration::from_secs(5),
-                )
-                .await?
-        };
-        browser.keyboard_platform.set_once_from_version(&version);
-        let override_value = version
-            .get("userAgent")
-            .and_then(Value::as_str)
-            .map(stealth_identity_override)
-            .unwrap_or(Value::Null);
-        *browser.stealth_user_agent_override.lock().unwrap() = Some(override_value.clone());
-        override_value
-    };
+    let user_agent_override = &browser.browser_identity(version).await?.user_agent_override;
     if !user_agent_override.is_null() {
         set_user_agent_override(
             &browser.client,
             session_id,
-            user_agent_override,
+            user_agent_override.clone(),
             Duration::from_secs(5),
         )
         .await?;
@@ -61456,10 +61734,9 @@ fn process_page_observation_event_with_page(
         "Runtime.consoleAPICalled" => {
             console_from_event(event, ConsoleArgs::Handles).map(|payload| ("console", payload))
         }
-        "Runtime.exceptionThrown" => event
-            .get("params")
-            .cloned()
-            .map(|payload| ("pageerror", payload)),
+        "Runtime.exceptionThrown" => {
+            page_error_payload(event).map(|payload| ("pageerror", payload))
+        }
         "Page.javascriptDialogOpening" => {
             dialog_from_event(event).map(|payload| ("dialog", payload))
         }
@@ -61995,6 +62272,15 @@ fn json_value_is_truthy(value: &Value) -> bool {
     }
 }
 
+fn page_error_payload(event: &Value) -> Option<Value> {
+    let mut params = event.get("params")?.clone();
+    let frame = frame_location(&params["exceptionDetails"]["stackTrace"]["callFrames"][0]);
+    let location =
+        json!({"url": frame.url, "line": frame.line_number, "column": frame.column_number});
+    params.as_object_mut()?.insert("location".into(), location);
+    Some(params)
+}
+
 fn page_error_event_text(event: &Value) -> (String, String) {
     let params = event.get("params").unwrap_or(&Value::Null);
     let details = params
@@ -62294,13 +62580,7 @@ async fn process_console_wait_event(
     {
         return Ok(None);
     }
-    Ok(Some(
-        event
-            .get("params")
-            .cloned()
-            .unwrap_or(Value::Null)
-            .to_string(),
-    ))
+    Ok(page_error_payload(&event).map(|payload| payload.to_string()))
 }
 async fn wait_for_console_event(
     events: &mut broadcast::Receiver<Value>,
@@ -63987,22 +64267,10 @@ fn console_from_event(event: &Value, mode: ConsoleArgs) -> Option<Value> {
             })
             .collect(),
     };
-    let location = params
-        .pointer("/stackTrace/callFrames/0")
-        .map(|frame| {
-            json!({
-                "url": frame.get("url").cloned().unwrap_or(Value::String(String::new())),
-                "lineNumber": frame.get("lineNumber").cloned().unwrap_or(Value::Number(0.into())),
-                "columnNumber": frame.get("columnNumber").cloned().unwrap_or(Value::Number(0.into())),
-            })
-        })
-        .unwrap_or_else(|| {
-            json!({
-                "url": "",
-                "lineNumber": 0,
-                "columnNumber": 0,
-            })
-        });
+    let frame = frame_location(&params["stackTrace"]["callFrames"][0]);
+    let location = json!({
+        "url": frame.url, "lineNumber": frame.line_number, "columnNumber": frame.column_number,
+    });
 
     Some(json!({
         "type": params.get("type").cloned().unwrap_or(Value::String("log".to_string())),
@@ -68990,6 +69258,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyServiceWorkerEventWaiter>()?;
     module.add_class::<PyBackgroundPageEventWaiter>()?;
     module.add_function(wrap_pyfunction!(_decode_wire_value, module)?)?;
+    module.add_function(wrap_pyfunction!(_screenshot_options, module)?)?;
     module.add_function(wrap_pyfunction!(launch_chromium, module)?)?;
     module.add_function(wrap_pyfunction!(launch_chromium_async, module)?)?;
     module.add_function(wrap_pyfunction!(connect_over_cdp, module)?)?;
