@@ -44,6 +44,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream};
 
 #[cfg(any(feature = "python", test))]
+mod interception;
+#[cfg(any(feature = "python", test))]
 mod page_history;
 mod startup_timing;
 mod telemetry;
@@ -46643,61 +46645,33 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (patterns_json, timeout_ms=None, handle_auth_requests=false))]
+    #[pyo3(signature = (patterns_json, timeout_ms=None, handle_auth_requests=false, cache_disabled=None))]
     fn enable_fetch(
         &self,
         patterns_json: &str,
         timeout_ms: Option<f64>,
         handle_auth_requests: bool,
-    ) -> PyResult<()> {
-        let patterns: Option<Value> = if patterns_json.trim().is_empty() {
-            None
-        } else {
-            Some(
-                serde_json::from_str(patterns_json)
-                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
-            )
-        };
-        let page = Arc::clone(&self.inner);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                let mut params = json!({});
-                if let Some(patterns) = patterns {
-                    params["patterns"] = patterns;
-                }
-                if handle_auth_requests {
-                    params["handleAuthRequests"] = Value::Bool(true);
-                }
-                client
-                    .send("Fetch.enable", params, Some(&session_id), timeout)
-                    .await?;
-                Ok(())
-            })
-            .map_err(py_err)
+        cache_disabled: Option<bool>,
+    ) -> PyResult<bool> {
+        let mut params = json!({});
+        if !patterns_json.trim().is_empty() {
+            params["patterns"] = serde_json::from_str(patterns_json)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        }
+        if handle_auth_requests {
+            params["handleAuthRequests"] = Value::Bool(true);
+        }
+        self.update_fetch("Fetch.enable", params, timeout_ms, cache_disabled)
     }
 
-    #[pyo3(signature = (timeout_ms=None))]
-    fn disable_fetch(&self, timeout_ms: Option<f64>) -> PyResult<()> {
-        let page = Arc::clone(&self.inner);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                client
-                    .send("Fetch.disable", json!({}), Some(&session_id), timeout)
-                    .await?;
-                Ok(())
-            })
-            .map_err(py_err)
+    #[pyo3(signature = (timeout_ms=None, cache_disabled=None))]
+    fn disable_fetch(&self, timeout_ms: Option<f64>, cache_disabled: Option<bool>) -> PyResult<()> {
+        self.update_fetch("Fetch.disable", json!({}), timeout_ms, cache_disabled)
+            .map(|_| ())
     }
 
-    #[pyo3(signature = (request_id, url=None, method=None, headers_json=None, post_data_base64=None, timeout_ms=None))]
+    #[pyo3(signature = (request_id, url=None, method=None, headers_json=None, post_data_base64=None, timeout_ms=None, original_headers=None))]
+    #[allow(clippy::too_many_arguments)]
     fn fetch_continue(
         &self,
         request_id: &str,
@@ -46706,13 +46680,18 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         headers_json: Option<&str>,
         post_data_base64: Option<&str>,
         timeout_ms: Option<f64>,
+        original_headers: Option<Vec<(String, String)>>,
     ) -> PyResult<()> {
-        let headers: Option<Value> = headers_json
+        let overrides: Option<Vec<Value>> = headers_json
             .map(|value| {
                 serde_json::from_str(value)
                     .map_err(|error| PyValueError::new_err(error.to_string()))
             })
             .transpose()?;
+        let headers = interception::continue_headers(
+            original_headers.as_deref().unwrap_or(&[]),
+            overrides.as_deref(),
+        );
         let page = Arc::clone(&self.inner);
         let request_id = request_id.to_string();
         let url = url.map(ToString::to_string);
@@ -46846,7 +46825,35 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (request_id, status, headers_json, body_base64, phrase=None, timeout_ms=None))]
+    #[pyo3(signature = (request_id, method, request_headers, timeout_ms=None))]
+    fn fetch_fulfill_preflight(
+        &self,
+        request_id: &str,
+        method: &str,
+        request_headers: Vec<(String, String)>,
+        timeout_ms: Option<f64>,
+    ) -> PyResult<bool> {
+        if !interception::is_preflight(method, &request_headers) {
+            return Ok(false);
+        }
+        let params = interception::preflight_response(request_id, &request_headers);
+        let page = Arc::clone(&self.inner);
+        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let browser = Arc::clone(&page.browser);
+        let client = Arc::clone(&browser.client);
+        let session_id = page.session_id.clone();
+        browser
+            .block_on(async move {
+                client
+                    .send("Fetch.fulfillRequest", params, Some(&session_id), timeout)
+                    .await?;
+                Ok(true)
+            })
+            .map_err(py_err)
+    }
+
+    #[pyo3(signature = (request_id, status, headers_json, body_base64, phrase=None, timeout_ms=None, request_url=None, request_origin=None))]
+    #[allow(clippy::too_many_arguments)]
     fn fetch_fulfill(
         &self,
         request_id: &str,
@@ -46855,9 +46862,14 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         body_base64: &str,
         phrase: Option<&str>,
         timeout_ms: Option<f64>,
+        request_url: Option<&str>,
+        request_origin: Option<&str>,
     ) -> PyResult<()> {
-        let headers: Value = serde_json::from_str(headers_json)
+        let mut headers: Vec<Value> = serde_json::from_str(headers_json)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if let Some(url) = request_url {
+            interception::add_fulfill_cors_headers(url, request_origin, &mut headers);
+        }
         let page = Arc::clone(&self.inner);
         let request_id = request_id.to_string();
         let body = body_base64.to_string();
@@ -48088,6 +48100,62 @@ impl PyBackgroundPageEventWaiter {
 
 #[cfg(feature = "python")]
 impl PyPage {
+    fn update_fetch(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_ms: Option<f64>,
+        cache_disabled: Option<bool>,
+    ) -> PyResult<bool> {
+        let page = Arc::clone(&self.inner);
+        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let browser = Arc::clone(&page.browser);
+        let client = Arc::clone(&browser.client);
+        let session_id = page.session_id.clone();
+        browser
+            .block_on(async move {
+                if let Some(disabled) = cache_disabled {
+                    let cache = client.enqueue(
+                        "Network.setCacheDisabled",
+                        json!({ "cacheDisabled": disabled }),
+                        Some(&session_id),
+                        timeout,
+                    );
+                    let fetch = client.enqueue(method, params, Some(&session_id), timeout);
+                    // Wait for both replies even if one command failed to queue.
+                    let wait =
+                        |command: RwResult<QueuedCdpCommand>| async move { command?.wait().await };
+                    let (cache_result, fetch_result) = tokio::join!(wait(cache), wait(fetch));
+                    let cache_ok = cache_result.is_ok();
+                    if method == "Fetch.enable" {
+                        // Report cache failures separately because authentication may already need Fetch.
+                        if fetch_result.is_err() && cache_ok {
+                            let _ = client
+                                .send(
+                                    "Network.setCacheDisabled",
+                                    json!({ "cacheDisabled": !disabled }),
+                                    Some(&session_id),
+                                    timeout,
+                                )
+                                .await;
+                        }
+                    } else {
+                        // A failed cache reset is an error even when Fetch went off: Python keeps
+                        // its flag and sends the reset again at the next transition.
+                        cache_result?;
+                    }
+                    fetch_result?;
+                    Ok(cache_ok)
+                } else {
+                    client
+                        .send(method, params, Some(&session_id), timeout)
+                        .await?;
+                    Ok(true)
+                }
+            })
+            .map_err(py_err)
+    }
+
     fn navigate_history(
         &self,
         offset: i64,
@@ -63056,6 +63124,7 @@ fn route_from_event(event: &Value) -> Option<Value> {
     let request = params.get("request")?;
     Some(json!({
         "route_request_id": params.get("requestId").cloned().unwrap_or(Value::Null),
+        "redirected_request_id": params.get("redirectedRequestId").cloned().unwrap_or(Value::Null),
         "network_id": params.get("networkId").cloned().unwrap_or(Value::Null),
         "frame_id": params.get("frameId").cloned().unwrap_or(Value::Null),
         "resource_type": params.get("resourceType").cloned().unwrap_or(Value::Null),
