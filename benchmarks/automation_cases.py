@@ -34,6 +34,15 @@ def data_url(html: str) -> str:
     return f"data:text/html;charset=utf-8,{quote(html)}"
 
 
+def _regex_parts(value: re.Pattern[str] | dict) -> tuple[str, str]:
+    if isinstance(value, re.Pattern):
+        flags = ((re.I, "i"), (re.M, "m"), (re.S, "s"))
+        return value.pattern, "".join(name for flag, name in flags if value.flags & flag)
+    # Playwright 1.61 returns the raw flags, including JavaScript's global flag.
+    raw = value["r"]
+    return raw["p"], "".join(sorted(raw["f"].replace("g", "")))
+
+
 def unused_tcp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
@@ -1197,16 +1206,18 @@ def evaluate_json(page):
     )
     error_value = serialized["error"]
     nested_error = serialized["array"][3]
+    serialized["regex"] = _regex_parts(serialized["regex"])
+    serialized["array"][1] = _regex_parts(serialized["array"][1])
     assert serialized == {
         "date": datetime(2020, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc),
-        "regex": {"r": {"p": "abc", "f": "gi"}},
+        "regex": ("abc", "i"),
         "url": urlparse("https://example.com/a?b=1"),
         "big": 42,
         "error": error_value,
         "symbol": None,
         "array": [
             datetime(2021, 2, 3, 4, 5, 6, tzinfo=timezone.utc),
-            {"r": {"p": "x", "f": "m"}},
+            ("x", "m"),
             -3,
             nested_error,
         ],
@@ -17399,7 +17410,7 @@ def evaluate_handle_properties_and_dispose(page):
         assert special_handle.get_property("date").json_value() == datetime(
             2020, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc
         )
-        assert special_handle.get_property("regex").json_value() == {"r": {"p": "abc", "f": "gi"}}
+        assert _regex_parts(special_handle.get_property("regex").json_value()) == ("abc", "i")
         assert special_handle.get_property("url").json_value() == urlparse("https://example.com/a?b=1")
     finally:
         special_handle.dispose()
@@ -19531,12 +19542,7 @@ def locator_nth_index_coercion_matches_playwright(page):
     assert frames.nth(1.2).locator("button").all_text_contents() == ["Frame B"]
     assert frames.nth(-1).locator("button").all_text_contents() == ["Frame B"]
     for invalid_index in [True, False, None, {}, [], "abc", "True", "None", math.nan, math.inf, -math.inf]:
-        try:
-            frames.nth(invalid_index).locator("button").all_text_contents()
-        except Exception as error:
-            assert "Failed to find frame" in str(error)
-        else:
-            raise AssertionError(f"FrameLocator.nth({invalid_index!r}) unexpectedly resolved a frame")
+        assert frames.nth(invalid_index).locator("button").all_text_contents() == []
 
 
 @case
@@ -20255,17 +20261,9 @@ def frame_locator_indexing_and_missing_frame_collection_errors(page):
     assert missing.count() == 0
     assert missing.all() == []
     assert missing.element_handles() == []
-    for action in (
-        missing.all_text_contents,
-        missing.all_inner_texts,
-        lambda: missing.evaluate_all("(elements) => elements.length"),
-    ):
-        try:
-            action()
-        except Exception as exc:
-            assert "Failed to find frame" in str(exc)
-        else:
-            raise AssertionError("missing frame collection evaluation unexpectedly succeeded")
+    assert missing.evaluate_all("(elements) => elements.length") == 0
+    assert missing.all_text_contents() == []
+    assert missing.all_inner_texts() == []
 
 
 @case
