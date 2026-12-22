@@ -790,6 +790,7 @@ def http_server():
                 self.wfile.write(body)
                 return
             navigation_wait_pages = {
+                "/media": "<script>window.printAtLoad = matchMedia('print').matches;</script>",
                 "/wait-for-navigation-visible-a": """
                     <script>
                     setTimeout(function() { location.href = '/wait-for-navigation-visible-b'; }, 200);
@@ -828,6 +829,8 @@ def http_server():
             if self.path in navigation_wait_pages:
                 body = navigation_wait_pages[self.path].encode("utf-8")
                 self.send_response(200, "OK")
+                if self.path == "/media":
+                    self.send_header("Cross-Origin-Opener-Policy", "same-origin")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -2263,6 +2266,7 @@ def slow_attach_cdp_server():
     slow_create_started = threading.Event()
     state: dict[str, Any] = {
         "commands": [],
+        "private_commands": [],
         "port": None,
         "delay_create_target": False,
         "frame_owner_present": False,
@@ -2325,7 +2329,11 @@ def slow_attach_cdp_server():
             return {"targetInfos": list(state.get("target_infos", []))}
         if method == "Target.createTarget":
             return {"targetId": f"target-{target_counter}"}
+        if method == "Target.attachToBrowserTarget":
+            return {"sessionId": "tracking"}
         if method == "Target.attachToTarget":
+            if command.get("sessionId") == "tracking":
+                return {"sessionId": f"reader-{command['id']}"}
             target_id = command.get("params", {}).get("targetId")
             return {"sessionId": f"session-{target_id}"}
         if method == "Runtime.evaluate":
@@ -2422,7 +2430,9 @@ def slow_attach_cdp_server():
                 if opcode != 1:
                     continue
                 command = json.loads(payload.decode("utf-8"))
-                state["commands"].append(command)
+                session = command.get("sessionId", "")
+                private = session == "tracking" or session.startswith("reader-")
+                state["private_commands" if private else "commands"].append(command)
                 if command.get("method") == "Target.createTarget":
                     target_counter += 1
                 result = result_for(command, target_counter)
@@ -5849,7 +5859,7 @@ def test_context_cdp_session_sends_page_command(page):
     assert result["result"]["value"] == "CDP Page"
 
 
-def test_default_navigation_actions_do_not_enable_runtime(playwright):
+def test_default_navigation_actions_only_enable_runtime_for_history(playwright):
     browser = playwright.chromium.launch(headless=True)
     try:
         assert browser._core.sent_runtime_enable_count() == 0
@@ -5884,12 +5894,12 @@ def test_default_navigation_actions_do_not_enable_runtime(playwright):
               return getterFired;
             }"""
         ) is False
-        assert browser._core.sent_runtime_enable_count() == 0
+        assert browser._core.sent_runtime_enable_count() == 1
     finally:
         browser.close()
 
 
-def test_page_errors_history_does_not_enable_runtime(playwright):
+def test_page_errors_history_enables_runtime_once_per_read(playwright):
     browser = playwright.chromium.launch(headless=True)
     try:
         page = browser.new_page()
@@ -5905,11 +5915,12 @@ def test_page_errors_history_does_not_enable_runtime(playwright):
                 """
             )
         )
-        assert browser._core.sent_runtime_enable_count() == 0
+        assert browser._core.sent_runtime_enable_count() == 1
 
-        errors = wait_until(lambda: [str(error) for error in page.page_errors()] or None)
-        assert "passive page error without runtime" in errors
-        assert browser._core.sent_runtime_enable_count() == 0
+        wait_until(lambda: any(str(error) == "passive page error without runtime" for error in page.page_errors()))
+        before = browser._core.sent_runtime_enable_count()
+        assert [str(error) for error in page.page_errors()] == ["passive page error without runtime"]
+        assert browser._core.sent_runtime_enable_count() == before + 1
     finally:
         browser.close()
 
@@ -25921,8 +25932,7 @@ def test_page_goto_crash_url_maps_aborted_without_crash_listener(monkeypatch, as
     monkeypatch.setattr(Page, "_trace_begin_action", lambda _self, *_args, **_kwargs: None)
     monkeypatch.setattr(Page, "_trace_end_action", lambda _self, *_args, **_kwargs: None)
     monkeypatch.setattr(Page, "_page_cdp_event_generation", lambda _self, *_args: None)
-    monkeypatch.setattr(Page, "_prepare_navigation", lambda _self: (0, None))
-    monkeypatch.setattr(Page, "_mark_navigation_history_boundary", lambda _self, *_args: None)
+    monkeypatch.setattr(Page, "_prepare_navigation", lambda _self, timeout_ms: timeout_ms)
     monkeypatch.setattr(Page, "_clear_context_pageload_pending", lambda _self: None)
     monkeypatch.setattr(Page, "_download_event_waiter", lambda _self: None)
     monkeypatch.setattr(Page, "_slow_mo", lambda _self: None)
@@ -27958,7 +27968,7 @@ def test_geolocation_option_validation_matches_playwright(browser):
         context.close()
 
 
-def test_page_emulate_media_applies_multiple_features(page):
+def test_page_emulate_media_applies_multiple_features(page, http_server):
     page.emulate_media(
         media="print",
         color_scheme="light",
@@ -27968,6 +27978,13 @@ def test_page_emulate_media_applies_multiple_features(page):
     )
 
     assert page.evaluate("matchMedia('print').matches")
+    assert page.evaluate("matchMedia('(prefers-color-scheme: light)').matches")
+    assert page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches")
+    assert page.evaluate("matchMedia('(forced-colors: none)').matches")
+    assert page.evaluate("matchMedia('(prefers-contrast: more)').matches")
+
+    page.goto(f"{http_server}/media")
+    assert page.evaluate("window.printAtLoad") is True
     assert page.evaluate("matchMedia('(prefers-color-scheme: light)').matches")
     assert page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches")
     assert page.evaluate("matchMedia('(forced-colors: none)').matches")
@@ -35177,18 +35194,18 @@ def test_async_native_goto_setup_never_blocks_owner_loop(http_server):
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             page = await browser.new_page()
-            original_boundary = page._sync._mark_navigation_history_boundary
+            original_prepare = page._sync._prepare_navigation
             original_download_waiter = page._sync._download_event_waiter
 
-            def slow_boundary(before=None):
+            def slow_prepare(timeout_ms):
                 time.sleep(0.2)
-                return original_boundary(before)
+                return original_prepare(timeout_ms)
 
             def slow_download_waiter():
                 time.sleep(0.2)
                 return original_download_waiter()
 
-            page._sync._mark_navigation_history_boundary = slow_boundary
+            page._sync._prepare_navigation = slow_prepare
             page._sync._download_event_waiter = slow_download_waiter
             started = time.monotonic()
             navigation = asyncio.create_task(page.goto(f"{http_server}/page"))
