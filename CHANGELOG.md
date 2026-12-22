@@ -198,8 +198,23 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Python: On slow machines and remote browsers, Rustwright no longer misses
   popups, `context.on("page")` events, background pages or service workers
   when setup takes longer than a single poll.
+- Python: Each browser CDP session can discover existing targets independently.
+  CDP sessions on the same connection deliver events and replies in order.
+  When a sync handler waits inside Rustwright, the next handler can run.
+  The first handler continues as soon as its wait ends, even if the next
+  handler is still running. The async API starts
+  coroutine handlers without waiting for them to finish. Registering a handler
+  twice calls it twice. Removing it removes the last registration. If a handler
+  raises, the next CDP send or detach raises that error. You can listen for all
+  protocol events with `on("event", handler)` and set a timeout on `send()`.
+  Frame sessions now attach to the frame's own target.
+  Dropping a browser with an idle CDP listener no longer hangs Python.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
+- When a request or response predicate raises an exception,
+  `context.expect_event()` reports it immediately.
+- Opening a CDP session while the browser disconnects a console history
+  reader no longer causes later reads to miss messages.
 
 ## [0.3.3] - 2026-12-20
 

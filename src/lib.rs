@@ -44,6 +44,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream};
 
+mod delivery;
 mod document;
 mod document_state;
 use document_state::{Documents, LoadState, NavigationKind, PageDocuments};
@@ -57,9 +58,12 @@ mod startup_timing;
 mod telemetry;
 #[cfg(any(feature = "python", test))]
 mod url_glob;
+mod user_session;
+use user_session::{UserCommand, UserSession, UserSessions};
 
 pub type RwResult<T> = Result<T, RwError>;
-type CdpPendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<RwResult<Value>>>>>;
+type CdpPending = (oneshot::Sender<RwResult<Value>>, Option<UserCommand>);
+type CdpPendingMap = Arc<Mutex<HashMap<u64, CdpPending>>>;
 type CdpOutstandingMap = Arc<Mutex<HashMap<u64, CdpOutstandingCommand>>>;
 #[cfg(feature = "test-support")]
 static CONNECT_DNS_RESOLUTION_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -537,7 +541,17 @@ impl Drop for PendingCommandGuard {
             self.outstanding.lock().unwrap().remove(&self.id);
             return;
         };
-        let was_pending = self.pending.lock().unwrap().remove(&self.id).is_some();
+        let was_pending = {
+            let mut pending = self.pending.lock().unwrap();
+            // A cancelled attachment still needs its reply to detach the late id.
+            if matches!(
+                pending.get(&self.id),
+                Some((_, Some(UserCommand::Attach(..))))
+            ) {
+                return;
+            }
+            pending.remove(&self.id).is_some()
+        };
         let outstanding = self.outstanding.lock().unwrap().remove(&self.id);
         if was_pending {
             if let Some(outstanding) = outstanding {
@@ -2755,6 +2769,23 @@ struct PyRustFutureAbort {
 }
 
 #[cfg(feature = "python")]
+#[pyclass(name = "_PauseGate")]
+struct PyPauseGate {
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl PyPauseGate {
+    #[new]
+    fn new() -> Self {
+        Self {
+            lock: Default::default(),
+        }
+    }
+}
+
+#[cfg(feature = "python")]
 #[pyclass(name = "_RustCancelToken")]
 struct PyRustCancelToken {
     token: CancelToken,
@@ -2935,7 +2966,9 @@ fn settle_python_future_output<T, C>(
     future: Py<PyAny>,
     result: RwResult<T>,
     convert: C,
-) where
+    cancel_on_failure: bool,
+) -> bool
+where
     T: Send + 'static,
     C: for<'py> FnOnce(Python<'py>, T) -> PyResult<PythonFutureOutput> + Send + 'static,
 {
@@ -2944,21 +2977,13 @@ fn settle_python_future_output<T, C>(
         // begun. Leaking these final process-lifetime references is preferable to reattaching.
         std::mem::forget(event_loop);
         std::mem::forget(future);
-        return;
+        return false;
     };
     let mut event_loop = Some(event_loop);
     let mut future = Some(future);
-    let _ = Python::try_attach(|py| {
+    let scheduled = Python::try_attach(|py| {
         let event_loop = event_loop.take().unwrap();
         let future = future.take().unwrap();
-        let cancelled = future
-            .bind(py)
-            .call_method0("cancelled")
-            .and_then(|value| value.extract::<bool>())
-            .unwrap_or(false);
-        if cancelled {
-            return;
-        }
         let settled = match result {
             Ok(value) => convert(py, value).map(|output| ("set_result", output)),
             Err(error) => Err(py_err(error)),
@@ -2985,33 +3010,23 @@ fn settle_python_future_output<T, C>(
             Ok(callback) => callback,
             Err(error) => {
                 error.write_unraisable(py, Some(event_loop.bind(py)));
-                return;
+                return false;
             }
         };
-        let fallback_future = callback.borrow(py).future.clone_ref(py);
-        if let Err(error) = event_loop
+        let fallback = cancel_on_failure.then(|| callback.borrow(py).future.clone_ref(py));
+        if event_loop
             .bind(py)
             .call_method1("call_soon_threadsafe", (callback,))
+            .is_ok()
         {
-            let fallback = fallback_future.bind(py);
-            let already_settled = fallback
-                .call_method0("done")
-                .and_then(|value| value.extract::<bool>())
-                .unwrap_or(false);
-            if !already_settled {
-                let _ = fallback.call_method0("cancel");
-            }
-            let was_settled = fallback
-                .call_method0("done")
-                .and_then(|value| value.extract::<bool>())
-                .unwrap_or(false);
-            if !was_settled {
-                eprintln!(
-                    "rustwright: native future could not be delivered to its owner event loop"
-                );
-                error.write_unraisable(py, Some(event_loop.bind(py)));
-            }
+            return true;
         }
+        // Ordinary native calls still terminate if their owner loop has closed.
+        // The stream reader handles scheduling failure by stopping delivery.
+        if let Some(future) = fallback {
+            let _ = future.call_method0(py, "cancel");
+        }
+        false
     });
     if let Some(event_loop) = event_loop.take() {
         std::mem::forget(event_loop);
@@ -3019,6 +3034,7 @@ fn settle_python_future_output<T, C>(
     if let Some(future) = future.take() {
         std::mem::forget(future);
     }
+    scheduled == Some(true)
 }
 
 #[cfg(feature = "python")]
@@ -3027,16 +3043,23 @@ fn settle_python_future<T, C>(
     future: Py<PyAny>,
     result: RwResult<T>,
     convert: C,
-) where
+) -> bool
+where
     T: Send + 'static,
     C: for<'py> FnOnce(Python<'py>, T) -> PyResult<Py<PyAny>> + Send + 'static,
 {
-    settle_python_future_output(event_loop, future, result, move |py, value| {
-        convert(py, value).map(|value| PythonFutureOutput {
-            value,
-            on_delivered: None,
-        })
-    });
+    settle_python_future_output(
+        event_loop,
+        future,
+        result,
+        move |py, value| {
+            convert(py, value).map(|value| PythonFutureOutput {
+                value,
+                on_delivered: None,
+            })
+        },
+        true,
+    )
 }
 
 #[cfg(feature = "python")]
@@ -3095,7 +3118,7 @@ where
     let returned = future.clone_ref(py);
     let task = handle.spawn(async move {
         let result = rust_future.await;
-        settle_python_future_output(event_loop, future, result, convert);
+        settle_python_future_output(event_loop, future, result, convert, true);
     });
     let abort_handle = task.abort_handle();
     let aborter = Py::new(
@@ -3603,6 +3626,7 @@ mod tests {
             event_log: Arc::clone(&event_log),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -5921,6 +5945,7 @@ multiline-compatible = """4.5.6"""
             event_log: Arc::clone(&event_log),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -6082,6 +6107,7 @@ multiline-compatible = """4.5.6"""
             event_log: Arc::clone(&event_log),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -6196,6 +6222,7 @@ multiline-compatible = """4.5.6"""
             event_log: Arc::clone(&event_log),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -6596,6 +6623,7 @@ multiline-compatible = """4.5.6"""
             event_log: Arc::clone(&event_log),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -6675,6 +6703,7 @@ multiline-compatible = """4.5.6"""
             event_log,
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -6777,6 +6806,7 @@ multiline-compatible = """4.5.6"""
                 event_log: Arc::new(Mutex::new(CdpEventLog::new())),
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+                delivery: Arc::default(),
                 next_id: AtomicU64::new(1),
                 sent_runtime_enable_count: AtomicU64::new(0),
                 sent_target_close_count: AtomicU64::new(0),
@@ -9876,6 +9906,7 @@ multiline-compatible = """4.5.6"""
                     event_log: Arc::new(Mutex::new(CdpEventLog::new())),
                     traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                     runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+                    delivery: Arc::default(),
                     next_id: AtomicU64::new(1),
                     sent_runtime_enable_count: AtomicU64::new(0),
                     sent_target_close_count: AtomicU64::new(0),
@@ -9948,6 +9979,7 @@ multiline-compatible = """4.5.6"""
                 event_log: Arc::new(Mutex::new(CdpEventLog::new())),
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+                delivery: Arc::default(),
                 next_id: AtomicU64::new(1),
                 sent_runtime_enable_count: AtomicU64::new(0),
                 sent_target_close_count: AtomicU64::new(0),
@@ -10037,6 +10069,7 @@ multiline-compatible = """4.5.6"""
             event_log: Arc::clone(&event_log),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -10296,6 +10329,7 @@ multiline-compatible = """4.5.6"""
                 event_log: Arc::new(Mutex::new(CdpEventLog::new())),
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+                delivery: Arc::default(),
                 next_id: AtomicU64::new(1),
                 sent_runtime_enable_count: AtomicU64::new(0),
                 sent_target_close_count: AtomicU64::new(0),
@@ -10439,6 +10473,7 @@ multiline-compatible = """4.5.6"""
             event_log: Arc::clone(&event_log),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -10525,6 +10560,7 @@ multiline-compatible = """4.5.6"""
             event_log: Arc::clone(&event_log),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -10601,6 +10637,7 @@ multiline-compatible = """4.5.6"""
             event_log: Arc::new(Mutex::new(CdpEventLog::new())),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -10807,7 +10844,7 @@ multiline-compatible = """4.5.6"""
             let attach = h.next_command("Target.attachToTarget").await;
             if id == "timeout" {
                 let command = attach["id"].as_u64().unwrap();
-                let reply = h.pending.lock().unwrap().remove(&command).unwrap();
+                let (reply, _) = h.pending.lock().unwrap().remove(&command).unwrap();
                 reply.send(Err(RwError::Timeout(5000))).unwrap();
                 assert!(matches!(
                     targets.wait(limit).await,
@@ -10961,6 +10998,7 @@ multiline-compatible = """4.5.6"""
                 event_log: Arc::new(Mutex::new(CdpEventLog::new())),
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+                delivery: Arc::default(),
                 next_id: AtomicU64::new(1),
                 sent_runtime_enable_count: AtomicU64::new(0),
                 sent_target_close_count: AtomicU64::new(0),
@@ -13313,9 +13351,638 @@ multiline-compatible = """4.5.6"""
             command
         }
 
+        fn user_frame(&self, frame: Value) {
+            let client = &self.page.browser.client;
+            dispatch_cdp_payload_with_diagnostics(
+                frame,
+                client.pending.clone(),
+                client.outstanding.clone(),
+                client.events.clone(),
+                client.event_log.clone(),
+                client.traffic_log.clone(),
+                client.runtime_state.clone(),
+                None,
+            );
+        }
+
+        async fn attach_user(&mut self, reply: Value) -> RwResult<Arc<UserSession>> {
+            let browser = self.page.browser.clone();
+            let respond = async {
+                let command = self.next_command("Target.attachToBrowserTarget").await;
+                let mut frame = reply;
+                frame["id"] = command["id"].clone();
+                self.user_frame(frame);
+            };
+            tokio::join!(UserSession::attach(&browser, None, None), respond)
+                .0?
+                .claim()
+        }
+
         fn listen_for_oopif_events(&self) {
             spawn_page_oopif_event_listener(Arc::downgrade(&self.page));
         }
+    }
+
+    #[tokio::test]
+    async fn user_session_direct_reply_wins_over_later_disconnect_and_detach() {
+        for disconnect in [false, true] {
+            let mut harness = navigation_test_harness(4);
+            let user = harness
+                .attach_user(json!({"result":{"sessionId":"a"}}))
+                .await
+                .unwrap();
+            let client = harness.page.browser.client.clone();
+            let mut send = Box::pin(user.send(&client, "Test.command", json!({}), None, None));
+            assert!(futures_util::poll!(&mut send).is_pending());
+            let command = harness.next_command("Test.command").await;
+            harness.user_frame(json!({"id":command["id"],"result":{"value":42}}));
+            if disconnect {
+                client.mark_closed();
+            } else {
+                harness.user_frame(
+                    json!({"method":"Target.detachedFromTarget","params":{"sessionId":"a"}}),
+                );
+            }
+            assert_eq!(send.await.unwrap()["value"], 42);
+        }
+    }
+
+    #[tokio::test]
+    async fn user_session_rejects_a_late_reply_even_before_the_timer_is_polled() {
+        let mut harness = navigation_test_harness(4);
+        let user = harness
+            .attach_user(json!({"result":{"sessionId":"a"}}))
+            .await
+            .unwrap();
+        let client = harness.page.browser.client.clone();
+        let mut send = Box::pin(user.send(
+            &client,
+            "Test.command",
+            json!({}),
+            UserSession::deadline(20.0),
+            None,
+        ));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let command = harness.next_command("Test.command").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        harness.user_frame(json!({"id":command["id"],"result":{}}));
+        assert!(matches!(send.await, Err(RwError::Timeout(_))));
+    }
+
+    #[tokio::test]
+    async fn user_session_concurrent_detach_keeps_the_original_acknowledgement() {
+        for refused in [false, true] {
+            let mut harness = navigation_test_harness(4);
+            let reply = json!({"result":{"sessionId":"same"}});
+            let user = harness.attach_user(reply.clone()).await.unwrap();
+            let client = harness.page.browser.client.clone();
+            let mut first = Box::pin(user.detach(&client, None));
+            let mut second = Box::pin(user.detach(&client, None));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut second).is_pending());
+            let resume = harness
+                .next_command("Runtime.runIfWaitingForDebugger")
+                .await;
+            harness.user_frame(json!({"id":resume["id"],"result":{}}));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            let detach = harness.next_command("Target.detachFromTarget").await;
+            harness.user_frame(
+                json!({"method":"Target.detachedFromTarget","params":{"sessionId":"same"}}),
+            );
+            assert!(futures_util::poll!(&mut first).is_pending());
+            let replacement = harness.attach_user(reply).await.unwrap();
+            if refused {
+                harness.user_frame(json!({"id":detach["id"],"error":{"message":"refused"}}));
+                assert!(
+                    matches!(first.await, Err(RwError::Cdp {message, ..}) if message == "refused")
+                );
+            } else {
+                harness.user_frame(json!({"id":detach["id"],"result":{}}));
+                first.await.unwrap();
+            }
+            assert!(matches!(second.await, Err(RwError::TargetClosed(_))));
+            assert!(harness.try_next_command_any().is_none());
+            harness.user_frame(
+                json!({"method":"Target.detachedFromTarget","params":{"sessionId":"same"}}),
+            );
+            assert_eq!(replacement.end_reason(), Some("detached"));
+        }
+    }
+
+    #[tokio::test]
+    async fn user_attach_cancellation_and_owner_close_detach_late_sessions() {
+        for mode in ["cancel", "close", "undelivered"] {
+            let mut harness = navigation_test_harness(4);
+            let browser = harness.page.browser.clone();
+            let mut attach = Box::pin(UserSession::attach(
+                &browser,
+                Some("p".into()),
+                Some(harness.page.clone()),
+            ));
+            assert!(futures_util::poll!(&mut attach).is_pending());
+            let command = harness.next_command("Target.attachToTarget").await;
+            assert_eq!(Arc::strong_count(&harness.page), 2);
+            let reply = json!({"id":command["id"],"result":{"sessionId":"late"}});
+            match mode {
+                "cancel" => drop(attach),
+                "close" => {
+                    harness.page.release_memory_buffers();
+                    assert!(matches!(attach.await, Err(RwError::TargetClosed(_))));
+                }
+                _ => {
+                    harness.user_frame(reply.clone());
+                    drop(attach.await.unwrap());
+                }
+            }
+            assert_eq!(Arc::strong_count(&harness.page), 1);
+            if mode != "undelivered" {
+                harness.user_frame(reply);
+            }
+            let cleanup = harness.next_command("Target.detachFromTarget").await;
+            assert_eq!(cleanup["params"]["sessionId"], "late");
+            harness.user_frame(json!({"id":cleanup["id"],"result":{}}));
+            let cursor = browser.client.event_cursor();
+            harness.user_frame(json!({"sessionId":"late","method":"Browser.downloadProgress"}));
+            assert_eq!(browser.client.event_cursor(), cursor);
+            assert!(!browser
+                .client
+                .runtime_state
+                .lock()
+                .unwrap()
+                .users
+                .contains("late"));
+        }
+    }
+
+    #[tokio::test]
+    async fn user_attach_announcement_and_retired_subtree_never_reach_engine() {
+        let mut harness = navigation_test_harness(8);
+        let browser = harness.page.browser.clone();
+        let client = &browser.client;
+        let mut engine = client.attached_targets();
+        let cursor = client.event_cursor();
+        let mut lost = Box::pin(UserSession::attach(&browser, None, None));
+        assert!(futures_util::poll!(&mut lost).is_pending());
+        let command = harness.next_command("Target.attachToBrowserTarget").await;
+        harness.user_frame(json!({"method":"Target.attachedToTarget","params":{
+            "sessionId":"lost","targetInfo":{"type":"browser"}}}));
+        harness.user_frame(
+            json!({"method":"Target.detachedFromTarget","params":{"sessionId":"lost"}}),
+        );
+        harness.user_frame(json!({"id":command["id"],"result":{"sessionId":"lost"}}));
+        assert!(matches!(lost.await, Err(RwError::TargetClosed(_))));
+        assert!(!client.runtime_state.lock().unwrap().users.contains("lost"));
+        let mut attach = Box::pin(UserSession::attach(
+            &browser,
+            Some("p".into()),
+            Some(harness.page.clone()),
+        ));
+        assert!(futures_util::poll!(&mut attach).is_pending());
+        let command = harness.next_command("Target.attachToTarget").await;
+        harness.user_frame(json!({"method":"Target.attachedToTarget","params":{
+            "sessionId":"a","targetInfo":{"type":"page","targetId":"p"},"waitingForDebugger":false}}));
+        harness.user_frame(json!({"id":command["id"],"result":{"sessionId":"a"}}));
+        let user = attach.await.unwrap().claim().unwrap();
+        assert_eq!(Arc::strong_count(&harness.page), 1);
+        for (parent, child) in [("a", "b"), ("b", "c")] {
+            harness.user_frame(json!({"sessionId":parent,"method":"Target.attachedToTarget","params":{"sessionId":child}}));
+        }
+        harness.user_frame(json!({"sessionId":"a","method":"Target.detachedFromTarget","params":{"sessionId":"b"}}));
+        assert!(user.end_reason().is_none());
+        harness.page.release_memory_buffers();
+        assert_eq!(user.end_reason(), Some("owner_closed"));
+        for id in ["a", "b", "c"] {
+            assert!(!client.runtime_state.lock().unwrap().users.contains(id));
+            harness.user_frame(json!({"sessionId":id,"method":"Browser.downloadProgress","params":{"state":"completed"}}));
+        }
+        assert_eq!(client.event_cursor(), cursor);
+        assert!(engine.try_recv().is_err());
+        harness.user_frame(json!({"method":"Target.attachedToTarget","params":{
+            "sessionId":"engine","targetInfo":{"type":"worker","targetId":"w"}}}));
+        assert!(harness
+            .attach_user(json!({"result":{"sessionId":"engine"}}))
+            .await
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn broken_writer_settles_engine_and_user_commands_once_with_reader_open() {
+        let (input, read) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (mut write, output) = std::os::unix::net::UnixStream::pair().unwrap();
+        fill_pipe_until_blocked(&mut write);
+        let client = CdpClient::connect_pipe(
+            fs::File::from(std::os::fd::OwnedFd::from(read)),
+            fs::File::from(std::os::fd::OwnedFd::from(write)),
+        )
+        .await
+        .unwrap();
+        let mut alive = client.alive_tx.subscribe();
+        let first = client
+            .enqueue("Test.engine", json!({}), None, Duration::from_secs(30))
+            .unwrap();
+        let user = Arc::new(UserSession::default());
+        let mut second = Box::pin(user.send(&client, "Test.user", json!({}), None, None));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(client.pending_command_count(), 2);
+        drop(output);
+        let results = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(first.wait(), second)
+        })
+        .await;
+        drop(input);
+        let (engine, user) = results.unwrap();
+        assert!(matches!(engine, Err(RwError::Disconnected)));
+        assert!(matches!(user, Err(RwError::TargetClosed(_))));
+        assert!(!*alive.borrow_and_update());
+        client.mark_closed();
+        assert!(!alive.has_changed().unwrap());
+        assert_eq!(client.pending_command_count(), 0);
+    }
+
+    async fn run_user_command(
+        session: Arc<UserSession>,
+        client: Arc<CdpClient>,
+    ) -> RwResult<Value> {
+        let op = Arc::new(delivery::Operation::new(&client.delivery));
+        op.run(
+            &client,
+            session.send(&client, "Test.command", json!({}), None, Some(op.clone())),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn direct_release_without_a_stream_and_when_replacement_start_fails() {
+        let harness = navigation_test_harness(4);
+        let client = &harness.page.browser.client;
+        let direct = Arc::new(delivery::Operation::new(&client.delivery));
+        let mut call = Box::pin(direct.run(client, std::future::ready(Ok(json!(1)))));
+        assert!(
+            matches!(futures_util::poll!(&mut call), std::task::Poll::Ready(Some(Ok(v))) if v == 1)
+        );
+
+        #[cfg(feature = "python")]
+        {
+            initialize_test_python();
+            let reader = delivery::Reader {
+                port: client.delivery.clone(),
+                runtime: tokio::runtime::Handle::current(),
+            };
+            client.delivery.interest(1, true);
+            reader.enter(Some(Python::attach(|py| {
+                py.eval(c"lambda: False", None, None).unwrap().unbind()
+            })));
+            for before_reply in [true, false] {
+                let op = Arc::new(delivery::Operation::new(&client.delivery));
+                let call = op.run(client, async {
+                    if before_reply {
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(json!(2))
+                });
+                let wait = delivery::blocking(call, Some(&op));
+                let result = tokio::time::timeout(Duration::from_secs(2), wait)
+                    .await
+                    .unwrap();
+                assert_eq!(result.unwrap().unwrap(), 2);
+                let batch = client.delivery.take().await;
+                let [delivery::Item::Done(done)] = &batch[..] else {
+                    panic!()
+                };
+                assert!(done.take().is_none());
+            }
+            reader.enter(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_releases_commands_in_wire_order_after_prior_events() {
+        use delivery::Item;
+        let mut harness = navigation_test_harness(4);
+        let a = harness
+            .attach_user(json!({"result":{"sessionId":"a"}}))
+            .await
+            .unwrap();
+        let b = harness
+            .attach_user(json!({"result":{"sessionId":"b"}}))
+            .await
+            .unwrap();
+        let client = harness.page.browser.client.clone();
+        let mut first = Box::pin(run_user_command(a.clone(), client.clone()));
+        let mut second = Box::pin(run_user_command(b.clone(), client.clone()));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let one = harness.next_command("Test.command").await;
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let two = harness.next_command("Test.command").await;
+        assert!(client.delivery.interest(a.key, true));
+        harness.user_frame(json!({"sessionId":"a","method":"Test.event"}));
+        harness.user_frame(json!({"id":two["id"],"result":{"answer":2}}));
+        assert!(!client.delivery.interest(b.key, true));
+        harness.user_frame(json!({"sessionId":"b","method":"Test.event"}));
+        harness.user_frame(json!({"id":one["id"],"result":{"answer":1}}));
+        let batch = client.delivery.take().await;
+        let [Item::Event(x, _), Item::Done(two), Item::Event(y, _), Item::Done(one)] = &batch[..]
+        else {
+            panic!()
+        };
+        assert_eq!((*x, *y), (a.key, b.key));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        two.release();
+        assert_eq!(second.await.unwrap()["answer"], 2);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        one.release();
+        client.mark_closed();
+        assert_eq!(first.await.unwrap()["answer"], 1);
+    }
+
+    #[tokio::test]
+    async fn stopping_delivery_releases_taken_queued_and_unanswered_operations() {
+        let mut harness = navigation_test_harness(4);
+        let session = harness
+            .attach_user(json!({"result":{"sessionId":"a"}}))
+            .await
+            .unwrap();
+        let client = harness.page.browser.client.clone();
+        let start = || Box::pin(run_user_command(session.clone(), client.clone()));
+        client.delivery.interest(session.key, true);
+        let mut taken = start();
+        let mut queued = start();
+        let mut open = start();
+        assert!(futures_util::poll!(&mut taken).is_pending());
+        let first = harness.next_command("Test.command").await;
+        harness.user_frame(json!({"id":first["id"],"result":{"answer":1}}));
+        let _batch = client.delivery.take().await;
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        let second = harness.next_command("Test.command").await;
+        harness.user_frame(json!({"id":second["id"],"result":{"answer":2}}));
+        assert!(futures_util::poll!(&mut open).is_pending());
+        let third = harness.next_command("Test.command").await;
+        client.delivery.stop();
+        assert_eq!(taken.await.unwrap()["answer"], 1);
+        assert_eq!(queued.await.unwrap()["answer"], 2);
+        assert!(futures_util::poll!(&mut open).is_pending());
+        harness.user_frame(json!({"id":third["id"],"result":{"answer":3}}));
+        assert_eq!(open.await.unwrap()["answer"], 3);
+        assert!(client.delivery.take().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delivered_detach_refusal_allows_retry_before_first_task_resumes() {
+        let mut harness = navigation_test_harness(4);
+        let session = harness
+            .attach_user(json!({"result":{"sessionId":"a"}}))
+            .await
+            .unwrap();
+        let client = harness.page.browser.client.clone();
+        client.delivery.interest(session.key, true);
+        let op = Arc::new(delivery::Operation::new(&client.delivery));
+        let mut first = Box::pin(session.detach(&client, Some(op)));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let resume = harness
+            .next_command("Runtime.runIfWaitingForDebugger")
+            .await;
+        harness.user_frame(json!({"id":resume["id"],"result":{}}));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let detach = harness.next_command("Target.detachFromTarget").await;
+        harness.user_frame(json!({"id":detach["id"],"error":{"message":"refused"}}));
+        let batch = client.delivery.take().await;
+        let [delivery::Item::Done(refusal)] = &batch[..] else {
+            panic!()
+        };
+        assert!(matches!(refusal.take(), Some(Err(RwError::Cdp { .. }))));
+        refusal.release();
+        let mut retry = Box::pin(session.detach(&client, None));
+        assert!(futures_util::poll!(&mut retry).is_pending());
+        let resume = harness
+            .next_command("Runtime.runIfWaitingForDebugger")
+            .await;
+        harness.user_frame(json!({"id":resume["id"],"result":{}}));
+        assert!(futures_util::poll!(&mut retry).is_pending());
+        let detach = harness.next_command("Target.detachFromTarget").await;
+        harness.user_frame(json!({"id":detach["id"],"result":{}}));
+        retry.await.unwrap();
+        first.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn user_session_replies_follow_events_and_survive_detach() {
+        let mut harness = navigation_test_harness(4);
+        let session = harness
+            .attach_user(json!({"result":{"sessionId":"user"}}))
+            .await
+            .unwrap();
+        let client = harness.page.browser.client.clone();
+        let event = |n| json!({"sessionId":"user","method":"Test.event","params":{"n":n}});
+        let first = tokio::spawn(run_user_command(session.clone(), client.clone()));
+        let command = harness.next_command("Test.command").await;
+        harness.user_frame(event(0));
+        harness.user_frame(json!({"id":command["id"],"result":{"answer":1}}));
+        assert_eq!(first.await.unwrap().unwrap()["answer"], 1);
+
+        client.delivery.interest(session.key, true);
+        let second = tokio::spawn(run_user_command(session.clone(), client.clone()));
+        let command = harness.next_command("Test.command").await;
+        harness.user_frame(event(1));
+        harness.user_frame(json!({"id":command["id"],"result":{"answer":2}}));
+        harness.user_frame(event(2));
+        harness.user_frame(
+            json!({"method":"Target.detachedFromTarget","params":{"sessionId":"user"}}),
+        );
+        harness.user_frame(event(3));
+        let items = client.delivery.take().await;
+        let [delivery::Item::Event(_, first), delivery::Item::Done(done), delivery::Item::Event(_, last), delivery::Item::End(_, "detached")] =
+            &items[..]
+        else {
+            panic!()
+        };
+        assert_eq!(first["params"]["n"], 1);
+        assert_eq!(last["params"]["n"], 2);
+        done.release();
+        assert_eq!(second.await.unwrap().unwrap()["answer"], 2);
+        assert_eq!(session.end_reason(), Some("detached"));
+    }
+
+    #[tokio::test]
+    async fn user_session_isolates_large_events_children_and_downloads() {
+        let mut harness = navigation_test_harness(4);
+        let user = harness
+            .attach_user(json!({"result":{"sessionId":"a"}}))
+            .await
+            .unwrap();
+        let other = harness
+            .attach_user(json!({"result":{"sessionId":"b"}}))
+            .await
+            .unwrap();
+        let client = harness.page.browser.client.clone();
+        let mut attachments = client.attached_targets();
+        let mut downloads = client.subscribe();
+        let cursor = client.event_cursor();
+        client.delivery.interest(user.key, true);
+        let large = "x".repeat(128 * 1024);
+        harness.user_frame(json!({"sessionId":"a","method":"Test.event","params":{"text":large}}));
+        for n in 0..10_000 {
+            harness.user_frame(json!({"sessionId":"b","method":"Test.event","params":{"n":n}}));
+        }
+        harness.user_frame(json!({"sessionId":"a","method":"Target.attachedToTarget",
+            "params":{"sessionId":"child","targetInfo":{"type":"page","targetId":"p"},"waitingForDebugger":true}}));
+        for id in ["a", "child"] {
+            harness.user_frame(json!({"sessionId":id,"method":"Browser.downloadProgress",
+                "params":{"guid":"private","state":"completed"}}));
+        }
+        assert!(attachments.try_recv().is_err());
+        assert_eq!(client.event_cursor(), cursor);
+        let batch = client.delivery.take().await;
+        assert_eq!(batch.len(), 3);
+        assert_eq!(
+            match &batch[0] {
+                delivery::Item::Event(_, v) => &v["params"]["text"],
+                _ => panic!(),
+            },
+            &large
+        );
+        harness.user_frame(json!({"method":"Browser.downloadProgress","params":{"guid":"root","state":"completed"}}));
+        let result = wait_for_download_event(
+            &mut downloads,
+            "",
+            &mut HashMap::new(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap()["guid"],
+            "root"
+        );
+        harness
+            .user_frame(json!({"method":"Target.detachedFromTarget","params":{"sessionId":"b"}}));
+        assert!(other.end_reason().is_some());
+    }
+
+    #[tokio::test]
+    async fn user_browser_session_falls_back_only_for_explicit_refusal() {
+        let mut harness = navigation_test_harness(4);
+        let refused = json!({"error":{"code":-32601,"message":"Unknown method"}});
+        let session = harness.attach_user(refused).await.unwrap();
+        assert_eq!(session.id(), None);
+        let port = harness.page.browser.client.delivery.clone();
+        port.interest(session.key, true);
+        let mut engine = harness.page.browser.client.subscribe();
+        // A history reader can attach on the same root as this fallback listener.
+        page_history::register(&harness.page);
+        page_history::attach(&harness.page);
+        let reader = harness.next_command("Target.attachToTarget").await;
+        assert_eq!(reader["id"].as_u64().unwrap() % 2, 0);
+        harness.user_frame(json!({"method":"Target.attachedToTarget","params":{
+            "sessionId":"reader","targetInfo":{"type":"page","targetId":harness.page.target_id}}}));
+        harness.reply(&reader, json!({"sessionId":"reader"}));
+        assert!(harness
+            .attach_user(json!({"result":{"sessionId":"reader"}}))
+            .await
+            .is_err());
+        harness.user_frame(
+            json!({"method":"Target.detachedFromTarget","params":{"sessionId":"reader"}}),
+        );
+        harness.user_frame(json!({"sessionId":"reader","method":"Runtime.consoleAPICalled"}));
+        harness.user_frame(json!({"method":"Test.event","params":{}}));
+        assert_eq!(port.take().await.len(), 1);
+        assert_eq!(engine.try_recv().unwrap()["method"], "Test.event");
+        assert!(harness.attach_user(json!({"result":{}})).await.is_err());
+        assert!(harness
+            .attach_user(json!({"error":{"message":"Requested browser wasn't found"}}))
+            .await
+            .is_err());
+        assert!(harness.attach_user(json!({"error":{"message":"Target.attachToBrowserTarget: requested browser not found"}})).await.is_err());
+        let disabled = harness
+            .attach_user(
+                json!({"error":{"message":"'Target.attachToBrowserTarget' is not allowed"}}),
+            )
+            .await
+            .unwrap();
+        assert!(disabled.id().is_none());
+        assert!(harness
+            .attach_user(json!({"error":{"message":"Internal error"}}))
+            .await
+            .is_err());
+        harness
+            .page
+            .browser
+            .client
+            .runtime_state
+            .lock()
+            .unwrap()
+            .target_tracking_session = Some("tracking".to_owned());
+        assert!(harness
+            .attach_user(json!({"result":{"sessionId":"tracking"}}))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn user_session_probes_ambiguous_failure_without_repeating_the_command() {
+        for missing in [false, true] {
+            let mut harness = navigation_test_harness(4);
+            let session = harness
+                .attach_user(json!({"result":{"sessionId":"user"}}))
+                .await
+                .unwrap();
+            let client = harness.page.browser.client.clone();
+            let call = session.send(&client, "Runtime.evaluate", json!({}), None, None);
+            let respond = async {
+                let command = harness.next_command("Runtime.evaluate").await;
+                harness.user_frame(json!({"id":command["id"],"error":{"message":"Inspected target navigated or closed"}}));
+                let probe = harness.next_command("Target.getTargetInfo").await;
+                assert_eq!(probe["sessionId"], "user");
+                if missing {
+                    harness.reply_error(&probe, "Session with given id not found.");
+                } else {
+                    harness.reply(&probe, json!({}));
+                }
+            };
+            let (result, ()) = tokio::join!(call, respond);
+            match result.unwrap_err() {
+                RwError::TargetClosed(_) => assert!(missing),
+                RwError::Cdp { method, message } => {
+                    assert!(!missing);
+                    assert_eq!(method, "Runtime.evaluate");
+                    assert_eq!(message, "Inspected target navigated or closed");
+                }
+                error => panic!("unexpected error: {error}"),
+            }
+            assert!(harness.try_next_command_any().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn user_session_resumes_before_detach_and_survives_refusal() {
+        let mut harness = navigation_test_harness(4);
+        let session = harness
+            .attach_user(json!({"result":{"sessionId":"user"}}))
+            .await
+            .unwrap();
+        let client = harness.page.browser.client.clone();
+        for success in [false, true] {
+            let detach = session.detach(&client, None);
+            let respond = async {
+                let resume = harness
+                    .next_command("Runtime.runIfWaitingForDebugger")
+                    .await;
+                assert_eq!(resume["sessionId"], "user");
+                harness.user_frame(json!({"id":resume["id"],"error":{"message":"Unknown method"}}));
+                let command = harness.next_command("Target.detachFromTarget").await;
+                assert_eq!(command["params"]["sessionId"], "user");
+                if success {
+                    harness.user_frame(json!({"id":command["id"],"result":{}}));
+                } else {
+                    harness
+                        .user_frame(json!({"id":command["id"],"error":{"message":"Not allowed"}}));
+                }
+            };
+            let (result, ()) = tokio::join!(detach, respond);
+            assert_eq!(result.is_ok(), success);
+        }
+        assert!(session.end_reason().is_some());
     }
 
     /// A port probe of the launch wait in a test: a future that gives `true` for an open
@@ -13632,6 +14299,7 @@ multiline-compatible = """4.5.6"""
             event_log: Arc::clone(&event_log),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -28701,7 +29369,7 @@ return this.dataset.mainWorldOverride === "observed";
     fn nested_first_reply_constructs_only_the_suspected_protocol_variant() {
         let pending: CdpPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (sender, receiver) = oneshot::channel();
-        pending.lock().unwrap().insert(1, sender);
+        pending.lock().unwrap().insert(1, (sender, None));
         let detector = AtomicBool::new(true);
         let (events, _) = broadcast::channel(4);
         dispatch_cdp_payload_with_diagnostics(
@@ -28731,7 +29399,7 @@ return this.dataset.mainWorldOverride === "observed";
         let pending: CdpPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let outstanding: CdpOutstandingMap = Arc::new(Mutex::new(HashMap::new()));
         let (sender, receiver) = oneshot::channel();
-        pending.lock().unwrap().insert(1, sender);
+        pending.lock().unwrap().insert(1, (sender, None));
         let detector = AtomicBool::new(true);
         let (events, _) = broadcast::channel(4);
         let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
@@ -28768,7 +29436,7 @@ return this.dataset.mainWorldOverride === "observed";
     fn normal_cdp_error_shape_keeps_ordinary_message_for_command_wrapping() {
         let pending: CdpPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (sender, receiver) = oneshot::channel();
-        pending.lock().unwrap().insert(1, sender);
+        pending.lock().unwrap().insert(1, (sender, None));
         let detector = AtomicBool::new(true);
         let (events, _) = broadcast::channel(4);
         dispatch_cdp_payload_with_diagnostics(
@@ -29554,6 +30222,7 @@ impl PendingPopupOpeners {
 }
 
 struct CdpRuntimeState {
+    users: UserSessions,
     serializers: HashMap<SerializerRealmKey, SerializerCacheEntry>,
     serializer_install_locks: HashMap<SerializerRealmKey, Arc<SerializerInstallLock>>,
     serializer_generations: HashMap<SerializerRealmKey, u64>,
@@ -29582,6 +30251,7 @@ struct CdpRuntimeState {
 impl CdpRuntimeState {
     fn new(release_tx: Option<mpsc::UnboundedSender<SerializerRelease>>) -> Self {
         Self {
+            users: UserSessions::default(),
             serializers: HashMap::new(),
             serializer_install_locks: HashMap::new(),
             serializer_generations: HashMap::new(),
@@ -29954,6 +30624,7 @@ impl CdpRuntimeState {
         self.session_realms = HashMap::new();
         self.frame_loaders = HashMap::new();
         self.pending_popup_openers = PendingPopupOpeners::default();
+        self.users.disconnect();
         self.target_tracking_session = None;
         #[cfg(any(feature = "python", test))]
         {
@@ -30106,6 +30777,7 @@ fn action_dispatch_receipt_from_event(
 }
 
 struct CdpClient {
+    delivery: Arc<delivery::Delivery>,
     write_tx: mpsc::UnboundedSender<CdpOutgoing>,
     pending: CdpPendingMap,
     outstanding: CdpOutstandingMap,
@@ -31008,6 +31680,8 @@ fn dispatch_cdp_payload_with_diagnostics(
     runtime_state: Arc<Mutex<CdpRuntimeState>>,
     playwright_like_first_reply: Option<&AtomicBool>,
 ) {
+    // A late attachment can hold the last browser reference. Drop it after the gate.
+    let _late_cleanup;
     let retention_gate = event_log.lock().unwrap().retention_gate.clone();
     let Some(_retention_guard) = retention_gate.lock_for_write() else {
         return;
@@ -31015,20 +31689,26 @@ fn dispatch_cdp_payload_with_diagnostics(
     if let Some(id) = payload.get("id").and_then(Value::as_u64) {
         let sender = pending.lock().unwrap().remove(&id);
         let command = outstanding.lock().unwrap().remove(&id);
+        let engine = !matches!(&sender, Some((_, Some(_))));
         #[cfg(any(feature = "python", test))]
-        if command.as_ref().is_none_or(|command| {
-            matches!(
-                command.method.as_str(),
-                "Runtime.enable" | "Runtime.disable"
-            )
-        }) && runtime_state.lock().unwrap().history_reply(id, &payload)
+        if engine
+            && command.as_ref().is_none_or(|command| {
+                matches!(
+                    command.method.as_str(),
+                    "Runtime.enable" | "Runtime.disable"
+                )
+            })
+            && runtime_state.lock().unwrap().history_reply(id, &payload)
         {
             return;
         }
         if let Some(cursor) = command.as_ref().and_then(|c| c.reply_cursor.as_ref()) {
             cursor.store(event_log.lock().unwrap().cursor(), Ordering::Release);
         }
-        if let Some(command) = command.as_ref().filter(|c| c.method == "Page.getFrameTree") {
+        if let Some(command) = command
+            .as_ref()
+            .filter(|c| engine && c.method == "Page.getFrameTree")
+        {
             if let Some(session) = command.session_id.as_deref() {
                 let mut log = event_log.lock().unwrap();
                 let receipt = log.cursor();
@@ -31048,7 +31728,7 @@ fn dispatch_cdp_payload_with_diagnostics(
                 &payload,
                 command.as_ref(),
             ));
-        if let Some(sender) = sender {
+        if let Some((sender, user)) = sender {
             let detector_armed =
                 playwright_like_first_reply.is_some_and(|detector| detector.load(Ordering::SeqCst));
             let result = if let Some(error) = payload.get("error") {
@@ -31083,23 +31763,67 @@ fn dispatch_cdp_payload_with_diagnostics(
                     .and_then(|object| object.remove("result"))
                     .unwrap_or(Value::Null))
             };
-            let _ = sender.send(result);
+            if let Some(user) = user {
+                let mut runtime = runtime_state.lock().unwrap();
+                let attaching = matches!(user, UserCommand::Attach(..));
+                let CdpRuntimeState {
+                    users,
+                    target_tracking_session,
+                    session_realms,
+                    ..
+                } = &mut *runtime;
+                _late_cleanup = users.reply(
+                    user,
+                    result,
+                    &payload["error"],
+                    target_tracking_session.as_deref(),
+                    session_realms,
+                );
+                if attaching {
+                    runtime.finish_attachment();
+                }
+            } else {
+                if matches!(
+                    command.as_ref().map(|c| c.method.as_str()),
+                    Some("Target.attachToTarget" | "Target.attachToBrowserTarget")
+                ) {
+                    if let Some(id) = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|reply| reply["sessionId"].as_str())
+                    {
+                        runtime_state.lock().unwrap().users.engine_attached(id);
+                    }
+                }
+                let _ = sender.send(result);
+            }
         }
     } else {
-        let deliver = runtime_state.lock().unwrap().ingest_event(&mut payload);
+        let traffic = CdpTrafficEntry::received_event(&payload);
+        let deliver = {
+            let mut runtime = runtime_state.lock().unwrap();
+            #[cfg(any(feature = "python", test))]
+            if runtime.history_notice(&payload) {
+                return;
+            }
+            if runtime.users.route(&mut payload) {
+                false
+            } else if runtime.ingest_event(&mut payload) {
+                true
+            } else {
+                return;
+            }
+        };
         if payload.get("guid").is_none() && payload.get("method").and_then(Value::as_str).is_some()
         {
             if let Some(detector) = playwright_like_first_reply {
                 detector.store(false, Ordering::SeqCst);
             }
         }
+        traffic_log.lock().unwrap().push(traffic);
         if !deliver {
             return;
         }
-        traffic_log
-            .lock()
-            .unwrap()
-            .push(CdpTrafficEntry::received_event(&payload));
         let mut event_log = event_log.lock().unwrap();
         if matches!(
             payload["method"].as_str(),
@@ -31130,38 +31854,6 @@ fn dispatch_cdp_payload(
         Arc::new(Mutex::new(CdpRuntimeState::new(None))),
         None,
     );
-}
-
-fn close_pending_cdp_commands(
-    pending: CdpPendingMap,
-    outstanding: CdpOutstandingMap,
-    traffic_log: Arc<Mutex<CdpTrafficLog>>,
-    event_log: Arc<Mutex<CdpEventLog>>,
-) {
-    let retention_gate = event_log.lock().unwrap().retention_gate.clone();
-    let Some(_retention_guard) = retention_gate.lock_for_write() else {
-        return;
-    };
-    let pending_commands = {
-        let mut pending = pending.lock().unwrap();
-        pending.drain().collect::<Vec<_>>()
-    };
-    let closed_commands = {
-        let mut outstanding = outstanding.lock().unwrap();
-        pending_commands
-            .iter()
-            .filter_map(|(id, _)| outstanding.remove(id))
-            .collect::<Vec<_>>()
-    };
-    {
-        let mut traffic_log = traffic_log.lock().unwrap();
-        for command in closed_commands {
-            traffic_log.push(command.traffic_entry("transport-closed"));
-        }
-    }
-    for (_, sender) in pending_commands {
-        let _ = sender.send(Err(RwError::Disconnected));
-    }
 }
 
 /// Ensure the WebSocket handshake request-target is in origin-form (starts with `/`).
@@ -31522,11 +32214,26 @@ impl CdpClient {
         let runtime_state_reader = Arc::clone(&runtime_state);
         spawn_serializer_release_pump(serializer_release_rx, write_tx.clone());
         let alive = Arc::new(AtomicBool::new(true));
-        let alive_writer = Arc::clone(&alive);
-        let alive_reader = Arc::clone(&alive);
         let (alive_tx, _) = watch::channel(true);
-        let alive_tx_writer = alive_tx.clone();
-        let alive_tx_reader = alive_tx.clone();
+        let client = Arc::new(Self {
+            write_tx,
+            pending,
+            outstanding,
+            events,
+            event_log,
+            traffic_log,
+            runtime_state,
+            delivery: Arc::default(),
+            next_id: AtomicU64::new(1),
+            sent_runtime_enable_count: AtomicU64::new(0),
+            sent_target_close_count: AtomicU64::new(0),
+            sent_context_dispose_count: AtomicU64::new(0),
+            sent_get_frame_tree_count: AtomicU64::new(0),
+            alive,
+            alive_tx,
+        });
+        let writer = Arc::downgrade(&client);
+        let reader = Arc::downgrade(&client);
 
         tokio::spawn(async move {
             while let Some(message) = write_rx.recv().await {
@@ -31566,8 +32273,9 @@ impl CdpClient {
                             }
                         }
                         if !written {
-                            alive_writer.store(false, Ordering::SeqCst);
-                            alive_tx_writer.send_replace(false);
+                            if let Some(client) = writer.upgrade() {
+                                client.mark_closed();
+                            }
                             break;
                         }
                     }
@@ -31602,32 +32310,12 @@ impl CdpClient {
                     playwright_like_first_reply_reader.as_deref(),
                 );
             }
-            alive_reader.store(false, Ordering::SeqCst);
-            alive_tx_reader.send_replace(false);
-            close_pending_cdp_commands(
-                pending_reader,
-                outstanding_reader,
-                traffic_log_reader,
-                event_log_reader,
-            );
+            if let Some(client) = reader.upgrade() {
+                client.mark_closed();
+            }
         });
 
-        Ok(Arc::new(Self {
-            write_tx,
-            pending,
-            outstanding,
-            events,
-            event_log,
-            traffic_log,
-            runtime_state,
-            next_id: AtomicU64::new(1),
-            sent_runtime_enable_count: AtomicU64::new(0),
-            sent_target_close_count: AtomicU64::new(0),
-            sent_context_dispose_count: AtomicU64::new(0),
-            sent_get_frame_tree_count: AtomicU64::new(0),
-            alive,
-            alive_tx,
-        }))
+        Ok(client)
     }
 
     #[cfg(unix)]
@@ -31657,11 +32345,26 @@ impl CdpClient {
         let runtime_state_dispatcher = Arc::clone(&runtime_state);
         spawn_serializer_release_pump(serializer_release_rx, write_tx.clone());
         let alive = Arc::new(AtomicBool::new(true));
-        let alive_writer = Arc::clone(&alive);
-        let alive_dispatcher = Arc::clone(&alive);
         let (alive_tx, _) = watch::channel(true);
-        let alive_tx_writer = alive_tx.clone();
-        let alive_tx_dispatcher = alive_tx.clone();
+        let client = Arc::new(Self {
+            write_tx,
+            pending,
+            outstanding,
+            events,
+            event_log,
+            traffic_log,
+            runtime_state,
+            delivery: Arc::default(),
+            next_id: AtomicU64::new(1),
+            sent_runtime_enable_count: AtomicU64::new(0),
+            sent_target_close_count: AtomicU64::new(0),
+            sent_context_dispose_count: AtomicU64::new(0),
+            sent_get_frame_tree_count: AtomicU64::new(0),
+            alive,
+            alive_tx,
+        });
+        let writer = Arc::downgrade(&client);
+        let reader = Arc::downgrade(&client);
 
         tokio::task::spawn_blocking(move || {
             while let Some(message) = write_rx.blocking_recv() {
@@ -31702,8 +32405,9 @@ impl CdpClient {
                             }
                         }
                         if !written {
-                            alive_writer.store(false, Ordering::SeqCst);
-                            alive_tx_writer.send_replace(false);
+                            if let Some(client) = writer.upgrade() {
+                                client.mark_closed();
+                            }
                             break;
                         }
                     }
@@ -31754,32 +32458,12 @@ impl CdpClient {
                     None,
                 );
             }
-            alive_dispatcher.store(false, Ordering::SeqCst);
-            alive_tx_dispatcher.send_replace(false);
-            close_pending_cdp_commands(
-                pending_dispatcher,
-                outstanding_dispatcher,
-                traffic_log_dispatcher,
-                event_log_dispatcher,
-            );
+            if let Some(client) = reader.upgrade() {
+                client.mark_closed();
+            }
         });
 
-        Ok(Arc::new(Self {
-            write_tx,
-            pending,
-            outstanding,
-            events,
-            event_log,
-            traffic_log,
-            runtime_state,
-            next_id: AtomicU64::new(1),
-            sent_runtime_enable_count: AtomicU64::new(0),
-            sent_target_close_count: AtomicU64::new(0),
-            sent_context_dispose_count: AtomicU64::new(0),
-            sent_get_frame_tree_count: AtomicU64::new(0),
-            alive,
-            alive_tx,
-        }))
+        Ok(client)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<Value> {
@@ -31870,17 +32554,47 @@ impl CdpClient {
     }
 
     fn close(&self) {
-        self.alive.store(false, Ordering::SeqCst);
-        self.alive_tx.send_replace(false);
+        self.mark_closed();
         let _ = self.write_tx.send(CdpOutgoing::Close);
     }
 
     fn mark_closed(&self) {
-        self.alive.store(false, Ordering::SeqCst);
+        // Enqueue, inbound dispatch and shutdown share this gate.
+        let gate = self.retention_gate();
+        let _guard = gate.lock_for_release();
+        if !self.alive.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.runtime_state.lock().unwrap().users.disconnect();
+        let pending_commands = {
+            let mut pending = self.pending.lock().unwrap();
+            pending.drain().collect::<Vec<_>>()
+        };
+        let closed_commands = {
+            let mut outstanding = self.outstanding.lock().unwrap();
+            pending_commands
+                .iter()
+                .filter_map(|(id, _)| outstanding.remove(id))
+                .collect::<Vec<_>>()
+        };
+        {
+            let mut traffic_log = self.traffic_log.lock().unwrap();
+            for command in closed_commands {
+                traffic_log.push(command.traffic_entry("transport-closed"));
+            }
+        }
+        for (_, (sender, user)) in pending_commands {
+            if let Some(command) = user {
+                command.disconnected();
+            }
+            let _ = sender.send(Err(RwError::Disconnected));
+        }
+        self.delivery.finish();
         self.alive_tx.send_replace(false);
     }
 
     fn release_memory_buffers(&self) {
+        self.mark_closed();
         // Serialize terminal release with every dispatcher and page-event write. Once disabled,
         // no reader or in-flight handler can repopulate the stores after this clear.
         self.retention_gate().disable();
@@ -32025,6 +32739,18 @@ impl CdpClient {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> RwResult<QueuedCdpCommand> {
+        let mut queued = self.enqueue_user(method, params, session_id, None)?;
+        queued.timeout = timeout;
+        Ok(queued)
+    }
+
+    fn enqueue_user(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        user: Option<UserCommand>,
+    ) -> RwResult<QueuedCdpCommand> {
         let retention_gate = self.retention_gate();
         let retention_guard = retention_gate
             .lock_for_write()
@@ -32034,8 +32760,20 @@ impl CdpClient {
         }
         let id = self.next_command_id();
         let (tx, response) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        let tree_cursor = if method == "Page.getFrameTree" {
+        match &user {
+            Some(UserCommand::Attach(session, _)) => {
+                self.runtime_state.lock().unwrap().users.starting(session)?;
+            }
+            Some(UserCommand::Send(session, _) | UserCommand::Detach(session, _, _))
+                if session.end_reason().is_some() =>
+            {
+                return Err(RwError::TargetClosed(TargetClosedKind::Target))
+            }
+            _ => {}
+        }
+        let engine = user.is_none();
+        self.pending.lock().unwrap().insert(id, (tx, user));
+        let tree_cursor = if engine && method == "Page.getFrameTree" {
             self.event_log.lock().unwrap().cursor()
         } else {
             0
@@ -32087,13 +32825,15 @@ impl CdpClient {
             return Err(RwError::Disconnected);
         }
         #[cfg(any(feature = "python", test))]
-        self.history_command(id, session_id, method);
+        if engine {
+            self.history_command(id, session_id, method);
+        }
         self.record_sent_command(method);
         drop(retention_guard);
         Ok(QueuedCdpCommand {
             cursor: tree_cursor,
             method: method.to_string(),
-            timeout,
+            timeout: Duration::ZERO,
             response,
             _pending_guard: pending_guard,
         })
@@ -32180,7 +32920,7 @@ impl CdpClient {
         }
         let id = self.next_command_id();
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending.lock().unwrap().insert(id, (tx, None));
         let write_state = tracker
             .as_ref()
             .map(|tracker| Arc::clone(&tracker.state))
@@ -32273,7 +33013,7 @@ impl CdpClient {
         };
         let id = self.next_command_id();
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending.lock().unwrap().insert(id, (tx, None));
         self.outstanding.lock().unwrap().insert(
             id,
             CdpOutstandingCommand {
@@ -32354,7 +33094,7 @@ impl CdpClient {
         for params_json in params_json_list {
             let id = self.next_command_id();
             let (tx, rx) = oneshot::channel();
-            self.pending.lock().unwrap().insert(id, tx);
+            self.pending.lock().unwrap().insert(id, (tx, None));
             self.outstanding.lock().unwrap().insert(
                 id,
                 CdpOutstandingCommand {
@@ -32757,7 +33497,8 @@ impl Drop for OwnedRuntime {
                 .name("rustwright-runtime-drop".to_string())
                 .spawn(move || drop(runtime));
         } else {
-            drop(runtime);
+            // A worker finishing a Python event read may need the GIL to exit.
+            run_detached(move || drop(runtime));
         }
     }
 }
@@ -32816,7 +33557,7 @@ where
     Fut: Future + Send,
     Fut::Output: Send,
 {
-    run_detached(|| runtime.block_on(future))
+    run_detached(|| runtime.block_on(delivery::blocking(future, None)))
 }
 
 impl BrowserInner {
@@ -32879,7 +33620,7 @@ impl BrowserInner {
     where
         Fut: Future,
     {
-        self.runtime.block_on(future)
+        self.runtime.block_on(delivery::blocking(future, None))
     }
 
     fn block_on<T, Fut>(&self, future: Fut) -> RwResult<T>
@@ -33252,7 +33993,7 @@ async fn close_browser_async(browser: Arc<BrowserInner>) -> RwResult<()> {
 
 fn close_browser_blocking(browser: Arc<BrowserInner>) -> RwResult<()> {
     let runtime = browser.runtime.handle().clone();
-    run_detached(move || runtime.block_on(close_browser_async(browser)))
+    run_detached(move || runtime.block_on(delivery::blocking(close_browser_async(browser), None)))
 }
 
 struct ContextInner {
@@ -33623,6 +34364,7 @@ struct CreatedTargetGuard {
 
 struct AttachedSessionCleanup {
     browser: Arc<BrowserInner>,
+    remove_documents: bool,
     session_id: Mutex<Option<String>>,
     started: AtomicBool,
     done: watch::Sender<bool>,
@@ -33633,9 +34375,17 @@ impl AttachedSessionCleanup {
         let (done, _) = watch::channel(false);
         Self {
             browser,
+            remove_documents: true,
             session_id: Mutex::new(None),
             started: AtomicBool::new(false),
             done,
+        }
+    }
+
+    fn for_user(browser: Arc<BrowserInner>) -> Self {
+        Self {
+            remove_documents: false,
+            ..Self::new(browser)
         }
     }
 
@@ -33662,13 +34412,15 @@ impl AttachedSessionCleanup {
             self.done.send_replace(true);
             return false;
         };
-        self.browser
-            .client
-            .event_log
-            .lock()
-            .unwrap()
-            .documents
-            .remove(&session_id);
+        if self.remove_documents {
+            self.browser
+                .client
+                .event_log
+                .lock()
+                .unwrap()
+                .documents
+                .remove(&session_id);
+        }
         let cleanup = Arc::clone(self);
         let browser = Arc::clone(&self.browser);
         let runtime = browser.runtime.handle().clone();
@@ -33706,6 +34458,13 @@ struct AttachedSessionGuard {
 }
 
 impl AttachedSessionGuard {
+    fn new(cleanup: Arc<AttachedSessionCleanup>) -> Self {
+        Self {
+            cleanup,
+            pending: None,
+        }
+    }
+
     async fn attach(
         cleanup: Arc<AttachedSessionCleanup>,
         target_id: &str,
@@ -33718,10 +34477,8 @@ impl AttachedSessionGuard {
             None,
             timeout,
         )?;
-        let mut guard = Self {
-            cleanup,
-            pending: Some(command),
-        };
+        let mut guard = Self::new(cleanup);
+        guard.pending = Some(command);
         let command = guard.pending.as_mut().unwrap();
         let reply = tokio::time::timeout(timeout, &mut command.response)
             .await
@@ -33876,6 +34633,13 @@ impl PageInner {
         page_history::release(self);
         let retention_gate = self.browser.client.retention_gate();
         let _retention_guard = retention_gate.lock_for_release();
+        self.browser
+            .client
+            .runtime_state
+            .lock()
+            .unwrap()
+            .users
+            .owner_closed(self);
         {
             let mut log = self
                 .browser
@@ -36527,7 +37291,8 @@ struct PyPage {
 struct PyCdpSession {
     browser: Arc<BrowserInner>,
     session_id: Option<String>,
-    detached: AtomicBool,
+    user: Option<Arc<UserSession>>,
+    attachment: Mutex<Option<user_session::Attachment>>,
 }
 
 #[cfg(feature = "python")]
@@ -37209,12 +37974,21 @@ impl PyBrowser {
         self.inner.ws_endpoint.clone()
     }
 
-    fn browser_cdp_session(&self) -> PyCdpSession {
-        PyCdpSession {
-            browser: Arc::clone(&self.inner),
-            session_id: None,
-            detached: AtomicBool::new(false),
-        }
+    fn browser_cdp_session(&self) -> PyResult<PyCdpSession> {
+        PyCdpSession::attach(&self.inner, None, None)
+    }
+
+    fn browser_cdp_session_async(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        PyCdpSession::attach_async(py, &self.inner, None, None)
+    }
+
+    fn root_cdp_session(&self) -> PyCdpSession {
+        PyCdpSession::new(&self.inner, None)
+    }
+
+    fn browser_command(&self, py: Python<'_>, method: &str, params_json: &str) -> PyResult<String> {
+        self.root_cdp_session()
+            .send(py, method, Some(params_json), None)
     }
 
     #[pyo3(signature = (timeout_ms=None))]
@@ -37507,6 +38281,123 @@ impl PyBrowserContext {
 }
 
 #[cfg(feature = "python")]
+impl PyCdpSession {
+    fn new(browser: &Arc<BrowserInner>, session_id: Option<String>) -> Self {
+        Self {
+            browser: browser.clone(),
+            session_id,
+            user: None,
+            attachment: Mutex::new(None),
+        }
+    }
+
+    fn attached(browser: Arc<BrowserInner>, attachment: user_session::Attachment) -> Self {
+        Self {
+            browser,
+            session_id: attachment.session.id().map(str::to_owned),
+            user: Some(attachment.session.clone()),
+            attachment: Mutex::new(Some(attachment)),
+        }
+    }
+
+    fn attach(
+        browser: &Arc<BrowserInner>,
+        target: Option<String>,
+        page: Option<Arc<PageInner>>,
+    ) -> PyResult<Self> {
+        let user = browser
+            .block_on(UserSession::attach(browser, target, page))
+            .map_err(py_err)?;
+        Ok(Self::attached(browser.clone(), user))
+    }
+
+    fn attach_async(
+        py: Python<'_>,
+        browser: &Arc<BrowserInner>,
+        target: Option<String>,
+        page: Option<Arc<PageInner>>,
+    ) -> PyResult<Py<PyAny>> {
+        let runtime = browser.runtime.handle().clone();
+        let browser = browser.clone();
+        python_future_on(
+            py,
+            runtime,
+            async move {
+                let session = UserSession::attach(&browser, target, page).await?;
+                Ok(Self::attached(browser, session))
+            },
+            |py, session| Ok(Py::new(py, session)?.into_any()),
+        )
+    }
+
+    fn public(&self) -> PyResult<&Arc<UserSession>> {
+        self.user
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("Private CDP session"))
+    }
+
+    async fn invoke(
+        user: Arc<UserSession>,
+        client: Arc<CdpClient>,
+        op: Arc<delivery::Operation>,
+        request: Option<(String, Value, Option<(Instant, u64)>)>,
+    ) -> Option<RwResult<Value>> {
+        op.run(&client, async {
+            if let Some((method, params, deadline)) = request {
+                user.send(&client, &method, params, deadline, Some(op.clone()))
+                    .await
+            } else {
+                user.detach(&client, Some(op.clone())).await?;
+                Ok(Value::Null)
+            }
+        })
+        .await
+    }
+
+    fn invoke_sync(
+        &self,
+        py: Python<'_>,
+        request: Option<(String, Value, Option<(Instant, u64)>)>,
+    ) -> PyResult<Value> {
+        let client = self.browser.client.clone();
+        let op = Arc::new(delivery::Operation::new(&client.delivery));
+        let call = Self::invoke(self.public()?.clone(), client, op.clone(), request);
+        py.detach(|| {
+            self.browser
+                .runtime
+                .block_on(delivery::blocking(call, Some(&op)))
+        })
+        .expect("sync operation has one native waiter")
+        .map_err(py_err)
+    }
+
+    fn invoke_async(
+        &self,
+        py: Python<'_>,
+        request: Option<(String, Value, Option<(Instant, u64)>)>,
+    ) -> PyResult<Py<PyAny>> {
+        let client = self.browser.client.clone();
+        let owner = PyModule::import(py, "asyncio")?
+            .call_method0("get_running_loop")?
+            .unbind();
+        let future = owner.call_method0(py, "create_future")?;
+        let mut op = delivery::Operation::new(&client.delivery);
+        op.future = Some(future.clone_ref(py));
+        let call = Self::invoke(self.public()?.clone(), client, Arc::new(op), request);
+        let returned = future.clone_ref(py);
+        // Cancellation forgets the Python wait. The wire operation runs to completion.
+        self.browser.runtime.handle().spawn(async move {
+            if let Some(result) = call.await {
+                settle_python_future(owner, future, result, |py, value| {
+                    value.to_string().into_py_any(py)
+                });
+            }
+        });
+        Ok(returned)
+    }
+}
+
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyCdpSession {
     #[pyo3(signature = (method, params_json=None, timeout_ms=None))]
@@ -37517,35 +38408,79 @@ impl PyCdpSession {
         params_json: Option<&str>,
         timeout_ms: Option<f64>,
     ) -> PyResult<String> {
-        if self.detached.load(Ordering::SeqCst) {
-            return Err(PyRuntimeError::new_err("CDP session is detached"));
-        }
-        let params: Value = match params_json {
-            Some(value) => serde_json::from_str(value)
-                .map_err(|error| PyValueError::new_err(error.to_string()))?,
-            None => json!({}),
+        let deadline = UserSession::deadline(timeout_ms.unwrap_or_default());
+        let params = serde_json::from_str(params_json.unwrap_or("{}"))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let result = if self.user.is_some() {
+            self.invoke_sync(py, Some((method.to_owned(), params, deadline)))?
+        } else {
+            let timeout = BrowserInner::command_timeout(timeout_ms);
+            self.browser
+                .block_on(self.browser.client.send(
+                    method,
+                    params,
+                    self.session_id.as_deref(),
+                    timeout,
+                ))
+                .map_err(py_err)?
         };
-        let browser = Arc::clone(&self.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = self.session_id.clone();
-        let method = method.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let result = py
-            .detach(move || {
-                browser.block_on(async move {
-                    client
-                        .send(&method, params, session_id.as_deref(), timeout)
-                        .await
-                })
-            })
-            .map_err(py_err)?;
         Ok(result.to_string())
     }
 
-    fn event_waiter(&self, method: &str) -> PyResult<PyCdpEventWaiter> {
-        if self.detached.load(Ordering::SeqCst) {
-            return Err(PyRuntimeError::new_err("CDP session is detached"));
+    fn send_async(
+        &self,
+        py: Python<'_>,
+        method: String,
+        params_json: &str,
+        timeout_ms: f64,
+    ) -> PyResult<Py<PyAny>> {
+        let deadline = UserSession::deadline(timeout_ms);
+        let params =
+            serde_json::from_str(params_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        self.invoke_async(py, Some((method, params, deadline)))
+    }
+
+    fn claim(&self) -> PyResult<()> {
+        if let Some(attachment) = self.attachment.lock().unwrap().take() {
+            attachment.claim().map_err(py_err)?;
         }
+        Ok(())
+    }
+
+    fn end_reason(&self) -> Option<&'static str> {
+        self.user.as_ref().and_then(|user| user.end_reason())
+    }
+
+    #[getter]
+    fn delivery_key(&self) -> PyResult<u64> {
+        Ok(self.public()?.key)
+    }
+
+    fn interest(&self, py: Python<'_>, enabled: bool) -> PyResult<Py<PyAny>> {
+        let user = self.public()?;
+        let client = &self.browser.client;
+        let gate = client.retention_gate();
+        let start = {
+            let _guard = gate.lock_for_release();
+            if user.end_reason().is_some() {
+                return false.into_py_any(py);
+            }
+            client.delivery.interest(user.key, enabled)
+        };
+        start
+            .then(|| delivery::Reader {
+                port: client.delivery.clone(),
+                runtime: self.browser.runtime.handle().clone(),
+            })
+            .into_py_any(py)
+    }
+
+    fn mark_closed(&self) -> PyResult<()> {
+        self.public()?.owner_closed(&self.browser.client);
+        Ok(())
+    }
+
+    fn event_waiter(&self, method: &str) -> PyResult<PyCdpEventWaiter> {
         Ok(PyCdpEventWaiter {
             browser: Arc::clone(&self.browser),
             receiver: Mutex::new(Some(self.browser.client.subscribe())),
@@ -37555,29 +38490,24 @@ impl PyCdpSession {
     }
 
     #[pyo3(signature = (timeout_ms=None))]
-    fn detach(&self, timeout_ms: Option<f64>) -> PyResult<()> {
-        if self.detached.swap(true, Ordering::SeqCst) {
-            return Ok(());
+    fn detach(&self, py: Python<'_>, timeout_ms: Option<f64>) -> PyResult<()> {
+        if self.user.is_some() {
+            self.invoke_sync(py, None)?;
+        } else if let Some(id) = &self.session_id {
+            self.browser
+                .block_on(self.browser.client.send(
+                    "Target.detachFromTarget",
+                    json!({"sessionId": id}),
+                    None,
+                    BrowserInner::command_timeout(timeout_ms),
+                ))
+                .map_err(py_err)?;
         }
-        let Some(session_id) = self.session_id.clone() else {
-            return Ok(());
-        };
-        let browser = Arc::clone(&self.browser);
-        let client = Arc::clone(&browser.client);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        browser
-            .block_on(async move {
-                client
-                    .send(
-                        "Target.detachFromTarget",
-                        json!({ "sessionId": session_id }),
-                        None,
-                        timeout,
-                    )
-                    .await?;
-                Ok(())
-            })
-            .map_err(py_err)
+        Ok(())
+    }
+
+    fn detach_async(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.invoke_async(py, None)
     }
 }
 
@@ -44853,6 +45783,30 @@ fn set_renderer_override(
 }
 
 #[cfg(feature = "python")]
+impl PyPage {
+    fn cdp_target(&self, frame: Option<String>) -> PyResult<String> {
+        if self.inner.target_closed.load(Ordering::SeqCst)
+            || self.inner.lifecycle.is_closing_or_closed()
+        {
+            return Err(py_err(RwError::TargetClosed(TargetClosedKind::Page)));
+        }
+        let Some(id) = frame else {
+            return Ok(self.inner.target_id.clone());
+        };
+        let state = self.inner.frame_state.lock().unwrap();
+        let Some(owner) = state.frame_sessions.get(&id) else {
+            return Err(PyRuntimeError::new_err("Frame was detached"));
+        };
+        if owner == &self.inner.session_id || !state.session_still_owns_frame(&id, owner) {
+            return Err(PyRuntimeError::new_err(
+                "This frame does not have a separate CDP session, it is a part of the parent frame's session",
+            ));
+        }
+        Ok(id)
+    }
+}
+
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyPage {
     fn event_cursor(&self) -> u64 {
@@ -45229,19 +46183,11 @@ impl PyPage {
     }
 
     fn cdp_session(&self) -> PyCdpSession {
-        PyCdpSession {
-            browser: Arc::clone(&self.inner.browser),
-            session_id: Some(self.inner.session_id.clone()),
-            detached: AtomicBool::new(false),
-        }
+        PyCdpSession::new(&self.inner.browser, Some(self.inner.session_id.clone()))
     }
 
     fn cdp_session_for_id(&self, session_id: &str) -> PyCdpSession {
-        PyCdpSession {
-            browser: Arc::clone(&self.inner.browser),
-            session_id: Some(session_id.to_string()),
-            detached: AtomicBool::new(false),
-        }
+        PyCdpSession::new(&self.inner.browser, Some(session_id.to_string()))
     }
 
     #[getter]
@@ -45326,37 +46272,25 @@ impl PyPage {
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (timeout_ms=None))]
-    fn new_cdp_session(&self, py: Python<'_>, timeout_ms: Option<f64>) -> PyResult<PyCdpSession> {
-        let page = Arc::clone(&self.inner);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let target_id = page.target_id.clone();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let result = py
-            .detach(move || {
-                browser.block_on(async move {
-                    client
-                        .send(
-                            "Target.attachToTarget",
-                            json!({ "targetId": target_id, "flatten": true }),
-                            None,
-                            timeout,
-                        )
-                        .await
-                })
-            })
-            .map_err(py_err)?;
-        let session_id = result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PyRuntimeError::new_err("CDP did not return a sessionId"))?
-            .to_string();
-        Ok(PyCdpSession {
-            browser: Arc::clone(&self.inner.browser),
-            session_id: Some(session_id),
-            detached: AtomicBool::new(false),
-        })
+    #[pyo3(signature = (frame_id=None))]
+    fn new_cdp_session(&self, frame_id: Option<String>) -> PyResult<PyCdpSession> {
+        let target = self.cdp_target(frame_id)?;
+        PyCdpSession::attach(&self.inner.browser, Some(target), Some(self.inner.clone()))
+    }
+
+    #[pyo3(signature = (frame_id=None))]
+    fn new_cdp_session_async(
+        &self,
+        py: Python<'_>,
+        frame_id: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let target = self.cdp_target(frame_id)?;
+        PyCdpSession::attach_async(
+            py,
+            &self.inner.browser,
+            Some(target),
+            Some(self.inner.clone()),
+        )
     }
 
     #[pyo3(signature = (events_json, timeout_ms=None))]
@@ -46155,12 +47089,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
     /// Stops the calling thread until the pause ends: a page resumed it, the
     /// caller cancelled `resume`, or the page went away. Python does not need
     /// to know which of these ended the pause.
-    #[pyo3(signature = (resume, peers, cancel=None))]
+    #[pyo3(signature = (resume, peers, gate, cancel=None))]
     fn pause(
         &self,
         py: Python<'_>,
         resume: PyRef<'_, PyRustCancelToken>,
         peers: Vec<PyRef<'_, PyPage>>,
+        gate: PyRef<'_, PyPauseGate>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<()> {
         // The pause has no time limit, and a thread that waits in the engine
@@ -46186,11 +47121,14 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         // browser also while this thread runs Python code, for example a
         // slow signal handler. A pause that only this thread polls could
         // fall behind the events in that time and lose the resume.
-        let mut pause =
-            browser
-                .runtime
-                .handle()
-                .spawn(pause_page(page, peers, resume, Some(cancel.clone())));
+        // Serialise hook teardown with the next pause, even if its caller is
+        // suspended in a Python handler waiting to regain the delivery turn.
+        let gate = gate.lock.clone();
+        let stop = cancel.clone();
+        let mut pause = browser.runtime.handle().spawn(async move {
+            let _guard = gate.lock().await;
+            pause_page(page, peers, resume, Some(stop)).await
+        });
         let joined = loop {
             // The timer is made inside the block, because it needs the
             // runtime.
@@ -47995,10 +48933,8 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
     }
 
     #[pyo3(signature = (interested, timeout_ms=None))]
-    fn set_worker_event_interest(&self, interested: bool, timeout_ms: Option<f64>) -> PyResult<()> {
-        let page = Arc::clone(&self.inner);
-        let browser = Arc::clone(&page.browser);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+    fn set_worker_event_interest(&self, interested: bool, timeout_ms: Option<f64>) {
+        let page = &self.inner;
         let sessions = {
             let mut state = page.frame_state.lock().unwrap();
             state.set_worker_event_interest(interested);
@@ -48012,15 +48948,18 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                     .collect::<Vec<_>>()
             }
         };
-        browser
-            .block_on(async move {
-                for session_id in sessions {
-                    let _ = resume_worker_after_claim(&page, &session_id, timeout).await;
+        if !sessions.is_empty() {
+            let timeout = BrowserInner::command_timeout(timeout_ms);
+            let page = self.inner.clone();
+            let runtime = page.browser.runtime.handle().clone();
+            runtime.spawn(async move {
+                for id in sessions {
+                    let _ = resume_worker_after_claim(&page, &id, timeout).await;
                 }
-                Ok::<_, RwError>(())
-            })
-            .map_err(py_err)
+            });
+        }
     }
+
     #[pyo3(signature = (interested, timeout_ms=None))]
     fn set_worker_forwarding_interest(
         &self,
@@ -48043,66 +48982,68 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         configure: bool,
     ) -> PyResult<PyWorkerEventWaiter> {
         let page = Arc::clone(&self.inner);
-        page.frame_state
-            .lock()
-            .unwrap()
-            .set_worker_event_interest(true);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
+        let client = &page.browser.client;
         let (receiver, event_cursor) = client.subscribe_with_cursor();
-        let setup_auto_attach_lock = page
-            .iframe_setup_tasks
-            .auto_attach_lock_for_session(&session_id);
         if configure {
-            let owned_sessions = {
-                let state = page.frame_state.lock().unwrap();
-                state.all_owned_session_ids()
-            };
-            let child_auto_attach_locks = owned_sessions
-                .iter()
-                .filter(|child_session_id| *child_session_id != &session_id)
-                .map(|child_session_id| {
-                    (
-                        child_session_id.clone(),
-                        page.iframe_setup_tasks
-                            .auto_attach_lock_for_session(child_session_id),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let setup_client = Arc::clone(&client);
-            let setup_page = Arc::clone(&page);
-            let setup_session_id = session_id.clone();
-            browser
-                .block_on(async move {
-                    {
-                        let _auto_attach_guard = setup_auto_attach_lock.lock().await;
-                        enable_worker_auto_attach(&setup_client, &setup_session_id, timeout)
-                            .await?;
-                    }
-                    setup_page
-                        .frame_state
-                        .lock()
-                        .unwrap()
-                        .mark_worker_auto_attach_requested();
-                    for (child_session_id, auto_attach_lock) in child_auto_attach_locks {
-                        let _auto_attach_guard = auto_attach_lock.lock().await;
-                        let _ =
-                            enable_worker_auto_attach(&setup_client, &child_session_id, timeout)
-                                .await;
-                    }
-                    Ok::<_, RwError>(())
-                })
-                .map_err(py_err)?;
+            self.configure_worker_events(timeout_ms)?;
         }
         Ok(PyWorkerEventWaiter {
             browser: Arc::clone(&page.browser),
             page,
             receiver: Mutex::new(Some(receiver)),
-            event_log: Arc::clone(&client.event_log),
+            event_log: Arc::clone(&self.inner.browser.client.event_log),
             event_cursor: Mutex::new(event_cursor),
         })
+    }
+
+    #[pyo3(signature = (timeout_ms=None))]
+    fn configure_worker_events(&self, timeout_ms: Option<f64>) -> PyResult<()> {
+        let page = &self.inner;
+        let browser = &page.browser;
+        let client = &browser.client;
+        let session_id = page.session_id.clone();
+        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let setup_auto_attach_lock = page
+            .iframe_setup_tasks
+            .auto_attach_lock_for_session(&session_id);
+        let owned_sessions = {
+            let state = page.frame_state.lock().unwrap();
+            state.all_owned_session_ids()
+        };
+        let child_auto_attach_locks = owned_sessions
+            .iter()
+            .filter(|child_session_id| *child_session_id != &session_id)
+            .map(|child_session_id| {
+                (
+                    child_session_id.clone(),
+                    page.iframe_setup_tasks
+                        .auto_attach_lock_for_session(child_session_id),
+                )
+            })
+            .collect::<Vec<_>>();
+        let setup_client = client.clone();
+        let setup_page = page.clone();
+        let setup_session_id = session_id.clone();
+        browser
+            .block_on(async move {
+                {
+                    let _auto_attach_guard = setup_auto_attach_lock.lock().await;
+                    enable_worker_auto_attach(&setup_client, &setup_session_id, timeout).await?;
+                }
+                setup_page
+                    .frame_state
+                    .lock()
+                    .unwrap()
+                    .mark_worker_auto_attach_requested();
+                for (child_session_id, auto_attach_lock) in child_auto_attach_locks {
+                    let _auto_attach_guard = auto_attach_lock.lock().await;
+                    let _ =
+                        enable_worker_auto_attach(&setup_client, &child_session_id, timeout).await;
+                }
+                Ok::<_, RwError>(())
+            })
+            .map_err(py_err)?;
+        Ok(())
     }
 
     #[pyo3(signature = (timeout_ms=None))]
@@ -50191,18 +51132,18 @@ async fn wait_for_launch_cancellation(cancelled: Arc<AtomicBool>) {
 
 #[cfg(feature = "python")]
 #[pyfunction]
-fn launch_chromium(py: Python<'_>, options_json: &str) -> PyResult<PyBrowser> {
+fn launch_chromium(options_json: &str) -> PyResult<PyBrowser> {
     let options = parse_python_launch_options(options_json)?;
-    let inner = py
-        .detach(move || {
-            launch_chromium_with_options_cancellation(
-                options,
-                None,
-                None,
-                Some(startup_timing::EntryPoint::PythonSync),
-            )
-        })
-        .map_err(py_err)?;
+    let inner = run_detached(move || {
+        delivery::hand_over(None);
+        launch_chromium_with_options_cancellation(
+            options,
+            None,
+            None,
+            Some(startup_timing::EntryPoint::PythonSync),
+        )
+    })
+    .map_err(py_err)?;
     Ok(PyBrowser { inner })
 }
 
@@ -50281,7 +51222,6 @@ fn connect_stage_observer(observer: Option<Py<PyAny>>) -> Option<ConnectStageObs
 #[pyfunction]
 #[pyo3(signature = (endpoint, timeout_ms=None, headers_json=None))]
 fn connect_over_cdp(
-    py: Python<'_>,
     endpoint: &str,
     timeout_ms: Option<f64>,
     headers_json: Option<&str>,
@@ -50291,9 +51231,11 @@ fn connect_over_cdp(
     let timeout = BrowserInner::command_timeout(timeout_ms);
     let headers = parse_header_pairs(headers_json).map_err(py_err)?;
     let endpoint = endpoint.to_string();
-    let inner = py
-        .detach(move || connect_browser_over_cdp_sanitized(endpoint, headers, timeout, None))
-        .map_err(py_err)?;
+    let inner = run_detached(move || {
+        delivery::hand_over(None);
+        connect_browser_over_cdp_sanitized(endpoint, headers, timeout, None)
+    })
+    .map_err(py_err)?;
     Ok(PyBrowser { inner })
 }
 
@@ -50486,6 +51428,7 @@ impl RustwrightNavigationHarness {
             event_log: Arc::clone(&event_log),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+            delivery: Arc::default(),
             next_id: AtomicU64::new(1),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
@@ -58326,6 +59269,7 @@ mod native_console_record_tests {
                 event_log: Arc::clone(&event_log),
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
+                delivery: Arc::default(),
                 next_id: AtomicU64::new(1),
                 sent_runtime_enable_count: AtomicU64::new(0),
                 sent_target_close_count: AtomicU64::new(0),
@@ -69265,6 +70209,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     PyModule::import(py, "atexit")?.call_method1("register", (shutdown_gate,))?;
     module.add_class::<PyRustFutureAbort>()?;
     module.add_class::<PyRustCancelToken>()?;
+    module.add_class::<PyPauseGate>()?;
     module.add_class::<PyRustFutureSettler>()?;
     module.add_class::<PyRustShutdownGate>()?;
     module.add_class::<PyUrlGlob>()?;
