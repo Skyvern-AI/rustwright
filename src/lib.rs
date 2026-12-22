@@ -17160,6 +17160,32 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[test]
+    fn frame_events_and_trees_include_the_url_fragment_when_present() {
+        let harness = navigation_test_harness(4);
+        let url = "https://example.test/";
+        let with_fragment = json!({ "id": "main", "url": url, "urlFragment": "#/login" });
+        let without_fragment = json!({ "id": "main", "url": url });
+        for (frame, expected) in [
+            (with_fragment, "https://example.test/#/login"),
+            (without_fragment, url),
+        ] {
+            let root = json!({ "frame": frame });
+            harness.emit(json!({
+                "sessionId": "page-session",
+                "method": "Page.frameNavigated",
+                "params": root
+            }));
+            assert_eq!(
+                main_frame_url_after_received_events(&harness.page).as_deref(),
+                Some(expected)
+            );
+            let tree = materialize_authoritative_frame_tree(&root, "page-session", &HashMap::new())
+                .unwrap();
+            assert_eq!(tree.frames["main"].url.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn main_frame_url_includes_a_received_navigation_before_the_listener_applies_it() {
         let harness = navigation_test_harness(8);
         warm_main_frame_cache(&harness.page);
@@ -26567,6 +26593,31 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
+    async fn set_content_ignores_load_before_document_opened() {
+        let harness = navigation_test_harness(4);
+        let client = &harness.page.browser.client;
+        let (mut events, mut cursor) = client.subscribe_with_cursor();
+        harness.emit(goto_load_event());
+        harness.emit(json!({
+            "sessionId": "page-session",
+            "method": "Page.documentOpened",
+            "params": { "frame": { "id": "main" } }
+        }));
+        let wait = wait_for_opened_document(
+            client,
+            &mut events,
+            &mut cursor,
+            "page-session",
+            "load",
+            Duration::from_secs(1),
+        );
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        harness.emit(goto_load_event());
+        assert!(wait.await.unwrap());
+    }
+
+    #[tokio::test]
     async fn goto_commit_wait_ends_at_the_commit_of_its_document() {
         let harness = navigation_test_harness(16);
         let client = Arc::clone(&harness.page.browser.client);
@@ -29012,7 +29063,7 @@ fn retained_cdp_event_params(method: &str, params: &Value) -> Option<Value> {
         "Page.frameAttached" => &["frameId", "parentFrameId"],
         "Page.frameDetached" => &["frameId", "reason"],
         "Page.navigatedWithinDocument" => &["frameId", "url", "navigationType"],
-        "Page.frameNavigated" => &["frame"],
+        "Page.frameNavigated" | "Page.documentOpened" => &["frame"],
         "Target.attachedToTarget" => &["sessionId", "targetInfo", "waitingForDebugger"],
         "Target.detachedFromTarget" => &["sessionId", "targetId"],
         "Runtime.executionContextCreated" => &["context"],
@@ -29052,6 +29103,9 @@ fn retained_cdp_event_params(method: &str, params: &Value) -> Option<Value> {
         for field in fields {
             if let Some(value) = object.get(*field) {
                 let value = match (*field, method) {
+                    ("frame", "Page.documentOpened") => {
+                        retained_object_fields(value, &["id", "parentId"])
+                    }
                     ("frame", "Page.frameNavigated") => retained_object_fields(
                         value,
                         &[
@@ -29059,6 +29113,7 @@ fn retained_cdp_event_params(method: &str, params: &Value) -> Option<Value> {
                             "parentId",
                             "loaderId",
                             "url",
+                            "urlFragment",
                             "name",
                             "securityOrigin",
                             "mimeType",
@@ -29619,6 +29674,41 @@ impl CdpEventLog {
             .map(|entry| (entry.sequence, &entry.event))
     }
 
+    fn next_frame_navigation(
+        &self,
+        cursor: &mut u64,
+        session_id: &str,
+        frame_id: Option<&str>,
+    ) -> RwResult<Option<&Value>> {
+        self.require_replay_from(*cursor)?;
+        for (sequence, event) in self.iter_since(*cursor) {
+            *cursor = sequence.saturating_add(1);
+            if !check_navigation_event(event, session_id, frame_id)? {
+                continue;
+            }
+            let params = &event["params"];
+            let id = match event["method"].as_str() {
+                Some("Page.frameNavigated") => {
+                    let frame = &params["frame"];
+                    if !frame["url"].is_string()
+                        || (frame_id.is_some() && !frame["loaderId"].is_string())
+                    {
+                        continue;
+                    }
+                    frame["id"].as_str()
+                }
+                Some("Page.navigatedWithinDocument") if params["url"].is_string() => {
+                    params["frameId"].as_str()
+                }
+                _ => continue,
+            };
+            if id.is_some_and(|id| frame_id.is_none_or(|expected| id == expected)) {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
     fn entries_between(&self, start: u64, end: u64) -> Vec<(u64, Value)> {
         let oldest = self.oldest_seq();
         let start_index = start.saturating_sub(oldest) as usize;
@@ -29629,6 +29719,17 @@ impl CdpEventLog {
             .map(|entry| (entry.sequence, entry.event.clone()))
             .collect()
     }
+
+    fn require_replay_from(&self, cursor: u64) -> RwResult<()> {
+        let dropped = self.oldest_seq().saturating_sub(cursor);
+        if dropped > 0 {
+            return Err(RwError::Message(format!(
+                "CDP event log overflow: dropped {dropped} event(s)"
+            )));
+        }
+        Ok(())
+    }
+
     fn cursor_after_event(&self, cursor: u64, event: &Value) -> u64 {
         if let Some(sequence) = cdp_event_sequence(event) {
             return sequence
@@ -34734,6 +34835,41 @@ impl PageFrameState {
     }
 }
 
+fn cdp_frame_url(frame: &Value) -> Option<String> {
+    let mut url = frame.get("url")?.as_str()?.to_owned();
+    if let Some(fragment) = frame.get("urlFragment").and_then(Value::as_str) {
+        url.push_str(fragment);
+    }
+    Some(url)
+}
+
+// Raw CDP clients need both fields. Only change the copy for the high-level API.
+fn project_frame_urls(node: &mut Value) {
+    if let Some(frame) = node.get_mut("frame") {
+        if let (Some(url), Some(fields)) = (cdp_frame_url(frame), frame.as_object_mut()) {
+            fields.insert("url".to_owned(), Value::String(url));
+            fields.remove("urlFragment");
+        }
+    }
+    if let Some(children) = node.get_mut("childFrames").and_then(Value::as_array_mut) {
+        for child in children {
+            project_frame_urls(child);
+        }
+    }
+}
+
+fn frame_navigation_payload(event: &Value) -> Option<Value> {
+    match event.get("method")?.as_str()? {
+        "Page.frameNavigated" => {
+            let mut params = event.get("params")?.clone();
+            project_frame_urls(&mut params);
+            Some(params)
+        }
+        "Page.navigatedWithinDocument" => event.get("params").cloned(),
+        _ => None,
+    }
+}
+
 fn resolve_cached_main_frame_url(
     main_frame_id: Option<&str>,
     state: &PageFrameState,
@@ -34839,7 +34975,15 @@ impl PageInner {
         );
     }
 
-    fn record_main_frame_navigation_url(&self, frame_id: &str, url: &str) {
+    fn record_history_navigation_url(&self, frame_id: &str, url: &str, mut cursor: u64) {
+        // A redirect or a script can change the URL while the history entry loads.
+        let log = self.browser.client.event_log.lock().unwrap();
+        if !matches!(
+            log.next_frame_navigation(&mut cursor, &self.session_id, Some(frame_id)),
+            Ok(None)
+        ) {
+            return;
+        }
         *self.main_frame_id.lock().unwrap() = Some(frame_id.to_string());
         self.record_frame_navigation_url(frame_id, url, &self.session_id);
     }
@@ -34958,6 +35102,22 @@ struct PyCdpEventWaiter {
     receiver: Mutex<Option<broadcast::Receiver<Value>>>,
     session_id: Option<String>,
     method: String,
+}
+
+#[cfg(feature = "python")]
+#[pyclass(name = "_NavigationWaiter")]
+struct PyNavigationWaiter {
+    page: Arc<PageInner>,
+    frame_id: Option<String>,
+    state: Mutex<NavigationWaitState>,
+}
+
+#[cfg(feature = "python")]
+struct NavigationWaitState {
+    events: broadcast::Receiver<Value>,
+    cursor: u64,
+    responses: broadcast::Receiver<Value>,
+    response_cursor: u64,
 }
 
 #[cfg(feature = "python")]
@@ -36069,6 +36229,116 @@ impl PyCdpEventWaiter {
         });
         *self.receiver.lock().unwrap() = Some(receiver);
         result.map_err(py_err)
+    }
+}
+
+#[cfg(feature = "python")]
+impl PyNavigationWaiter {
+    fn lock_state(&self) -> PyResult<MutexGuard<'_, NavigationWaitState>> {
+        self.state
+            .try_lock()
+            .map_err(|_| PyRuntimeError::new_err("navigation waiter is already waiting"))
+    }
+
+    fn run<T: Send>(
+        &self,
+        py: Python<'_>,
+        operation: impl Future<Output = RwResult<T>> + Send,
+    ) -> PyResult<T> {
+        // Keep the same response matcher while checking for page closure and Ctrl+C.
+        let mut operation = std::pin::pin!(operation);
+        loop {
+            if let Some(error) = page_wait_owner_error(&self.page) {
+                return Err(py_err(error));
+            }
+            let slice = py.detach(|| {
+                self.page.browser.block_on_raw(async {
+                    tokio::time::timeout(Duration::from_millis(50), &mut operation).await
+                })
+            });
+            match slice {
+                Ok(result) => return result.map_err(py_err),
+                Err(_) => py.check_signals()?,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl PyNavigationWaiter {
+    fn wait(&self, py: Python<'_>, timeout_ms: f64) -> PyResult<String> {
+        let mut state = self.lock_state()?;
+        let NavigationWaitState { events, cursor, .. } = &mut *state;
+        let timeout = BrowserInner::command_timeout(Some(timeout_ms));
+        let payload = self.run(
+            py,
+            wait_for_frame_navigation(
+                &self.page.browser.client,
+                events,
+                cursor,
+                &self.page.session_id,
+                self.frame_id.as_deref(),
+                timeout,
+            ),
+        )?;
+        Ok(payload.to_string())
+    }
+
+    fn wait_for_opened_document(
+        &self,
+        py: Python<'_>,
+        state: &str,
+        timeout_ms: f64,
+    ) -> PyResult<bool> {
+        let mut guard = self.lock_state()?;
+        let NavigationWaitState { events, cursor, .. } = &mut *guard;
+        self.run(
+            py,
+            wait_for_opened_document(
+                &self.page.browser.client,
+                events,
+                cursor,
+                &self.page.session_id,
+                state,
+                BrowserInner::command_timeout(Some(timeout_ms)),
+            ),
+        )
+    }
+
+    fn check_frame(&self) -> PyResult<()> {
+        let state = self.lock_state()?;
+        let log = self.page.browser.client.event_log.lock().unwrap();
+        log.require_replay_from(state.cursor).map_err(py_err)?;
+        for (_, event) in log.iter_since(state.cursor) {
+            check_navigation_event(event, &self.page.session_id, self.frame_id.as_deref())
+                .map_err(py_err)?;
+        }
+        Ok(())
+    }
+
+    fn response(&self, py: Python<'_>, loader_id: &str, timeout_ms: f64) -> PyResult<String> {
+        let mut state = self.lock_state()?;
+        let cursor = state.response_cursor;
+        let result = self.run(
+            py,
+            wait_for_navigation(
+                &self.page.browser.client,
+                &mut state.responses,
+                cursor,
+                None,
+                &self.page.session_id,
+                "commit",
+                self.frame_id.as_deref(),
+                Some(loader_id),
+                None,
+                None,
+                false,
+                "Page.expect_navigation",
+                OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms))),
+            ),
+        )?;
+        Ok(result.response.unwrap_or(Value::Null).to_string())
     }
 }
 
@@ -40744,6 +41014,61 @@ fn check_navigate_answer(
     )))
 }
 
+fn goto_response_fallback(target_url: &str, loader_id: Option<&str>) -> Value {
+    json!({
+        "url": url_without_fragment(target_url),
+        "loader_id": loader_id,
+    })
+}
+
+async fn finish_same_document_goto(
+    page: &PageInner,
+    events: &mut broadcast::Receiver<Value>,
+    mut cursor: u64,
+    frame_id: &str,
+    child_session: Option<&str>,
+    target_url: &str,
+    deadline: OperationDeadline,
+) -> RwResult<()> {
+    let session_id = match child_session {
+        Some(session) => session,
+        None => {
+            *page.main_frame_id.lock().unwrap() = Some(frame_id.to_owned());
+            page.session_id.as_str()
+        }
+    };
+    // Chrome can answer Page.navigate before its event. A later wait must not see
+    // that event as a new navigation.
+    let timeout = deadline
+        .remaining_capped(NAVIGATION_RECONCILIATION_MAX_BUDGET)
+        .unwrap_or_default();
+    match wait_for_frame_navigation(
+        &page.browser.client,
+        events,
+        &mut cursor,
+        session_id,
+        Some(frame_id),
+        timeout,
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(RwError::Timeout(_)) => {
+            if let Some(error) = page_wait_owner_error(page) {
+                return Err(error);
+            }
+            let mut state = page.frame_state.lock().unwrap();
+            if state.session_owns_frame(frame_id, session_id) {
+                if let Some(frame) = state.frames.get_mut(frame_id) {
+                    frame.url = target_url.to_owned();
+                }
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn page_goto_async(
     page: Arc<PageInner>,
     url: String,
@@ -40794,8 +41119,17 @@ async fn page_goto_async(
         .and_then(Value::as_str)
         .map(ToString::to_string);
     if loader_id.is_none() {
-        if let Some(frame_id) = result.get("frameId").and_then(Value::as_str) {
-            page.record_main_frame_navigation_url(frame_id, &target_url);
+        if let Some(frame_id) = navigation_frame_id.as_deref() {
+            finish_same_document_goto(
+                &page,
+                &mut events,
+                event_cursor,
+                frame_id,
+                None,
+                &target_url,
+                deadline,
+            )
+            .await?;
         }
         return Ok(Value::Null.to_string());
     }
@@ -40844,12 +41178,7 @@ async fn page_goto_async(
     };
     Ok(response
         .response
-        .unwrap_or_else(|| {
-            json!({
-                "url": result.get("url").cloned().unwrap_or(Value::Null),
-                "loader_id": loader_id,
-            })
-        })
+        .unwrap_or_else(|| goto_response_fallback(&target_url, loader_id.as_deref()))
         .to_string())
 }
 
@@ -40943,8 +41272,17 @@ async fn page_goto_observed_impl(
         .and_then(Value::as_str)
         .map(ToString::to_string);
     if loader_id.is_none() {
-        if let Some(frame_id) = result.get("frameId").and_then(Value::as_str) {
-            page.record_main_frame_navigation_url(frame_id, &target_url);
+        if let Some(frame_id) = frame_id.as_deref() {
+            finish_same_document_goto(
+                &page,
+                &mut events,
+                event_cursor,
+                frame_id,
+                None,
+                &target_url,
+                deadline,
+            )
+            .await?;
         }
         return Ok(NavigationObservation {
             response_json: Value::Null.to_string(),
@@ -41007,13 +41345,9 @@ async fn page_goto_observed_impl(
         )
         .await?;
     }
-    let fallback = || {
-        json!({
-            "url": result.get("url").cloned().unwrap_or(Value::Null),
-            "loader_id": loader_id,
-        })
-    };
-    Ok(observation_from_wait(response, fallback))
+    Ok(observation_from_wait(response, || {
+        goto_response_fallback(&target_url, loader_id.as_deref())
+    }))
 }
 
 async fn page_reload_observed_async(
@@ -41199,7 +41533,7 @@ async fn page_history_observed_impl(
         .await?;
     }
     if let Some(target_url) = target_url.as_deref() {
-        page.record_main_frame_navigation_url(&main_frame_id, target_url);
+        page.record_history_navigation_url(&main_frame_id, target_url, restore_initiation_cursor);
     }
     Ok(HistoryNavigationObservation {
         had_entry: true,
@@ -43282,6 +43616,26 @@ impl PyPage {
         }
     }
 
+    #[getter]
+    fn main_frame_id(&self) -> Option<String> {
+        self.inner.main_frame_id.lock().unwrap().clone()
+    }
+
+    fn navigation_waiter(&self, frame_id: Option<String>) -> PyNavigationWaiter {
+        let client = &self.inner.browser.client;
+        let log = client.event_log.lock().unwrap();
+        PyNavigationWaiter {
+            page: Arc::clone(&self.inner),
+            frame_id,
+            state: Mutex::new(NavigationWaitState {
+                events: client.subscribe(),
+                cursor: log.cursor(),
+                responses: client.subscribe(),
+                response_cursor: log.cursor(),
+            }),
+        }
+    }
+
     #[pyo3(signature = (timeout_ms=None))]
     fn frame_tree(&self, timeout_ms: Option<f64>) -> PyResult<String> {
         let page = Arc::clone(&self.inner);
@@ -43290,7 +43644,24 @@ impl PyPage {
         browser
             .block_on(async move {
                 let _ = refresh_page_frame_tree(&page, timeout).await;
-                Ok(page.frame_tree_payload().to_string())
+                let cached = page.frame_tree_payload();
+                if !cached["frameTree"].is_null() {
+                    return Ok(cached.to_string());
+                }
+                let mut tree = page
+                    .browser
+                    .client
+                    .send(
+                        "Page.getFrameTree",
+                        json!({}),
+                        Some(&page.session_id),
+                        timeout,
+                    )
+                    .await?;
+                if let Some(root) = tree.get_mut("frameTree") {
+                    project_frame_urls(root);
+                }
+                Ok(tree.to_string())
             })
             .map_err(py_err)
     }
@@ -43853,14 +44224,20 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
                 if loader_id.is_none() {
-                    if let Some(navigated_frame_id) = result.get("frameId").and_then(Value::as_str)
-                    {
-                        page.record_frame_navigation_url(
-                            navigated_frame_id,
-                            &target_url,
-                            &session_id,
-                        );
-                    }
+                    let navigated_frame_id = result
+                        .get("frameId")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&navigation_frame_id);
+                    finish_same_document_goto(
+                        &page,
+                        &mut events,
+                        event_cursor,
+                        navigated_frame_id,
+                        Some(&session_id),
+                        &target_url,
+                        deadline,
+                    )
+                    .await?;
                     return Ok(Value::Null.to_string());
                 }
                 let response = wait_for_navigation(
@@ -43882,12 +44259,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 let _ = client;
                 Ok(response
                     .response
-                    .unwrap_or_else(|| {
-                        json!({
-                            "url": result.get("url").cloned().unwrap_or(Value::Null),
-                            "loader_id": loader_id,
-                        })
-                    })
+                    .unwrap_or_else(|| goto_response_fallback(&target_url, loader_id.as_deref()))
                     .to_string())
             })
         })
@@ -43938,6 +44310,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         "Runtime.evaluate",
                         json!({
                             "expression": stealth_init_script(),
+                            // Playwright writes content with a user gesture.
+                            // Chrome needs one to show a beforeunload dialog.
+                            "userGesture": true,
                             "awaitPromise": false,
                             "returnByValue": true,
                         }),
@@ -47744,7 +48119,16 @@ impl PyPage {
                     deadline,
                 )
                 .await?;
-                Ok(response.response.unwrap_or(Value::Null).to_string())
+                if response.same_document {
+                    return Ok(Value::Null.to_string());
+                }
+                // A restored document can have a cached response in the binding.
+                Ok(response
+                    .response
+                    .unwrap_or_else(|| {
+                        json!({ "cached_response_url": target_url.as_deref().map(url_without_fragment) })
+                    })
+                    .to_string())
             })
             .map_err(|error| normalize_navigation_timeout(error, OperationDeadline::new(timeout)))
             .map_err(py_err)
@@ -51419,7 +51803,11 @@ return waitForScrollSettle();
                 if let (Some(frame_id), Some(target_url)) =
                     (navigation_frame_id.as_deref(), target_url.as_deref())
                 {
-                    page.record_main_frame_navigation_url(frame_id, target_url);
+                    page.record_history_navigation_url(
+                        frame_id,
+                        target_url,
+                        restore_initiation_cursor,
+                    );
                 }
                 Ok((true, response.response.unwrap_or(Value::Null).to_string()))
             },
@@ -51549,7 +51937,7 @@ fn native_page_event_from_cdp(
             if frame.get("parentId").is_some() {
                 return None;
             }
-            let url = frame.get("url").and_then(Value::as_str)?.to_string();
+            let url = cdp_frame_url(frame)?;
             Some((RustwrightPageEvent::Navigated { url }, false))
         }
         "Page.navigatedWithinDocument" if event_session_id == Some(page.session_id.as_str()) => {
@@ -51625,7 +52013,7 @@ fn native_navigation_detail_from_cdp(
                 return None;
             }
             Some(RustwrightNavigationDetail {
-                url: frame.get("url").and_then(Value::as_str)?.to_string(),
+                url: cdp_frame_url(frame)?,
                 same_document: false,
             })
         }
@@ -55114,10 +55502,7 @@ fn ingest_authoritative_frame_tree_node(
             .get("name")
             .and_then(Value::as_str)
             .map(ToString::to_string),
-        frame
-            .get("url")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
+        cdp_frame_url(frame),
         session_id.to_string(),
     );
     if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
@@ -55158,10 +55543,7 @@ fn apply_accepted_frame_navigation_transition(
         .get("name")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let url = frame
-        .get("url")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+    let url = cdp_frame_url(frame);
     let loader_id = frame
         .get("loaderId")
         .and_then(Value::as_str)
@@ -57330,10 +57712,7 @@ fn materialize_authoritative_frame_node(
                 .get("name")
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
-            url: frame
-                .get("url")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
+            url: cdp_frame_url(frame),
             session_id: session_id.clone(),
         },
     );
@@ -60036,10 +60415,9 @@ fn process_page_observation_event_with_page(
             .get("params")
             .cloned()
             .map(|payload| ("domcontentloaded", payload)),
-        "Page.frameNavigated" | "Page.navigatedWithinDocument" => event
-            .get("params")
-            .cloned()
-            .map(|payload| ("framenavigated", payload)),
+        "Page.frameNavigated" | "Page.navigatedWithinDocument" => {
+            frame_navigation_payload(event).map(|payload| ("framenavigated", payload))
+        }
         "Page.frameAttached" => event
             .get("params")
             .cloned()
@@ -60661,7 +61039,7 @@ fn page_error_event_matches(
     .unwrap_or(true)
 }
 
-fn console_wait_owner_error(page: &PageInner) -> Option<RwError> {
+fn page_wait_owner_error(page: &PageInner) -> Option<RwError> {
     if page.crashed.load(Ordering::SeqCst) {
         return Some(RwError::PageCrashed);
     }
@@ -60888,7 +61266,7 @@ async fn wait_for_console_event(
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if let Some(page) = page.as_deref() {
-            if let Some(error) = console_wait_owner_error(page) {
+            if let Some(error) = page_wait_owner_error(page) {
                 return (Err(error), event_cursor);
             }
         }
@@ -61707,6 +62085,87 @@ async fn target_exists(
         )
         .await
         .is_ok()
+}
+
+async fn wait_for_frame_navigation(
+    client: &CdpClient,
+    events: &mut broadcast::Receiver<Value>,
+    cursor: &mut u64,
+    session_id: &str,
+    frame_id: Option<&str>,
+    timeout: Duration,
+) -> RwResult<Value> {
+    let deadline = OperationDeadline::new(timeout);
+    loop {
+        {
+            let log = client.event_log.lock().unwrap();
+            if let Some(event) = log.next_frame_navigation(cursor, session_id, frame_id)? {
+                if let Some(payload) = frame_navigation_payload(event) {
+                    return Ok(payload);
+                }
+                continue;
+            }
+        }
+        wait_for_navigation_log_change(events, deadline).await?;
+    }
+}
+
+// Chrome reports documentOpened before the write returns. Without that event
+// or a continuous log, the caller must check the document directly.
+#[cfg(any(feature = "python", test))]
+async fn wait_for_opened_document(
+    client: &CdpClient,
+    events: &mut broadcast::Receiver<Value>,
+    cursor: &mut u64,
+    session_id: &str,
+    state: &str,
+    timeout: Duration,
+) -> RwResult<bool> {
+    let deadline = OperationDeadline::new(timeout);
+    let mut opened = false;
+    loop {
+        {
+            let log = client.event_log.lock().unwrap();
+            if *cursor < log.oldest_seq() {
+                return Ok(false);
+            }
+            let mut ready = false;
+            for (_, event) in log.iter_since(*cursor) {
+                if event["sessionId"] != session_id {
+                    continue;
+                }
+                match event["method"].as_str() {
+                    Some("Page.documentOpened" | "Page.frameNavigated")
+                        if main_frame_event_id(event).is_some() =>
+                    {
+                        opened |= event["method"] == "Page.documentOpened";
+                        ready = false;
+                    }
+                    Some("Page.domContentEventFired") if state == "domcontentloaded" => {
+                        ready = opened;
+                    }
+                    Some("Page.loadEventFired") => ready = opened,
+                    _ => {}
+                }
+            }
+            *cursor = log.cursor();
+            if !opened || ready {
+                return Ok(ready);
+            }
+        }
+        wait_for_navigation_log_change(events, deadline).await?;
+    }
+}
+
+async fn wait_for_navigation_log_change(
+    events: &mut broadcast::Receiver<Value>,
+    deadline: OperationDeadline,
+) -> RwResult<()> {
+    match tokio::time::timeout(deadline.remaining()?, events.recv()).await {
+        Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => Ok(()),
+        Ok(Err(_)) => Err(RwError::TargetClosed(TargetClosedKind::Page)),
+        Err(_) => Err(navigation_timeout(deadline)),
+    }
 }
 
 async fn wait_for_cdp_event(
@@ -62618,6 +63077,10 @@ fn route_from_event(event: &Value) -> Option<Value> {
     }))
 }
 
+fn url_without_fragment(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(base, _)| base)
+}
+
 fn request_from_event(event: &Value, redirected_from: Option<Value>) -> Option<Value> {
     let params = event.get("params")?;
     let request = params.get("request")?;
@@ -62845,7 +63308,7 @@ fn frame_tree_matches_navigation(
     let frame = node.get("frame").unwrap_or(&Value::Null);
     if frame.get("id").and_then(Value::as_str) == Some(expected_frame_id) {
         return expected_url
-            .map(|expected| frame.get("url").and_then(Value::as_str) == Some(expected))
+            .map(|expected| cdp_frame_url(frame).as_deref() == Some(expected))
             .unwrap_or(true);
     }
     node.get("childFrames")
@@ -63131,10 +63594,9 @@ fn navigation_terminal_event(
     };
     let frame_navigated_to_expected = method == "Page.frameNavigated"
         && frame_matches(event.pointer("/params/frame/id").and_then(Value::as_str))
-        && expected_url
-            .zip(event.pointer("/params/frame/url").and_then(Value::as_str))
-            .map(|(expected, actual)| expected == actual)
-            .unwrap_or(false);
+        && expected_url.is_some_and(|expected| {
+            cdp_frame_url(&event["params"]["frame"]).as_deref() == Some(expected)
+        });
     let restored_from_back_forward_cache = frame_navigated_to_expected
         && event.pointer("/params/type").and_then(Value::as_str) == Some("BackForwardCacheRestore");
     let navigated_within_document_to_expected = method == "Page.navigatedWithinDocument"
@@ -63208,15 +63670,14 @@ impl NavigationEventState {
     }
 }
 
-/// The loader of the document whose commit the wait can see, or `None`. Only `Page.goto` with
-/// a known loader qualifies: the session of a page keeps its main frame, so it gets the
-/// `Page.frameNavigated` of the new document. An iframe can move to another session when it
-/// navigates, and a wait without a loader cannot tell its commit from another one.
+/// The page session keeps its main frame across `Page.goto`. An iframe can change sessions
+/// during `Frame.goto`. The navigation waiter already saw the commit in this session, so
+/// it can wait for the same commit on its response receiver even for an iframe.
 ///
 /// Such a wait accepts a lifecycle event only after the commit. A lifecycle event has no
 /// loader, and before the commit it is from the document that the navigation replaces.
 fn visible_commit_loader<'a>(method_label: &str, loader_id: Option<&'a str>) -> Option<&'a str> {
-    loader_id.filter(|_| method_label == "Page.goto")
+    loader_id.filter(|_| matches!(method_label, "Page.goto" | "Page.expect_navigation"))
 }
 
 /// How long a wait gives the commit event to arrive after a lifecycle event that came before
@@ -63270,6 +63731,39 @@ fn is_commit_of_navigation(
         && frame_has_document(frame, expected_frame_id, loader_id)
 }
 
+fn main_frame_event_id(event: &Value) -> Option<&str> {
+    let frame = event.pointer("/params/frame")?;
+    if frame.get("parentId").is_some() {
+        return None;
+    }
+    frame["id"].as_str()
+}
+
+// Check removal in event order. The frame cache can already reflect a later removal.
+fn check_navigation_event(
+    event: &Value,
+    session_id: &str,
+    watched_frame: Option<&str>,
+) -> RwResult<bool> {
+    if event["sessionId"] != session_id {
+        return Ok(false);
+    }
+    if let Some(id) = watched_frame {
+        let removed = event["method"] == "Page.frameDetached"
+            && event["params"]["reason"] == "remove"
+            && event["params"]["frameId"] == id;
+        // A main frame navigation removes children without a frameDetached event.
+        let page_navigated = event["method"] == "Page.frameNavigated"
+            && main_frame_event_id(event).is_some_and(|main_id| main_id != id);
+        if removed || page_navigated {
+            return Err(RwError::Message(
+                "Navigating frame was detached!".to_owned(),
+            ));
+        }
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_navigation_event(
     event: &Value,
@@ -63291,7 +63785,8 @@ fn process_navigation_event(
             "CDP event log contains unreplayable navigation event at sequence {sequence}"
         )));
     }
-    if event.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+    let watched_frame = expected_frame_id.filter(|_| method_label == "Page.expect_navigation");
+    if !check_navigation_event(event, session_id, watched_frame)? {
         return Ok(None);
     }
     let method = event.get("method").and_then(Value::as_str).unwrap_or("");
@@ -63626,11 +64121,13 @@ async fn wait_for_navigation(
             }
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
                 let (replacement, replay_end) = client.subscribe_with_cursor();
-                let replayed_events = client
-                    .event_log
-                    .lock()
-                    .unwrap()
-                    .entries_between(replay_cursor, replay_end);
+                let replayed_events = {
+                    let log = client.event_log.lock().unwrap();
+                    if method_label == "Page.expect_navigation" {
+                        log.require_replay_from(replay_cursor)?;
+                    }
+                    log.entries_between(replay_cursor, replay_end)
+                };
                 *events = replacement;
                 replay_cursor = replay_end;
                 for (event_log_position, event) in replayed_events {
@@ -63757,7 +64254,7 @@ fn navigation_failure_message(
     let matches_navigation = if let Some(expected_loader_id) = loader_id {
         request_loader == Some(expected_loader_id) || response_loader == Some(expected_loader_id)
     } else if let Some(expected) = expected_url {
-        request_redirect_chain_first_url(request) == Some(expected)
+        request_redirect_chain_first_url(request) == Some(url_without_fragment(expected))
     } else {
         response.is_some()
     };
@@ -64200,7 +64697,7 @@ fn navigation_response_from_event(
                 .as_ref()
                 .and_then(|request| request_redirect_chain_first_url(Some(request)))
                 .or_else(|| response.get("url").and_then(Value::as_str));
-            if actual != Some(expected) {
+            if actual != Some(url_without_fragment(expected)) {
                 return None;
             }
         }
@@ -68332,6 +68829,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyPage>()?;
     module.add_class::<PyCdpSession>()?;
     module.add_class::<PyCdpEventWaiter>()?;
+    module.add_class::<PyNavigationWaiter>()?;
     module.add_class::<PyWorker>()?;
     module.add_class::<PyNetworkEventWaiter>()?;
     module.add_class::<PyPageEventStream>()?;
