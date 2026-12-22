@@ -3307,7 +3307,8 @@ def test_evaluate_runtime_probe_matches_playwright_classification(page):
     assert page.evaluate("(() => 42)") == 42
 
     # Arrow whose default parameter hides a ')' inside a string literal.
-    assert page.evaluate('(sep = ")") => "x" + sep') == "x)"
+    assert page.evaluate('(sep = ")") => "x" + sep') == "xnull"
+    assert page.evaluate('(sep = ")") => "x" + sep', "y") == "xy"
 
     # Function expression with a stray trailing semicolon: evaluates as a
     # program whose completion value is the function, which is then invoked.
@@ -12060,11 +12061,73 @@ def test_console_handles_keep_their_execution_realm(page):
         else None
     )
     assert child.evaluate("(value) => value.x", child_handle) == 23
+    child.evaluate("() => console.log(42)")
+    primitive = wait_until(lambda: messages[-1].args[0] if messages[-1].text == "42" else None)
+    assert primitive.evaluate("() => window === top") is False
     with pytest.raises(Error) as exc_info:
         page.evaluate("(value) => value.x", child_handle)
     assert str(exc_info.value) == (
         "Page.evaluate: JSHandles can be evaluated only in the context they were created!"
     )
+
+
+def test_child_evaluation_uses_the_document_world(page):
+    child = "<button>Go</button><script>window.answer=42; window.MouseEvent=class PageMouse {}</script>"
+    page.set_content(f'<iframe name="child" srcdoc="{escape(child, quote=True)}"></iframe>')
+    frame = wait_until(lambda: page.frame(name="child"))
+    assert frame.evaluate("() => [answer, MouseEvent.name]") == [42, "PageMouse"]
+    assert frame.locator("button").evaluate("el => el.ownerDocument === document && answer") == 42
+    button = page.frame_locator("iframe").locator("button").filter(has_text="Go")
+    assert button.first.evaluate("el => el.ownerDocument === document && answer") == 42
+    assert button.or_(button).evaluate_all("els => els[0].ownerDocument === document")
+    assert button.evaluate_handle("el => el").as_element().owner_frame() is frame
+    missing = frame.frame_locator("#missing").locator("li")
+    assert missing.evaluate_all("els => [els.length, window === top]") == [0, False]
+
+
+def test_child_handle_keeps_its_context(page):
+    page.set_content("<iframe name='child' srcdoc='<main>child</main>'></iframe>")
+    frame = wait_until(lambda: page.frame(name="child"))
+    handle = frame.evaluate_handle("() => ({doc: document})")
+    try:
+        assert frame.evaluate("x => x.doc === document", handle)
+        assert frame.locator("main").evaluate("(el, x) => x.doc === el.ownerDocument", handle)
+    finally:
+        handle.dispose()
+
+
+def test_page_adopts_element_from_child_document(page):
+    page.set_content("<iframe name='child' srcdoc='<main>child</main>'></iframe>")
+    frame = wait_until(lambda: page.frame(name="child"))
+    element = frame.query_selector("main")
+    assert element is not None
+    try:
+        assert page.evaluate("e => e.ownerDocument === frames[0].document && e.textContent", element) == "child"
+    finally:
+        element.dispose()
+
+
+def test_concurrent_evaluation_after_navigation():
+    async def run():
+        from rustwright.async_api import async_playwright
+
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page()
+                await page.goto("data:text/html,<main>new</main>")
+                assert await asyncio.gather(page.evaluate("1"), page.evaluate("2")) == [1, 2]
+            finally:
+                await browser.close()
+
+    asyncio.run(run())
+
+
+def test_evaluation_preserves_key_order_and_utf16(page):
+    value = page.evaluate(r"() => ({z: 1, a: '\ud800', ['__proto__']: 0})")
+    assert list(value) == ["z", "a"]
+    assert value["a"] == "\ud800"
+    assert page.evaluate("function(x){return [x===null, arguments.length]}") == [True, 1]
 
 
 def test_removed_iframe_evaluate_realms_do_not_accumulate(page):
@@ -12073,9 +12136,9 @@ def test_removed_iframe_evaluate_realms_do_not_accumulate(page):
     baseline = runtime_state_test_data(page)
     tracked_sizes = (
         "serializers",
-        "serializer_install_locks",
-        "serializer_generations",
-        "execution_realms",
+        "frame_worlds",
+        "context_worlds",
+        "context_frames",
         "frame_loaders",
     )
 
@@ -12095,6 +12158,7 @@ def test_removed_iframe_evaluate_realms_do_not_accumulate(page):
         frame = wait_until(iframe.content_frame)
         assert frame.evaluate("index => ({ index })", index) == {"index": index}
 
+        releases = runtime_state_test_data(page)["release_object_count"]
         page.evaluate("name => document.querySelector(`iframe[name='${name}']`).remove()", frame_name)
 
         def cleaned_state():
@@ -12102,7 +12166,7 @@ def test_removed_iframe_evaluate_realms_do_not_accumulate(page):
             return state if all(state[key] == baseline[key] for key in tracked_sizes) else None
 
         state = wait_until(cleaned_state)
-        assert state["release_object_count"] == baseline["release_object_count"]
+        assert state["release_object_count"] == releases + 1
 
 
 
@@ -12125,6 +12189,12 @@ def test_evaluate_user_error_matching_old_serializer_marker_executes_once(page):
         )
     assert "__rustwright value serializer is not defined__" in str(exc_info.value)
     assert page.evaluate("() => globalThis.__rustwrightEvaluateRuns") == 1
+    source = "el => { ++window.n;" + "\r" * 574 + "if (window.n === 1) throw 'No element matches locator'; return window.n }"
+    page.evaluate("window.n = 0")
+    with pytest.raises(Error, match="No element matches locator"):
+        page.locator("body").evaluate(source)
+    assert page.evaluate("window.n") == 1
+    assert page.locator("body").evaluate_handle("() => '!missing'").json_value() == "!missing"
 
 
 def test_evaluate_serializer_handle_is_not_page_visible_or_spoofable(page):
@@ -12289,24 +12359,24 @@ def test_evaluate_error_stacks_match_baseline(page):
     assert page.evaluate("0") == 0
 
     expected = {
-        "() => { throw new Error('boom') }": (
+        "() => { throw new Error('boom') }": "Page.evaluate: Error: boom\n    at <anonymous>:1:15",
+        "throw new Error('boom')": "Page.evaluate: Error: boom\n    at <anonymous>:1:7",
+        "// leading comment\n\nfunction third() { throw new Error('boom'); }\nthird();": (
             "Page.evaluate: Error: boom\n"
-            "    at __rw_fn (<anonymous>:1:47)\n"
-            "    at <anonymous>:1:82\n"
-            "    at <anonymous>:1:95"
-        ),
-        "throw new Error('boom')": (
-            "Page.evaluate: Error: boom\n"
-            "    at eval (eval at <anonymous> (:13:32), <anonymous>:1:7)\n"
-            "    at eval (<anonymous>)\n"
-            "    at <anonymous>:13:32\n"
-            "    at <anonymous>:19:3"
+            "    at third (<anonymous>:3:26)\n"
+            "    at <anonymous>:4:1"
         ),
     }
     for expression, baseline_error in expected.items():
         with pytest.raises(Error) as exc_info:
             page.evaluate(expression)
         assert str(exc_info.value) == baseline_error
+
+    for evaluate in (page.evaluate, page.wait_for_function):
+        for message in ("backend timed out", "Session closed"):
+            with pytest.raises(Error, match=message) as thrown:
+                evaluate(f"() => {{ throw Error('{message}') }}")
+            assert type(thrown.value) is Error
 
 
 def test_evaluate_serializer_cache_recovers_after_navigation(page):
@@ -12430,14 +12500,14 @@ def test_evaluate_unserializable_primitive_values_match_playwright(page):
     nested_error = serialized["array"][3]
     assert serialized == {
         "date": datetime(2020, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc),
-        "regex": {"r": {"p": "abc", "f": "gi"}},
+        "regex": re.compile("abc", re.IGNORECASE),
         "url": urlparse("https://example.com/a?b=1"),
         "big": 42,
         "error": error_value,
         "symbol": None,
         "array": [
             datetime(2021, 2, 3, 4, 5, 6, tzinfo=timezone.utc),
-            {"r": {"p": "x", "f": "m"}},
+            re.compile("x", re.MULTILINE),
             -3,
             nested_error,
         ],
@@ -12468,7 +12538,7 @@ def test_evaluate_unserializable_primitive_values_match_playwright(page):
     assert object_handle.get_property("date").json_value() == datetime(
         2020, 1, 2, 3, 4, 5, 678000, tzinfo=timezone.utc
     )
-    assert object_handle.get_property("regex").json_value() == {"r": {"p": "abc", "f": "gi"}}
+    assert object_handle.get_property("regex").json_value() == re.compile("abc", re.IGNORECASE)
     assert object_handle.get_property("url").json_value() == urlparse("https://example.com/a?b=1")
     evaluated_nested = object_handle.evaluate("(value) => value.nested")
     assert math.isnan(evaluated_nested[0])
@@ -12703,6 +12773,11 @@ def test_js_handle_get_property_on_string_primitives_matches_playwright(page):
         assert handle.get_property("length").json_value() == 3
         assert handle.get_property("missing").json_value() is None
         assert handle.get_properties() == {}
+        page.evaluate("() => { String.prototype.p = Promise.resolve(123) }")
+        try:
+            assert handle.get_property("p").evaluate("p => p instanceof Promise")
+        finally:
+            page.evaluate("() => { delete String.prototype.p }")
     finally:
         handle.dispose()
 
@@ -12906,6 +12981,12 @@ def test_evaluate_handle_can_wrap_primitive(page):
 
     assert handle.json_value() == 42
     assert handle.evaluate("(value) => value + 1") == 43
+    prop = page.evaluate_handle("() => ({n: 42})").get_property("n")
+    page.goto("data:text/html,<main>replacement</main>")
+    assert page.evaluate("n => n", handle) == 42
+    for old in (handle, prop):
+        with pytest.raises(Error, match="Execution context was destroyed"):
+            old.evaluate("() => location.href")
     handle.dispose()
     assert handle._disposed
     for operation in (
@@ -13047,7 +13128,15 @@ def test_async_wait_for_function_evaluates_a_slow_predicate_once():
                     await page.wait_for_function("() => new Promise(() => {})", timeout=400)
                 assert str(timeout_info.value) == "Page.wait_for_function: Timeout 400ms exceeded."
 
-                # A plain argument and a handle argument take different native paths.
+                # A cancelled frame evaluation must release the only executor thread.
+                abandoned = asyncio.create_task(page.main_frame.evaluate("() => new Promise(() => {})"))
+                await asyncio.sleep(0.3)
+                abandoned.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await abandoned
+                assert await asyncio.wait_for(page.main_frame.evaluate("42"), 5) == 42
+
+                # Cancellation must release the executor for both argument shapes.
                 body = await page.evaluate_handle("document.body")
                 for arg in (None, body):
                     abandoned = asyncio.create_task(
@@ -13057,9 +13146,7 @@ def test_async_wait_for_function_evaluates_a_slow_predicate_once():
                     abandoned.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await abandoned
-                    started = time.monotonic()
-                    assert await page.evaluate("1 + 1") == 2
-                    assert time.monotonic() - started < 5
+                    assert await asyncio.wait_for(page.evaluate("1 + 1"), 5) == 2
 
                 await browser.close()
         finally:
@@ -18399,9 +18486,7 @@ def test_simple_role_count_and_attribute_fast_paths(page):
     assert page.get_by_role("button", name="Hidden")._try_fast_simple_role_count(timeout=500) == 0
     assert page.get_by_role("button", name="Save")._try_fast_simple_role_visibility(timeout=500) is True
     assert page.get_by_role("button", name="Hidden")._try_fast_simple_role_visibility(timeout=500) is False
-    assert page.get_by_role("button").evaluate_all(
-        "(els) => els.map(el => el.id)",
-    ) == ["save", "image-button", "hidden-name", "disabled"]
+    assert page.get_by_role("button").evaluate_all("async els => els.map(el => el.id)") == ["save", "image-button", "hidden-name", "disabled"]
     assert page.get_by_role("button", name="Save record").get_attribute("id") == "save"
     assert page.get_by_role("button", name="Hidden").count() == 0
     assert page.get_by_role("button", name="Save").evaluate_all(
@@ -18416,9 +18501,7 @@ def test_simple_role_count_and_attribute_fast_paths(page):
 
     assert page.get_by_role("button", name=re.compile("Search"))._try_fast_simple_role_count(timeout=500) == 1
     assert page.get_by_role("button", name=re.compile("Search"))._try_fast_simple_role_visibility(timeout=500) is True
-    assert page.get_by_role("button", name=re.compile("Search")).evaluate_all(
-        "(els) => els.map(el => el.id)",
-    ) == ["image-button"]
+    assert page.get_by_role("button", name=re.compile("Search")).evaluate_all("async els => els.map(el => el.id)") == ["image-button"]
     assert page.get_by_role("button", disabled=False)._try_fast_simple_role_count(timeout=500) == 3
     page.evaluate("() => { window.observe = () => 42; window.matches = 'page' }")
     assert page.get_by_role("button").evaluate_all("els => observe()") == 42
@@ -20739,6 +20822,9 @@ def test_locator_evaluate_and_evaluate_all(page):
     items = page.locator("li")
 
     assert items.nth(1).evaluate("(element) => element.dataset.id") == "b"
+    assert page.frame_locator("#missing").locator("li").evaluate_all("els => els.length") == 0
+    with pytest.raises(Error, match='Failed to find element matching selector "#missing"'):
+        page.eval_on_selector("#missing", "el => el.id")
     assert items.nth(0).evaluate("(element, suffix) => element.textContent + suffix", "!") == "One!"
     assert items.evaluate_all("(elements) => elements.map(element => element.textContent)") == [
         "One",
@@ -22242,12 +22328,11 @@ def test_frame_locator_indexing_and_missing_frame_collection_errors_match_playwr
     assert missing.count() == 0
     assert missing.all() == []
     assert missing.element_handles() == []
-    with pytest.raises(Error, match="Failed to find frame"):
-        missing.all_text_contents()
-    with pytest.raises(Error, match="Failed to find frame"):
-        missing.all_inner_texts()
-    with pytest.raises(Error, match="Failed to find frame"):
-        missing.evaluate_all("(elements) => elements.length")
+    assert missing.all_text_contents() == []
+    assert missing.all_inner_texts() == []
+    assert missing.evaluate_all("(elements) => elements.length") == 0
+    nested = frames.first.frame_locator("#missing").locator("button")
+    assert nested.evaluate_all("els => [els.length, window === top]") == [0, True]
 
 
 def test_frame_locators_are_rejected_inside_composite_locators(page):
@@ -25731,6 +25816,7 @@ def test_page_close_run_before_unload_emits_beforeunload_dialog(browser):
     assert page.is_closed() is True
     assert page not in context.pages
     assert seen == [("beforeunload", "", "")]
+    assert page.evaluate("() => document.title") == ""
     context.close()
 
 
@@ -44036,9 +44122,7 @@ def test_async_locator_nth_index_coercion_matches_playwright():
             assert await frames.nth(1.2).locator("button").all_text_contents() == ["Frame B"]
             assert await frames.nth(-1).locator("button").all_text_contents() == ["Frame B"]
             for invalid_index in [True, False, None, {}, [], "abc", "True", "None", math.nan, math.inf, -math.inf]:
-                with pytest.raises(Error) as exc_info:
-                    await frames.nth(invalid_index).locator("button").all_text_contents()
-                assert "Failed to find frame" in str(exc_info.value)
+                assert await frames.nth(invalid_index).locator("button").all_text_contents() == []
             await browser.close()
 
     asyncio.run(run())
@@ -50702,7 +50786,12 @@ def test_native_wire_decoder_preserves_identity_cycles_and_leaf_types():
     assert math.isnan(leaves[0])
     assert leaves[1] == 123
     assert leaves[2] == datetime(2026, 7, 21, 12, 34, 56, 789000, tzinfo=timezone.utc)
-    assert leaves[3] == {"r": {"p": "a+b", "f": "gi"}}
+    assert leaves[3] == re.compile("a+b", re.IGNORECASE)
+    raw = _rustwright._decode_wire_value(json.dumps(wire), lambda tag, payload: payload)
+    assert raw[0]["leaves"][3]["flags"] == "gi"
+    assert _decode_json_result_json('{"__rustwright_cdp_regexp__":{"p":"(?<name>x)","f":"g"}}') == {
+        "r": {"p": "(?<name>x)", "f": "g"}
+    }
     assert leaves[4] == urlparse("https://example.com/path?q=1")
     assert leaves[5]._name == "TypeError"
     assert leaves[5]._message == "broken"

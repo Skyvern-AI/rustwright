@@ -78,7 +78,10 @@ from .sync_api import (
     _MISSING,
     _UNSET,
     backend_marker,
-    _decode_json_result_json,
+    _decode_evaluation,
+    _evaluation_options,
+    _AsyncEvaluateHandle,
+    _PreparedEvaluateArgument,
     _copy_wire_error_metadata,
     _default_timeout_for_method,
     _emit_event,
@@ -265,6 +268,18 @@ async def _run_sync_call(func: Callable[..., Any], /, *args: Any, **kwargs: Any)
         return await future
     finally:
         del future
+
+
+async def _run_cancellable_call(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    cancellation = _rustwright._RustCancelToken()
+    context = _ACTION_CANCELLATION.set(cancellation)
+    try:
+        return await _run_sync_call(func, *args, **kwargs)
+    except asyncio.CancelledError:
+        cancellation.cancel()
+        raise
+    finally:
+        _ACTION_CANCELLATION.reset(context)
 
 
 async def _await_native(awaitable: Any) -> Any:
@@ -691,12 +706,6 @@ def _awaitable_event_context_value(value: Any) -> Any:
 def _unwrap_async_arg(value: Any) -> Any:
     if isinstance(value, _AsyncWrapper):
         return object.__getattribute__(value, "_sync")
-    if isinstance(value, list):
-        return [_unwrap_async_arg(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_unwrap_async_arg(item) for item in value)
-    if isinstance(value, dict):
-        return {key: _unwrap_async_arg(item) for key, item in value.items()}
     return value
 
 
@@ -821,15 +830,8 @@ async def _run_sync_action(
     the native calls observe. The native call then stops waiting for the
     browser; code that already runs in the page is not interrupted.
     """
-    # Context is copied into the executor by _run_sync_call. Sync polls and
-    # native dispatch use the same token without changing public signatures.
-    cancellation = _rustwright._RustCancelToken()
-    context = _ACTION_CANCELLATION.set(cancellation)
     try:
-        return await _run_sync_call(action_func, *args, timeout=timeout, **kwargs)
-    except asyncio.CancelledError:
-        cancellation.cancel()
-        raise
+        return await _run_cancellable_call(action_func, *args, timeout=timeout, **kwargs)
     except TimeoutError as exc:
         # These methods already report the effective navigation timeout.
         if getattr(action_func, "__name__", "") in {"goto", "go_back", "go_forward", "reload", "set_content"}:
@@ -839,8 +841,6 @@ async def _run_sync_action(
         if message == str(exc):
             raise
         raise _copy_wire_error_metadata(exc, TimeoutError(message)) from None
-    finally:
-        _ACTION_CANCELLATION.reset(context)
 
 
 async def _run_sync_wait_sliced(
@@ -3070,9 +3070,6 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         frame = self._sync.frame(name, url=url)
         return _wrap_async_frame(frame)
 
-    def frame_locator(self, selector: str) -> "AsyncFrameLocator":
-        return AsyncFrameLocator(self._sync.frame_locator(selector))
-
     def locator(
         self,
         selector: str,
@@ -3286,28 +3283,21 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
 
     async def evaluate(self, expression: str, arg: Any = None) -> Any:
         if not _native_page_hot_path_supported(self._sync) or getattr(self._sync, "_active_page_cdp_event_contexts", 0):
-            return await _run_sync_call(self._sync.evaluate, expression, _unwrap_async_arg(arg))
-        normalized_expression = _normalize_string_option(
-            expression,
-            method="Page.evaluate",
-            name="expression",
-        )
-        value = _unwrap_async_arg(arg)
-        try:
-            arg_json = None if value is None else json.dumps(value)
-        except (TypeError, ValueError):
-            return await _run_sync_call(self._sync.evaluate, expression, value)
+            return await _run_cancellable_call(self._sync.evaluate, expression, arg)
+        method = "Page.evaluate"
+        expression = _normalize_string_option(expression, method=method, name="expression")
+        prepared = _PreparedEvaluateArgument(arg)
+        options = _evaluation_options(self._sync, prepared, method)
         self._sync._mark_request_cookie_sync_required()
-        await _run_sync_call(self._sync._maybe_start_transient_popup_adoption, normalized_expression)
-        result = await _await_native_method(
-            "Page.evaluate",
-            self._sync._core.evaluate_async(
-                normalized_expression,
-                arg_json,
-                self._sync._default_timeout,
+        release = self._sync._begin_dialog_operation()
+        try:
+            await _run_sync_call(self._sync._maybe_start_transient_popup_adoption, expression)
+            result = await _await_native_method(
+                method, self._sync._core.evaluate_async(expression, prepared.value, options=options)
             )
-        )
-        return _decode_json_result_json(result)
+            return _decode_evaluation(result)
+        finally:
+            release()
 
     async def add_script_tag(
         self,
@@ -3854,7 +3844,7 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
                         first_error = exc
         if first_error is not None:
             raise first_error
-class AsyncJSHandle(_AsyncJSHandleGeneratedMixin, _AsyncWrapper):
+class AsyncJSHandle(_AsyncJSHandleGeneratedMixin, _AsyncWrapper, _AsyncEvaluateHandle):
     def __str__(self) -> str:
         return str(self._sync)
 
@@ -4232,7 +4222,7 @@ class AsyncLocator(_AsyncLocatorGeneratedMixin, _AsyncWrapper):
         return self._sync.description
 
 
-class AsyncElementHandle(_AsyncElementHandleGeneratedMixin, _AsyncWrapper):
+class AsyncElementHandle(_AsyncElementHandleGeneratedMixin, _AsyncWrapper, _AsyncEvaluateHandle):
     def __str__(self) -> str:
         return str(self._sync)
 

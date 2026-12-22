@@ -69,7 +69,10 @@ const PAGE_SIZES: &str = r#"(() => {
   };
 })()"#;
 
-async fn size_context(page: &Arc<PageInner>, deadline: OperationDeadline) -> RwResult<Value> {
+async fn size_context(
+    page: &Arc<PageInner>,
+    deadline: OperationDeadline,
+) -> RwResult<(super::World, Value)> {
     let session = &page.session_id;
     super::reconcile_frame_cache_invalidations(page);
     super::ensure_frame_tree_session_after_reconcile(
@@ -215,7 +218,7 @@ impl Request {
             session,
             deadline.remaining()?,
         );
-        let Some(context_id) = context_id else {
+        let Some((world, context_id)) = context_id else {
             return self.resolve(context, &metrics.await?, &Sizes::default());
         };
         let sizes = client.send(
@@ -226,14 +229,15 @@ impl Request {
         );
         let (metrics, result) = tokio::try_join!(metrics, sizes).map_err(|error| {
             if super::is_locator_wait_context_loss(&error) {
-                page.frame_state
-                    .lock()
-                    .unwrap()
-                    .invalidate_execution_context(&page.session_id, &context_id);
+                client.worlds().lock().unwrap().retire(&world);
             }
             error
         })?;
-        let sizes = serde_json::from_str(&super::runtime_result_to_json(&result)?)?;
+        let sizes = serde_json::from_str(&super::runtime_result_to_json(
+            client,
+            &page.session_id,
+            &result,
+        )?)?;
         self.resolve(context, &metrics, &sizes)
     }
 
@@ -336,10 +340,19 @@ pub(super) async fn probe(
     scroll: bool,
     deadline: OperationDeadline,
 ) -> RwResult<String> {
-    use super::{decode_runtime_serialized_value, evaluate_locator_action_with_deadline};
+    use super::{
+        decode_runtime_serialized_value, evaluate_locator_action_with_deadline, EvaluationKind,
+    };
 
-    let (wire, resolution) =
-        evaluate_locator_action_with_deadline(page, locator_json, index, body, deadline).await?;
+    let (wire, resolution) = evaluate_locator_action_with_deadline(
+        EvaluationKind::EngineRead,
+        page,
+        locator_json,
+        index,
+        body,
+        deadline,
+    )
+    .await?;
     let mut state = decode_runtime_serialized_value(serde_json::from_str(&wire)?);
     let rect = &mut state["rect"];
     if rect.is_null() || rect["scrollX"].is_number() {
@@ -361,9 +374,15 @@ if ({scroll}) frame.scrollIntoView({{ block: 'center', inline: 'center', behavio
 return {PROJECT_RECT}({rect}, null, frame);
 "#
         );
-        let (wire, _) =
-            evaluate_locator_action_with_deadline(page, &owner.to_string(), 0, &body, deadline)
-                .await?;
+        let (wire, _) = evaluate_locator_action_with_deadline(
+            EvaluationKind::EngineRead,
+            page,
+            &owner.to_string(),
+            0,
+            &body,
+            deadline,
+        )
+        .await?;
         *rect = decode_runtime_serialized_value(serde_json::from_str(&wire)?);
         if rect.is_null() {
             return Err(RwError::Message(

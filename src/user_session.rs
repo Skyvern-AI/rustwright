@@ -268,7 +268,7 @@ impl UserSessions {
         mut result: RwResult<Value>,
         error: &Value,
         tracking: Option<&str>,
-        realms: &HashMap<String, String>,
+        engine_roots: &HashMap<String, String>,
     ) -> Option<AttachedSessionGuard> {
         let mut late = None;
         match command {
@@ -288,7 +288,7 @@ impl UserSessions {
                         result = Err(closed());
                     } else if id.is_empty()
                         || Some(id) == tracking
-                        || realms.contains_key(id)
+                        || engine_roots.contains_key(id)
                         || self.engine.contains(id)
                         || self.sessions.contains_key(id)
                         || self.children.contains_key(id)
