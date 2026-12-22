@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sys
 import threading
 from typing import Any, BinaryIO, Callable
 
+try:
+    # Avoid the hmac import cost when a script sets up its first WebSocket route.
+    from _operator import _compare_digest as compare_digest
+except ImportError:
+    from hmac import compare_digest
+
 _BAD_REQUEST = b"HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+_NOT_FOUND = b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n"
 _MAX_LINE = 65536
 
 
@@ -37,6 +45,9 @@ class _BindingServer:
             self.socket.bind(("127.0.0.1", 0))
             self.socket.listen(16)
             self.server_address = self.socket.getsockname()
+            path = f"/{os.urandom(32).hex()}/binding"
+            self._path = path.encode("ascii")
+            self.endpoint = f"http://127.0.0.1:{self.server_address[1]}{path}"
             # Do not use the value of socket.setdefaulttimeout().
             self.socket.settimeout(self.timeout)
             self._accept_thread = threading.Thread(
@@ -112,10 +123,13 @@ class _BindingServer:
         parts = line.split()
         if len(parts) != 3 or b" ".join(parts) != line.rstrip(b"\r\n"):
             return _BAD_REQUEST
-        method, _, version = parts
+        method, path, version = parts
         major, _, minor = version[5:].partition(b".")
         if len(version) != 8 or not version.startswith(b"HTTP/") or not major.isdigit() or not minor.isdigit():
             return _BAD_REQUEST
+        # Compare the suffix because a proxy may send an absolute URL.
+        if not compare_digest(path[-len(self._path):], self._path):
+            return _NOT_FOUND
 
         length = None
         for count in range(101):

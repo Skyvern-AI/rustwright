@@ -19434,7 +19434,7 @@ class Page:
 
         server = _api._BindingServer(self._handle_binding_payload)
         self._binding_server = server
-        self._binding_endpoint = f"http://127.0.0.1:{server.server_address[1]}/binding"
+        self._binding_endpoint = server.endpoint
         return self._binding_endpoint
 
     def _ensure_binding_dispatcher(self) -> str:
