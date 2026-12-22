@@ -29666,6 +29666,97 @@ def test_selector_engine_chains_match_playwright_descendant_syntax(page):
         "outside-save",
     ]
 
+    assert page.locator('role=button[name="Save"i]').evaluate_all(label) == ["save"]
+    page.set_content('<div id=a><i>Hi</i><i>Hi</i></div><div hidden id=b></div><iframe srcdoc="<p id=c>"></iframe>')
+    page.evaluate("document.querySelector('#a').attachShadow({mode:'open'}).innerHTML = '<i id=d>Shadow</i>'")
+    for selector, expected in [
+        ('*css=div >> "Hi"', ["a"]), ("div >> visible=false", ["b"]),
+        ("css:light=#d", []), ("#d", ["d"]), ("#a >> + div", ["b"]),
+        ("#a >> :scope ~ div", ["b"]), ("iframe >> internal:control=enter-frame >> p", ["c"]),
+        ('div >> internal:has="i"', ["a"]), ("#a, #b >> i >> nth=-1", ["d"]),
+    ]:
+        assert page.locator(selector).evaluate_all(label) == expected, selector
+    assert page.locator("i").nth(1).within(page.locator("div").visible).count() == 1
+    for selector, message in [
+        ("bad=x", "Unknown engine"), ("*css=div >> *css=i", "Only one"),
+        ("iframe >> internal:control=enter-frame", "Selector cannot end"),
+    ]:
+        locator = page.locator(selector)
+        with pytest.raises(Error, match=message):
+            locator.count()
+
+    page.set_content(
+        '<div id=a><button hidden id=h>Hidden</button><button id=v>Save</button></div>'
+        '<iframe id=f srcdoc="<button>First</button>"></iframe><iframe srcdoc="<button>Second</button>"></iframe>'
+    )
+    for selector, expected in [
+        ("div :visible", ["v"]), ("div > :visible", ["v"]), ("#h, button:visible", ["h", "v"]),
+        ("div:light(button)", []), ("div:nth-match(button, 1)", []),
+        ('*css=div >> internal:or="span"', ["a"]), ('*css=div >> internal:and=":scope"', ["a"]),
+        (r'button:text("S\61 ve")', ["v"]), ('button:text("Sa\\\nve")', ["v"]),
+        ("html >> > body", []), ("id:light=f >> internal:control=enter-frame >> button", ["First"]),
+        ("#a >> :is(> button, + iframe)", ["h", "v", "f"]),
+        ("#a >> :where(> button, + iframe)", ["h", "v", "f"]),
+        ("#a >> :nth-match(:scope, 1)", ["a"]), ("#a >> :light(+ iframe)", ["f"]),
+        ("#a >> :scope:light(:not(:scope))", []), ("#a >> :scope > :nth-match(> button, 1)", ["h"]),
+    ]:
+        assert page.locator(selector).evaluate_all(label) == expected, selector
+    buttons = page.locator("iframe >> internal:control=enter-frame >> button")
+    assert buttons.count() == len(buttons.all()) == 1
+    assert buttons.all_text_contents() == buttons.evaluate_all(label) == ["First"]
+    save = page.locator(r'button:\74 ext("Save")')
+    expect(save).to_have_count(1)
+    expect(save).to_be_visible()
+    assert save.evaluate("el => el.id") == "v"
+    framed = page.locator("iframe:visible >> internal:control=enter-frame >> button:visible")
+    expect(framed).to_have_count(1)
+    with pytest.raises(AssertionError, match="strict mode violation"):
+        expect(framed).to_be_visible()
+    with pytest.raises(AssertionError, match="one-based index"):
+        expect(page.locator(":nth-match(button, 0)")).to_have_count(0)
+    with pytest.raises(Error, match="strict mode violation"):
+        buttons.click(timeout=500)
+    with pytest.raises(Error, match="<iframe> was expected"):
+        page.locator("div >> internal:control=enter-frame >> button").wait_for(timeout=500)
+    for lookup in (page.query_selector, page.is_visible, page.eval_on_selector):
+        args = ("##", "el => 1") if lookup == page.eval_on_selector else ("bad=x",)
+        with pytest.raises(Error, match=rf"^Page\.{lookup.__name__}: (?!Locator)"):
+            lookup(*args)
+    invalid = page.locator("text=\ud800")
+    with pytest.raises(Error, match="surrogate"):
+        invalid.count()
+    for lookup, args in [(page.query_selector, ("button",)), (page.eval_on_selector, ("button", "el => 1"))]:
+        with pytest.raises(Error, match=rf"^Page\.{lookup.__name__}: strict mode violation"):
+            lookup(*args, strict=True)
+    with pytest.raises(Error, match=r"^Locator\.evaluate_handle: Unknown engine"):
+        page.locator("bad=x").evaluate_handle("el => el")
+
+    page.set_content(
+        '<section id=s><div id=a><i></i></div><div id=b></div><div id=c></div></section>'
+        '<button id=save value="Save now">Save</button><button id=delete value="Save">Delete</button>'
+    )
+    for selector, expected in [
+        ("#a >> + div:has(> i), + div + div >> nth=0", ["b"]),
+        ("section:has(div:has(i))", ["s"]),
+        ('role=button[name="Save"i]', ["save"]),
+    ]:
+        assert page.locator(selector).evaluate_all(label) == expected, selector
+    assert page.locator('role=button[name="Save"i]').get_attribute("id") == "save"
+    expect(page.locator("#save")).to_have_accessible_name("Save")
+    assert page.locator("#delete").aria_snapshot().splitlines()[0].removesuffix(":") == '- button "Delete"'
+
+    page.set_content(
+        "<style>#box > * { position:absolute; top:0; width:10px; height:10px; padding:0; border:0 }</style>"
+        '<section id=box><button id=far style="left:40px">F</button>'
+        '<button id=close style="left:15px">C</button><i id=anchor style="left:0"></i></section>'
+    )
+    for selector, expected in [
+        (":light(button:near(#anchor))", ["close", "far"]),
+        ("button:has(:scope:near(#anchor))", ["far", "close"]),
+        ("button:is(:near(#far), #far)", ["close", "far"]),
+    ]:
+        assert page.locator(f"#box >> {selector}").evaluate_all(label) == expected, selector
+
 
 def test_nth_selector_engine_matches_playwright_result_set_narrowing(page):
     page.set_content(
@@ -30392,7 +30483,7 @@ def test_top_level_selector_lists_validate_every_arm_eagerly(
         page.locator("*, :definitely-unsupported").count()
 
 
-def test_natively_invalid_selector_uses_native_syntax_error_on_both_paths(page):
+def test_invalid_selector_reports_the_same_token_on_both_paths(page):
     error_messages = []
     for unrelated_shadow in (False, True):
         page.set_content("<div></div><x-unrelated></x-unrelated>")
@@ -30404,8 +30495,7 @@ def test_natively_invalid_selector_uses_native_syntax_error_on_both_paths(page):
         with pytest.raises(Error) as exc_info:
             page.locator("]").count()
         message = str(exc_info.value).splitlines()[0]
-        assert "SyntaxError" in message
-        assert "Invalid CSS selector" not in message
+        assert 'Unexpected token "]" while parsing css selector "]"' in message
         error_messages.append(message)
 
     assert error_messages[0] == error_messages[1]
@@ -30425,23 +30515,18 @@ def test_shadow_validation_probe_uses_svg_xml_owner_document(page):
 
     svg = page.query_selector("svg")
     assert svg is not None
-    assert [
-        element.get_attribute("id")
-        for element in svg.query_selector_all(":scope > circle")
-    ] == [
-        "target"
-    ]
+    assert svg.query_selector_all(":scope > circle") == []
 
     page.goto("data:text/html,<body id='body'><div><i id='one'></i><i id='two'></i></div></body>")
     html = page.query_selector("html")
     assert html is not None
-    assert [e.get_attribute("id") for e in html.query_selector_all(":scope > body")] == ["body"]
+    assert html.query_selector_all(":scope > body") == []
     assert html.query_selector_all("html > body") == []
 
     detached = page.query_selector("div")
     assert detached is not None
     detached.evaluate("el => el.remove()")
-    assert [e.get_attribute("id") for e in detached.query_selector_all("#two, :scope > i")] == ["one", "two"]
+    assert [e.get_attribute("id") for e in detached.query_selector_all("#two, :scope > i")] == ["two"]
 
 
 @pytest.mark.parametrize("unrelated_shadow", [False, True])
@@ -30610,7 +30695,9 @@ def test_shadow_piercing_uses_css_whitespace_only(page, unrelated_shadow):
             "document.querySelector('x-unrelated').attachShadow({mode: 'open'})"
         )
 
-    for selector in (f".a{nbsp}", rf".\61{nbsp}", f":is(.a{nbsp}, .missing)"):
+    for selector in (f".a{nbsp}", rf".\61{nbsp}"):
+        assert page.locator(selector).count() == 0
+    for selector in (f":is(.a{nbsp}, .missing)", r".a\a0"):
         assert page.locator(selector).evaluate_all(
             "elements => elements.map(element => element.id)"
         ) == ["target"]
@@ -45553,7 +45640,7 @@ def test_async_role_selector_attribute_validation_matches_playwright():
             await expect_error(
                 lambda: page.locator("role=button[unknown=true]").evaluate_all(ids),
                 prefix
-                + 'Error: Unknown attribute "unknown", must be one of "checked", "disabled", "expanded", '
+                + 'Error: Unknown attribute "unknown", must be one of "checked", "description", "disabled", "expanded", '
                 '"include-hidden", "level", "name", "pressed", "selected".',
             )
             await expect_error(
