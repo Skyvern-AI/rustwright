@@ -13372,9 +13372,14 @@ def test_expect_native_locator_failure_messages_match_legacy(page):
 
 
 def test_expect_negation_aliases_use_native_locator_polling(page):
+    from types import SimpleNamespace
+
+    from rustwright.sync_api import Page
+
     page.set_content(
         "<button id='go' class='primary' data-state='ready' aria-label='Save'>Go</button>"
-        "<div id='hidden' hidden>Hidden</div>"
+        "<button>Stop</button><div id='hidden' hidden>Hidden</div>"
+        "<input type='checkbox'><iframe></iframe><iframe></iframe>"
     )
 
     expect(page.locator("#go")).not_to_have_text("Stop")
@@ -13383,6 +13388,110 @@ def test_expect_negation_aliases_use_native_locator_polling(page):
     expect(page.locator("#go")).not_to_have_role("link")
     expect(page.locator("#go")).not_to_have_accessible_name("Cancel")
     expect(page.locator("#hidden")).not_to_be_visible()
+
+    buttons = page.locator("button")
+    for locator, text, other in ((buttons.first, "Go", "Stop"), (buttons.last, "Stop", "Go")):
+        selected = expect(locator, timeout=250)
+        selected.to_be_attached()
+        selected.to_have_text(text)
+        selected.not_to_have_text(other)
+        selected.to_have_count(1)
+    missing = expect(page.locator("#missing"), timeout=250)
+    beyond = expect(buttons.nth(5), timeout=250)
+    for target in (missing, beyond):
+        target.to_be_hidden()
+        target.to_be_visible(visible=False)
+        target.to_be_attached(attached=False)
+        target.not_to_be_visible()
+        target.not_to_be_attached()
+        target.not_to_be_in_viewport()
+        target.to_have_count(0)
+        target.not_to_have_count(1)
+        for check in (target.to_have_text, target.to_contain_text, target.to_have_class, target.to_contain_class):
+            check([])
+        target.not_to_have_text(["Go"])
+
+    # The first read returns the expected value. Only the next lookup sees no element.
+    hidden = page.locator("#hidden")
+    hidden.evaluate("""el => {
+        Object.defineProperty(el, 'presentOnRead', { get() { this.remove(); return true; } });
+    }""")
+    for check in (
+        lambda: expect(hidden).not_to_have_js_property("presentOnRead", True, timeout=250),
+        beyond.to_be_attached,
+        missing.to_be_visible,
+        missing.not_to_be_hidden,
+        lambda: missing.not_to_be_visible(visible=False),
+        lambda: missing.not_to_be_attached(attached=False),
+        lambda: missing.to_have_text(""),
+        lambda: missing.not_to_have_text("x"),
+        lambda: missing.to_be_enabled(enabled=False),
+        lambda: missing.not_to_be_enabled(enabled=False),
+        lambda: missing.to_be_editable(editable=False),
+        lambda: missing.not_to_be_editable(editable=False),
+        lambda: missing.to_have_values([]),
+        lambda: missing.not_to_have_values(["x"]),
+        lambda: missing.to_have_js_property("x", None),
+        lambda: missing.to_be_checked(checked=False, indeterminate=True),
+    ):
+        with pytest.raises(AssertionError, match=r"element\(s\) not found"):
+            check()
+    assert hidden.count() == 0
+
+    with pytest.raises(AssertionError, match="no element matched"):
+        missing.not_to_have_js_property("x", re.compile("x"))
+    with pytest.raises(AssertionError, match="strict mode violation: .*resolved to 2 elements"):
+        expect(buttons, timeout=250).not_to_have_js_property("x", re.compile("x"))
+
+    started = time.monotonic()
+    for locator in (buttons, page.frame_locator("iframe").locator("body")):
+        target = expect(locator, timeout=10_000)
+        for check, args in (
+            (target.to_be_attached, ()), (target.not_to_be_attached, ()),
+            (target.to_have_text, ("Go",)), (target.not_to_have_text, ("Other",)),
+        ):
+            with pytest.raises(AssertionError, match="strict mode violation: .*resolved to 2 elements"):
+                check(*args)
+    assert time.monotonic() - started < 5
+
+    # The public not_to_be_checked alias accepts only timeout.
+    checkbox = expect(page.locator("input"), timeout=250)._expectation
+    for target in (checkbox, checkbox.not_to):
+        for checked in (True, False):
+            with pytest.raises(AssertionError, match="Can't assert indeterminate and checked at the same time"):
+                target.to_be_checked(checked=checked, indeterminate=True)
+
+    errors = iter(("Session closed", "last error"))
+
+    def fail_title(_timeout):
+        raise RuntimeError(next(errors, "last error"))
+
+    core = SimpleNamespace(
+        keyboard_primary_modifier=lambda: "Control",
+        combined_event_stream=lambda: None,
+        _assertion_terminal_error=lambda: None,
+        title=fail_title,
+        url=lambda timeout: "about:blank#ready",
+    )
+    popup = Page(core, _start_event_pump=False)
+    with pytest.raises(AssertionError, match="last error"):
+        expect(popup).not_to_have_title("x", timeout=250)
+    expect(popup).to_have_url("about:blank#ready")
+    assert popup._last_url == "about:blank#ready"
+    for reason in ("Page crashed", "target or browser is closed", "Target page, context or browser has been closed"):
+        core._assertion_terminal_error = lambda reason=reason: reason
+        with pytest.raises(AssertionError, match=reason):
+            expect(popup).not_to_have_url("x", timeout=250)
+
+    url = page.url
+    page.close()
+    closed = expect(page, timeout=250)
+    for check, value in (
+        (closed.to_have_title, ""), (closed.not_to_have_title, "x"),
+        (closed.to_have_url, url), (closed.not_to_have_url, "x"),
+    ):
+        with pytest.raises(AssertionError, match="Target page, context or browser has been closed"):
+            check(value)
 
 
 def test_expect_native_js_property_preserves_python_value_equivalence(page):
