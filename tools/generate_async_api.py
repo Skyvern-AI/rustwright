@@ -121,6 +121,7 @@ HAND_METHODS = {
 # _install_async_expectation_negated_aliases.make_alias.
 HAND_ASYNC_HELPERS = (
     "_run_sync_call",
+    "_run_cancellable_call",
     "_run_sync_action",
     "_await_native",
     "_start_document_wait",
@@ -500,7 +501,12 @@ def _delegating_call(
         runner = "_generated_run_sync_wait_sliced"
     elif method.name in SINGLE_DISPATCH_METHODS.get(async_class, ()):
         runner = "_generated_run_sync_action"
-    if runner != "_generated_run_sync_call":
+    elif method.name in {
+        "evaluate", "evaluate_handle", "evaluate_all", "eval_on_selector", "eval_on_selector_all",
+        "get_property", "get_properties", "json_value", "dispatch_event",
+    }:
+        runner = "_generated_run_cancellable_call"
+    if runner in {"_generated_run_sync_action", "_generated_run_sync_wait_sliced"}:
         runner_args = [
             ast.Attribute(
                 value=ast.Name(id="self", ctx=ast.Load()),
@@ -708,6 +714,12 @@ async def _generated_run_sync_call(func: Any, /, *args: Any, **kwargs: Any) -> A
     from .async_api import _run_sync_call
 
     return await _run_sync_call(func, *args, **kwargs)
+
+
+async def _generated_run_cancellable_call(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+    from .async_api import _run_cancellable_call
+
+    return await _run_cancellable_call(func, *args, **kwargs)
 
 
 async def _generated_run_sync_action(sync_owner: Any, func: Any, /, *args: Any, **kwargs: Any) -> Any:
