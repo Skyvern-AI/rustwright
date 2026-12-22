@@ -54,12 +54,15 @@ mod interception;
 mod new_targets;
 #[cfg(any(feature = "python", test))]
 mod page_history;
+mod screenshot;
 mod startup_timing;
 mod telemetry;
 #[cfg(any(feature = "python", test))]
 mod url_glob;
 mod user_session;
 use user_session::{UserCommand, UserSession, UserSessions};
+
+pub use screenshot::ScreenshotOptions;
 
 pub type RwResult<T> = Result<T, RwError>;
 type CdpPending = (oneshot::Sender<RwResult<Value>>, Option<UserCommand>);
@@ -664,8 +667,9 @@ const TIMEOUT_MARKER: &str = "__rustwright_timeout__:";
 const TARGET_CLOSED_MARKER: &str = "__rustwright_target_closed__:";
 const PAGE_CRASHED_MARKER: &str = "__rustwright_page_crashed__:";
 const DISCONNECTED_MARKER: &str = "__rustwright_disconnected__:";
+const LOCATOR_PROBE_RECT: &str = "{ x: rect.x, y: rect.y, width: rect.width, height: rect.height }";
 const LOCATOR_TARGET_STATE_TEMPLATE: &str = r#"
-if (el && __SCROLL__) el.scrollIntoView({ block: 'center', inline: 'center' });
+if (el && __SCROLL__) el.scrollIntoView({ block: 'center', inline: 'center', behavior: '__SCROLL_BEHAVIOR__' });
 const ownerDocument = el ? (el.ownerDocument || document) : document;
 const ownerWindow = ownerDocument.defaultView || window;
 const actionPosition = __ACTION_POSITION__;
@@ -750,7 +754,7 @@ const snapshot = () => {
     native_input: checkedState.native_input,
     native_radio: checkedState.native_radio,
     receives_events: needsReceivesEvents && attached && !!rect && rect.width > 0 && rect.height > 0 && targetContains(hit),
-    rect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+    rect: rect ? __PROBE_RECT__ : null,
   };
 };
 const first = snapshot();
@@ -1659,6 +1663,7 @@ return { ok: true, value: !disabledState(el) };
 "#;
 const LOCATOR_FAST_BOUNDING_BOX_BODY: &str = r#"
 if (!el) return { ok: false, type: 'fallback' };
+if (!el.getClientRects().length) return { ok: true, box: null };
 const rect = el.getBoundingClientRect();
 return { ok: true, box: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } };
 "#;
@@ -1675,7 +1680,13 @@ const satisfied = fastArgs.state === 'detached' ? !el : (!el || !visible(el));
 return { ok: true, satisfied };
 "#;
 
-fn locator_probe_state_body(options_json: &str) -> RwResult<String> {
+struct LocatorProbeScript {
+    body: String,
+    project_rect: bool,
+    scroll: bool,
+}
+
+fn locator_probe_state_body(options_json: &str) -> RwResult<LocatorProbeScript> {
     let options: Value = serde_json::from_str(options_json)?;
     let flag = |name: &str| {
         if options.get(name).and_then(Value::as_bool).unwrap_or(false) {
@@ -1692,7 +1703,19 @@ fn locator_probe_state_body(options_json: &str) -> RwResult<String> {
         .to_string(),
         _ => "null".to_string(),
     };
-    Ok(LOCATOR_TARGET_STATE_TEMPLATE
+    let project_rect = options["project_rect"].as_bool().unwrap_or(false);
+    let scroll = options["scroll"].as_bool().unwrap_or(false);
+    let projection =
+        project_rect.then(|| format!("{}(rect, ownerWindow)", screenshot::PROJECT_RECT));
+    let rect = projection.as_deref().unwrap_or(LOCATOR_PROBE_RECT);
+    let behavior = if project_rect && scroll {
+        "instant"
+    } else {
+        "auto"
+    };
+    let body = LOCATOR_TARGET_STATE_TEMPLATE
+        .replace("__PROBE_RECT__", rect)
+        .replace("__SCROLL_BEHAVIOR__", behavior)
         .replace("__SCROLL__", flag("scroll"))
         .replace("__STABLE__", flag("stable"))
         .replace("__RECEIVES_EVENTS__", flag("receives_events"))
@@ -1700,7 +1723,12 @@ fn locator_probe_state_body(options_json: &str) -> RwResult<String> {
             "__STABLE_POSITION_REQUIRED__",
             flag("stable_position_required"),
         )
-        .replace("__ACTION_POSITION__", &action_position))
+        .replace("__ACTION_POSITION__", &action_position);
+    Ok(LocatorProbeScript {
+        body,
+        project_rect,
+        scroll,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -3700,6 +3728,7 @@ mod tests {
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+                native_viewport: Mutex::new(None),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
@@ -5984,6 +6013,7 @@ multiline-compatible = """4.5.6"""
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+                native_viewport: Mutex::new(None),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
@@ -6146,6 +6176,7 @@ multiline-compatible = """4.5.6"""
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+                native_viewport: Mutex::new(None),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
@@ -6847,6 +6878,7 @@ multiline-compatible = """4.5.6"""
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+                native_viewport: Mutex::new(None),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
@@ -8470,9 +8502,11 @@ multiline-compatible = """4.5.6"""
         let probe = locator_probe_state_body(
             r#"{"scroll":true,"stable":true,"receives_events":true,"stable_position_required":false,"action_position":{"x":4.5,"y":9}}"#,
         )
-        .unwrap();
+        .unwrap().body;
         for placeholder in [
             "__SCROLL__",
+            "__SCROLL_BEHAVIOR__",
+            "__PROBE_RECT__",
             "__STABLE__",
             "__RECEIVES_EVENTS__",
             "__STABLE_POSITION_REQUIRED__",
@@ -10021,6 +10055,7 @@ multiline-compatible = """4.5.6"""
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+            native_viewport: Mutex::new(None),
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
@@ -10217,7 +10252,7 @@ multiline-compatible = """4.5.6"""
             &client,
             "test-session",
             "{}",
-            Duration::from_secs(5),
+            OperationDeadline::new(Duration::from_secs(5)),
             document_cursor,
         );
         let result = tokio::select! {
@@ -10232,6 +10267,65 @@ multiline-compatible = """4.5.6"""
             matches!(result, Err(error) if is_screenshot_without_frame_error(error)),
             "expected the answer of the first try: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn screenshot_restores_background_and_touch_after_a_late_reply_or_failed_capture() {
+        let mut harness = navigation_test_harness(16);
+        let page = Arc::clone(&harness.page);
+        let background = "Emulation.setDefaultBackgroundColorOverride";
+        for fail in [false, true] {
+            let options = ScreenshotOptions {
+                omit_background: Some(true),
+                clip: Some(json!({"x": 0, "y": 0, "width": 600, "height": 600})),
+                timeout: Some(if fail { 5_000.0 } else { 250.0 }),
+                ..ScreenshotOptions::default()
+            };
+            let context = screenshot::Context {
+                viewport: Some((500.0, 500.0, 1.0)),
+                element_scroll: Some((0.0, 0.0)),
+                has_touch: true,
+            };
+            let task = tokio::spawn(page_screenshot_async(
+                Arc::clone(&page),
+                options,
+                context,
+                None,
+            ));
+            let setup = harness.next_command(background).await;
+            harness.reply(&setup, json!({}));
+            let capture = harness.next_command("Page.captureScreenshot").await;
+            if fail {
+                harness.reply_error(&capture, "capture failed");
+            } else {
+                harness.reply(&capture, json!({"data": "cG5n"}));
+            }
+
+            // Withhold both replies until the caller has its image or capture error.
+            let clear = harness.next_command(background).await;
+            let touch = harness
+                .next_command("Emulation.setTouchEmulationEnabled")
+                .await;
+            assert_eq!(clear["params"], json!({}));
+            assert_eq!(touch["params"], json!({"enabled": true}));
+            let result = tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap();
+            if fail {
+                assert!(result.unwrap_err().to_string().contains("capture failed"));
+            } else {
+                assert_eq!(result.unwrap(), b"png".to_vec());
+            }
+            assert!(page.screenshot_lock.try_lock().is_err());
+            harness.reply(&clear, json!({}));
+            assert!(page.screenshot_lock.try_lock().is_err());
+            harness.reply(&touch, json!({}));
+            let _lock = tokio::time::timeout(Duration::from_secs(1), page.screenshot_lock.lock())
+                .await
+                .unwrap();
+            assert!(!page.background_override_active.load(Ordering::SeqCst));
+        }
     }
 
     #[tokio::test]
@@ -11039,6 +11133,7 @@ multiline-compatible = """4.5.6"""
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+                native_viewport: Mutex::new(None),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
@@ -14342,6 +14437,7 @@ multiline-compatible = """4.5.6"""
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+            native_viewport: Mutex::new(None),
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
@@ -15544,6 +15640,7 @@ return this.dataset.mainWorldOverride === "observed";
                 "session-b".to_string(),
             );
             LocatorSessionResolution {
+                frame_scope: None,
                 session_id: "session-b".to_string(),
                 frame_id: Some("child-frame".to_string()),
                 locator_json: json!({"kind": "css", "selector": "input"}).to_string(),
@@ -19731,6 +19828,7 @@ return this.dataset.mainWorldOverride === "observed";
                 "session-a".to_string(),
             );
             LocatorSessionResolution {
+                frame_scope: None,
                 session_id: "session-a".to_string(),
                 frame_id: Some("outer-frame".to_string()),
                 locator_json: json!({"kind": "css", "selector": "button"}).to_string(),
@@ -27840,6 +27938,7 @@ return this.dataset.mainWorldOverride === "observed";
         let page = Arc::clone(&harness.page);
         let resolved = ResolvedLocatorActionElement {
             resolution: LocatorSessionResolution {
+                frame_scope: None,
                 session_id: "page-session".to_string(),
                 frame_id: None,
                 locator_json: r#"{"kind":"css","selector":"button"}"#.to_string(),
@@ -34337,6 +34436,7 @@ struct PageInner {
     event_stream_start_cursor: u64,
     background_override_active: Arc<AtomicBool>,
     screenshot_lock: Arc<tokio::sync::Mutex<()>>,
+    native_viewport: Mutex<Option<(u32, u32)>>,
     mouse_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
     fill_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
     default_timeouts: Mutex<DefaultTimeoutRegister>,
@@ -40654,6 +40754,8 @@ struct LocatorSessionResolution {
     // None preserves the current session's main world; Some pins an explicit frame hop.
     frame_id: Option<String>,
     locator_json: String,
+    // Projection and missing-frame callbacks need the path before the frame hops.
+    frame_scope: Option<Arc<Value>>,
     ownership_generation: u64,
 }
 
@@ -42325,7 +42427,8 @@ async fn resolve_locator_session_with_frame_mode(
     deadline: OperationDeadline,
     include_same_origin_frames: bool,
 ) -> RwResult<LocatorSessionResolution> {
-    let original_spec: Value = serde_json::from_str(locator_json)?;
+    let original_spec = scoped_locator(locator_json)?;
+    let framed = original_spec["kind"] == "frame";
     for attempt in 0..=LOCATOR_RESOLUTION_RERESOLVE_LIMIT {
         reconcile_frame_cache_invalidations(&page);
         let mut session_id = page.session_id.clone();
@@ -42336,12 +42439,6 @@ async fn resolve_locator_session_with_frame_mode(
         let mut stale_session = None;
 
         loop {
-            let (candidate_spec, nth_wrapper) =
-                if let Some(base) = nth_base_with_leading_frame(&spec) {
-                    (base, Some(spec.clone()))
-                } else {
-                    (spec.clone(), None)
-                };
             let session_ready_for_refresh = {
                 let state = page.frame_state.lock().unwrap();
                 session_id == state.main_session_id
@@ -42356,7 +42453,7 @@ async fn resolve_locator_session_with_frame_mode(
                 )
                 .await
                 {
-                    if !leading_frame_chain(&candidate_spec).is_empty() {
+                    if !leading_frame_chain(&spec).is_empty() {
                         if attempt < LOCATOR_RESOLUTION_RERESOLVE_LIMIT
                             && is_locator_wait_context_loss(&error)
                         {
@@ -42371,7 +42468,7 @@ async fn resolve_locator_session_with_frame_mode(
                 Arc::clone(&page),
                 &session_id,
                 frame_id.as_deref(),
-                &candidate_spec,
+                &spec,
                 deadline,
                 include_same_origin_frames,
             )
@@ -42398,14 +42495,7 @@ async fn resolve_locator_session_with_frame_mode(
             } else {
                 next_frame_id
             };
-            spec = if let Some(mut wrapper) = nth_wrapper {
-                if let Some(object) = wrapper.as_object_mut() {
-                    object.insert("base".to_string(), remaining_spec);
-                }
-                wrapper
-            } else {
-                remaining_spec
-            };
+            spec = remaining_spec;
             consumed_any_oopif = true;
         }
 
@@ -42466,26 +42556,16 @@ async fn resolve_locator_session_with_frame_mode(
         return Ok(LocatorSessionResolution {
             session_id,
             frame_id,
-            locator_json: if consumed_any_oopif {
+            locator_json: if framed {
                 spec.to_string()
             } else {
                 locator_json.to_string()
             },
+            frame_scope: framed.then(|| Arc::new(original_spec)),
             ownership_generation,
         });
     }
     unreachable!("locator resolution exhausts its bounded stale-context re-resolve budget")
-}
-
-fn nth_base_with_leading_frame(spec: &Value) -> Option<Value> {
-    if spec.get("kind").and_then(Value::as_str) != Some("nth") {
-        return None;
-    }
-    let base = spec.get("base")?;
-    if leading_frame_chain(base).is_empty() {
-        return None;
-    }
-    Some(base.clone())
 }
 
 async fn resolve_next_oopif_frame(
@@ -42778,6 +42858,50 @@ async fn iframe_target_info_for_frame(
         .cloned())
 }
 
+// Lift only a shared frame prefix. Filter criteria and descendant selectors
+// without an explicit frame are relative to their base.
+fn scoped_locator(text: &str) -> RwResult<Value> {
+    fn split(mut spec: Value) -> Option<(Vec<Value>, Value)> {
+        let kind = spec["kind"].as_str()?;
+        let (base, others): (&str, &[&str]) = match kind {
+            "frame" => {
+                let (mut chain, inner) = split(spec["inner"].take())?;
+                chain.insert(0, spec);
+                return Some((chain, inner));
+            }
+            "filtered" => ("base", &["has", "has_not"]),
+            "descendant" => ("base", &["inner"]),
+            "nth" => ("base", &[]),
+            "and" | "or" => ("left", &["right"]),
+            _ => return Some((vec![], spec)),
+        };
+        let (chain, inner) = split(spec[base].take())?;
+        spec[base] = inner;
+        for &key in others {
+            if spec[key].is_null() {
+                continue;
+            }
+            let (other, inner) = split(spec[key].take())?;
+            if other != chain && (key == "right" || !other.is_empty()) {
+                return None;
+            }
+            spec[key] = inner;
+        }
+        Some((chain, spec))
+    }
+    let spec: Value = serde_json::from_str(text)?;
+    if text.contains("\"frame\"") {
+        if let Some((chain, mut inner)) = split(spec.clone()) {
+            for mut frame in chain.into_iter().rev() {
+                frame["inner"] = inner;
+                inner = frame;
+            }
+            return Ok(inner);
+        }
+    }
+    Ok(spec)
+}
+
 fn leading_frame_chain(spec: &Value) -> Vec<Value> {
     let mut chain = Vec::new();
     let mut current = spec;
@@ -43057,17 +43181,6 @@ impl Drop for FrameSessionWaiterRegistration {
     }
 }
 
-fn is_screenshot_css_viewport_clip(clip: &Value) -> bool {
-    clip.get("__rustwrightClip").and_then(Value::as_str) == Some("cssViewport")
-}
-
-fn screenshot_clip_number(value: &Value, field: &str) -> RwResult<f64> {
-    value
-        .get(field)
-        .and_then(Value::as_f64)
-        .ok_or_else(|| RwError::Message(format!("screenshot viewport clip missing {field}")))
-}
-
 fn screenshot_format<'a>(
     path: Option<&str>,
     image_type: Option<&'a str>,
@@ -43164,63 +43277,6 @@ fn screenshot_capture_params_json(
     }
     params.push('}');
     Ok(params)
-}
-
-async fn resolve_screenshot_clip(
-    client: &CdpClient,
-    session_id: &str,
-    clip: Value,
-    full_page: bool,
-    timeout: Duration,
-) -> RwResult<Value> {
-    if !is_screenshot_css_viewport_clip(&clip) {
-        return Ok(clip);
-    }
-
-    let expression = if full_page {
-        r#"(() => ({
-            x: 0,
-            y: 0,
-            width: Math.max(
-              document.documentElement ? document.documentElement.scrollWidth : 0,
-              document.body ? document.body.scrollWidth : 0,
-              window.innerWidth
-            ),
-            height: Math.max(
-              document.documentElement ? document.documentElement.scrollHeight : 0,
-              document.body ? document.body.scrollHeight : 0,
-              window.innerHeight
-            )
-        }))()"#
-    } else {
-        r#"(() => ({
-            x: window.scrollX,
-            y: window.scrollY,
-            width: window.innerWidth,
-            height: window.innerHeight
-        }))()"#
-    };
-    let result = client
-        .send(
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "awaitPromise": false,
-                "returnByValue": true,
-                "userGesture": true,
-            }),
-            Some(session_id),
-            timeout,
-        )
-        .await?;
-    let geometry: Value = serde_json::from_str(&runtime_result_to_json(&result)?)?;
-    Ok(json!({
-        "x": screenshot_clip_number(&geometry, "x")?,
-        "y": screenshot_clip_number(&geometry, "y")?,
-        "width": screenshot_clip_number(&geometry, "width")?,
-        "height": screenshot_clip_number(&geometry, "height")?,
-        "scale": clip.get("scale").and_then(Value::as_f64).unwrap_or(1.0),
-    }))
 }
 
 #[cfg(feature = "python")]
@@ -44559,6 +44615,8 @@ async fn element_handle_wait_for_selector_async(
 fn native_action_body(template: &str) -> String {
     template
         .replace("__SCROLL__", "true")
+        .replace("__SCROLL_BEHAVIOR__", "auto")
+        .replace("__PROBE_RECT__", LOCATOR_PROBE_RECT)
         .replace("__STABLE__", "true")
         .replace("__RECEIVES_EVENTS__", "true")
         .replace("__STABLE_POSITION_REQUIRED__", "true")
@@ -44813,7 +44871,7 @@ async fn frame_viewport_offset_for_page(
     locator_json: &str,
     deadline: Instant,
 ) -> RwResult<(f64, f64)> {
-    let spec = serde_json::from_str::<Value>(locator_json)?;
+    let spec = scoped_locator(locator_json)?;
     let owner_specs = frame_owner_specs_for_point_translation(&spec, None);
     let mut offset = (0.0, 0.0);
     for (owner_spec, owner_index) in owner_specs {
@@ -45260,67 +45318,45 @@ async fn page_fill_actionable_with_script_async(
     }
 }
 
-struct BackgroundOverrideGuard {
-    browser: Arc<BrowserInner>,
-    session_id: String,
-    active_state: Arc<AtomicBool>,
-    screenshot_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
-    active: bool,
+struct ScreenshotRestoreGuard {
+    page: Arc<PageInner>,
+    lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+    commands: Vec<(&'static str, &'static str)>,
 }
 
-impl BackgroundOverrideGuard {
-    fn new(page: &PageInner, screenshot_lock: tokio::sync::OwnedMutexGuard<()>) -> Self {
-        page.background_override_active
-            .store(true, Ordering::SeqCst);
-        Self {
-            browser: Arc::clone(&page.browser),
-            session_id: page.session_id.clone(),
-            active_state: Arc::clone(&page.background_override_active),
-            screenshot_lock: Some(screenshot_lock),
-            active: true,
+impl ScreenshotRestoreGuard {
+    fn start(&mut self) -> Option<oneshot::Receiver<RwResult<()>>> {
+        if self.commands.is_empty() {
+            return None;
         }
-    }
-
-    async fn restore(&mut self) -> RwResult<()> {
-        self.browser
-            .client
-            .send_raw_params_json(
-                "Emulation.setDefaultBackgroundColorOverride",
-                "{}",
-                Some(&self.session_id),
-                Duration::from_secs(5),
-            )
-            .await?;
-        self.active = false;
-        self.active_state.store(false, Ordering::SeqCst);
-        self.screenshot_lock.take();
-        Ok(())
-    }
-}
-
-impl Drop for BackgroundOverrideGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let browser = Arc::clone(&self.browser);
-        let session_id = self.session_id.clone();
-        let active_state = Arc::clone(&self.active_state);
-        let screenshot_lock = self.screenshot_lock.take();
-        let runtime = browser.runtime.handle().clone();
-        runtime.spawn(async move {
-            let _ = browser
-                .client
-                .send_raw_params_json(
-                    "Emulation.setDefaultBackgroundColorOverride",
-                    "{}",
-                    Some(&session_id),
-                    Duration::from_secs(5),
+        let lock = self.lock.take()?;
+        let commands = std::mem::take(&mut self.commands);
+        let page = Arc::clone(&self.page);
+        let (mut done, reply) = oneshot::channel();
+        self.page.browser.runtime.spawn(async move {
+            let restores = futures_util::future::join_all(commands.into_iter().map(|(method, params)| {
+                page.browser.client.send_raw_params_json(
+                    method, params, Some(&page.session_id), DISABLED_ACTION_TIMEOUT,
                 )
-                .await;
-            active_state.store(false, Ordering::SeqCst);
-            drop(screenshot_lock);
+            }));
+            tokio::pin!(restores);
+            let results = tokio::select! {
+                results = &mut restores => Some(results),
+                _ = done.closed() => tokio::time::timeout(Duration::from_secs(5), restores).await.ok(),
+            };
+            page.background_override_active.store(false, Ordering::SeqCst);
+            drop(lock);
+            if let Some(results) = results {
+                let _ = done.send(results.into_iter().try_for_each(|result| result.map(drop)));
+            }
         });
+        Some(reply)
+    }
+}
+
+impl Drop for ScreenshotRestoreGuard {
+    fn drop(&mut self) {
+        drop(self.start());
     }
 }
 
@@ -45367,7 +45403,7 @@ async fn capture_screenshot_when_ready(
     client: &CdpClient,
     session_id: &str,
     params_json: &str,
-    timeout: Duration,
+    deadline: OperationDeadline,
     document_cursor: u64,
 ) -> RwResult<Value> {
     let capture = move |time_limit: Duration| {
@@ -45378,8 +45414,7 @@ async fn capture_screenshot_when_ready(
             time_limit,
         )
     };
-    let deadline = OperationDeadline::new(timeout);
-    let mut answer = capture(timeout).await;
+    let mut answer = capture(deadline.remaining()?).await;
     let mut pause = SCREENSHOT_RETRY_FIRST_PAUSE;
     for _ in 0..SCREENSHOT_NO_FRAME_RETRIES {
         if !matches!(&answer, Err(error) if is_screenshot_without_frame_error(error))
@@ -45387,11 +45422,8 @@ async fn capture_screenshot_when_ready(
         {
             break;
         }
-        tokio::time::sleep(deadline.remaining_capped(pause).unwrap_or_default()).await;
-        let Ok(remaining) = deadline.remaining() else {
-            break;
-        };
-        let next_answer = capture(remaining).await;
+        tokio::time::sleep(deadline.remaining_capped(pause)?).await;
+        let next_answer = capture(deadline.remaining()?).await;
         // The navigation can commit while the new try runs. Its answer is then for a
         // document that the caller did not prepare.
         if main_frame_navigated_since(client, session_id, document_cursor) {
@@ -45428,67 +45460,73 @@ fn write_output_file(path: &str, bytes: &[u8]) -> RwResult<()> {
 
 async fn page_screenshot_async(
     page: Arc<PageInner>,
-    path: Option<String>,
-    capture_beyond_viewport: bool,
-    clip: Option<Value>,
-    timeout: Duration,
-    image_type: String,
-    quality: Option<u32>,
-    omit_background: bool,
+    options: ScreenshotOptions,
+    context: screenshot::Context,
     document_cursor: Option<u64>,
 ) -> RwResult<Vec<u8>> {
+    let deadline = OperationDeadline::new(BrowserInner::command_timeout(options.timeout));
+    let image_type = options.image_type.as_deref().unwrap_or("png");
+    let request = screenshot::Request::new(&options)?;
     let client = Arc::clone(&page.browser.client);
     let session_id = page.session_id.clone();
     // A caller that prepared the page for this capture gives the position of the event log
     // from before its preparation. For each other caller the preparation starts here.
     let document_cursor = document_cursor.unwrap_or_else(|| client.event_cursor());
-    let transparent_background = omit_background && image_type != "jpeg";
-    let mut screenshot_lock = Some(Arc::clone(&page.screenshot_lock).lock_owned().await);
-    let mut background_guard = None;
-    if transparent_background {
-        background_guard = Some(BackgroundOverrideGuard::new(
-            &page,
-            screenshot_lock.take().unwrap(),
-        ));
-        client
-            .send_raw_params_json(
-                "Emulation.setDefaultBackgroundColorOverride",
-                "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}",
-                Some(&session_id),
-                timeout,
-            )
-            .await?;
-    }
-    let _screenshot_lock = screenshot_lock;
-    let clip = if let Some(clip) = clip {
-        Some(
-            resolve_screenshot_clip(&client, &session_id, clip, capture_beyond_viewport, timeout)
-                .await?,
-        )
-    } else {
-        None
+    let transparent_background = options.omit_background.unwrap_or(false) && image_type != "jpeg";
+    let lock = tokio::time::timeout_at(deadline.at, Arc::clone(&page.screenshot_lock).lock_owned())
+        .await
+        .map_err(|_| RwError::Timeout(duration_millis_u64(deadline.timeout)))?;
+    let mut restore = ScreenshotRestoreGuard {
+        page: Arc::clone(&page),
+        lock: Some(lock),
+        commands: Vec::new(),
     };
-    let params = screenshot_capture_params_json(
-        &image_type,
-        capture_beyond_viewport || clip.is_some(),
-        quality,
-        clip.as_ref(),
-    )?;
-    let capture_result =
-        capture_screenshot_when_ready(&client, &session_id, &params, timeout, document_cursor)
-            .await;
-    if let Some(guard) = background_guard.as_mut() {
-        let restore_result = guard.restore().await;
-        if capture_result.is_ok() {
-            restore_result?;
+    let capture_result = async {
+        if transparent_background {
+            let method = "Emulation.setDefaultBackgroundColorOverride";
+            page.background_override_active
+                .store(true, Ordering::SeqCst);
+            restore.commands.push((method, "{}"));
+            client
+                .send_raw_params_json(
+                    method,
+                    "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}",
+                    Some(&session_id),
+                    deadline.remaining()?,
+                )
+                .await?;
+        }
+        let capture = request.measure(&page, &context, deadline).await?;
+        let params = screenshot_capture_params_json(
+            image_type,
+            capture.beyond_viewport,
+            options.quality,
+            capture.clip.as_ref(),
+        )?;
+        if capture.beyond_viewport && context.has_touch {
+            restore
+                .commands
+                .push(("Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#));
+        }
+        capture_screenshot_when_ready(&client, &session_id, &params, deadline, document_cursor)
+            .await
+    }
+    .await;
+    let result = capture_result.map_err(|error| match error {
+        RwError::Timeout(_) => RwError::Timeout(duration_millis_u64(deadline.timeout)),
+        other => other,
+    })?;
+    if let Some(reply) = restore.start() {
+        // A late restore keeps the lock but does not cost the caller a successful picture.
+        if let Ok(Ok(restored)) = tokio::time::timeout_at(deadline.at, reply).await {
+            restored?;
         }
     }
-    let result = capture_result?;
     let base64_data = result.get("data").and_then(Value::as_str).unwrap_or("");
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64_data)
         .map_err(|error| RwError::Message(error.to_string()))?;
-    if let Some(path) = path {
+    if let Some(path) = options.path {
         let path_bytes = bytes.clone();
         tokio::task::spawn_blocking(move || write_output_file(&path, &path_bytes))
             .await
@@ -46045,7 +46083,7 @@ impl PyPage {
         )
     }
 
-    #[pyo3(signature = (path=None, full_page=None, clip_json=None, timeout_ms=None, image_type=None, quality=None, omit_background=None))]
+    #[pyo3(signature = (path=None, full_page=None, clip_json=None, timeout_ms=None, image_type=None, quality=None, omit_background=None, viewport=None, has_touch=false))]
     fn screenshot_async(
         &self,
         py: Python<'_>,
@@ -46056,28 +46094,30 @@ impl PyPage {
         image_type: Option<&str>,
         quality: Option<u32>,
         omit_background: Option<bool>,
+        viewport: Option<(f64, f64, f64)>,
+        has_touch: bool,
     ) -> PyResult<Py<PyAny>> {
-        let clip = clip_json
-            .map(serde_json::from_str::<Value>)
-            .transpose()
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let options = ScreenshotOptions::from_args(
+            path,
+            full_page,
+            clip_json,
+            timeout_ms,
+            image_type,
+            quality,
+            omit_background,
+        )
+        .map_err(py_err)?;
+        let context = screenshot::Context {
+            viewport,
+            has_touch,
+            element_scroll: None,
+        };
         let page = Arc::clone(&self.inner);
         let runtime = page.browser.runtime.handle().clone();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
         python_future_on(
             py,
             runtime,
-            page_screenshot_async(
-                page,
-                path.map(ToString::to_string),
-                full_page.unwrap_or(false),
-                clip,
-                timeout,
-                image_type.unwrap_or("png").to_string(),
-                quality,
-                omit_background.unwrap_or(false),
-                None,
-            ),
+            page_screenshot_async(page, options, context, None),
             |py, bytes| Ok(PyBytes::new(py, &bytes).unbind().into_any()),
         )
     }
@@ -48032,6 +48072,80 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
+    fn prepare_screenshot(
+        &self,
+        py: Python<'_>,
+        locator_json: &str,
+        body: &str,
+        timeout_ms: f64,
+        remember_frame: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let page = &self.inner;
+        let deadline = OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms)));
+        let (frame, result) = py
+            .detach(|| {
+                page.browser.block_on(async {
+                    let resolution =
+                        resolve_locator_action_session(Arc::clone(page), locator_json, deadline)
+                            .await?;
+                    let expression = cached_locator_script(&resolution.locator_json, 0, body);
+                    let result = evaluate_locator_resolution(
+                        page,
+                        &resolution,
+                        expression,
+                        deadline,
+                        Duration::ZERO,
+                    )
+                    .await;
+                    Ok((resolution.frame_id, result))
+                })
+            })
+            .map_err(py_err)?;
+        // A timed-out evaluation may already have installed the mask.
+        if let Some(frame) =
+            frame.filter(|_| result.as_deref().map_or(true, |value| value == "true"))
+        {
+            remember_frame.call1((frame,))?;
+        }
+        result.map(drop).map_err(py_err)
+    }
+
+    fn clear_screenshot(
+        &self,
+        py: Python<'_>,
+        frames: Vec<String>,
+        expression: &str,
+        wait_ms: f64,
+    ) {
+        let page = &self.inner;
+        py.detach(|| {
+            // Queue every removal even when the caller has no time left to wait.
+            let pending = frames.iter().filter_map(|frame| {
+                let session = page.session_for_frame_id(frame).ok()?;
+                let context = page
+                    .frame_state
+                    .lock()
+                    .unwrap()
+                    .cached_execution_context(frame, &session)?;
+                page.browser.client.enqueue(
+                    "Runtime.evaluate",
+                    json!({"contextId": context, "expression": expression, "returnByValue": true}),
+                    Some(&session),
+                    Duration::from_secs(5),
+                ).ok()
+            });
+            let replies = futures_util::future::join_all(pending.map(QueuedCdpCommand::wait));
+            let task = page.browser.runtime.spawn(replies);
+            if wait_ms > 0.0 {
+                page.browser.block_on_raw(async {
+                    let _ =
+                        tokio::time::timeout(BrowserInner::command_timeout(Some(wait_ms)), task)
+                            .await;
+                });
+            }
+        });
+    }
+
     #[pyo3(signature = (locator_json, index, matcher_json, timeout_ms, polling_interval_ms))]
     fn assert_locator(
         &self,
@@ -48064,7 +48178,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
-        let body = locator_probe_state_body(options_json).map_err(py_err)?;
+        let script = locator_probe_state_body(options_json).map_err(py_err)?;
         let page = Arc::clone(&self.inner);
         let locator_json = locator_json.to_string();
         let timeout = BrowserInner::command_timeout(timeout_ms);
@@ -48072,7 +48186,19 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         py.detach(move || {
             let browser = Arc::clone(&page.browser);
             browser.block_on(cancelable(cancel, async move {
-                evaluate_locator_action_for_page(page, locator_json, index, body, timeout).await
+                if script.project_rect {
+                    return screenshot::probe(
+                        &page,
+                        &locator_json,
+                        index,
+                        &script.body,
+                        script.scroll,
+                        OperationDeadline::new(timeout),
+                    )
+                    .await;
+                }
+                evaluate_locator_action_for_page(page, locator_json, index, script.body, timeout)
+                    .await
             }))
         })
         .map_err(py_err)
@@ -48157,6 +48283,21 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
+    #[pyo3(signature = (locator_json, index, timeout_ms=None))]
+    fn locator_frame_index(
+        &self,
+        py: Python<'_>,
+        locator_json: &str,
+        index: usize,
+        timeout_ms: Option<f64>,
+    ) -> PyResult<i64> {
+        let body = "return el ? Array.from(el.ownerDocument.querySelectorAll('iframe,frame')).indexOf(el) : -1;";
+        let result = py
+            .detach(|| self.evaluate_locator_action(locator_json, index, body, timeout_ms))
+            .map_err(py_err)?;
+        serde_json::from_str(&result).map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
     #[pyo3(signature = (locator_json, index, operation, args_json="{}", timeout_ms=None))]
     fn locator_fast_path(
         &self,
@@ -48172,6 +48313,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         else {
             return Ok(json!({ "ok": false, "type": "not-applicable" }).to_string());
         };
+        if operation == "css_bounding_box" {
+            return py
+                .detach(|| {
+                    self.evaluate_locator_action(locator_json, index, &script.body, timeout_ms)
+                })
+                .map_err(py_err);
+        }
         let page = Arc::clone(&self.inner);
         let locator_json = locator_json.to_string();
         let wait_probe = operation == "css_immediate_state";
@@ -48527,7 +48675,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (path=None, full_page=None, clip_json=None, timeout_ms=None, image_type=None, quality=None, omit_background=None, document_cursor=None))]
+    #[pyo3(signature = (path=None, full_page=None, clip_json=None, timeout_ms=None, image_type=None, quality=None, omit_background=None, document_cursor=None, scale=None, viewport=None, has_touch=false, element_scroll=None))]
     fn screenshot(
         &self,
         py: Python<'_>,
@@ -48539,32 +48687,35 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         quality: Option<u32>,
         omit_background: Option<bool>,
         document_cursor: Option<u64>,
+        scale: Option<String>,
+        viewport: Option<(f64, f64, f64)>,
+        has_touch: bool,
+        element_scroll: Option<(f64, f64)>,
     ) -> PyResult<Py<PyBytes>> {
-        let page = Arc::clone(&self.inner);
-        let path = path.map(ToString::to_string);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let capture_beyond_viewport = full_page.unwrap_or(false);
-        let image_type = image_type.unwrap_or("png").to_string();
-        let clip = match clip_json {
-            Some(value) => Some(
-                serde_json::from_str::<Value>(value)
-                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
-            ),
-            None => None,
+        let mut options = ScreenshotOptions::from_args(
+            path,
+            full_page,
+            clip_json,
+            timeout_ms,
+            image_type,
+            quality,
+            omit_background,
+        )
+        .map_err(py_err)?;
+        options.scale = scale;
+        let context = screenshot::Context {
+            viewport,
+            has_touch,
+            element_scroll,
         };
+        let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
-        let omit_background = omit_background.unwrap_or(false);
         let bytes = py
             .detach(move || {
                 browser.block_on(page_screenshot_async(
                     page,
-                    path,
-                    capture_beyond_viewport,
-                    clip,
-                    timeout,
-                    image_type,
-                    quality,
-                    omit_background,
+                    options,
+                    context,
                     document_cursor,
                 ))
             })
@@ -51471,6 +51622,7 @@ impl RustwrightNavigationHarness {
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+            native_viewport: Mutex::new(None),
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
@@ -54071,8 +54223,9 @@ return JSON.stringify(Array.from(el.selectedOptions).map(option => option.value)
                     Some(&page.session_id),
                     Duration::from_secs(30),
                 )
-                .await
-                .map(|_| ())
+                .await?;
+            *page.native_viewport.lock().unwrap() = Some((width, height));
+            Ok(())
         })
     }
 
@@ -54168,59 +54321,50 @@ return waitForScrollSettle();
         omit_background: Option<bool>,
         cancel: Option<&CancelToken>,
     ) -> RwResult<Vec<u8>> {
-        self.screenshot_with_quality(
+        let options = ScreenshotOptions::from_args(
             path,
             full_page,
             clip_json,
             timeout_ms,
             image_type,
-            quality.map(|q| q.to_string()).as_deref(),
+            quality,
             omit_background,
-            cancel,
-        )
+        )?;
+        self.screenshot_with_options(options, cancel)
     }
 
-    /// Accept a number before narrowing it to the integer sent to Chromium.
-    #[allow(clippy::too_many_arguments)]
-    pub fn screenshot_with_quality(
+    /// Capture the requested page area with an optional cancellation signal.
+    pub fn screenshot_with_options(
         &self,
-        path: Option<&str>,
-        full_page: Option<bool>,
-        clip_json: Option<&str>,
-        timeout_ms: Option<f64>,
-        image_type: Option<&str>,
-        quality: Option<&str>,
-        omit_background: Option<bool>,
+        options: ScreenshotOptions,
         cancel: Option<&CancelToken>,
     ) -> RwResult<Vec<u8>> {
-        let timeout_ms = self.resolve_timeout(timeout_ms, false);
-        let page = Arc::clone(&self.inner);
-        let path = path.map(ToString::to_string);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let capture_beyond_viewport = full_page.unwrap_or(false);
-        let format = screenshot_format(path.as_deref(), image_type)?
+        let quality = options.quality.map(|q| q.to_string());
+        self.screenshot_with_quality(options, quality.as_deref(), cancel)
+    }
+
+    /// Accept the quality before narrowing it to the integer sent to Chromium.
+    pub fn screenshot_with_quality(
+        &self,
+        mut options: ScreenshotOptions,
+        quality: Option<&str>,
+        cancel: Option<&CancelToken>,
+    ) -> RwResult<Vec<u8>> {
+        let format = screenshot_format(options.path.as_deref(), options.image_type.as_deref())?
             .ok_or_else(|| RwError::InvalidInput("Unsupported screenshot file extension".into()))?;
-        let quality = screenshot_quality(format, quality)?;
-        let image_type = format.to_owned();
-        let clip = match clip_json {
-            Some(value) => Some(serde_json::from_str::<Value>(value)?),
-            None => None,
-        };
+        options.quality = screenshot_quality(format, quality)?;
+        options.image_type = Some(format.to_owned());
+        options.timeout = self.resolve_timeout(options.timeout, false);
+        let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
-        let omit_background = omit_background.unwrap_or(false);
+        let viewport = *page.native_viewport.lock().unwrap();
+        let context = screenshot::Context {
+            viewport: viewport.map(|(width, height)| (f64::from(width), f64::from(height), 1.0)),
+            ..screenshot::Context::default()
+        };
         browser.block_on_raw(cancelable(
             cancel.cloned(),
-            page_screenshot_async(
-                page,
-                path,
-                capture_beyond_viewport,
-                clip,
-                timeout,
-                image_type,
-                quality,
-                omit_background,
-                None,
-            ),
+            page_screenshot_async(page, options, context, None),
         ))
     }
 
@@ -56117,6 +56261,7 @@ async fn attach_existing_page_unregistered(
                 event_stream_start_cursor,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+                native_viewport: Mutex::new(None),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
@@ -59309,6 +59454,7 @@ mod native_console_record_tests {
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+            native_viewport: Mutex::new(None),
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
