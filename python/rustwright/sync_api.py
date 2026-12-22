@@ -1552,6 +1552,7 @@ class UnknownOutcomeError(Error):
 _TARGET_CLOSED_MESSAGE = "Target page, context or browser has been closed"
 _PAGE_CRASHED_MESSAGE = "Page crashed"
 _DISCONNECTED_MESSAGE = "target or browser is closed"
+_JAVASCRIPT_WIRE_MARKER = "__rustwright_javascript__:"
 _FAILURE_WIRE_MARKER = "__rustwright_failure__:"
 _ACTION_TIMEOUT_WIRE_MARKER = "__rustwright_action_timeout__:"
 _TIMEOUT_WIRE_MARKER = "__rustwright_timeout__:"
@@ -1624,7 +1625,10 @@ def _common_profile(payload: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
 
 
 def _decode_wire_error(message: str) -> Optional[Error]:
-    if message.startswith(_FAILURE_WIRE_MARKER):
+    if message.startswith(_JAVASCRIPT_WIRE_MARKER):
+        marker = _JAVASCRIPT_WIRE_MARKER
+        marker_kind = "javascript"
+    elif message.startswith(_FAILURE_WIRE_MARKER):
         marker = _FAILURE_WIRE_MARKER
         marker_kind = "failure"
     elif message.startswith(_ACTION_TIMEOUT_WIRE_MARKER):
@@ -1652,6 +1656,11 @@ def _decode_wire_error(message: str) -> Optional[Error]:
     if not isinstance(payload, dict):
         return None
 
+    if marker_kind == "javascript":
+        if set(payload) != {"message"} or type(payload["message"]) is not str:
+            return None
+        message = payload["message"]
+        return _annotate_wire_error(Error(message), marker_kind, payload)
     if marker_kind == "failure":
         if set(payload) != _COMMON_FAILURE_KEYS | {"kind", "message"}:
             return None
@@ -1728,7 +1737,7 @@ def _decode_wire_error(message: str) -> Optional[Error]:
             info = info[info_key]
         raw_count = info.get("count") if isinstance(info, dict) else None
         count = raw_count if type(raw_count) is int and raw_count >= 0 else 0
-        detail = "no element matched" if count == 0 else f"last state was {info}"
+        detail = "no element matched" if count == 0 else f"last state was {dict(sorted(info.items()))}"
         error = TimeoutError(
             f"timed out waiting for locator to be {payload['state']} "
             f"while trying to {payload['action']}; {detail}"
@@ -1799,8 +1808,6 @@ def _translate_error(exc: Exception) -> Error:
     wire_error = _decode_wire_error(message)
     if wire_error is not None:
         return wire_error
-    if message.startswith("Error: InvalidSelectorError:"):
-        message = message.removeprefix("Error: ")
     if _is_target_closed_message(message):
         return TargetClosedError(message)
     # Legacy prose fallback for unconverted timeout producers.
@@ -1861,23 +1868,18 @@ def _call_with_method_prefix(method: str, fn, *args, **kwargs):
         return _call(fn, *args, **kwargs)
     except Error as exc:
         message = str(exc)
-        if message.startswith(f"{method}:"):
+        javascript = getattr(exc, _WIRE_ERROR_KIND_ATTRIBUTE, None) == "javascript"
+        if not javascript and message.startswith(f"{method}:"):
             raise
-        if isinstance(exc, TargetClosedError) or _is_target_closed_message(message):
+        if javascript:
+            error_type = Error
+        elif isinstance(exc, TargetClosedError) or _is_target_closed_message(message):
             error_type = TargetClosedError
         elif isinstance(exc, UnknownOutcomeError):
             error_type = UnknownOutcomeError
         else:
             error_type = TimeoutError if isinstance(exc, TimeoutError) else Error
         raise _copy_wire_error_metadata(exc, error_type(f"{method}: {message}")) from None
-
-
-def _is_nonserializable_evaluate_result(message: str) -> bool:
-    return (
-        "Object reference chain is too long" in message
-        or "Object couldn't be returned by value" in message
-        or "Converting circular structure to JSON" in message
-    )
 
 
 def _call_wait_with_playwright_timeout(method: str, fn, *args, display_timeout_ms=None, **kwargs):
@@ -2559,7 +2561,7 @@ def _role_selector_parse_error(role: Any) -> Optional[str]:
     if text == "[]":
         return 'InvalidSelectorError: Error while parsing selector `[]` - unexpected symbol "]" at position 1 during parsing property path'
     if text.startswith("["):
-        return "Role must not be empty"
+        return "Error: Role must not be empty"
     for index, char in enumerate(text):
         if char.isalnum() or char in {"_", "-"}:
             continue
@@ -2627,9 +2629,10 @@ def _role_selector_invalid_symbol(
     suffix = " during parsing property path" if property_path else ""
     if attribute_value:
         suffix = " during parsing attribute value"
-    return _invalid_role_message(
-        f'InvalidSelectorError: Error while parsing selector `{body}` - unexpected symbol "{symbol}" at position {position}{suffix}'
-    )
+    return {
+        "kind": "invalid_selector",
+        "message": f'InvalidSelectorError: Error while parsing selector `{body}` - unexpected symbol "{symbol}" at position {position}{suffix}',
+    }
 
 
 def _role_attribute_unsupported(role: Any, attr: str) -> Optional[str]:
@@ -2715,7 +2718,7 @@ def _role_selector_attribute_end(suffix: str, start: int) -> int:
 
 def _role_selector_spec(body: str) -> Dict[str, Any]:
     if not body or body.startswith("["):
-        return _invalid_role_message(_role_selector_parse_error(body))
+        return {"kind": "invalid_selector", "message": _role_selector_parse_error(body)}
     first_attr = body.find("[")
     role = body if first_attr < 0 else body[:first_attr]
     suffix = "" if first_attr < 0 else body[first_attr:]
@@ -2724,7 +2727,7 @@ def _role_selector_spec(body: str) -> Dict[str, Any]:
         return _invalid_role_message("Role must not be empty")
     role_error = _role_selector_parse_error(role)
     if role_error is not None:
-        return _invalid_role_message(role_error)
+        return {"kind": "invalid_selector", "message": role_error}
     options: Dict[str, Any] = {}
     invalid_level = re.search(r"\[level=([\[\{])", suffix)
     if invalid_level:
@@ -2969,13 +2972,15 @@ def _detached_frame_selector_spec(inner: Dict[str, Any]) -> Dict[str, Any]:
     return {"kind": "detached_frame", "inner": inner}
 
 
-def _detached_frame_message_from_spec(spec: Any) -> Optional[str]:
+def _selector_error(spec: Any) -> Optional[str]:
     if not isinstance(spec, dict):
         return None
+    if spec.get("kind") == "invalid_selector":
+        return spec["message"]
     if spec.get("kind") == "detached_frame":
         return "Frame was detached"
     for key in ("base", "inner", "has", "has_not", "left", "right", "selector"):
-        message = _detached_frame_message_from_spec(spec.get(key))
+        message = _selector_error(spec.get(key))
         if message is not None:
             return message
     return None
@@ -3040,12 +3045,19 @@ def _decode_wire_leaf(tag: str, payload: Any) -> Any:
         except (TypeError, ValueError):
             return {"__rustwright_cdp_bigint__": payload}
     if tag == "date":
-        return datetime.fromisoformat(str(payload).replace("Z", "+00:00"))
+        try:
+            return datetime.fromisoformat(str(payload).replace("Z", "+00:00"))
+        except ValueError:
+            raise Error(f"Cannot deserialize Date: {payload}. Python datetime only supports years 1-9999.") from None
     if tag == "regexp":
         if isinstance(payload, dict):
             pattern = payload.get("pattern", payload.get("p"))
             flags = payload.get("flags", payload.get("f"))
-            return {"r": {"p": pattern, "f": flags}}
+            bits = (re.I if "i" in flags else 0) | (re.S if "s" in flags else 0) | (re.M if "m" in flags else 0)
+            try:
+                return re.compile(pattern, bits)
+            except re.error:
+                return {"r": {"p": pattern, "f": flags}}
         return {"__rustwright_cdp_regexp__": payload}
     if tag == "url":
         return url_parse.urlparse(str(payload))
@@ -3055,7 +3067,8 @@ def _decode_wire_leaf(tag: str, payload: Any) -> Any:
             error = Error(message)
             error._message = message
             error._name = str(payload.get("name") or "Error")
-            error._stack = str(payload.get("stack") or "")
+            stack = str(payload.get("stack") or "")
+            error._stack = _rustwright._clean_evaluation_stack(stack) if "    at Object.run (" in stack else stack
             return error
         return {"__rustwright_cdp_error__": payload}
     if tag in {"undefined", "symbol", "function"}:
@@ -3956,7 +3969,7 @@ def _role_spec(
         name_matcher = None if name is None else _attribute_text_matcher(name)
     role_error = _role_selector_parse_error(role)
     if role_error is not None:
-        return {"kind": "invalid_role", "message": role_error}
+        return {"kind": "invalid_selector", "message": role_error}
     spec: Dict[str, Any] = {
         "kind": "role",
         "role": str(role),
@@ -4466,6 +4479,9 @@ def _selector_frame_scope_key(value: Any) -> Optional[tuple[tuple[str, str, int]
         return (key,) if inner_scope is None else (key, *inner_scope)
     if kind in {"descendant", "filtered", "nth"}:
         return _selector_frame_scope_key(value.get("base"))
+    if kind in {"and", "or"}:
+        left = _selector_frame_scope_key(value.get("left"))
+        return left if left == _selector_frame_scope_key(value.get("right")) else None
     return None
 
 
@@ -6523,16 +6539,22 @@ def _write_har(
             (output.parent / name).write_bytes(body)
 
 
-def _json_safe(value: Any) -> Any:
+def _json_safe(value: Any, active=None) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
-    if isinstance(value, Path):
+    if not isinstance(value, (dict, list, tuple, set)):
         return str(value)
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_json_safe(item) for item in value]
-    return str(value)
+    if active is None:
+        active = set()
+    if id(value) in active:
+        return "[Circular]"
+    active.add(id(value))
+    try:
+        if isinstance(value, dict):
+            return {str(key): _json_safe(item, active) for key, item in value.items()}
+        return [_json_safe(item, active) for item in value]
+    finally:
+        active.remove(id(value))
 
 
 def _trace_option_payload(context: "BrowserContext") -> dict[str, Any]:
@@ -10626,31 +10648,13 @@ class ConsoleMessage(_EventEmitter):
         self.type = str(payload.get("type") or "log")
         self.text = str(payload.get("text") or "")
         self.timestamp = float(payload.get("timestamp") or time.time() * 1000)
-        raw_args = list(payload.get("args") or [])
-        owner_frame = None
-        has_remote_object_arg = any(
-            isinstance(value, dict)
-            and isinstance(remote := value.get("__rustwright_cdp_remote_object__"), dict)
-            and bool(remote.get("objectId"))
-            for value in raw_args
-        )
-        if page is not None and worker is None and has_remote_object_arg:
-            session_id = payload.get("session_id")
-            execution_context_id = payload.get("execution_context_id")
-            if session_id is not None and execution_context_id is not None:
-                try:
-                    frame_id = page._core.execution_context_frame_id(
-                        str(session_id),
-                        str(execution_context_id),
-                    )
-                    if frame_id:
-                        owner_frame = page._known_frame_for_id(str(frame_id))
-                except (AttributeError, Error):
-                    owner_frame = None
         self.args = [
-            JSHandle(page or worker, _console_arg_handle_payload(arg), owner_frame=owner_frame)
-            for arg in raw_args
+            JSHandle(worker or page, _console_arg_handle_payload(arg))
+            for arg in payload.get("args") or []
         ]
+        if "__rustwright_history_document" in payload:
+            for arg in self.args:
+                arg._payload["__rustwright_history_document"] = payload["__rustwright_history_document"]
         location = payload.get("location")
         self.location = dict(location) if isinstance(location, dict) else {
             "url": "",
@@ -10788,8 +10792,6 @@ class FileChooser(_EventEmitter):
             raise Error(f"{method}: JSHandle is not an Element")
         if self._session_id:
             remote["__rustwright_session_id"] = self._session_id
-        if self._frame_id:
-            remote["__rustwright_realm_identity"] = f"frame:{self._frame_id}"
         owner_frame = (
             self._page.main_frame
             if mutation or not self._frame_id
@@ -10881,6 +10883,7 @@ class FileChooser(_EventEmitter):
                         payloads,
                         timeout_ms=_file_chooser_remaining_ms(deadline, timeout_ms),
                         method="FileChooser.set_files",
+                        kind="engine_write",
                     )
                 except TimeoutError:
                     raise _method_timeout_error("FileChooser.set_files", timeout_ms) from None
@@ -10903,6 +10906,7 @@ class FileChooser(_EventEmitter):
                         }""",
                         timeout_ms=_file_chooser_remaining_ms(deadline, timeout_ms),
                         method="FileChooser.set_files",
+                        kind="engine_write",
                     )
                 except TimeoutError:
                     raise _method_timeout_error("FileChooser.set_files", timeout_ms) from None
@@ -10966,6 +10970,7 @@ class FileChooser(_EventEmitter):
                         expected_files,
                         timeout_ms=_file_chooser_remaining_ms(deadline, timeout_ms),
                         method="FileChooser.set_files",
+                        kind="engine_read",
                     )
                 except TimeoutError:
                     raise _method_timeout_error("FileChooser.set_files", timeout_ms) from None
@@ -10983,30 +10988,18 @@ class JSHandle(_EventEmitter):
         self._payload = payload
         self._object_id = payload.get("objectId")
         self._session_id = payload.get("__rustwright_session_id")
-        self._realm_identity_override = payload.get("__rustwright_realm_identity")
-        self._owner_frame = owner_frame
+        self._frame_hint = owner_frame
         self._disposed = False
 
+    @property
+    def _owner_frame(self) -> Optional["Frame"]:
+        frame_id = self._payload.get("__rustwright_frame_id")
+        if frame_id and getattr(self._frame_hint, "_frame_id", None) != frame_id:
+            self._frame_hint = self._page._known_frame_for_id(frame_id, self._frame_hint)
+        return self._frame_hint
+
     def _session_args(self) -> tuple[str, ...]:
-        return () if self._session_id is None else (str(self._session_id),)
-
-    def _realm_identity(self) -> Optional[str]:
-        if self._realm_identity_override is not None:
-            return str(self._realm_identity_override)
-        if self._owner_frame is not None:
-            frame_id = getattr(self._owner_frame, "_frame_id", None)
-            if frame_id:
-                return f"frame:{frame_id}"
-        target_id = getattr(self._page, "_target_id", None)
-        if target_id:
-            return f"worker:{target_id}"
-        return None
-
-    def _serialized_owner_args(self) -> tuple[Any, ...]:
-        realm_identity = self._realm_identity()
-        if self._session_id is None:
-            return () if self._owner_frame is None else (None, realm_identity)
-        return (str(self._session_id), realm_identity)
+        return () if self._session_id is None or isinstance(self._page, Worker) else (str(self._session_id),)
 
     def _preview(self) -> str:
         if self._payload.get("subtype") == "node":
@@ -11042,14 +11035,7 @@ class JSHandle(_EventEmitter):
     def json_value(self) -> Any:
         self._ensure_not_disposed("json_value")
         if self._object_id:
-            return _decode_json_result_json(
-                _call(
-                    self._page._core.js_handle_json_value,
-                    self._object_id,
-                    self._page._default_timeout,
-                    *self._serialized_owner_args(),
-                )
-            )
+            return _evaluate_value(self._page, self._frame_hint, "", None, "JSHandle.json_value", receiver=self, snapshot=True)
         if self._payload.get("type") == "undefined":
             return None
         if "value" in self._payload:
@@ -11058,54 +11044,12 @@ class JSHandle(_EventEmitter):
             return _decode_json_result({"__rustwright_cdp_unserializable_value__": self._payload.get("unserializableValue")})
         return None
 
-    def _truthy(self, timeout_ms: Optional[float] = None) -> bool:
-        self._ensure_not_disposed("evaluate")
-        if self._object_id:
-            result = _call_with_method_prefix(
-                "JSHandle.evaluate",
-                self._page._core.js_handle_evaluate,
-                self._object_id,
-                "(value) => !!value",
-                None,
-                True,
-                self._page._default_timeout if timeout_ms is None else timeout_ms,
-                *self._serialized_owner_args(),
-            )
-            return bool(_decode_json_result_json(result))
-        if self._payload.get("type") == "undefined" or self._payload.get("subtype") == "null":
-            return False
-        if self._payload.get("unserializableValue") in {"NaN", "-0"}:
-            return False
-        return bool(self.json_value())
-
     def get_property(self, property_name: str) -> "JSHandle":
         self._ensure_not_disposed("get_property")
-        property_name = _normalize_string_option(property_name, method="JSHandle.get_property", name="name")
-        if not self._object_id:
-            value = self.json_value()
-            if isinstance(value, dict):
-                return JSHandle(self._page, {"value": value.get(property_name)}, owner_frame=self._owner_frame)
-            if isinstance(value, str):
-                if property_name == "length":
-                    return JSHandle(self._page, {"value": len(value)}, owner_frame=self._owner_frame)
-                try:
-                    index = int(property_name)
-                except (TypeError, ValueError):
-                    index = -1
-                if str(index) == str(property_name) and 0 <= index < len(value):
-                    return JSHandle(self._page, {"value": value[index]}, owner_frame=self._owner_frame)
-            return JSHandle(self._page, {"type": "undefined"}, owner_frame=self._owner_frame)
-        payload = json.loads(
-            _call_with_method_prefix(
-                "JSHandle.get_property",
-                self._page._core.js_handle_get_property,
-                self._object_id,
-                property_name,
-                self._page._default_timeout,
-                *self._session_args(),
-            )
-        )
-        return JSHandle(self._page, payload, owner_frame=self._owner_frame)
+        method = "JSHandle.get_property"
+        name = _normalize_string_option(property_name, method=method, name="name")
+        return _evaluate_value(self._page, self._frame_hint, "", name, method, receiver=self,
+                               by_value=False, property_read=True, timeout=self._page._default_timeout)
 
     def get_properties(self) -> dict[str, "JSHandle"]:
         self._ensure_not_disposed("get_properties")
@@ -11116,6 +11060,7 @@ class JSHandle(_EventEmitter):
                     self._object_id,
                     None,
                     *self._session_args(),
+                    **_action_cancel_kwargs(),
                 )
             )
             if isinstance(payload, dict):
@@ -11154,52 +11099,13 @@ class JSHandle(_EventEmitter):
         arg: Any = None,
         *,
         method: str,
+        kind: str = "user",
         timeout_ms: Optional[float] = None,
     ) -> Any:
         expression = _normalize_string_option(expression, method=method, name="expression")
-        if arg is not None:
-            _ensure_evaluate_argument_context(self._page, self._owner_frame, arg, method=method)
-        if not self._object_id:
-            if arg is None:
-                return self._page._evaluate_with_method(
-                    f"(value) => ({expression})(value)",
-                    self.json_value(),
-                    method=method,
-                )
-            return self._page._evaluate_with_method(
-                f"([value, arg]) => ({expression})(value, arg)",
-                [self.json_value(), arg],
-                method=method,
-            )
-        prepared = _prepare_evaluate_argument(self._page, arg) if arg is not None else None
-        if prepared is not None and prepared.has_handles:
-            try:
-                result = _call_with_method_prefix(
-                    method,
-                    self._page._core.js_handle_evaluate_with_call_arguments,
-                    self._object_id,
-                    _evaluate_handle_argument_function(expression),
-                    json_module_dumps(prepared.cdp_arguments()),
-                    True,
-                    timeout_ms,
-                    *self._serialized_owner_args(),
-                )
-                return _decode_json_result_json(result)
-            finally:
-                prepared.dispose_temporaries()
-        arg = prepared.value if prepared is not None else arg
-        arg_json = None if arg is None else json.dumps(arg)
-        result = _call_with_method_prefix(
-            method,
-            self._page._core.js_handle_evaluate,
-            self._object_id,
-            expression,
-            arg_json,
-            True,
-            timeout_ms,
-            *self._serialized_owner_args(),
+        return _evaluate_value(
+            self._page, self._frame_hint, expression, arg, method, receiver=self, by_value=True, timeout=timeout_ms, kind=kind
         )
-        return _decode_json_result_json(result)
 
     def evaluate(self, expression: str, arg: Any = None) -> Any:
         self._ensure_not_disposed("evaluate")
@@ -11207,53 +11113,9 @@ class JSHandle(_EventEmitter):
 
     def _evaluate_handle_with_method(self, expression: str, arg: Any = None, *, method: str) -> "JSHandle":
         expression = _normalize_string_option(expression, method=method, name="expression")
-        if arg is not None:
-            _ensure_evaluate_argument_context(self._page, self._owner_frame, arg, method=method)
-        if not self._object_id:
-            if arg is None:
-                return self._page._evaluate_handle_with_timeout(
-                    f"(value) => ({expression})(value)",
-                    self.json_value(),
-                    method=method,
-                )
-            return self._page._evaluate_handle_with_timeout(
-                f"([value, arg]) => ({expression})(value, arg)",
-                [self.json_value(), arg],
-                method=method,
-            )
-        prepared = _prepare_evaluate_argument(self._page, arg) if arg is not None else None
-        if prepared is not None and prepared.has_handles:
-            try:
-                payload = json.loads(
-                    _call_with_method_prefix(
-                        method,
-                        self._page._core.js_handle_evaluate_with_call_arguments,
-                        self._object_id,
-                        _evaluate_handle_argument_function(expression),
-                        json_module_dumps(prepared.cdp_arguments()),
-                        False,
-                        None,
-                        *self._serialized_owner_args(),
-                    )
-                )
-                return JSHandle(self._page, payload, owner_frame=self._owner_frame)
-            finally:
-                prepared.dispose_temporaries()
-        arg = prepared.value if prepared is not None else arg
-        arg_json = None if arg is None else json.dumps(arg)
-        payload = json.loads(
-            _call_with_method_prefix(
-                method,
-                self._page._core.js_handle_evaluate,
-                self._object_id,
-                expression,
-                arg_json,
-                False,
-                None,
-                *self._serialized_owner_args(),
-            )
+        return _evaluate_value(
+            self._page, self._frame_hint, expression, arg, method, receiver=self, by_value=False, timeout=None
         )
-        return JSHandle(self._page, payload, owner_frame=self._owner_frame)
 
     def evaluate_handle(self, expression: str, arg: Any = None) -> "JSHandle":
         self._ensure_not_disposed("evaluate_handle")
@@ -13405,6 +13267,9 @@ class Tracing(_EventEmitter):
         if not call_id:
             return
         page = self._action_pages.pop(call_id, None)
+        if error is not None and not isinstance(error, Exception):
+            # Record the interruption without waiting for a snapshot or screenshot.
+            page = None
         event: dict[str, Any] = {
             "type": "after",
             "callId": call_id,
@@ -15052,12 +14917,7 @@ class Frame(_EventEmitter):
         # The parent of this frame when the page listed the frame last. A
         # detached frame keeps it.
         self._bound_parent: Optional["Frame"] = None
-        self._uses_direct_evaluation = False
         self._child_frame_cache: list["Frame"] = []
-
-    def _raise_if_detached(self, method: str) -> None:
-        if self.is_detached():
-            raise Error(f"{method}: Frame was detached")
 
     def _remember_child_frame(self, frame: "Frame") -> None:
         frame._bound_parent = frame.parent_frame
@@ -15293,7 +15153,10 @@ class Frame(_EventEmitter):
             "frame_strict": True,
             "inner": {"kind": "css", "selector": "*"},
         }
-        return FrameLocator(self._page, frame_spec if self._is_main else self._wrap_spec(frame_spec))
+        scope = self._wrap_spec(frame_spec)
+        if not self._is_main and self._frame_id:
+            scope["origin_frame_id"] = self._frame_id
+        return FrameLocator(self._page, scope)
 
     def get_by_text(self, text: str, *, exact: bool = False) -> "Locator":
         return Locator(self._page, self._wrap_spec({"kind": "text", "text": _text_matcher(text), "exact": exact}))
@@ -15384,176 +15247,26 @@ class Frame(_EventEmitter):
         return _element_handle_from_locator(locator.nth(0)) if attached else None
 
     def evaluate(self, expression: str, arg: Any = None) -> Any:
-        self._raise_if_detached("Frame.evaluate")
-        expression = _normalize_string_option(expression, method="Frame.evaluate", name="expression")
-        if arg is not None:
-            _ensure_evaluate_argument_context(
-                self._page,
-                self,
-                arg,
-                method="Frame.evaluate",
-            )
-        self._page._mark_request_cookie_sync_required()
         if self._is_main:
             return self._page._evaluate_with_method(expression, arg, method="Frame.evaluate")
-        frame_scheme = ""
-        if self._frame_id:
-            try:
-                frame_scheme = url_parse.urlsplit(self.url).scheme.lower()
-            except ValueError:
-                frame_scheme = ""
-        use_direct_frame_evaluation = frame_scheme == "data" or self._uses_direct_evaluation
-        if self._frame_id and use_direct_frame_evaluation and (arg is None or not _argument_contains_handle(arg)):
-            arg_json = None if arg is None else json.dumps(arg)
-            result = _call_with_method_prefix(
-                "Frame.evaluate",
-                self._page._core.evaluate_frame,
-                self._frame_id,
-                expression,
-                arg_json,
-                None,
-            )
-            return _decode_json_result_json(result)
-        if self._frame_id and arg is None:
-            result = _call_with_method_prefix(
-                "Frame.evaluate",
-                self._page._core.evaluate_frame_declaration_helper,
-                self._frame_id,
-                expression,
-                None,
-            )
-            if result is not None:
-                self._uses_direct_evaluation = True
-                return _decode_json_result_json(result)
-        if arg is not None and _argument_contains_handle(arg):
-            prepared = _prepare_evaluate_argument(self._page, arg)
-            try:
-                anchor = prepared.handles[0]
-                result = _call_with_method_prefix(
-                    "Frame.evaluate",
-                    self._page._core.js_handle_evaluate_with_call_arguments,
-                    anchor._object_id,
-                    _evaluate_argument_function(expression),
-                    json_module_dumps(prepared.cdp_arguments()),
-                    True,
-                    None,
-                    *anchor._serialized_owner_args(),
-                )
-                return _decode_json_result_json(result)
-            finally:
-                prepared.dispose_temporaries()
-        if self._frame_spec is not None:
-            return self.locator(":root")._evaluate_with_method(
-                """(el, payload) => {
-                const [expression, arg] = payload;
-                const frameWindow = el.ownerDocument.defaultView;
-                const source = String(expression).trim();
-                let value;
-                try {
-                  value = frameWindow.eval(`(${source})`);
-                } catch (error) {
-                  value = frameWindow.eval(source);
-                }
-                if (typeof value === 'function') {
-                  return value.call(frameWindow, arg);
-                }
-                return value;
-                }""",
-                [expression, arg],
-                timeout=0,
-                method="Frame.evaluate",
-            )
-        return self._page._evaluate_with_method(
-            """([frameSelector, frameIndex, expression, arg]) => {
-            const frames = frameSelector != null
-              ? Array.from(document.querySelectorAll(frameSelector))
-              : Array.from(document.querySelectorAll('iframe,frame'));
-            const frame = frames[frameIndex || 0] || null;
-            if (!frame) throw new Error('No frame matches selector');
-            let frameWindow = null;
-            try {
-              frameWindow = frame.contentWindow;
-            } catch (error) {
-              frameWindow = null;
-            }
-            if (!frameWindow) throw new Error('Frame is not same-origin or is not ready');
-            const source = String(expression).trim();
-            let value;
-            try {
-              value = frameWindow.eval(`(${source})`);
-            } catch (error) {
-              value = frameWindow.eval(source);
-            }
-            if (typeof value === 'function') {
-              return value.call(frameWindow, arg);
-            }
-            return value;
-            }""",
-            [self._frame_selector, self._frame_index, expression, arg],
-            method="Frame.evaluate",
-        )
+        return self._evaluate(expression, arg, "Frame.evaluate", True)
 
     def evaluate_handle(self, expression: str, arg: Any = None) -> JSHandle:
-        self._raise_if_detached("Frame.evaluate_handle")
-        expression = _normalize_string_option(expression, method="Frame.evaluate_handle", name="expression")
-        if arg is not None:
-            _ensure_evaluate_argument_context(
-                self._page,
-                self,
-                arg,
-                method="Frame.evaluate_handle",
-            )
-        self._page._mark_request_cookie_sync_required()
         if self._is_main:
             return self._page._evaluate_handle_with_timeout(expression, arg, method="Frame.evaluate_handle")
-        if arg is not None and _argument_contains_handle(arg):
-            prepared = _prepare_evaluate_argument(self._page, arg)
-            try:
-                anchor = prepared.handles[0]
-                payload = json.loads(
-                    _call_with_method_prefix(
-                        "Frame.evaluate_handle",
-                        self._page._core.js_handle_evaluate_with_call_arguments,
-                        anchor._object_id,
-                        _evaluate_argument_function(expression),
-                        json_module_dumps(prepared.cdp_arguments()),
-                        False,
-                        None,
-                        *anchor._serialized_owner_args(),
-                    )
-                )
-                return JSHandle(self._page, payload, owner_frame=self)
-            finally:
-                prepared.dispose_temporaries()
-        handle = self.locator(":root")._evaluate_handle_with_method(
-            """(el, payload) => {
-            const [expression, arg] = payload;
-            const frameWindow = el.ownerDocument.defaultView;
-            const source = String(expression).trim();
-            let value;
-            try {
-              value = frameWindow.eval(`(${source})`);
-            } catch (error) {
-              value = frameWindow.eval(source);
-            }
-            if (typeof value === 'function') {
-              return value.call(frameWindow, arg);
-            }
-            return value;
-            }""",
-            [expression, arg],
-            timeout=0,
-            method="Frame.evaluate_handle",
-        )
-        handle._owner_frame = self
-        return handle
+        return self._evaluate(expression, arg, "Frame.evaluate_handle", False)
+
+    def _evaluate(self, expression, arg, method, by_value, timeout=None):
+        expression = _normalize_string_option(expression, method=method, name="expression")
+        self._page._mark_request_cookie_sync_required()
+        return _evaluate_value(self._page, self, expression, arg, method, by_value=by_value, timeout=timeout)
 
     def eval_on_selector(self, selector: str, expression: str, arg: Any = None, *, strict: Optional[bool] = None) -> Any:
         selector = _normalize_selector_option(selector, method="Frame.eval_on_selector")
         return self._selector_locator(selector, {"strict": strict})._evaluate_with_method(
             expression,
             arg,
-            method="Frame.eval_on_selector",
+            method="Frame.eval_on_selector", lookup_selector=selector,
         )
 
     def eval_on_selector_all(self, selector: str, expression: str, arg: Any = None) -> Any:
@@ -15590,7 +15303,8 @@ class Frame(_EventEmitter):
         )
 
     def title(self) -> str:
-        return str(self.evaluate("() => document.title"))
+        return str(_evaluate_value(self._page, self, "() => document.title", None, "Frame.title",
+                                   kind="engine_read", timeout=self._page._default_timeout))
 
     def set_content(
         self,
@@ -15674,10 +15388,9 @@ class Frame(_EventEmitter):
             script = url_parse.unquote(target_url[len("javascript:") :])
             completion = None
             if script:
-                completion = _decode_json_result_json(_call(
-                    self._page._core.evaluate_frame, self._frame_id, script, None,
-                    _remaining_navigation_ms(deadline, timeout_ms, "Frame.goto"), **_action_cancel_kwargs(),
-                ))
+                completion = self._evaluate(
+                    script, None, "Frame.goto", True, _remaining_navigation_ms(deadline, timeout_ms, "Frame.goto"),
+                )
             if isinstance(completion, str):
                 self.set_content(
                     completion,
@@ -15753,34 +15466,14 @@ class Frame(_EventEmitter):
         interval = _normalize_wait_for_function_polling(polling, method=method)
         if timeout is not None and float(timeout) < 0:
             raise TimeoutError(f"{method}: Timeout {timeout_display}ms exceeded.")
-        deadline = float("inf") if effective_timeout == 0 else time.monotonic() + (effective_timeout / 1000)
-
-        def remaining_ms() -> float:
-            return 0 if effective_timeout == 0 else max((deadline - time.monotonic()) * 1000, 1.0)
-
-        while time.monotonic() < deadline:
-            if self._is_main:
-                try:
-                    handle = self._page._evaluate_handle_with_timeout(
-                        expression, arg, timeout_ms=remaining_ms(), method=method
-                    )
-                except TimeoutError:
-                    # The predicate returned a promise that outlived the wait.
-                    break
-            else:
-                # A child frame evaluates through the locator path, which has
-                # no timeout and no cancellation for a pending promise.
-                handle = self.evaluate_handle(expression, arg)
-            matched = False
-            try:
-                matched = handle._truthy(remaining_ms())
-            finally:
-                if not matched and not handle._disposed:
-                    handle.dispose()
-            if matched:
-                return handle
-            _sleep(interval)
-        raise TimeoutError(f"{method}: Timeout {timeout_display}ms exceeded.")
+        self._page._mark_request_cookie_sync_required()
+        try:
+            return _evaluate_value(self._page, self, expression, arg, method, by_value=False,
+                                   timeout=effective_timeout, polling=interval, kind="engine_read")
+        except TimeoutError as exc:
+            if getattr(exc, _WIRE_ERROR_KIND_ATTRIBUTE, None) != "timeout":
+                raise
+            raise TimeoutError(f"{method}: Timeout {timeout_display}ms exceeded.") from None
 
     def add_script_tag(
         self,
@@ -16765,13 +16458,19 @@ class Page(_CDPSessionOwner):
     def main_frame(self) -> Frame:
         return self._main_frame
 
-    def _frame_from_spec(self, frame_spec: Dict[str, Any], *, live: bool = False) -> Frame:
+    def _frame_from_spec(
+        self, frame_spec: Dict[str, Any], *, live: bool = False, frame_id: Optional[str] = None,
+    ) -> Frame:
         key = json.dumps(frame_spec, sort_keys=True, separators=(",", ":"))
         frame = self._frame_object_cache.get(key)
         # A detached object stays detached. `live` says that the page has a
         # frame at this position now. That frame is a different frame, so it
         # gets an object of its own.
-        if frame is None or (live and frame._detached):
+        if (
+            frame is None
+            or (live and frame._detached)
+            or (frame_id is not None and frame._frame_id not in (None, frame_id))
+        ):
             # The parent already scopes the lookup of the frame element.
             owner = frame_spec
             while isinstance(owner.get("inner"), dict) and owner["inner"].get("kind") == "frame":
@@ -16785,6 +16484,8 @@ class Page(_CDPSessionOwner):
                 frame_spec=frame_spec,
             )
             self._frame_object_cache[key] = frame
+        if frame_id is not None:
+            frame._frame_id = frame_id
         return frame
 
     def _cdp_frame_tree_root(self) -> Optional[dict[str, Any]]:
@@ -16866,7 +16567,7 @@ class Page(_CDPSessionOwner):
                 return entry
         return None
 
-    def _known_frame_for_id(self, frame_id: str) -> Frame:
+    def _known_frame_for_id(self, frame_id: str, hint: Optional[Frame]) -> Frame:
         # Enumerating live frames would run script while reading console history.
         # Chrome uses the page's target ID as its main frame ID.
         if frame_id == self._main_frame._frame_id or frame_id == self._target_id:
@@ -16874,6 +16575,9 @@ class Page(_CDPSessionOwner):
         for frame in list(self._frame_object_cache.values()):
             if frame._frame_id == frame_id:
                 return frame
+        # A locator can resolve a nested frame before the page has listed its children.
+        if hint is not None and hint._frame_spec is not None:
+            return self._frame_from_spec(hint._frame_spec, live=True, frame_id=frame_id)
         return self._frame_event_cache.get(frame_id) or Frame(self, frame_id=frame_id)
 
     def _frame_for_id(self, frame_id: str) -> Frame:
@@ -19025,15 +18729,6 @@ class Page(_CDPSessionOwner):
         if frame._is_main:
             _call(self._core.evaluate, expression, arg_json, self._default_timeout)
             return
-        frame_id = frame._frame_id
-        if not frame_id:
-            try:
-                frame_id = self._main_frame_id_from_cdp() if frame._is_main else None
-            except Error:
-                frame_id = None
-        if frame_id:
-            _call(self._core.evaluate_frame, frame_id, expression, arg_json, self._default_timeout)
-            return
         frame.evaluate(expression, [self._binding_resolve_name, callback_id, response])
 
     def _binding_callback_frame(self, payload: Dict[str, Any]) -> Frame:
@@ -19071,17 +18766,22 @@ class Page(_CDPSessionOwner):
             return self.main_frame
         source_url = str(source.get("url") or "")
         source_name = str(source.get("name") or "")
+        frame_index = source.get("frameIndex")
+        if isinstance(frame_index, (int, float)) and int(frame_index) >= 0:
+            frame = self._frame_from_spec(
+                {
+                    "kind": "frame",
+                    "frame_selector": "iframe,frame",
+                    "frame_index": int(frame_index),
+                    "inner": {"kind": "css", "selector": "*"},
+                },
+                live=True,
+            )
+            frame._name = source_name
+            frame._url = source_url
+            return frame
         if not source_url and not source_name:
             return self.main_frame
-        frame_index_raw = source.get("frameIndex")
-        if isinstance(frame_index_raw, (int, float)) and int(frame_index_raw) >= 0:
-            return Frame(
-                self,
-                frame_selector="iframe,frame",
-                frame_index=int(frame_index_raw),
-                name=source_name,
-                url=source_url,
-            )
         for frame in list(self._frame_object_cache.values()):
             if frame._is_main:
                 continue
@@ -19370,53 +19070,23 @@ class Page(_CDPSessionOwner):
 
     def _evaluate_with_method(self, expression: str, arg: Any = None, *, method: str) -> Any:
         expression = _normalize_string_option(expression, method=method, name="expression")
-        if arg is not None:
-            _ensure_evaluate_argument_context(self, self._main_frame, arg, method=method)
         self._mark_request_cookie_sync_required()
+        call_id = None
         dialog_operation_release = self._begin_dialog_operation()
-        console_marker = self._console_dispatch_marker_if_listening()
-        trace_params = None
-        if self._context is not None and self._context.tracing._recording:
-            trace_params = {"expression": expression, "arg": arg}
-        call_id = self._trace_begin_action("evaluate", trace_params)
         try:
-            self._maybe_start_transient_popup_adoption(expression)
-            prepared = _prepare_evaluate_argument(self, arg) if arg is not None else None
-            if prepared is not None and prepared.has_handles:
-                try:
-                    result = _call_with_method_prefix(
-                        method,
-                        self._core.evaluate_with_call_arguments,
-                        _evaluate_argument_function(expression),
-                        json_module_dumps(prepared.cdp_arguments()),
-                        True,
-                        None,
-                    )
-                    value = _decode_json_result_json(result)
-                finally:
-                    prepared.dispose_temporaries()
-            else:
-                arg = prepared.value if prepared is not None else arg
-                arg_json = None if arg is None else json.dumps(arg)
-                try:
-                    result = _call_with_method_prefix(
-                        method,
-                        self._core.evaluate,
-                        expression,
-                        arg_json,
-                        None,
-                    )
-                except Error as exc:
-                    if not _is_nonserializable_evaluate_result(str(exc)):
-                        raise
-                    value = None
-                else:
-                    value = _decode_json_result_json(result)
-        except Exception as exc:
-            dialog_operation_release()
+            try:
+                console_marker = self._console_dispatch_marker_if_listening()
+                trace_params = None
+                if self._context is not None and self._context.tracing._recording:
+                    trace_params = {"expression": expression, "arg": arg}
+                call_id = self._trace_begin_action("evaluate", trace_params)
+                self._maybe_start_transient_popup_adoption(expression)
+                value = _evaluate_value(self, self._main_frame, expression, arg, method)
+            finally:
+                dialog_operation_release()
+        except BaseException as exc:
             self._trace_end_action(call_id, error=exc)
             raise
-        dialog_operation_release()
         self._trace_end_action(call_id, result={"value": value})
         self._settle_console_dispatch_after_action(console_marker)
         return value
@@ -19433,44 +19103,8 @@ class Page(_CDPSessionOwner):
         method: str = "Page.evaluate_handle",
     ) -> JSHandle:
         expression = _normalize_string_option(expression, method=method, name="expression")
-        if arg is not None:
-            _ensure_evaluate_argument_context(self, self._main_frame, arg, method=method)
         self._mark_request_cookie_sync_required()
-        command_timeout = timeout_ms
-        # An async caller that abandons the call must not leave this thread
-        # blocked on a promise that the page never settles. The token ends the
-        # wait for the browser; it does not interrupt code in the page.
-        cancel_kwargs = _action_cancel_kwargs()
-        prepared = _prepare_evaluate_argument(self, arg) if arg is not None else None
-        if prepared is not None and prepared.has_handles:
-            try:
-                payload = json.loads(
-                    _call_with_method_prefix(
-                        method,
-                        self._core.evaluate_with_call_arguments,
-                        _evaluate_argument_function(expression),
-                        json_module_dumps(prepared.cdp_arguments()),
-                        False,
-                        command_timeout,
-                        **cancel_kwargs,
-                    )
-                )
-                return JSHandle(self, payload, owner_frame=self._main_frame)
-            finally:
-                prepared.dispose_temporaries()
-        arg = prepared.value if prepared is not None else arg
-        arg_json = None if arg is None else json.dumps(arg)
-        payload = json.loads(
-            _call_with_method_prefix(
-                method,
-                self._core.evaluate_handle,
-                expression,
-                arg_json,
-                command_timeout,
-                **cancel_kwargs,
-            )
-        )
-        return JSHandle(self, payload, owner_frame=self._main_frame)
+        return _evaluate_value(self, self._main_frame, expression, arg, method, by_value=False, timeout=timeout_ms)
 
     def evaluate_handle(self, expression: str, arg: Any = None) -> JSHandle:
         return self._evaluate_handle_with_timeout(expression, arg)
@@ -19591,7 +19225,7 @@ class Page(_CDPSessionOwner):
         return self._selector_locator(selector, {"strict": strict})._evaluate_with_method(
             expression,
             arg,
-            method="Page.eval_on_selector",
+            method="Page.eval_on_selector", lookup_selector=selector,
         )
 
     def eval_on_selector_all(self, selector: str, expression: str, arg: Any = None) -> Any:
@@ -20435,7 +20069,7 @@ class Page(_CDPSessionOwner):
                         raise Error("mask must be a sequence of Locator")
                     if item._page is not self:
                         raise Error("mask locator must belong to the same page")
-                    if _detached_frame_message_from_spec(item._spec) is None:
+                    if _selector_error(item._spec) != "Frame was detached":
                         prepare(item, _SCREENSHOT_MASK, color=mask_color or "#ff00ff")
             data = _call_with_method_prefix(
                 method,
@@ -22577,29 +22211,28 @@ class Locator(_EventEmitter):
         invalid_type = _invalid_selector_argument_type(self._spec)
         if invalid_type is not None:
             raise Error(f"{method}: selector: expected string, got {invalid_type}")
-        detached_frame_message = _detached_frame_message_from_spec(self._spec)
-        if detached_frame_message is not None:
-            raise Error(f"{method}: {detached_frame_message}")
+        message = _selector_error(self._spec)
+        if message is not None:
+            raise Error(f"{method}: {message}")
 
-    def _eval(self, body: str, timeout: Optional[float] = None, *, method: Optional[str] = None) -> Any:
+    def _eval_write(self, body: str, timeout: Optional[float] = None, *, method: Optional[str] = None) -> Any:
+        return self._eval(body, timeout, method=method, write=True)
+
+    def _eval(
+        self, body: str, timeout: Optional[float] = None, *, method: Optional[str] = None, write: bool = False,
+    ) -> Any:
         self._raise_if_invalid_selector_argument(method or "Locator")
-        self._raise_if_frame_locator_in_composite("Locator")
+        self._raise_if_frame_locator_in_composite(method or "Locator")
         args = (
             self._page._core.locator_eval,
             _json(self._spec),
             self._index,
             body,
             self._page._default_timeout if timeout is None else timeout,
+            write,
         )
         result = _call_with_method_prefix(method, *args) if method is not None else _call(*args)
         return _decode_json_result_json(result)
-
-    @staticmethod
-    def _locator_callback(expression: str, arg_json: str, *, many: bool = False) -> str:
-        # Delay creating the callback until the locator has resolved its matches.
-        guard = "" if many else "if (!el) throw new Error('No element matches locator'); "
-        target = "matches" if many else "el"
-        return f"// locator callback\n{guard}return callback()({target}, {arg_json});\n() => ({expression}\n)"
 
     def _try_immediate_aria_snapshot(self, body: str, timeout: Optional[float]) -> Any:
         if self._simple_css_indexed_read_payload() is None:
@@ -23036,59 +22669,6 @@ return true;
         if _selector_spec_has_frame_in_composite(self._spec):
             raise Error(f"{method}: Frame locators are not allowed inside composite locators")
 
-    def _raise_if_frame_missing(self, method: str) -> None:
-        if not _selector_spec_contains_frame(self._spec):
-            return
-        method_json = json.dumps(str(method))
-        missing = self._eval(
-            f"""
-const __rwMethod = {method_json};
-const __rwFramePart = current => {{
-  let selector = current.frame_selector != null ? String(current.frame_selector) : 'iframe,frame';
-  let frameIndex = Number.isInteger(current.frame_index) ? current.frame_index : 0;
-  const selectorSpec = current.frame_selector_spec;
-  if (selectorSpec && selectorSpec.kind === 'nth') {{
-    frameIndex = Number(selectorSpec.index);
-    const base = selectorSpec.base || {{}};
-    if (base.kind === 'css' && base.selector != null) selector = String(base.selector);
-  }}
-  return `${{selector}} >> nth=${{frameIndex}} >> internal:control=enter-frame`;
-}};
-const __rwJoin = (prefix, part) => prefix ? `${{prefix}} >> ${{part}}` : part;
-const __rwMissingFrame = (current, root, prefix) => {{
-  if (!current || typeof current !== 'object') return null;
-  if (current.kind === 'frame') {{
-    const frames = frameElementsFor(current, root);
-    const frameIndex = Number.isInteger(current.frame_index) ? current.frame_index : 0;
-    const frame = frames[frameIndex] || null;
-    const framePath = __rwJoin(prefix, __rwFramePart(current));
-    if (!frame) return framePath;
-    let frameDocument = null;
-    try {{
-      frameDocument = frame.contentDocument || (frame.contentWindow && frame.contentWindow.document);
-    }} catch (_) {{
-      frameDocument = null;
-    }}
-    if (!frameDocument) return framePath;
-    return __rwMissingFrame(current.inner || {{ kind: 'css', selector: '*' }}, frameDocument, framePath);
-  }}
-  for (const key of ['base', 'inner', 'has', 'has_not', 'left', 'right', 'selector']) {{
-    const child = current[key];
-    if (child && typeof child === 'object') {{
-      const missing = __rwMissingFrame(child, root, prefix);
-      if (missing) return missing;
-    }}
-  }}
-  return null;
-}};
-const __rwMissing = __rwMissingFrame(spec, document, '');
-if (__rwMissing) throw new Error(`${{__rwMethod}}: Failed to find frame for selector "${{__rwMissing}}"`);
-return null;
-""",
-        )
-        if missing:
-            raise Error(f'{method}: Failed to find frame for selector "{missing}"')
-
     def _target_state(
         self,
         timeout: Optional[float] = None,
@@ -23276,7 +22856,7 @@ return null;
             if last_info.get("visible") and self._screenshot_box(last_info):
                 reason = "element is not stable"
             raise TimeoutError(f"{_method_timeout_error(method, timeout_ms)}\nCall log:\n  - {reason}")
-        detail = "no element matched" if count == 0 else f"last state was {last_info}"
+        detail = "no element matched" if count == 0 else f"last state was {dict(sorted(last_info.items()))}"
         raise TimeoutError(
             f"timed out waiting for locator to be {state} while trying to {action}; {detail}"
         )
@@ -23359,7 +22939,7 @@ return null;
             _sleep_until_next_poll(deadline)
 
         count = int(last_info.get("count") or 0)
-        detail = "no element matched" if count == 0 else f"last state was {last_info}"
+        detail = "no element matched" if count == 0 else f"last state was {dict(sorted(last_info.items()))}"
         raise TimeoutError(
             f"timed out waiting for locator to be editable while trying to {action}; {detail}"
         )
@@ -23377,21 +22957,18 @@ return null;
         *,
         timeout: Optional[float] = None,
         method: str,
+        kind: str = "user",
+        lookup_selector: Optional[str] = None,
+        report_miss: bool = False,
     ) -> Any:
         expression = _normalize_string_option(expression, method=method, name="expression")
         self._page._mark_request_cookie_sync_required()
-        self._wait_for_single("evaluate", state="attached", timeout=timeout)
-        if arg is not None and _argument_contains_handle(arg):
-            receiver = self.evaluate_handle("(el) => el", timeout=timeout)
-            try:
-                return receiver._evaluate_with_method(expression, arg, method=method)
-            finally:
-                receiver.dispose()
-        arg_json = "undefined" if arg is None else json.dumps(arg)
-        return self._eval(
-            self._locator_callback(expression, arg_json),
-            timeout,
-            method=method,
+        self._raise_if_invalid_selector_argument(method)
+        self._raise_if_frame_locator_in_composite(method)
+        return _evaluate_value(
+            self._page, self._owner_frame(), expression, arg, method, locator=self, by_value=True, kind=kind,
+            lookup_selector=lookup_selector, report_miss=report_miss,
+            timeout=self._page._default_timeout if timeout is None else timeout,
         )
 
     def evaluate(self, expression: str, arg: Any = None, *, timeout: Optional[float] = None) -> Any:
@@ -23407,25 +22984,12 @@ return null;
     ) -> JSHandle:
         expression = _normalize_string_option(expression, method=method, name="expression")
         self._page._mark_request_cookie_sync_required()
-        self._wait_for_single("evaluate", state="attached", timeout=timeout)
-        if arg is not None and _argument_contains_handle(arg):
-            receiver = self.evaluate_handle("(el) => el", timeout=timeout)
-            try:
-                return receiver._evaluate_handle_with_method(expression, arg, method=method)
-            finally:
-                receiver.dispose()
-        arg_json = "undefined" if arg is None else json.dumps(arg)
-        payload = json.loads(
-            _call_with_method_prefix(
-                method,
-                self._page._core.locator_eval_handle,
-                _json(self._spec),
-                self._index,
-                self._locator_callback(expression, arg_json),
-                self._page._default_timeout if timeout is None else timeout,
-            )
+        self._raise_if_invalid_selector_argument(method)
+        self._raise_if_frame_locator_in_composite(method)
+        return _evaluate_value(
+            self._page, self._owner_frame(), expression, arg, method, locator=self, by_value=False,
+            timeout=self._page._default_timeout if timeout is None else timeout,
         )
-        return JSHandle(self._page, payload, owner_frame=self._owner_frame())
 
     def evaluate_handle(self, expression: str, arg: Any = None, *, timeout: Optional[float] = None) -> JSHandle:
         return self._evaluate_handle_with_method(expression, arg, timeout=timeout, method="Locator.evaluate_handle")
@@ -23437,29 +23001,20 @@ return null;
         *,
         method: str,
         none_missing_message: Optional[str] = None,
+        kind: str = "user",
     ) -> Any:
-        self._raise_if_frame_missing(method)
         if expression is None:
             if none_missing_message is not None:
                 raise TypeError(none_missing_message)
             raise Error(f"{method}: expression: expected string, got undefined")
         expression = _normalize_string_option(expression, method=method, name="expression")
-        self._page._mark_request_cookie_sync_required()
-        if arg is not None and _argument_contains_handle(arg):
-            elements = self.element_handles()
-            try:
-                return self._page._evaluate_with_method(
-                    f"(fn => payload => fn(payload.elements, payload.arg))(({expression}\n))",
-                    {"elements": elements, "arg": arg},
-                    method=method,
-                )
-            finally:
-                for element in elements:
-                    element.dispose()
-        arg_json = "undefined" if arg is None else json.dumps(arg)
-        return self._eval(
-            self._locator_callback(expression, arg_json, many=True),
-            method=method,
+        if kind == "user":
+            self._page._mark_request_cookie_sync_required()
+        self._raise_if_invalid_selector_argument(method)
+        self._raise_if_frame_locator_in_composite(method)
+        return _evaluate_value(
+            self._page, self._owner_frame(), expression, arg, method, locator=self, all_matches=True, kind=kind,
+            timeout=self._page._default_timeout if kind == "engine_read" else None,
         )
 
     def _prepare_screenshot(
@@ -23468,7 +23023,7 @@ return null;
     ) -> None:
         self._raise_if_invalid_selector_argument(method)
         self._raise_if_frame_locator_in_composite(method)
-        body = self._locator_callback(expression, json.dumps(arg), many=True)
+        body = f"return ({expression}\n)(matches, {json.dumps(arg)});"
         _call(self._page._core.prepare_screenshot, _json(self._spec), body, timeout, remember_frame)
 
     def evaluate_all(self, expression: str, arg: Any = None) -> Any:
@@ -23662,26 +23217,9 @@ return null;
             name="type",
             missing_type_error="Frame.dispatch_event() missing 1 required positional argument: 'type'",
         )
-        self._wait_for_single("dispatch event", state="attached", timeout=timeout)
-        event_type = json.dumps(str(type))
-        event_init_json = json.dumps(event_init or {})
-        self._eval(
-            f"""
-if (!el) throw new Error('No element matches locator');
-const eventType = {event_type};
-const eventInit = {event_init_json};
-let event;
-if (eventType.startsWith('mouse') || ['click', 'dblclick', 'mousedown', 'mouseup'].includes(eventType)) {{
-  event = new MouseEvent(eventType, {{ bubbles: true, cancelable: true, ...eventInit }});
-}} else if (eventType.startsWith('key')) {{
-  event = new KeyboardEvent(eventType, {{ bubbles: true, cancelable: true, ...eventInit }});
-}} else {{
-  event = new Event(eventType, {{ bubbles: true, cancelable: true, ...eventInit }});
-}}
-el.dispatchEvent(event);
-return true;
-""",
-            timeout,
+        self._evaluate_with_method(
+            _rustwright._DISPATCH_EVENT, [type, event_init or {}], timeout=timeout,
+            method="Locator.dispatch_event", kind="engine_write",
         )
         self._page._slow_mo()
 
@@ -24421,7 +23959,7 @@ return {
         _call_action(self._focus, timeout=timeout)
 
     def _focus(self, *, timeout: Optional[float]) -> None:
-        self._eval(
+        self._eval_write(
             """
 	if (!el) throw new Error('No element matches locator');
 if (typeof el.focus === 'function') el.focus();
@@ -24435,7 +23973,7 @@ return true;
         # The caller waits before committing the focus/type/cleanup sequence.
         self._focus(timeout=timeout)
         return bool(
-            self._eval(
+            self._eval_write(
                 """
 if (!el) throw new Error('No element matches locator');
 const doc = el.ownerDocument || document;
@@ -24458,7 +23996,7 @@ return doc.activeElement === fallback;
 
     def _cleanup_keyboard_fallback_focus(self) -> None:
         try:
-            self._eval(
+            self._eval_write(
                 """
 const doc = el && (el.ownerDocument || document);
 if (!doc) return true;
@@ -24475,7 +24013,7 @@ return true;
     def blur(self, *, timeout: Optional[float] = None) -> None:
         self._wait_for_single("blur", state="attached", timeout=timeout)
         _call_action(
-            self._eval,
+            self._eval_write,
             """
 	if (!el) throw new Error('No element matches locator');
 if (typeof el.blur === 'function') el.blur();
@@ -24810,7 +24348,7 @@ return true;
         self._wait_for_single("set input files", state="attached", timeout=timeout)
         payloads = _file_payloads(files)
         _call_action(
-            self._eval,
+            self._eval_write,
             f"""
 if (!el) throw new Error('No element matches locator');
 if (!(el instanceof HTMLInputElement) || el.type !== 'file') throw new Error('Element is not a file input');
@@ -25099,7 +24637,6 @@ return { ok: false };
         raise Error("Locator.input_value: Error: Node is not an <input>, <textarea> or <select> element")
 
     def all_inner_texts(self) -> list[Optional[str]]:
-        self._raise_if_frame_missing("Locator.all_inner_texts")
         fast_texts = self._try_fast_simple_css_all_texts(
             property_name="innerText",
             timeout=self._page._default_timeout,
@@ -25107,10 +24644,11 @@ return { ok: false };
         )
         if fast_texts is not _MISSING:
             return fast_texts
-        return self._eval("return matches.map(el => el.innerText);")
+        return self._evaluate_all_with_method(
+            "els => els.map(el => el.innerText)", method="Locator.all_inner_texts", kind="engine_read",
+        )
 
     def all_text_contents(self) -> list[Optional[str]]:
-        self._raise_if_frame_missing("Locator.all_text_contents")
         fast_texts = self._try_fast_simple_css_all_texts(
             property_name="textContent",
             timeout=self._page._default_timeout,
@@ -25118,7 +24656,9 @@ return { ok: false };
         )
         if fast_texts is not _MISSING:
             return [None if value is None else str(value) for value in fast_texts]
-        return self._eval("return matches.map(el => el.textContent);")
+        return self._evaluate_all_with_method(
+            "els => els.map(el => el.textContent)", method="Locator.all_text_contents", kind="engine_read",
+        )
 
     def all(self) -> list["Locator"]:
         return [self.nth(index) for index in range(self.count())]
@@ -25142,7 +24682,7 @@ return { ok: false };
     def select_text(self, *, force: Optional[bool] = None, timeout: Optional[float] = None) -> None:
         self._wait_for_single("select text", state="attached" if force else "visible", timeout=timeout)
         _call_action(
-            self._eval,
+            self._eval_write,
             """
 if (!el) throw new Error('No element matches locator');
 if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && typeof el.select === 'function') {
@@ -25366,6 +24906,7 @@ class ElementHandle(_EventEmitter):
             }""",
             method="JSHandle.evaluate" if timeout is None else f"ElementHandle.{method}",
             timeout_ms=timeout,
+            kind="engine_read",
         )
         if not isinstance(snapshot, dict) or not snapshot.get("is_element"):
             raise Error(f"ElementHandle.{method}: JSHandle is not an Element")
@@ -25385,10 +24926,8 @@ class ElementHandle(_EventEmitter):
         if not selector:
             raise Error(f"ElementHandle.{method}: Element is not attached to the DOM")
         owner = self.owner_frame()
-        if timeout is not None:
-            # The snapshot already checked attachment within the screenshot deadline.
-            return Locator(owner.page, owner._wrap_spec(_selector_spec(str(selector))))
-        return owner.locator(str(selector))
+        # The snapshot already checked attachment in the element's own document.
+        return Locator(owner.page, owner._wrap_spec(_selector_spec(str(selector))))
 
     def as_element(self) -> "ElementHandle":
         return self
@@ -25576,31 +25115,11 @@ class ElementHandle(_EventEmitter):
     def dispatch_event(self, type: str, event_init: Optional[dict[str, Any]] = None) -> None:
         self._ensure_not_disposed("dispatch_event")
         type = _normalize_required_string_argument(type, method="ElementHandle.dispatch_event", name="type")
-        if self._handle is not None and not self._handle._disposed:
-            self._handle.evaluate(
-                """(el, payload) => {
-                if (!el) throw new Error('No element matches locator');
-                const eventType = String(payload.type);
-                const eventInit = payload.eventInit || {};
-                const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-                let event;
-                if (eventType.startsWith('mouse') || ['click', 'dblclick', 'mousedown', 'mouseup'].includes(eventType)) {
-                    event = new view.MouseEvent(eventType, { bubbles: true, cancelable: true, ...eventInit });
-                } else if (eventType.startsWith('key')) {
-                    event = new view.KeyboardEvent(eventType, { bubbles: true, cancelable: true, ...eventInit });
-                } else {
-                    event = new view.Event(eventType, { bubbles: true, cancelable: true, ...eventInit });
-                }
-                el.dispatchEvent(event);
-                return true;
-                }""",
-                {"type": type, "eventInit": event_init or {}},
-            )
-            self._locator._page._slow_mo()
-            return
-        if self._handle is not None and self._handle._disposed:
-            raise TargetClosedError(f"ElementHandle.dispatch_event: {_TARGET_CLOSED_MESSAGE}")
-        self._locator.dispatch_event(type, event_init)
+        self._evaluate_with_timeout(
+            _rustwright._DISPATCH_EVENT, [type, event_init or {}], method="ElementHandle.dispatch_event",
+            timeout_ms=self._locator._page._default_timeout, kind="engine_write",
+        )
+        self._locator._page._slow_mo()
 
     def _evaluate_with_timeout(
         self,
@@ -25609,20 +25128,21 @@ class ElementHandle(_EventEmitter):
         *,
         timeout_ms: float,
         method: str,
+        kind: str = "user",
     ) -> Any:
         self._ensure_not_disposed("evaluate")
         if self._handle is not None and not self._handle._disposed:
             return self._handle._evaluate_with_method(
                 expression,
                 arg,
-                method=method,
+                method=method, kind=kind,
                 timeout_ms=timeout_ms,
             )
         return self._locator._evaluate_with_method(
             expression,
             arg,
             timeout=timeout_ms,
-            method=method,
+            method=method, kind=kind,
         )
 
     def evaluate(self, expression: str, arg: Any = None) -> Any:
@@ -25672,6 +25192,7 @@ class ElementHandle(_EventEmitter):
                 all_matches,
                 self._locator._page._default_timeout,
                 *self._handle._session_args(),
+                **_action_cancel_kwargs(),
             )
         )
         return JSHandle(
@@ -25734,7 +25255,7 @@ class ElementHandle(_EventEmitter):
         return self._selector_locator(selector)._evaluate_with_method(
             expression,
             arg,
-            method="ElementHandle.eval_on_selector",
+            method="ElementHandle.eval_on_selector", lookup_selector=selector,
         )
 
     def eval_on_selector_all(self, selector: str, expression: str, arg: Any = None) -> Any:
@@ -26103,7 +25624,13 @@ class ElementHandle(_EventEmitter):
     def get_property(self, property_name: str) -> JSHandle:
         self._ensure_not_disposed("get_property")
         property_name = _normalize_string_option(property_name, method="ElementHandle.get_property", name="name")
-        return self.evaluate_handle("(el, propertyName) => el[propertyName]", property_name)
+        if self._handle is not None:
+            return self._handle.get_property(property_name)
+        handle = self.evaluate_handle("el => el")
+        try:
+            return handle.get_property(property_name)
+        finally:
+            handle.dispose()
 
     def get_properties(self) -> dict[str, JSHandle]:
         self._ensure_not_disposed("get_properties")
@@ -26112,7 +25639,10 @@ class ElementHandle(_EventEmitter):
 
     def json_value(self) -> Any:
         self._ensure_not_disposed("json_value")
-        return self.evaluate("(el) => el")
+        if self._handle is not None:
+            return self._handle.json_value()
+        return _evaluate_value(self._locator._page, self._locator._owner_frame(), "", None,
+                               "ElementHandle.json_value", locator=self._locator, snapshot=True, kind="engine_read")
 
     def content_frame(self) -> Optional[Frame]:
         # A handle returned by evaluate_handle can have a wildcard locator.
@@ -26150,6 +25680,8 @@ class ElementHandle(_EventEmitter):
         return frame
 
     def owner_frame(self) -> Frame:
+        if self._handle is not None and self._handle._owner_frame is not None:
+            return self._handle._owner_frame
         return self._locator._owner_frame()
 
     def _dispose_with_timeout(self, timeout_ms: Optional[float]) -> None:
@@ -26161,167 +25693,207 @@ class ElementHandle(_EventEmitter):
         self._dispose_with_timeout(None)
 
 
-_EVALUATE_HANDLE_MARKER = "__rustwright_handle_index__"
-
-
 @dataclass
 class _PreparedEvaluateArgument:
     value: Any
-    handles: list[JSHandle] = field(default_factory=list)
-    temporaries: list[JSHandle] = field(default_factory=list)
+    handles: list[Any] = field(default_factory=list)
+    wire: bool = False
 
-    @property
-    def has_handles(self) -> bool:
-        return bool(self.handles)
-
-    def cdp_arguments(self) -> list[dict[str, Any]]:
-        return [{"value": self.value}] + [{"objectId": handle._object_id} for handle in self.handles]
-
-    def dispose_temporaries(self) -> None:
-        for handle in self.temporaries:
-            try:
-                handle.dispose()
-            except Error:
-                pass
-
-
-def _same_evaluate_frame(left: Any, right: Any) -> bool:
-    if left is right:
-        return True
-    if left is None or right is None:
-        return False
-    left_id = getattr(left, "_frame_id", None)
-    right_id = getattr(right, "_frame_id", None)
-    return bool(left_id and right_id and left_id == right_id)
-
-
-def _ensure_evaluate_argument_context(
-    expected_owner: Any,
-    expected_frame: Optional[Any],
-    arg: Any,
-    *,
-    method: str,
-) -> None:
-    def validate(value: Any) -> None:
-        handle: Optional[JSHandle] = None
-        actual_owner: Any = None
-        owner_frame: Optional[Any] = None
-        if isinstance(value, JSHandle):
-            handle = value
-            actual_owner = value._page
-            owner_frame = value._owner_frame
-        elif isinstance(value, ElementHandle):
-            handle = value._handle
-            actual_owner = handle._page if handle is not None else value._locator._page
-            owner_frame = value.owner_frame()
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                validate(item)
+    def __post_init__(self) -> None:
+        arg = self.value
+        if arg is None:
+            self.value = "null"
             return
-        elif isinstance(value, dict):
-            for item in value.values():
-                validate(item)
-            return
+        self._seen: dict[int, tuple[Any, int]] = {}
+        try:
+            graph = self._encode(arg, "", 0)
+            self.value = json_module_dumps(graph)
+        except RecursionError:
+            raise Error("Cannot serialize argument: object reference chain is too long.") from None
+
+    def _encode(self, value: Any, path: str, depth: int) -> Any:
+        if depth > 256:
+            raise Error("Cannot serialize argument: object reference chain is too long.")
+        if value is None or isinstance(value, (str, int)):
+            return value
+        if isinstance(value, float):
+            if math.isfinite(value) and (value or math.copysign(1, value) > 0):
+                return value
+            self.wire = True
+            return {"__rustwright_cdp_unserializable_value__": "-0" if not value else json.dumps(value)}
+        if isinstance(value, (dict, collections.abc.Sequence)) and not isinstance(
+            value, (url_parse.ParseResult, bytes, bytearray, memoryview)
+        ):
+            self.wire = True
+            key = id(value)
+            if key in self._seen:
+                return {"__rustwright_cdp_ref__": self._seen[key][1]}
+            ref = len(self._seen) + 1
+            self._seen[key] = (value, ref)
+            if isinstance(value, dict):
+                entries = []
+                for name, child in value.items():
+                    position = (f"{path}.{name}" if path else name) if isinstance(name, str) else f"{path}[{name}]"
+                    if not isinstance(name, str):
+                        if name is None or isinstance(name, (bool, float)):
+                            if isinstance(name, float) and name.is_integer() and abs(name) < 1e21:
+                                name = int(name)
+                            name = json.dumps(name)
+                        else:
+                            name = str(name)
+                    entries.append([name, self._encode(child, position, depth + 1)])
+                return {"__rustwright_cdp_object__": ref, "entries": entries}
+            items = [self._encode(child, f"{path}[{i}]", depth + 1) for i, child in enumerate(value)]
+            return {"__rustwright_cdp_array__": ref, "items": items}
+
+        self.wire = True
+        if isinstance(value, datetime):
+            return {"__rustwright_cdp_date__": value.astimezone(timezone.utc).isoformat()}
+        if isinstance(value, url_parse.ParseResult):
+            return {"__rustwright_cdp_url__": value.geturl()}
+        if isinstance(value, re.Pattern):
+            if not isinstance(value.pattern, str):
+                raise Error("Only str patterns are supported.")
+            if value.flags & ~int(re.I | re.M | re.S | re.U):
+                raise Error("Unexpected re.Pattern flag, only MULTILINE, IGNORECASE and DOTALL are supported.")
+            for token in re.finditer(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|\(\?P[<=]|\(\?#|\(\?[aiLmsux]+\)|\{,\d*\}", value.pattern):
+                syntax = token.group()
+                if syntax.startswith(("(", "{")) or syntax in (r"\A", r"\Z", r"\z"):
+                    raise Error(f"Unsupported re.Pattern syntax {syntax!r}: Playwright uses JavaScript regular expressions.")
+            return {"__rustwright_cdp_regexp__": {"p": value.pattern, "f": _regex_flags(value.flags)}}
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return {"__rustwright_cdp_bytes__": base64.b64encode(bytes(value)).decode()}
+        if isinstance(value, Exception):
+            import traceback
+
+            return {"__rustwright_cdp_error__": {
+                "name": value.name if isinstance(value, Error) else type(value).__name__,
+                "message": str(value),
+                "stack": (value.stack if isinstance(value, Error) else "") or "".join(
+                    traceback.format_exception(type(value), value, value.__traceback__)
+                ),
+            }}
+        if isinstance(value, _AsyncEvaluateHandle):
+            value = value._sync
+        if isinstance(value, (JSHandle, ElementHandle)):
+            self.handles.append(value)
+            return {"__rustwright_cdp_handle__": len(self.handles) - 1}
+        position = f' at position "{path}"' if path else ""
+        raise Error(f"Attempting to serialize unexpected value{position}: {value}")
+
+
+class _AsyncEvaluateHandle:
+    _sync: Any
+
+
+def _decode_evaluation(text: str) -> Any:
+    refs = {}
+
+    def read(node: Any, path: str) -> Any:
+        if isinstance(node, list):
+            return [read(child, f"{path}[{i}]") for i, child in enumerate(node)]
+        if not isinstance(node, dict):
+            return node
+        if "__rustwright_cdp_ref__" in node:
+            return refs[node["__rustwright_cdp_ref__"]]
+        if "__rustwright_cdp_array__" in node:
+            items = refs[node["__rustwright_cdp_array__"]] = node["items"]
+            for i, child in enumerate(items):
+                items[i] = read(child, f"{path}[{i}]")
+            return items
+        if "__rustwright_cdp_object__" in node:
+            entries = refs[node["__rustwright_cdp_object__"]] = node["entries"]
+            for key, child in entries.items():
+                entries[key] = read(child, f"{path}.{key}" if path else key)
+            return entries
+        key, payload = next(iter(node.items()))
+        tag = key[len("__rustwright_cdp_"):-2]
+        if tag == "unserializable_value":
+            if payload.endswith("n"):
+                return int(payload[:-1])
+            tag = "unserializable"
+        try:
+            return _decode_wire_leaf(tag, payload)
+        except Error as exc:
+            if path and tag == "date":
+                raise Error(str(exc).replace("Date:", f'Date at position "{path}":')) from None
+            raise
+
+    return read(json.loads(text), "")
+
+
+def _evaluation_options(page, prepared, method, frame=None, receiver=None, locator=None,
+                        all_matches=False, by_value=True, snapshot=False, kind="user", report_miss=False,
+                        polling=None, property_read=False):
+    options = {"wire": prepared.wire, "handle": not by_value, "snapshot": snapshot}
+    if kind != "user":
+        options["kind"] = kind
+    if polling is not None:
+        options["polling"] = polling
+    if property_read:
+        options["property_read"] = True
+    if receiver is not None:
+        options["receiver"] = receiver._payload
+    if locator is not None:
+        options.update(locator=_json(locator._spec), index=locator._index, all=all_matches, report_miss=report_miss,
+                       strict=locator._strict and not locator._explicit_index)
+    elif frame is not None and not frame._is_main and receiver is None:
+        if frame._detached:
+            raise Error(f"{method}: Frame was detached")
+        if frame._frame_id:
+            options["frame"] = frame._frame_id
+        elif frame._frame_spec or frame._frame_selector is not None or frame._frame_index is not None:
+            options["scope"] = _json(frame._wrap_spec(_selector_spec("*")))
         else:
-            return
-
-        if actual_owner is not expected_owner:
+            raise Error(f"{method}: Frame was detached")
+    handles = []
+    for handle in prepared.handles:
+        if handle._disposed:
+            raise Error(f"{type(handle).__name__} is disposed: no object with guid")
+        if isinstance(handle, ElementHandle):
+            handle = handle._handle
+        if handle is None or handle._disposed:
+            raise Error("ElementHandle is disposed: no object with guid")
+        if handle._object_id and handle._page is not page:
             raise Error(f"{method}: JSHandles can be evaluated only in the context they were created!")
-        if owner_frame is not None and not _same_evaluate_frame(owner_frame, expected_frame):
-            raise Error(f"{method}: JSHandles can be evaluated only in the context they were created!")
-
-    validate(arg)
-
-
-def _prepare_evaluate_argument(page: "Page", arg: Any) -> _PreparedEvaluateArgument:
-    handles: list[JSHandle] = []
-    temporaries: list[JSHandle] = []
-
-    def encode(value: Any) -> Any:
-        if isinstance(value, JSHandle):
-            if value._disposed:
-                raise Error("JSHandle is disposed")
-            if value._page is not page:
-                raise Error("JSHandle can only be evaluated in its owner page")
-            if not value._object_id:
-                return value.json_value()
-            index = len(handles)
-            handles.append(value)
-            return {_EVALUATE_HANDLE_MARKER: index}
-        if isinstance(value, ElementHandle):
-            if value._disposed:
-                raise Error("ElementHandle is disposed")
-            if value._locator._page is not page:
-                raise Error("ElementHandle can only be evaluated in its owner page")
-            handle = value.evaluate_handle("(element) => element")
-            temporaries.append(handle)
-            index = len(handles)
-            handles.append(handle)
-            return {_EVALUATE_HANDLE_MARKER: index}
-        if isinstance(value, (list, tuple)):
-            return [encode(item) for item in value]
-        if isinstance(value, dict):
-            return {key: encode(item) for key, item in value.items()}
-        return value
-
-    return _PreparedEvaluateArgument(encode(arg), handles=handles, temporaries=temporaries)
+        handles.append(handle._payload)
+    options["handles"] = handles
+    return json_module_dumps(options)
 
 
-def _argument_contains_handle(value: Any) -> bool:
-    if isinstance(value, JSHandle):
-        return True
-    element_handle = globals().get("ElementHandle")
-    if element_handle is not None and isinstance(value, element_handle):
-        return True
-    if isinstance(value, (list, tuple)):
-        return any(_argument_contains_handle(item) for item in value)
-    if isinstance(value, dict):
-        return any(_argument_contains_handle(item) for item in value.values())
-    return False
-
-
-def _evaluate_argument_function(expression: str) -> str:
-    return f"""
-function(__rw_arg, ...__rw_handles) {{
-  const __rw_marker = {json.dumps(_EVALUATE_HANDLE_MARKER)};
-  const __rw_unwrap = (value) => {{
-    if (value && typeof value === 'object') {{
-      if (Object.prototype.hasOwnProperty.call(value, __rw_marker)) {{
-        return __rw_handles[value[__rw_marker]];
-      }}
-      if (Array.isArray(value)) return value.map(__rw_unwrap);
-      const mapped = {{}};
-      for (const [key, item] of Object.entries(value)) mapped[key] = __rw_unwrap(item);
-      return mapped;
-    }}
-    return value;
-  }};
-  const __rw_fn = ({expression});
-  return __rw_fn(__rw_unwrap(__rw_arg));
-}}
-"""
-
-
-def _evaluate_handle_argument_function(expression: str) -> str:
-    return f"""
-function(__rw_arg, ...__rw_handles) {{
-  const __rw_marker = {json.dumps(_EVALUATE_HANDLE_MARKER)};
-  const __rw_unwrap = (value) => {{
-    if (value && typeof value === 'object') {{
-      if (Object.prototype.hasOwnProperty.call(value, __rw_marker)) {{
-        return __rw_handles[value[__rw_marker]];
-      }}
-      if (Array.isArray(value)) return value.map(__rw_unwrap);
-      const mapped = {{}};
-      for (const [key, item] of Object.entries(value)) mapped[key] = __rw_unwrap(item);
-      return mapped;
-    }}
-    return value;
-  }};
-  const __rw_fn = ({expression});
-  return __rw_fn(this, __rw_unwrap(__rw_arg));
-}}
-"""
+def _evaluate_value(
+    page: Any, frame: Any, expression: str, arg: Any, method: str, *,
+    by_value: bool = True, timeout: Optional[float] = None, receiver: Optional[JSHandle] = None,
+    locator: Optional[Locator] = None, all_matches: bool = False, snapshot: bool = False, kind: str = "user",
+    lookup_selector: Optional[str] = None, polling: Optional[float] = None, property_read: bool = False,
+    report_miss: bool = False,
+) -> Any:
+    prepared = _PreparedEvaluateArgument(arg)
+    handlers = locator is not None and not all_matches and bool(page._locator_handlers)
+    options = _evaluation_options(page, prepared, method, frame, receiver, locator, all_matches,
+                                  by_value, snapshot, kind, report_miss or handlers or lookup_selector is not None,
+                                  polling, property_read)
+    if handlers:
+        deadline = time.monotonic() + (timeout or 86_400_000) / 1000
+    while True:
+        if handlers:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{method}: Timeout exceeded while waiting for the locator")
+            page._run_locator_handlers(deadline)
+            timeout = (deadline - time.monotonic()) * 1000
+            if timeout <= 0:
+                raise TimeoutError(f"{method}: Timeout exceeded while waiting for the locator")
+        result = _call_with_method_prefix(method, page._core.evaluate_value, expression, prepared.value,
+                                          options, timeout, **_action_cancel_kwargs())
+        if result is not None:
+            break
+        if lookup_selector is not None:
+            raise Error(f'{method}: Failed to find element matching selector "{lookup_selector}"')
+        if report_miss:
+            raise Error("no element matched")
+        options = json_module_dumps({**json.loads(options), "probe": True})
+        _sleep_until_next_poll(deadline)
+    return _decode_evaluation(result) if by_value else JSHandle(page, json.loads(result), owner_frame=frame)
 
 
 class Keyboard(_EventEmitter):
@@ -27631,50 +27203,12 @@ class Worker(_EventEmitter):
     def evaluate(self, expression: str, arg: Any = None) -> Any:
         if self._core is None:
             raise Error("worker is not attached")
-        if arg is not None:
-            _ensure_evaluate_argument_context(self, None, arg, method="Worker.evaluate")
-        prepared = _prepare_evaluate_argument(self, arg) if arg is not None else None
-        if prepared is not None and prepared.has_handles:
-            try:
-                result = _call(
-                    self._core.evaluate_with_call_arguments,
-                    _evaluate_argument_function(expression),
-                    json_module_dumps(prepared.cdp_arguments()),
-                    True,
-                    None,
-                )
-                return _decode_json_result_json(result)
-            finally:
-                prepared.dispose_temporaries()
-        arg = prepared.value if prepared is not None else arg
-        arg_json = None if arg is None else json.dumps(arg)
-        result = _call(self._core.evaluate, expression, arg_json, None)
-        return _decode_json_result_json(result)
+        return _evaluate_value(self, None, expression, arg, "Worker.evaluate", by_value=True)
 
     def evaluate_handle(self, expression: str, arg: Any = None) -> JSHandle:
         if self._core is None:
             raise Error("worker is not attached")
-        if arg is not None:
-            _ensure_evaluate_argument_context(self, None, arg, method="Worker.evaluate_handle")
-        prepared = _prepare_evaluate_argument(self, arg) if arg is not None else None
-        if prepared is not None and prepared.has_handles:
-            try:
-                payload = json.loads(
-                    _call(
-                        self._core.evaluate_with_call_arguments,
-                        _evaluate_argument_function(expression),
-                        json_module_dumps(prepared.cdp_arguments()),
-                        False,
-                        None,
-                    )
-                )
-                return JSHandle(self, payload)
-            finally:
-                prepared.dispose_temporaries()
-        arg = prepared.value if prepared is not None else arg
-        arg_json = None if arg is None else json.dumps(arg)
-        payload = json.loads(_call(self._core.evaluate_handle, expression, arg_json, None))
-        return JSHandle(self, payload)
+        return _evaluate_value(self, None, expression, arg, "Worker.evaluate_handle", by_value=False)
 
     def _event_waiter(self, event: str) -> Any:
         if event == "console":
@@ -28019,6 +27553,11 @@ class _Expectation:
         if not isinstance(self.actual, Locator):
             raise AssertionError("native locator polling requires a Locator")
         timeout_ms = self._timeout_ms(timeout, api_method)
+        try:
+            self.actual._raise_if_invalid_selector_argument(api_method)
+            self.actual._raise_if_frame_locator_in_composite(api_method)
+        except Error as exc:
+            raise AssertionError(str(exc)) from None
         payload = dict(matcher)
         payload["negated"] = self._negate
         try:
@@ -28569,7 +28108,9 @@ class _Expectation:
         if not self._native_js_property_expected_supported(native_expected):
             # Keep the original evaluation wire format for Python values such as datetime.
             def check(remaining_ms: float) -> tuple[bool, str]:
-                actual = self.actual.evaluate("(el, name) => el[name]", name, timeout=remaining_ms)
+                actual = self.actual._evaluate_with_method(
+                    "(el, name) => el[name]", name, method="Locator.evaluate", timeout=remaining_ms, report_miss=True,
+                )
                 return (
                     self._js_property_values_equal(value, actual),
                     f"js property {name!r} {value!r}, got {actual!r}",
