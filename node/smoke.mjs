@@ -193,9 +193,9 @@ async function checkContexts(browser) {
       `the theme cookie reads back as ${JSON.stringify(theme)}`
     );
 
-    const session = (await first.cookies(`${site.origin}/app/page.html`)).find((cookie) => cookie.name === 'session');
+    const session = (await first.cookies(`${site.origin}/app`)).find((cookie) => cookie.name === 'session');
     check(
-      session.path === '/app/' && session.secure === false && session.domain === '127.0.0.1',
+      session.path === '/app' && session.secure === false && session.domain === '127.0.0.1',
       `the cookie from a URL reads back as ${JSON.stringify(session)}`
     );
 
