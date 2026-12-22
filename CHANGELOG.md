@@ -182,6 +182,8 @@ All notable user-facing changes to Rustwright are documented in this file.
   `use_inner_text=True` read rendered text even for inputs.
 - Layout selectors use gaps between boxes. XPath starting with `/` is relative to the search element.
 - `set_test_id_attribute()` accepts comma-separated names such as `data-pw,data-ti`.
+- Browser replies up to 256 MiB, including large screenshots and PDFs, no
+  longer close the WebSocket connection.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 
