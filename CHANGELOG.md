@@ -10,6 +10,15 @@ All notable user-facing changes to Rustwright are documented in this file.
   hosted browser endpoint: a complete `wss://` URL with a path and a query goes
   to `connect_over_cdp()` unchanged, and the token stays in an environment
   variable. Thanks to @laotoutou
+- Python pages now expose `local_storage` and `session_storage`. Browser contexts
+  support `new_page(background=True)`. Use
+  `content(include_shadow=True)` on pages and frames to include open shadow
+  roots. Both calls now return the doctype and the root element's HTML,
+  excluding comments outside the root. Screenshots support WebP on pages,
+  locators, and element handles.
+  WebSocket routes expose `protocols`, and web errors expose `location`.
+  Node also supports `browser.version()`, background pages, `page.content()`,
+  and WebP screenshots.
 
 ### Changed
 
@@ -184,6 +193,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 - `set_test_id_attribute()` accepts comma-separated names such as `data-pw,data-ti`.
 - Browser replies up to 256 MiB, including large screenshots and PDFs, no
   longer close the WebSocket connection.
+- Python's `page.bring_to_front()` now activates the tab even if the page overrides `window.focus()`.
+- Blocking service workers no longer causes a page error in sandboxed frames that deny access to the service worker API.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 
