@@ -44,6 +44,27 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- Frame navigation, reload and history traversal return `None` for a
+  `data:` URL in Python. Timeout messages identify the method that timed out.
+- `networkidle` waits for pending child frame requests until they finish or
+  the frame is removed.
+- In async Python, `wait_for_event("framenavigated")` and `expect_event()`
+  await asynchronous predicates and propagate errors raised by the predicate.
+- In async Python, you can check `info.is_done()` and await `info.value`
+  inside an `expect_navigation()` block.
+- URL waits follow the document that matched, even if the page navigates
+  again. Changing the URL fragment with `goto()` waits for the requested
+  load state.
+- Async Python waits for a URL, a navigation or a load state leave worker
+  threads free. Cancelling a wait releases its resources.
+- The `set_content()` timeout covers both writing the document and waiting
+  for it to load, including in a child frame.
+- Frame navigation waits follow frames across processes and end when the
+  frame is removed. Failed navigations report the browser error.
+- Reload and history traversal return the final response after redirects.
+  In Python, `response.all_headers()` can read headers that arrive after
+  the navigation completes.
+- Restoring a page from the browser cache completes the load wait.
 - Python: The local address behind `expose_function()`, `expose_binding()` and
   `route_web_socket()` now contains a random secret for each page.
 - Python API requests and `route.fetch()` follow redirects with Playwright's
@@ -125,6 +146,19 @@ All notable user-facing changes to Rustwright are documented in this file.
   they now run in the same order as on earlier Python versions.
 - Running `page.wait_for_selector()` and `page.evaluate()` together just after
   `page.goto()` no longer causes a false "Execution context was destroyed" error.
+- `go_back()` and `go_forward()` now wait for the page to load by default.
+  They also respect the load state you request.
+- `networkidle` counts requests from attached dedicated workers and ignores
+  open EventSource connections and requests from earlier documents. Each call
+  to `set_content()` starts a new 500 ms quiet period.
+- After `set_content()` returns at `commit` or `domcontentloaded`,
+  `wait_for_load_state("load")` now waits for images to finish loading.
+- `wait_for_load_state()` can return while a script is running if the
+  document has already reached the requested state.
+- In Python, `reload()` returns the response for the reloaded document, including
+  its status. It returns `None` when the document made no request.
+- In Rust and Node.js, `networkidle` now tracks pending requests in the
+  page and its frames. A second wait on an idle document returns immediately.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 

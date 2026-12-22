@@ -13112,7 +13112,7 @@ def wait_for_url_argument_validation_matches_playwright(page):
     )
     expect_error(lambda: page.wait_for_url(123, timeout=50), "'int' object is not callable", TypeError)
     expect_error(lambda: page.wait_for_url(True, timeout=50), "'bool' object is not callable", TypeError)
-    expect_error(lambda: page.wait_for_url(lambda url: False, timeout=50), "Timeout 50ms exceeded.")
+    expect_error(lambda: page.wait_for_url(lambda url: False, timeout=50), "Page.wait_for_url: Timeout 50ms exceeded.")
     expect_error(
         lambda: page.wait_for_url(lambda url: (_ for _ in ()).throw(ValueError("bad predicate")), timeout=50),
         "bad predicate",
@@ -13121,7 +13121,7 @@ def wait_for_url_argument_validation_matches_playwright(page):
 
     assert page.main_frame.wait_for_url(None, timeout=50) is None
     expect_error(lambda: page.main_frame.wait_for_url(123, timeout=50), "'int' object is not callable", TypeError)
-    expect_error(lambda: page.main_frame.wait_for_url(lambda url: False, timeout=50), "Timeout 50ms exceeded.")
+    expect_error(lambda: page.main_frame.wait_for_url(lambda url: False, timeout=50), "Frame.wait_for_url: Timeout 50ms exceeded.")
 
 
 @case
@@ -13360,11 +13360,11 @@ def set_content_and_load_state_timeout_messages_match_playwright(page):
 
     expect_timeout(
         lambda: page.wait_for_load_state("networkidle", timeout=50),
-        "Timeout 50ms exceeded.",
+        "Page.wait_for_load_state: Timeout 50ms exceeded.",
     )
     expect_timeout(
         lambda: page.main_frame.wait_for_load_state("networkidle", timeout=50),
-        "Timeout 50ms exceeded.",
+        "Frame.wait_for_load_state: Timeout 50ms exceeded.",
     )
 
 
@@ -14216,7 +14216,7 @@ def expect_navigation_timeout_message_matches_playwright(page):
         else:
             raise AssertionError(f"{label} expect_navigation unexpectedly succeeded")
 
-        assert first_line == "Timeout 50ms exceeded."
+        assert first_line == "Page.expect_navigation: Timeout 50ms exceeded."
 
 
 @case

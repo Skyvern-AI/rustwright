@@ -25,12 +25,9 @@ export declare class BrowserContext {
  * the call of `close()`.
  */
 export declare class NavigationWatcher {
-  /**
-   * The URL of the next navigation, also of one in the same document. `null` after
-   * `timeout` milliseconds with no navigation, and after `close()`. Fails when no further
-   * navigation can come, for example after the browser disconnected.
-   */
-  next(timeout: number): Promise<string | null>
+  current(): string
+  next(): Promise<string>
+  waitForState(state?: string | undefined | null): Promise<void>
   /** Stops the recording. The engine then drops the navigations that nobody read. */
   close(): void
 }
@@ -54,7 +51,7 @@ export declare class Page {
   goForward(waitUntil?: string | undefined | null, timeout?: number | undefined | null): Promise<string>
   waitForLoadState(state?: string | undefined | null, timeout?: number | undefined | null): Promise<void>
   /** Starts to record the navigations of the main frame. `waitForURL()` reads them. */
-  watchNavigations(): NavigationWatcher
+  watchNavigations(timeout?: number | undefined | null): NavigationWatcher
   click(selector: string, timeout?: number | undefined | null): Promise<void>
   fill(selector: string, value: string, timeout?: number | undefined | null): Promise<void>
   title(timeout?: number | undefined | null): Promise<string>

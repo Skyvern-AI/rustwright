@@ -1704,10 +1704,18 @@ mod tests {
         }
 
         fn exact_response(request_id: &str, url: &str, status: u16) -> Value {
+            let loader = format!("{request_id}-loader");
             json!({
-                "request_id": request_id,
-                "loader_id": format!("{request_id}-loader"),
-                "frame_id": null,
+                "request_id": loader,
+                "loader_id": loader,
+                "frame_id": "frame-main",
+                "redirect_hop": 0,
+                "request": {
+                    "request_id": loader, "loader_id": loader, "frame_id": "frame-main",
+                    "timestamp": null, "wall_time": null, "resource_type": "Document",
+                    "is_navigation_request": true, "url": url, "method": "GET", "headers": {},
+                    "post_data": null, "post_data_entries": null, "redirect_hop": 0, "timing": null
+                },
                 "resource_type": "Document",
                 "url": url,
                 "status": status,
@@ -1728,84 +1736,67 @@ mod tests {
             let page = Page {
                 inner: harness.page(),
             };
-            let responder = thread::spawn(move || match call {
-                Call::Goto | Call::GotoWithCancel => {
-                    harness.reply_next(
-                        "Page.navigate",
-                        json!({ "frameId": "frame-main", "loaderId": "goto-loader" }),
-                    );
-                    harness.emit(json!({
-                        "sessionId": "page-session",
-                        "method": "Network.responseReceived",
-                        "params": {
-                            "requestId": "goto",
-                            "loaderId": "goto-loader",
-                            "type": "Document",
-                            "response": {
-                                "url": "https://example.test/goto",
-                                "status": 200,
-                                "headers": {}
-                            }
+            let responder = thread::spawn(move || {
+                let (path, status) = match call {
+                    Call::Goto | Call::GotoWithCancel => {
+                        harness.reply_next(
+                            "Page.navigate",
+                            json!({ "frameId": "frame-main", "loaderId": "goto-loader" }),
+                        );
+                        ("goto", 200)
+                    }
+                    Call::Reload | Call::ReloadWithCancel => {
+                        harness.reply_next("Page.reload", json!({}));
+                        ("reload", 200)
+                    }
+                    _ => {
+                        let back =
+                            matches!(call, Call::Back | Call::BackWithCancel | Call::BackStatus);
+                        harness.reply_next(
+                            "Page.getNavigationHistory",
+                            json!({
+                                "currentIndex": 1,
+                                "entries": [
+                                    { "id": 1, "url": "https://example.test/back" },
+                                    { "id": 2, "url": "https://example.test/current" },
+                                    { "id": 3, "url": "https://example.test/forward" }
+                                ]
+                            }),
+                        );
+                        let cmd = harness.next_command("Page.navigateToHistoryEntry");
+                        assert_eq!(cmd["params"]["entryId"], if back { 1 } else { 3 });
+                        harness.reply(&cmd, json!({}));
+                        if back {
+                            ("back", 201)
+                        } else {
+                            ("forward", 202)
                         }
-                    }));
-                }
-                Call::Back | Call::BackWithCancel | Call::BackStatus => {
-                    harness.reply_next(
-                        "Page.getNavigationHistory",
-                        json!({
-                            "currentIndex": 1,
-                            "entries": [
-                                { "id": 1, "url": "https://example.test/back" },
-                                { "id": 2, "url": "https://example.test/current" }
-                            ]
-                        }),
-                    );
-                    harness.reply_next("Page.navigateToHistoryEntry", json!({}));
-                    harness.emit(json!({
-                        "sessionId": "page-session",
-                        "method": "Network.responseReceived",
-                        "params": {
-                            "requestId": "back",
-                            "loaderId": "back-loader",
-                            "type": "Document",
-                            "response": {
-                                "url": "https://example.test/back",
-                                "status": 201,
-                                "headers": {}
-                            }
-                        }
-                    }));
-                }
-                Call::Forward | Call::ForwardWithCancel | Call::ForwardStatus => {
-                    harness.reply_next(
-                        "Page.getNavigationHistory",
-                        json!({
-                            "currentIndex": 0,
-                            "entries": [
-                                { "id": 1, "url": "https://example.test/current" },
-                                { "id": 2, "url": "https://example.test/forward" }
-                            ]
-                        }),
-                    );
-                    harness.reply_next("Page.navigateToHistoryEntry", json!({}));
-                    harness.emit(json!({
-                        "sessionId": "page-session",
-                        "method": "Network.responseReceived",
-                        "params": {
-                            "requestId": "forward",
-                            "loaderId": "forward-loader",
-                            "type": "Document",
-                            "response": {
-                                "url": "https://example.test/forward",
-                                "status": 202,
-                                "headers": {}
-                            }
-                        }
-                    }));
-                }
-                Call::Reload | Call::ReloadWithCancel => {
-                    harness.reply_next("Page.reload", json!({}));
-                }
+                    }
+                };
+                let url = format!("https://example.test/{path}");
+                let loader = format!("{path}-loader");
+                harness.emit(json!({
+                    "sessionId": "page-session",
+                    "method": "Network.requestWillBeSent",
+                    "params": {
+                        "requestId": loader, "loaderId": loader, "frameId": "frame-main",
+                        "type": "Document", "documentURL": url,
+                        "request": { "url": url, "method": "GET", "headers": {} }
+                    }
+                }));
+                harness.emit(json!({
+                    "sessionId": "page-session",
+                    "method": "Network.responseReceived",
+                    "params": {
+                        "requestId": loader, "loaderId": loader, "frameId": "frame-main",
+                        "type": "Document", "response": { "url": url, "status": status, "headers": {} }
+                    }
+                }));
+                harness.emit(json!({
+                    "sessionId": "page-session",
+                    "method": "Page.frameNavigated",
+                    "params": { "frame": { "id": "frame-main", "loaderId": loader, "url": url } }
+                }));
             });
             let options = GotoOptions::default().wait_until("commit").timeout(1_000.0);
             let result = match call {

@@ -71,9 +71,10 @@ async function checkNavigation(browser) {
     await page.waitForLoadState('domcontentloaded');
     await page.waitForLoadState('networkidle');
     await page.waitForLoadState('commit');
-    // The quiet time of `networkidle` is part of the wait, so the limit applies to it.
+    await page.waitForLoadState('networkidle', { timeout: 100 });
+    await page.reload({ waitUntil: 'commit' });
     const noQuiet = await failureOf(page.waitForLoadState('networkidle', { timeout: 100 }));
-    check(isTimeout(noQuiet, 'page.waitForLoadState: Timeout 100ms exceeded.'), `the timeout must limit the quiet time of networkidle, got ${noQuiet && noQuiet.message}`);
+    check(isTimeout(noQuiet, 'page.waitForLoadState: Timeout 100ms exceeded.'), `the new document needs its own quiet time, got ${noQuiet && noQuiet.message}`);
     const badState = await failureOf(page.waitForLoadState('later'));
     check(badState && !(badState instanceof errors.TimeoutError) && badState.message.includes('load state must be'), 'an unknown load state must fail with a clear message');
 

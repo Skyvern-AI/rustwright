@@ -593,34 +593,20 @@ class Page {
     }
     const matches = urlMatcher(url);
     const limit = this._inner.navigationTimeout(timeoutOption(options));
-    const deadline = Date.now() + limit;
-    if (!matches(this.url())) {
-      const watcher = this._inner.watchNavigations();
-      try {
-        // The second check is after the start of the watcher, so no navigation is lost:
-        // `url()` has each navigation from before the watcher, and the watcher gives each
-        // later one.
-        let current = this.url();
-        while (!matches(current)) {
-          const left = deadline - Date.now();
-          // `next()` fails when no further navigation can come, and gives null after `left`.
-          current = left > 0 ? await addonCall(apiName, watcher.next(left)) : null;
-          if (current === null) throw timeoutError(apiName, limit);
-        }
-      } finally {
-        // The watcher costs work for each event of the browser, so it ends before the wait
-        // for the load state.
-        watcher.close();
+    let watcher;
+    try {
+      watcher = this._inner.watchNavigations(limit);
+      let current = watcher.current();
+      while (!matches(current)) {
+        current = await watcher.next();
       }
-    }
-    // A page always has a committed document.
-    if (waitUntil === 'commit') return;
-    const left = Math.max(1, deadline - Date.now());
-    await this._inner.waitForLoadState(waitUntil, left).catch((error) => {
+      await watcher.waitForState(waitUntil);
+    } catch (error) {
       const failure = fromAddon(error, apiName);
-      // The engine names the time that was left. The caller gave the whole limit.
       throw failure instanceof TimeoutError ? timeoutError(apiName, limit) : failure;
-    });
+    } finally {
+      if (watcher) watcher.close();
+    }
   }
 
   // Waits for `timeout` milliseconds. As in Playwright, a close of the page ends the wait

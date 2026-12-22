@@ -3607,8 +3607,6 @@ def _validate_wait_for_url_matcher(expected: Any, *, allow_none: bool = False) -
     expected("")
 
 
-def _wait_for_url_timeout_error(timeout_ms: float) -> TimeoutError:
-    return TimeoutError(f"Timeout {_format_timeout_value(timeout_ms)}ms exceeded.")
 
 
 def _method_timeout_error(method: str, timeout_ms: float) -> TimeoutError:
@@ -6783,6 +6781,7 @@ class Response(_EventEmitter):
     _page: Optional["Page"] = None
     _body_cache: Optional[bytes] = None
     _all_headers_raw: Optional[dict[str, str]] = field(default=None, repr=False)
+    _pending_headers: bool = field(default=False, repr=False)
     _headers_array_raw: Optional[list[dict[str, str]]] = field(default=None, repr=False)
     _all_headers_cache: dict[str, str] = field(default_factory=dict, repr=False)
     _headers_array_cache: list[dict[str, str]] = field(default_factory=list, repr=False)
@@ -6826,10 +6825,25 @@ class Response(_EventEmitter):
     def ok(self) -> bool:
         return self.status is None or 200 <= self.status <= 299
 
+    def _resolve_headers(self) -> None:
+        if not self._pending_headers or self._page is None or not self._request_id:
+            return
+        raw = _call(self._page._core.navigation_headers, self._request_id)
+        if raw is None:
+            return
+        payload = json.loads(raw)
+        headers = payload.get("all_headers")
+        if isinstance(headers, dict):
+            self._all_headers_cache = _lowercase_headers(_string_headers(headers))
+            self._headers_array_cache = _headers_array_from_text(payload.get("headers_text")) or _headers_array(headers)
+        self._pending_headers = False
+
     def all_headers(self) -> dict[str, str]:
+        self._resolve_headers()
         return dict(self._all_headers_cache or self.headers or {})
 
     def header_value(self, name: str) -> Optional[str]:
+        self._resolve_headers()
         wanted = name.lower()
         for key, value in (self._all_headers_cache or self.headers or {}).items():
             if key.lower() == wanted:
@@ -6837,13 +6851,15 @@ class Response(_EventEmitter):
         return None
 
     def header_values(self, name: str) -> list[str]:
+        self._resolve_headers()
         wanted = name.lower()
         if wanted == "set-cookie":
-            value = self.header_value(name)
+            value = self._all_headers_cache.get(wanted)
             return [] if value is None else value.split("\n")
         return [value for key, value in (self._all_headers_cache or self.headers or {}).items() if key.lower() == wanted]
 
     def headers_array(self) -> list[dict[str, str]]:
+        self._resolve_headers()
         return list(self._headers_array_cache)
 
     def _body_cache_was_populated(self) -> None:
@@ -6899,6 +6915,7 @@ class Response(_EventEmitter):
                 page._core.response_body,
                 self._request_id,
                 page._default_timeout if timeout_ms is None else timeout_ms,
+                **_action_cancel_kwargs(),
             )
         )
         self._set_body_from_payload(payload)
@@ -8340,6 +8357,7 @@ def _response_from_payload(page: "Page", payload: dict[str, Any], fallback_url: 
         remote_port=int(payload.get("remote_port")) if isinstance(payload.get("remote_port"), (int, float)) else None,
         _security_details=payload.get("security_details") if isinstance(payload.get("security_details"), dict) else None,
         _page=page,
+        _pending_headers=bool(payload.get("pending_headers")),
         _all_headers_raw=payload.get("all_headers") if isinstance(payload.get("all_headers"), dict) else None,
         _headers_array_raw=headers_array,
     )
@@ -8573,8 +8591,6 @@ def _network_event_from_payload(page: "Page", payload: dict[str, Any], kind: str
         event = page._adopt_request(event)
     else:
         raise Error(f"unsupported network event kind: {kind}")
-    if isinstance(event, Request):
-        page._note_network_lifecycle_event(kind, event)
     return event
 
 
@@ -9275,36 +9291,117 @@ _WebSocketObjectEventContextManager = _NativeEventContextManager
 _WorkerObjectEventContextManager = _NativeEventContextManager
 
 
-class _NavigationContextManager:
-    def __init__(self, page: "Page", wait: Callable[[Any], Any], frame: Optional["Frame"] = None):
-        self._page = page
-        self._wait = wait
-        self._frame = frame
-        self._waiter: Any = None
-        self._value: Any = _UNSET
+class _DocumentWait:
+    def __init__(self, owner, mode, state, timeout, url=None):
+        self.page = owner if isinstance(owner, Page) else owner._page
+        self.mode = mode
+        if mode == "event":
+            duration, self.display = _event_timeout_for_target(owner, timeout, method="Page.wait_for_event")
+            self.deadline = time.monotonic() + duration / 1000 if duration else None
+            self.watch = _call(owner._core.navigation_waiter, None, duration or 0, True)
+            self.state, self.expected = "commit", url
+            return
+        name = {"url": "wait_for_url", "state": "wait_for_load_state", "navigation": "expect_navigation"}[mode]
+        self.method = ("Page." if owner is self.page else "Frame.") + name
+        if mode == "url":
+            _validate_wait_for_url_matcher(url, allow_none=owner is not self.page)
+        self.state = _normalize_lifecycle_state(state, label="state", empty_means_load=True)
+        self.timeout = self.page._navigation_timeout(timeout)
+        if mode == "url":
+            _validate_url_glob(self.page._base_url, url)
+        self.expected = url
+        try:
+            frame_id = None if owner is self.page else owner._document_frame_id()
+            self.watch = _call(self.page._core.navigation_waiter, frame_id, self.timeout)
+        except Error as exc:
+            self.raise_error(exc)
 
-    def __enter__(self) -> "_NavigationContextManager":
-        frame_id = None
-        if self._frame is not None:
-            if self._frame._is_main:
-                frame_id = self._page._core.main_frame_id or self._page._main_frame_id_from_cdp()
+    def raise_error(self, exc):
+        if isinstance(exc, TimeoutError):
+            if self.mode == "event":
+                raise TimeoutError(_event_timeout_message("framenavigated", self.display)) from None
+            raise _method_timeout_error(self.method, self.timeout) from None
+        if self.mode == "navigation" and isinstance(exc, TargetClosedError):
+            raise TargetClosedError(f"{self.method}: {_TARGET_CLOSED_MESSAGE}") from None
+        if self.mode == "navigation" and str(exc) == "Frame was detached":
+            raise Error(f"{self.method}: Navigating frame was detached!") from None
+        if self.mode == "navigation" and type(exc) is Error and not str(exc).startswith(self.method + ":"):
+            raise Error(f"{self.method}: {exc}") from None
+        raise exc
+
+    def steps(self):
+        try:
+            if self.mode == "event":
+                while True:
+                    frame = self.page._frame_from_watched_navigation(json.loads((yield "event")))
+                    match = self.expected is None or self.expected(frame)
+                    if inspect.isawaitable(match):
+                        match = yield match
+                    if match:
+                        return frame
+            if self.mode == "navigation":
+                current = yield "next"
+            elif self.mode == "url":
+                current = self.watch.url or (yield "current")
             else:
-                frame_id = self._frame._frame_id
-            if not frame_id or self._frame._detached:
-                raise Error("Navigating frame was detached!")
-        self._waiter = self._page._core.navigation_waiter(frame_id)
+                current = None
+            if self.mode != "state":
+                while not _url_matches(self.page._base_url, self.expected, current):
+                    current = yield "next"
+            if self.mode == "navigation":
+                payload = json.loads((yield "response"))
+                return None if payload is None else _response_from_payload(self.page, payload)
+            yield "state"
+        finally:
+            self.watch.close()
+
+    def run(self):
+        steps = self.steps()
+        try:
+            op = next(steps)
+            while True:
+                op = steps.send(_call(self.watch.step, op, self.state, **_action_cancel_kwargs()))
+        except StopIteration as end:
+            return end.value
+        except Error as exc:
+            self.raise_error(exc)
+        finally:
+            steps.close()
+
+
+class _NavigationContextManager:
+    def __init__(self, frame, url, wait_until, timeout):
+        self._args = frame, "navigation", wait_until, timeout, url
+        self._value = _UNSET
+
+    def __enter__(self):
+        self._wait = _DocumentWait(*self._args)
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
-        waiter, self._waiter = self._waiter, None
+    def __exit__(self, exc_type, exc, tb):
         if exc_type is None:
-            self._value = self._wait(waiter)
+            self._value = self._wait.run()
+        else:
+            self._wait.watch.close()
 
     @property
     def value(self) -> Any:
         if self._value is _UNSET:
             raise Error("event value is not available until the context manager exits")
         return self._value
+
+
+def _remaining_navigation_ms(deadline, timeout_ms, method):
+    remaining = (deadline - time.monotonic()) * 1000
+    if remaining <= 0:
+        raise _method_timeout_error(method, timeout_ms)
+    return remaining
+
+
+class _FrameNavigationEvent(_NavigationContextManager):
+    def __init__(self, page, predicate, timeout):
+        self._args = page, "event", None, timeout, predicate
+        self._value = _UNSET
 
 
 class _ListenerEventContextManager:
@@ -15288,19 +15385,25 @@ class Frame(_EventEmitter):
                     raise TimeoutError(f"Frame.set_content:{message[len('Page.set_content:'):]}") from None
                 raise
             return
-        self.evaluate(
-            """(html) => {
-            document.open();
-            document.write(html);
-            document.close();
-            }""",
-            html,
-        )
-        if normalized_state != "commit":
-            try:
-                self.wait_for_load_state(normalized_state, timeout=timeout_ms)
-            except TimeoutError:
-                raise _method_timeout_error("Frame.set_content", timeout_ms) from None
+        deadline = time.monotonic() + (timeout_ms or 86_400_000) / 1000
+        frame_id = self._document_frame_id()
+        try:
+            _call(
+                self._page._core.set_content, html, normalized_state,
+                _remaining_navigation_ms(deadline, timeout_ms, "Frame.set_content"),
+                frame_id, **_action_cancel_kwargs(),
+            )
+        except TimeoutError:
+            raise _method_timeout_error("Frame.set_content", timeout_ms) from None
+
+    def _document_frame_id(self) -> Optional[str]:
+        if self._is_main:
+            return None
+        if self._frame_id is None:
+            _ = self._page.frames
+        if self._detached or self._frame_id is None:
+            raise Error("Frame was detached")
+        return self._frame_id
 
     def goto(
         self,
@@ -15330,39 +15433,28 @@ class Frame(_EventEmitter):
         if timeout_ms <= 0:
             timeout_ms = 24 * 60 * 60 * 1000
         deadline = time.monotonic() + (timeout_ms / 1000)
-        self._page._retain_navigation_response_bodies()
+        self._page._retain_navigation_response_bodies(deadline, timeout_ms)
         if self._frame_id is None:
             _ = self._page.frames
         if self._frame_id is None:
             raise Error("Frame.goto: frame is detached")
 
-        def wait_for_address(address: str) -> None:
-            # Frame URLs can include fragments that responses omit.
-            expected = address.partition("#")[0]
-            remaining = max(1.0, (deadline - time.monotonic()) * 1000)
-            self.wait_for_url(
-                lambda current: current.partition("#")[0] == expected,
-                timeout=remaining,
-                wait_until=normalized_state,
-            )
-
         try:
             target_scheme = url_parse.urlparse(target_url).scheme.lower()
         except ValueError:
             target_scheme = ""
-        if target_scheme in {"about", "data"}:
-            self.evaluate("(url) => { location.href = url; return true; }", target_url)
-            wait_for_address(target_url)
-            return None
         if target_scheme == "javascript":
             script = url_parse.unquote(target_url[len("javascript:") :])
             completion = None
             if script:
-                completion = self.evaluate(script)
+                completion = _decode_json_result_json(_call(
+                    self._page._core.evaluate_frame, self._frame_id, script, None,
+                    _remaining_navigation_ms(deadline, timeout_ms, "Frame.goto"), **_action_cancel_kwargs(),
+                ))
             if isinstance(completion, str):
                 self.set_content(
                     completion,
-                    timeout=max(1.0, (deadline - time.monotonic()) * 1000),
+                    timeout=_remaining_navigation_ms(deadline, timeout_ms, "Frame.goto"),
                     wait_until="commit",
                 )
             raise Error(f"Frame.goto: net::ERR_ABORTED at {target_url}")
@@ -15373,22 +15465,22 @@ class Frame(_EventEmitter):
                     self._page._core.goto_frame,
                     self._frame_id,
                     target_url,
-                    "commit",
-                    timeout_ms,
+                    normalized_state,
+                    _remaining_navigation_ms(deadline, timeout_ms, "Frame.goto"),
                     normalized_referer,
+                    **_action_cancel_kwargs(),
                 )
             )
         except Error as exc:
             message = str(exc).splitlines()[0]
+            if isinstance(exc, TimeoutError):
+                raise _method_timeout_error("Frame.goto", timeout_ms) from None
             if message.startswith("Protocol error (Page.navigate):"):
                 raise Error(f"Frame.goto: {message}") from None
             raise
-        if payload is None or target_url.lower().startswith(("about:", "data:")):
+        if payload is None or target_scheme in {"about", "data"}:
             return None
         response = _response_from_payload(self._page, payload, fallback_url=target_url)
-        if normalized_state != "commit":
-            # A frame can receive its response before the new document commits.
-            wait_for_address(response.url)
         return self._page._remember_navigation_response(response)
 
     def wait_for_url(
@@ -15398,56 +15490,10 @@ class Frame(_EventEmitter):
         timeout: Optional[float] = None,
         wait_until: Optional[str] = None,
     ) -> None:
-        _validate_wait_for_url_matcher(url, allow_none=True)
-        normalized_state = _normalize_lifecycle_state(
-            wait_until,
-            label="state",
-            empty_means_load=True,
-        )
-        timeout_ms = self._page._navigation_timeout(timeout)
-        if timeout_ms <= 0:
-            timeout_ms = 24 * 60 * 60 * 1000
-        deadline = time.monotonic() + (timeout_ms / 1000)
-        _validate_url_glob(self._page._base_url, url)
-        while time.monotonic() < deadline:
-            if _url_matches(self._page._base_url, url, self.url):
-                if normalized_state != "commit":
-                    remaining = max(1.0, (deadline - time.monotonic()) * 1000)
-                    if self._is_main:
-                        self._page._wait_for_document_state(normalized_state, timeout=remaining, timeout_label="frame URL")
-                    else:
-                        self.wait_for_load_state(normalized_state, timeout=remaining)
-                return
-            time.sleep(0.05)
-        raise _wait_for_url_timeout_error(timeout_ms)
+        _DocumentWait(self, "url", wait_until, timeout, url).run()
 
     def wait_for_load_state(self, state: str = "load", *, timeout: Optional[float] = None) -> None:
-        normalized_state = _normalize_lifecycle_state(
-            state,
-            label="state",
-            empty_means_load=True,
-        )
-        if self._is_main:
-            self._page.wait_for_load_state(normalized_state, timeout=timeout)
-            return
-        timeout_ms = self._page._navigation_timeout(timeout)
-        if timeout_ms <= 0:
-            timeout_ms = 24 * 60 * 60 * 1000
-        deadline = time.monotonic() + (timeout_ms / 1000)
-        while time.monotonic() < deadline:
-            ready_state = self.evaluate("() => document.readyState")
-            if normalized_state in {"commit", "domcontentloaded"} and ready_state in {"interactive", "complete"}:
-                return
-            if normalized_state == "networkidle" and ready_state == "complete":
-                try:
-                    self._page._wait_for_network_idle(deadline, timeout_label="frame load state")
-                except TimeoutError:
-                    raise _wait_for_url_timeout_error(timeout_ms) from None
-                return
-            if normalized_state == "load" and ready_state == "complete":
-                return
-            time.sleep(0.05)
-        raise _wait_for_url_timeout_error(timeout_ms)
+        _DocumentWait(self, "state", state, timeout).run()
 
     def wait_for_timeout(self, timeout: float) -> None:
         time.sleep(_normalize_wait_timeout(timeout, method="Frame.wait_for_timeout") / 1000)
@@ -16084,11 +16130,7 @@ class Frame(_EventEmitter):
         timeout: Optional[float] = None,
     ) -> _NavigationContextManager:
         _validate_url_glob(self._page._base_url, url, method="Frame.expect_navigation")
-        return _NavigationContextManager(
-            self._page,
-            lambda waiter: self._page._wait_for_navigation_response(self, waiter, url, wait_until, timeout),
-            frame=self,
-        )
+        return _NavigationContextManager(self, url, wait_until, timeout)
 
 
 class FrameLocator(_EventEmitter):
@@ -16268,7 +16310,6 @@ class Page:
         self._context_pageload_lock = threading.Lock()
         self._context_pageload_pending = False
         self._main_frame = Frame(self, name="", url="", is_main=True)
-        self._set_content_html_document_known: Optional[bool] = True
         self._frame_object_cache: dict[str, Frame] = {}
         self._frame_event_cache: dict[str, Frame] = {}
         self._network_history_lock = threading.RLock()
@@ -16287,10 +16328,6 @@ class Page:
         self._response_log_keys: set[tuple[Any, str, Any]] = set()
         self._navigation_responses: list[Response] = []
         self._fulfilled_route_bodies: dict[str, bytes] = {}
-        self._network_idle_active_requests: set[str] = set()
-        self._network_idle_condition = threading.Condition()
-        self._network_idle_last_activity = time.monotonic()
-        self._network_idle_tracked_events = {"request", "requestfinished", "requestfailed"}
         self._console_dispatch_condition = threading.Condition()
         self._console_dispatch_generation = 0
         self._routes: list[_RouteRegistration] = []
@@ -17089,23 +17126,6 @@ class Page:
                 continue
             break
 
-    def _history_response(self, payload: Optional[dict[str, Any]]) -> Optional[Response]:
-        if payload is None:
-            return None
-        if "cached_response_url" not in payload:
-            return _response_from_payload(self, payload, fallback_url=self.url)
-        current_url = payload["cached_response_url"]
-        if not current_url:
-            return None
-        current_key = current_url.rstrip("/") if current_url.startswith(("http://", "https://")) else current_url
-        with self._network_history_lock_for():
-            navigation_responses = list(self._navigation_responses)
-        for response in reversed(navigation_responses):
-            response_key = response.url.rstrip("/") if response.url.startswith(("http://", "https://")) else response.url
-            if response_key == current_key:
-                return self._record_response(response)
-        return None
-
     def _transfer_fulfilled_route_body_locked(self, response: Response) -> None:
         request_id = None if response._request_id is None else str(response._request_id)
         if request_id is None:
@@ -17159,15 +17179,16 @@ class Page:
                 }
             return response
 
-    def _retain_navigation_response_bodies(self) -> None:
+    def _retain_navigation_response_bodies(self, deadline, timeout_ms) -> None:
         with self._network_history_lock_for():
             responses = list(self._navigation_responses)
         for response in responses:
             with self._network_history_lock_for():
                 if response._body_cache is not None:
                     continue
+            remaining = _remaining_navigation_ms(deadline, timeout_ms, "Frame.goto")
             try:
-                response._cache_body(timeout_ms=250.0)
+                response._cache_body(timeout_ms=min(remaining, 250.0))
             except Exception:
                 pass
         self._prune_navigation_responses()
@@ -17244,17 +17265,16 @@ class Page:
             except (TypeError, ValueError):
                 continue
 
-    def _prepare_navigation(self, timeout_ms: float) -> float:
+    def _prepare_navigation(self, timeout: float) -> None:
         request_ids = self._navigation_response_request_ids()
-        started = time.monotonic()
         try:
-            payload = json.loads(_call(self._core.prepare_navigation, json.dumps(request_ids), timeout_ms))
+            payload = json.loads(
+                _call(self._core.prepare_navigation, json.dumps(request_ids), timeout, **_action_cancel_kwargs())
+            )
         except (Error, TypeError, ValueError):
+            _check_action_cancelled()
             payload = {}
         self._apply_retained_navigation_response_bodies(payload)
-        if timeout_ms == 0:
-            return 0
-        return max(1.0, timeout_ms - int((time.monotonic() - started) * 1000))
 
     def _uses_single_process_fallback(self) -> bool:
         browser = self._context._browser if self._context is not None else None
@@ -17290,6 +17310,7 @@ class Page:
             missing_type_error="Frame.goto() missing 1 required positional argument: 'url'",
         )
         navigation_timeout = _navigation_timeout_for_method(self, timeout, method="Page.goto")
+        deadline = time.monotonic() + (navigation_timeout or 86_400_000) / 1000
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Page.goto")
         normalized_referer = None
         if referer is not None:
@@ -17297,7 +17318,6 @@ class Page:
         target_url = self._resolve_url(url)
         self._mark_context_pageload_pending()
         self._mark_request_cookie_sync_required()
-        self._set_content_html_document_known = None
         call_id = self._trace_begin_action(
             "goto",
             {
@@ -17327,7 +17347,7 @@ class Page:
                 if lifecycle_event is not None
                 else None
             )
-            remaining = self._prepare_navigation(navigation_timeout)
+            self._prepare_navigation(_remaining_navigation_ms(deadline, navigation_timeout, "Page.goto"))
             response_cursor = self._network_log_cursor("response")
             try:
                 payload = json.loads(
@@ -17336,12 +17356,15 @@ class Page:
                         self._core.goto,
                         target_url,
                         normalized_state,
-                        remaining,
+                        _remaining_navigation_ms(deadline, navigation_timeout, "Page.goto"),
                         normalized_referer,
                         display_timeout_ms=navigation_timeout,
+                        **_action_cancel_kwargs(),
                     )
                 )
             except Error as exc:
+                if isinstance(exc, TimeoutError):
+                    raise
                 message = str(exc).splitlines()[0]
                 # A browser that names downloads in its navigate answer already made the
                 # core raise "Download is starting". Only for an older browser, the
@@ -17350,7 +17373,8 @@ class Page:
                     download_waiter is not None
                     and message.startswith("Page.goto: net::ERR_ABORTED")
                     and not self._core.navigate_answer_names_download()
-                    and self._download_started_for_url(download_waiter, target_url, timeout=1_000.0)
+                    and time.monotonic() < deadline
+                    and self._download_started_for_url(download_waiter, target_url, timeout=min(1_000.0, (deadline - time.monotonic()) * 1000))
                 ):
                     raise Error("Page.goto: Download is starting") from None
                 if self._crashed or (
@@ -17363,8 +17387,9 @@ class Page:
                     raise Error(f"Page.goto: {message}") from None
                 if message.startswith("Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE"):
                     request_url = target_url.partition("#")[0]
-                    deadline = time.monotonic() + 1.0
-                    while time.monotonic() < deadline:
+                    until = min(deadline, time.monotonic() + 1.0)
+                    while time.monotonic() < until:
+                        _check_action_cancelled()
                         for response in reversed(self._network_log_values_since("response", response_cursor)):
                             if (
                                 response.url == request_url
@@ -17381,7 +17406,7 @@ class Page:
                 self._wait_for_page_cdp_event_dispatch(
                     lifecycle_event,
                     lifecycle_generation,
-                    navigation_timeout,
+                    max(0.0, (deadline - time.monotonic()) * 1000),
                 )
             if payload is None or target_url.lower().startswith(("about:", "data:")):
                 if self._context is not None:
@@ -17421,147 +17446,7 @@ class Page:
         timeout: Optional[float] = None,
         wait_until: Optional[str] = None,
     ) -> Optional[Response]:
-        reload_timeout = _navigation_timeout_for_method(self, timeout, method="Page.reload")
-        normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Page.reload")
-        current_url = self.url.partition("#")[0]
-        try:
-            prior_time_origin = self.evaluate("() => performance.timeOrigin")
-        except Error:
-            prior_time_origin = None
-        self._mark_context_pageload_pending()
-        try:
-            remaining = self._prepare_navigation(reload_timeout)
-            self._set_content_html_document_known = None
-            waiter = self._core.network_event_waiter("response")
-        except BaseException:
-            self._clear_context_pageload_pending()
-            raise
-        try:
-            payload = json.loads(
-                _call_wait_with_playwright_timeout(
-                    "Page.reload", self._core.reload, "commit", remaining, display_timeout_ms=reload_timeout
-                )
-            )
-        except BaseException:
-            self._clear_context_pageload_pending()
-            raise
-        event = None
-        if payload is not None:
-            event = _response_from_payload(self, payload, fallback_url=current_url)
-        else:
-            try:
-                event = self._wait_for_network_event(
-                    "response",
-                    lambda response: response.url == current_url,
-                    timeout=reload_timeout,
-                    waiter=waiter,
-                )
-            except TimeoutError:
-                event = None
-        if normalized_state != "commit":
-            try:
-                self._wait_for_reload_document_state(normalized_state, prior_time_origin, reload_timeout)
-            except TimeoutError:
-                self._clear_context_pageload_pending()
-                raise _method_timeout_error("Page.reload", reload_timeout) from None
-        self._slow_mo()
-        if normalized_state not in {"commit", "domcontentloaded"}:
-            self._dispatch_context_pageload_if_pending()
-        if isinstance(event, Response):
-            return self._remember_navigation_response(event)
-        if payload is None:
-            return Response(url=self.url.partition("#")[0])
-        return self._remember_navigation_response(_response_from_payload(self, payload, fallback_url=current_url))
-
-    def _wait_for_document_state(
-        self,
-        wait_until: str,
-        *,
-        timeout: float,
-        prior_time_origin: Any = None,
-        timeout_label: str = "document",
-    ) -> None:
-        state = str(wait_until or "load")
-        if timeout <= 0:
-            timeout = 24 * 60 * 60 * 1000
-        deadline = time.monotonic() + (timeout / 1000)
-        while time.monotonic() < deadline:
-            remaining = max(1.0, (deadline - time.monotonic()) * 1000)
-            try:
-                snapshot = _decode_json_result_json(_call(
-                    self._core.evaluate,
-                    "() => ({readyState: document.readyState, timeOrigin: performance.timeOrigin})",
-                    None,
-                    min(250.0, remaining),
-                ))
-            except TargetClosedError:
-                raise
-            except Error:
-                _raise_if_owner_unavailable(self)
-                time.sleep(0.02)
-                continue
-            if not isinstance(snapshot, dict):
-                time.sleep(0.02)
-                continue
-            if prior_time_origin is not None and snapshot.get("timeOrigin") == prior_time_origin:
-                time.sleep(0.02)
-                continue
-            ready_state = snapshot.get("readyState")
-            if state == "domcontentloaded" and ready_state in {"interactive", "complete"}:
-                return
-            if ready_state == "complete" and state != "commit":
-                if state == "networkidle":
-                    self._wait_for_network_idle(deadline, timeout_label=timeout_label)
-                return
-            time.sleep(0.02)
-        raise TimeoutError(f"timed out waiting for {timeout_label} {state}")
-
-    def _network_idle_request_id(self, request: Request) -> Optional[str]:
-        request_id = getattr(request, "_request_id", None)
-        if not request_id:
-            return None
-        url = request.url or ""
-        if url.startswith(("about:", "data:", "blob:", "javascript:")):
-            return None
-        return str(request_id)
-
-    def _note_network_lifecycle_event(self, kind: str, request: Request) -> None:
-        if kind not in self._network_idle_tracked_events:
-            return
-        request_id = self._network_idle_request_id(request)
-        if request_id is None:
-            return
-        with self._network_idle_condition:
-            if kind == "request":
-                self._network_idle_active_requests.add(request_id)
-            else:
-                self._network_idle_active_requests.discard(request_id)
-            self._network_idle_last_activity = time.monotonic()
-            self._network_idle_condition.notify_all()
-
-    def _wait_for_network_idle(self, deadline: float, *, timeout_label: str) -> None:
-        idle_seconds = 0.5
-        with self._network_idle_condition:
-            while True:
-                _raise_if_owner_unavailable(self)
-                now = time.monotonic()
-                if now >= deadline:
-                    raise TimeoutError(f"timed out waiting for {timeout_label} networkidle")
-                if not self._network_idle_active_requests:
-                    idle_at = self._network_idle_last_activity + idle_seconds
-                    if now >= idle_at:
-                        return
-                    self._network_idle_condition.wait(timeout=min(deadline - now, idle_at - now, 0.05))
-                    continue
-                self._network_idle_condition.wait(timeout=min(deadline - now, 0.05))
-
-    def _wait_for_reload_document_state(self, wait_until: str, prior_time_origin: Any, timeout: float) -> None:
-        self._wait_for_document_state(
-            wait_until,
-            timeout=timeout,
-            prior_time_origin=prior_time_origin,
-            timeout_label="reload",
-        )
+        return self._navigate_document("Page.reload", self._core.reload, wait_until, timeout)
 
     def go_back(
         self,
@@ -17569,36 +17454,7 @@ class Page:
         timeout: Optional[float] = None,
         wait_until: Optional[str] = None,
     ) -> Optional[Response]:
-        navigation_timeout = _navigation_timeout_for_method(self, timeout, method="Page.go_back")
-        normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Page.go_back")
-        self._mark_context_pageload_pending()
-        try:
-            self._set_content_html_document_known = None
-            remaining = self._prepare_navigation(navigation_timeout)
-        except BaseException:
-            self._clear_context_pageload_pending()
-            raise
-        try:
-            payload = json.loads(
-                _call_wait_with_playwright_timeout(
-                    "Page.go_back",
-                    self._core.go_back,
-                    normalized_state,
-                    remaining,
-                    display_timeout_ms=navigation_timeout,
-                )
-            )
-        except Exception:
-            self._clear_context_pageload_pending()
-            raise
-        response = self._history_response(payload)
-        if response is None:
-            self._clear_context_pageload_pending()
-            return None
-        self._slow_mo()
-        if normalized_state not in {"commit", "domcontentloaded"}:
-            self._dispatch_context_pageload_if_pending()
-        return self._remember_navigation_response(response)
+        return self._navigate_document("Page.go_back", self._core.go_back, wait_until, timeout)
 
     def go_forward(
         self,
@@ -17606,36 +17462,31 @@ class Page:
         timeout: Optional[float] = None,
         wait_until: Optional[str] = None,
     ) -> Optional[Response]:
-        navigation_timeout = _navigation_timeout_for_method(self, timeout, method="Page.go_forward")
-        normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Page.go_forward")
+        return self._navigate_document("Page.go_forward", self._core.go_forward, wait_until, timeout)
+
+    def _navigate_document(self, method, command, wait_until, timeout):
+        limit = _navigation_timeout_for_method(self, timeout, method=method)
+        state = _normalize_lifecycle_state(wait_until, label="wait_until", method=method)
+        deadline = time.monotonic() + (limit or 86_400_000) / 1000
         self._mark_context_pageload_pending()
         try:
-            remaining = self._prepare_navigation(navigation_timeout)
-            self._set_content_html_document_known = None
-        except BaseException:
+            self._prepare_navigation(_remaining_navigation_ms(deadline, limit, method))
+            remaining = _remaining_navigation_ms(deadline, limit, method)
+            payload = json.loads(_call(command, state, remaining, **_action_cancel_kwargs()))
+        except BaseException as exc:
             self._clear_context_pageload_pending()
+            if isinstance(exc, TimeoutError):
+                raise _copy_wire_error_metadata(exc, _method_timeout_error(method, limit)) from None
             raise
-        try:
-            payload = json.loads(
-                _call_wait_with_playwright_timeout(
-                    "Page.go_forward",
-                    self._core.go_forward,
-                    normalized_state,
-                    remaining,
-                    display_timeout_ms=navigation_timeout,
-                )
-            )
-        except Exception:
-            self._clear_context_pageload_pending()
-            raise
-        response = self._history_response(payload)
-        if response is None:
+        if payload is None and method != "Page.reload":
             self._clear_context_pageload_pending()
             return None
         self._slow_mo()
-        if normalized_state not in {"commit", "domcontentloaded"}:
+        if state not in {"commit", "domcontentloaded"}:
             self._dispatch_context_pageload_if_pending()
-        return self._remember_navigation_response(response)
+        if payload is None:
+            return None
+        return self._remember_navigation_response(_response_from_payload(self, payload))
 
     def wait_for_url(
         self,
@@ -17644,31 +17495,7 @@ class Page:
         timeout: Optional[float] = None,
         wait_until: Optional[str] = None,
     ) -> None:
-        _validate_wait_for_url_matcher(url)
-        normalized_state = _normalize_lifecycle_state(
-            wait_until,
-            label="state",
-            empty_means_load=True,
-        )
-        timeout_ms = self._navigation_timeout(timeout)
-        if timeout_ms <= 0:
-            timeout_ms = 24 * 60 * 60 * 1000
-        deadline = time.monotonic() + (timeout_ms / 1000)
-        _validate_url_glob(self._base_url, url)
-        while time.monotonic() < deadline:
-            remaining = max(1.0, (deadline - time.monotonic()) * 1000)
-            try:
-                current = _call(self._core.url, min(250.0, remaining))
-            except TimeoutError:
-                time.sleep(0.02)
-                continue
-            if _url_matches(self._base_url, url, current):
-                if normalized_state != "commit":
-                    remaining = max(1.0, (deadline - time.monotonic()) * 1000)
-                    self._wait_for_document_state(normalized_state, timeout=remaining, timeout_label="URL")
-                return
-            time.sleep(0.05)
-        raise _wait_for_url_timeout_error(timeout_ms)
+        _DocumentWait(self, "url", wait_until, timeout, url).run()
 
     def _wait_for_network_event(
         self,
@@ -17693,51 +17520,6 @@ class Page:
             method=method,
             state={} if log_sequence is None else {"log_sequence": log_sequence},
         )
-
-    def _next_navigation(
-        self, waiter: Any, deadline: Optional[float], display: str, *, use_close_reason: bool = False
-    ) -> dict[str, Any]:
-        while True:
-            _raise_if_owner_unavailable(self, use_close_reason=use_close_reason)
-            remaining = _event_remaining_ms("framenavigated", display, deadline)
-            try:
-                return json.loads(_call(waiter.wait, _event_wait_step(remaining, self)))
-            except TimeoutError:
-                if use_close_reason:
-                    _handle_event_wait_timeout(self, "framenavigated", display, deadline)
-            except Error:
-                _raise_if_owner_unavailable(self, use_close_reason=use_close_reason)
-                raise
-
-    def _wait_for_navigation_response(
-        self, target: Frame, waiter: Any, matcher: Any, wait_until: Optional[str], timeout: Optional[float]
-    ) -> Optional[Response]:
-        timeout_ms = self._navigation_timeout(timeout)
-        deadline, display = _event_deadline_for_target(self, timeout_ms, method="Page.expect_navigation")
-
-        try:
-            while True:
-                params = self._next_navigation(waiter, deadline, display)
-                frame = params.get("frame")
-                if _url_matches(self._base_url, matcher, (frame or params)["url"]):
-                    break
-            if wait_until != "commit":
-                remaining = _event_remaining_ms("framenavigated", display, deadline) if deadline is not None else 0
-                try:
-                    target.wait_for_load_state(wait_until or "load", timeout=remaining)
-                except Error:
-                    _call(waiter.check_frame)
-                    raise
-            if frame is None:
-                return None
-            response_timeout = 0 if deadline is None else max(1_000.0, (deadline - time.monotonic()) * 1000)
-            payload = json.loads(_call(waiter.response, frame["loaderId"], response_timeout))
-            return None if payload is None else _response_from_payload(self, payload)
-        except Error as exc:
-            _raise_if_owner_unavailable(self)
-            if isinstance(exc, TimeoutError):
-                raise _wait_for_url_timeout_error(timeout_ms) from None
-            raise
 
     def expect_request(
         self,
@@ -17832,8 +17614,7 @@ class Page:
 
     def _download_started_for_url(self, waiter: Any, url: str, *, timeout: float) -> bool:
         deadline = time.monotonic() + (timeout / 1000)
-        while time.monotonic() < deadline:
-            remaining = max(1.0, (deadline - time.monotonic()) * 1000)
+        while (remaining := (deadline - time.monotonic()) * 1000) > 0:
             try:
                 payload = json.loads(_call(waiter.wait, remaining))
             except TimeoutError:
@@ -18369,20 +18150,25 @@ class Page:
             reject_on_close=reject_on_close,
         )
 
-    def _wait_for_frame_navigated_event(
-        self,
-        predicate: Any = None,
-        *,
-        timeout: Optional[float] = None,
-        waiter: Any = None,
-    ) -> Frame:
-        deadline, timeout_display = _event_deadline_for_target(self, timeout, method="Page.wait_for_event")
-        waiter = waiter or self._core.navigation_waiter(None)
-        while True:
-            payload = self._next_navigation(waiter, deadline, timeout_display, use_close_reason=True)
-            frame = self._frame_from_navigated_payload(payload)
-            if predicate is None or predicate(frame):
-                return frame
+    def _frame_from_watched_navigation(self, event):
+        info = event["frame"]
+        if not info["parentId"]:
+            return self._frame_from_navigated_payload(event)
+        frame_id = info["id"]
+        frame = self._frame_event_cache.get(frame_id)
+        if frame is None:
+            frame = next((f for f in self._frame_object_cache.values() if f._frame_id == frame_id), None)
+        if frame is None:
+            frame = Frame(self, frame_id=frame_id)
+        frame._name, frame._url = info["name"], info["url"]
+        if event["detached"]:
+            parent_id = info["parentId"]
+            if parent_id == (self.main_frame._frame_id or self._core.main_frame_id):
+                frame._bound_parent = self.main_frame
+            elif frame._bound_parent is None:
+                frame._bound_parent = self._frame_event_cache.get(parent_id) or Frame(self, frame_id=parent_id)
+            frame._detached = True
+        return frame
 
     def wait_for_event(
         self,
@@ -18424,7 +18210,7 @@ class Page:
         if event == "domcontentloaded":
             return self._wait_for_page_cdp_event("Page.domContentEventFired", predicate, timeout=timeout)
         if event == "framenavigated":
-            return self._wait_for_frame_navigated_event(predicate, timeout=timeout)
+            return _DocumentWait(self, "event", None, timeout, predicate).run()
         if event == "frameattached":
             return self._wait_for_frame_lifecycle_event("frameattached", "Page.frameAttached", predicate, timeout=timeout)
         if event == "framedetached":
@@ -18475,10 +18261,7 @@ class Page:
         if event == "domcontentloaded":
             return _event_context_manager(self, "domcontentloaded", predicate, timeout)
         if event == "framenavigated":
-            return _NavigationContextManager(
-                self,
-                lambda waiter: self._wait_for_frame_navigated_event(predicate, timeout=timeout, waiter=waiter),
-            )
+            return _FrameNavigationEvent(self, predicate, timeout)
         if event == "frameattached":
             return _event_context_manager(self, event, predicate, timeout)
         if event == "framedetached":
@@ -18845,24 +18628,7 @@ class Page:
         *,
         timeout: Optional[float] = None,
     ) -> None:
-        normalized_state = _normalize_lifecycle_state(
-            state,
-            label="state",
-            empty_means_load=True,
-        )
-        if normalized_state == "commit":
-            return
-        timeout_ms = self._navigation_timeout(timeout)
-        if timeout_ms <= 0:
-            timeout_ms = 24 * 60 * 60 * 1000
-        try:
-            self._wait_for_document_state(
-                normalized_state,
-                timeout=timeout_ms,
-                timeout_label="load state",
-            )
-        except TimeoutError:
-            raise _wait_for_url_timeout_error(timeout_ms) from None
+        _DocumentWait(self, "state", state, timeout).run()
 
     def set_content(
         self,
@@ -18882,70 +18648,20 @@ class Page:
         if timeout_ms <= 0:
             timeout_ms = 24 * 60 * 60 * 1000
         self._mark_request_cookie_sync_required()
-        if (
-            normalized_state == "commit"
-            and self._set_content_html_document_known is True
-            and self._slow_mo_ms <= 0
-            and (self._context is None or not self._context.tracing._recording)
-        ):
-            _call_wait_with_playwright_timeout("Page.set_content", self._core.set_content, html, timeout_ms)
-            self._set_content_html_document_known = True
-            return
         trace_params = None
         if self._context is not None and self._context.tracing._recording:
             trace_params = {"html": html, "timeout": timeout_ms, "waitUntil": normalized_state}
         call_id = self._trace_begin_action("setContent", trace_params)
         try:
-            deadline = time.monotonic() + (timeout_ms / 1000)
-            content_type = None
-            if self._set_content_html_document_known is True:
-                content_type = "text/html"
-            else:
-                try:
-                    content_type_result = _call(
-                        self._core.evaluate,
-                        "() => document.contentType",
-                        None,
-                        timeout_ms,
-                    )
-                    content_type = _decode_json_result_json(content_type_result)
-                except Exception:
-                    content_type = None
-                if isinstance(content_type, str):
-                    self._set_content_html_document_known = content_type.lower() in {
-                        "text/html",
-                        "application/xhtml+xml",
-                    }
-            waiter = None if normalized_state == "commit" else self._core.navigation_waiter(None)
-            if isinstance(content_type, str) and content_type.lower() not in {"text/html", "application/xhtml+xml"}:
-                _call_with_method_prefix(
-                    "Page.set_content",
-                    self._core.evaluate,
-                    """html => {
-                    document.open();
-                    document.write(html);
-                    document.close();
-                    }""",
-                    json.dumps(html),
-                    timeout_ms,
-                )
-                self._set_content_html_document_known = False
-            else:
-                _call_wait_with_playwright_timeout("Page.set_content", self._core.set_content, html, timeout_ms)
-                self._set_content_html_document_known = True
-            if waiter is not None:
-                remaining = max(1.0, (deadline - time.monotonic()) * 1000)
-                try:
-                    if not _call(waiter.wait_for_opened_document, normalized_state, remaining):
-                        remaining = max(1.0, (deadline - time.monotonic()) * 1000)
-                        self._wait_for_document_state(normalized_state, timeout=remaining, timeout_label="set_content")
-                    elif normalized_state == "networkidle":
-                        self._wait_for_network_idle(deadline, timeout_label="set_content")
-                except TimeoutError:
-                    raise _method_timeout_error("Page.set_content", timeout_ms) from None
+            _call_with_method_prefix(
+                "Page.set_content", self._core.set_content, html, normalized_state, timeout_ms,
+                **_action_cancel_kwargs(),
+            )
             self._slow_mo()
         except Exception as exc:
             self._trace_end_action(call_id, error=exc)
+            if isinstance(exc, TimeoutError):
+                raise _method_timeout_error("Page.set_content", timeout_ms) from None
             raise
         self._trace_end_action(call_id)
 
@@ -20956,7 +20672,7 @@ class Page:
         timeout: Optional[float] = None,
     ) -> _NavigationContextManager:
         _validate_url_glob(self._base_url, url, method="Page.expect_navigation")
-        return self.main_frame.expect_navigation(url=url, wait_until=wait_until, timeout=timeout)
+        return _NavigationContextManager(self, url, wait_until, timeout)
 
     def _start_video_recording(
         self,
@@ -22004,16 +21720,10 @@ class Page:
         except (TypeError, ValueError):
             dropped_count = 0
         warnings.warn(
-            f"rustwright page event stream overflow: dropped {dropped_count} event(s); "
-            "network-idle bookkeeping was resynchronized",
+            f"rustwright page event stream overflow: dropped {dropped_count} event(s)",
             RuntimeWarning,
             stacklevel=2,
         )
-        with self._network_idle_condition:
-            self._network_idle_active_requests.clear()
-            self._network_idle_last_activity = time.monotonic()
-            self._network_idle_condition.notify_all()
-        # Retained dialog openings follow overflow and use ownership-aware dispatch.
 
     def _handle_observation_event(
         self,
@@ -22049,13 +21759,7 @@ class Page:
         else:
             value = _request_from_payload(payload, self) or Request(url="", _page=self)
             value = self._adopt_request(value)
-        self._dispatch_network_value(event, value)
-
-    def _dispatch_network_value(self, event: str, value: Request | Response) -> None:
-        if isinstance(value, Request):
-            self._note_network_lifecycle_event(event, value)
         self._dispatch_event_handlers(event, value)
-
 
     def _handle_console_event(
         self,

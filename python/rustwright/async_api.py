@@ -16,6 +16,8 @@ from typing import Any, Callable, Optional, Type, Union
 from . import _bind_exports, _rustwright
 from .sync_api import (
     _ACTION_CANCELLATION,
+    _DocumentWait,
+    _NavigationContextManager,
     APIRequest as SyncAPIRequest,
     APIRequestContext as SyncAPIRequestContext,
     APIResponse as SyncAPIResponse,
@@ -91,6 +93,7 @@ from .sync_api import (
     _update_sync_cleanup_complete,
     _method_timeout_error,
     _navigation_timeout_for_method,
+    _remaining_navigation_ms,
     _normalize_action_boolean,
     _normalize_lifecycle_state,
     _normalize_path_arg,
@@ -686,20 +689,79 @@ def _unwrap_async_arg(value: Any) -> Any:
     return value
 
 
+async def _start_document_wait(owner, *args):
+    if isinstance(owner, SyncFrame) and not owner._is_main and owner._frame_id is None:
+        return await _run_sync_call(_DocumentWait, owner, *args)
+    return _DocumentWait(owner, *args)
+
+
+async def _await_document(wait, mapper=None):
+    steps = wait.steps()
+    try:
+        op = next(steps)
+        while True:
+            if inspect.isawaitable(op):
+                if wait.deadline is None:
+                    result = await op
+                else:
+                    task = asyncio.ensure_future(op)
+                    try:
+                        done, _ = await asyncio.wait([task], timeout=wait.deadline - time.monotonic())
+                        if not done:
+                            wait.raise_error(TimeoutError())
+                        result = task.result()
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+            else:
+                try:
+                    result = await _await_native(wait.watch.step_async(op, wait.state))
+                except Error as exc:
+                    wait.raise_error(exc)
+            op = steps.send(result)
+    except StopIteration as end:
+        return mapper(end.value) if mapper else end.value
+    finally:
+        steps.close()
+
+
 class _AsyncEventContextManager:
     def __init__(self, sync_manager: Any, value_mapper: Any = None):
         self._sync_manager = sync_manager
         self._value_mapper = value_mapper
+        self._task = None
 
     async def __aenter__(self) -> "_AsyncEventContextManager":
-        await _run_sync_call(self._sync_manager.__enter__)
+        if isinstance(self._sync_manager, _NavigationContextManager):
+            wait = self._sync_manager._wait = await _start_document_wait(*self._sync_manager._args)
+            self._task = asyncio.create_task(_await_document(wait, self._value_mapper))
+        else:
+            await _run_sync_call(self._sync_manager.__enter__)
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
-        await _run_sync_call(self._sync_manager.__exit__, exc_type, exc, tb)
+        if self._task is None:
+            await _run_sync_call(self._sync_manager.__exit__, exc_type, exc, tb)
+        else:
+            try:
+                if exc_type is None:
+                    await self._task
+                else:
+                    self._task.cancel()
+                    await asyncio.gather(self._task, return_exceptions=True)
+            finally:
+                self._sync_manager._wait.watch.close()
+
+    def is_done(self) -> bool:
+        return self._task is not None and self._task.done()
 
     @property
     def value(self) -> Any:
+        if self._task is not None:
+            if not self._task.done():
+                return self._task
+            return _awaitable_event_context_value(self._task.result())
         value = self._sync_manager.value
         mapped = self._value_mapper(value) if self._value_mapper else value
         return _awaitable_event_context_value(mapped)
@@ -758,6 +820,9 @@ async def _run_sync_action(
         cancellation.cancel()
         raise
     except TimeoutError as exc:
+        # These methods already report the effective navigation timeout.
+        if getattr(action_func, "__name__", "") in {"goto", "go_back", "go_forward", "reload", "set_content"}:
+            raise
         raw_timeout = _async_wait_default_timeout(sync_owner) if timeout is None else timeout
         message = _rewrite_sliced_wait_timeout_message(str(exc), raw_timeout)
         if message == str(exc):
@@ -1475,6 +1540,8 @@ def _wrap_async_event_predicate(event: str, predicate: Any = None, owner: Any = 
     if predicate is None or not callable(predicate):
         return predicate
 
+    if event == "framenavigated":
+        return lambda frame: predicate(_wrap_async_frame(frame))
     owner_loop = getattr(owner, "_loop", None)
 
     def wrapper(value: Any) -> bool:
@@ -3051,8 +3118,8 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         referer: Optional[str] = None,
     ) -> Optional["AsyncResponse"]:
         if not _native_page_hot_path_supported(self._sync):
-            response = await _run_sync_call(
-                self._sync.goto,
+            response = await _run_sync_action(
+                self._sync, self._sync.goto,
                 url,
                 timeout=timeout,
                 wait_until=wait_until,
@@ -3075,8 +3142,8 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         target = self._sync._resolve_url(target)
         self._sync._mark_context_pageload_pending()
         self._sync._mark_request_cookie_sync_required()
-        remaining = await _run_sync_call(self._sync._prepare_navigation, navigation_timeout)
-        self._sync._set_content_html_document_known = None
+        deadline = time.monotonic() + (navigation_timeout or 86_400_000) / 1000
+        await _run_sync_action(self._sync, self._sync._prepare_navigation, timeout=navigation_timeout)
         download_waiter = (
             await _run_sync_call(self._sync._download_event_waiter)
             if target.lower().startswith(("http://", "https://"))
@@ -3089,7 +3156,7 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
                     self._sync._core.goto_async(
                         target,
                         normalized_state,
-                        remaining,
+                        _remaining_navigation_ms(deadline, navigation_timeout, "Page.goto"),
                         normalized_referer,
                     ),
                 )
@@ -3109,7 +3176,7 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
                     self._sync._download_started_for_url,
                     download_waiter,
                     target,
-                    timeout=1_000.0,
+                    timeout=min(1_000.0, (deadline - time.monotonic()) * 1000),
                 )
             ):
                 raise Error("Page.goto: Download is starting") from None
@@ -3134,7 +3201,10 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         return _wrap_async_response(response)
 
     async def wait_for_load_state(self, state: Optional[str] = None, *, timeout: Optional[float] = None) -> None:
-        await _run_sync_wait_sliced(self._sync, self._sync.wait_for_load_state, "load" if state is None else state, timeout=timeout)
+        await _await_document(await _start_document_wait(self._sync, "state", state, timeout))
+
+    async def wait_for_url(self, url: Any, *, wait_until: Optional[str] = None, timeout: Optional[float] = None) -> None:
+        await _await_document(await _start_document_wait(self._sync, "url", wait_until, timeout, url))
 
     async def evaluate(self, expression: str, arg: Any = None) -> Any:
         if not _native_page_hot_path_supported(self._sync):
@@ -3469,6 +3539,9 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         )
 
     async def wait_for_event(self, event: str, predicate: Any = None, *, timeout: Optional[float] = None) -> Any:
+        if event == "framenavigated":
+            match = _wrap_async_event_predicate(event, predicate, self)
+            return await _await_document(_DocumentWait(self._sync, "event", None, timeout, match), _wrap_async_frame)
         value = await _run_sync_call(
             self._sync.wait_for_event,
             event,
@@ -3812,7 +3885,10 @@ class AsyncFrame(_AsyncFrameGeneratedMixin, _AsyncWrapper):
         return AsyncLocator(self._sync.get_by_title(text, exact=bool(exact) if exact is not None else False))
 
     async def wait_for_load_state(self, state: Optional[str] = None, *, timeout: Optional[float] = None) -> None:
-        await _run_sync_wait_sliced(self._sync, self._sync.wait_for_load_state, "load" if state is None else state, timeout=timeout)
+        await _await_document(await _start_document_wait(self._sync, "state", state, timeout))
+
+    async def wait_for_url(self, url: Any, *, wait_until: Optional[str] = None, timeout: Optional[float] = None) -> None:
+        await _await_document(await _start_document_wait(self._sync, "url", wait_until, timeout, url))
 
     def is_detached(self) -> bool:
         return self._sync.is_detached()

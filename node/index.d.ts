@@ -165,8 +165,8 @@ export class Page {
   goBack(options?: NavigationOptions): Promise<unknown | null>;
   goForward(options?: NavigationOptions): Promise<unknown | null>;
   /**
-   * The default state is 'load'. 'commit' resolves at once. 'networkidle' is the load and then
-   * 500 ms; this call does not look at the requests that are open.
+   * The default state is 'load'. 'networkidle' waits for 500 ms without pending
+   * requests in the page and its frames. Open EventSource connections are excluded.
    */
   waitForLoadState(state?: NavigationOptions['waitUntil'], options?: ActionOptions): Promise<void>;
   /** Waits until the main frame has a URL that matches, and then for the load state. */

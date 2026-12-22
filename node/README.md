@@ -110,9 +110,9 @@ that gets a `URL`. `waitForURL()` stops with an error when the page closes or
 crashes before a URL matches. `waitForTimeout()` stops with an error when this
 package closes the page, its context, or its browser.
 
-`waitForLoadState('networkidle')` waits for the load and then 500 ms. It does
-not look at the requests that are open. `goto()` with
-`waitUntil: 'networkidle'` does.
+`waitForLoadState('networkidle')` waits until the page and its frames have
+had no pending requests for 500 ms. Open EventSource connections do not
+delay the wait. A second wait on the same idle document returns immediately.
 
 `connectOverCDP()` takes the options `headers`, `timeout`, and `slowMo`.
 `launch()` also takes `slowMo`: Rustwright then waits that number of

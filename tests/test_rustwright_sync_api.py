@@ -6517,25 +6517,25 @@ def test_goto_wait_until_networkidle_waits_for_fetch(page, http_server):
 
 def test_wait_for_load_state_networkidle_times_out_during_post_load_fetch(page, http_server):
     page.goto(f"{http_server}/empty")
-    page.evaluate(
-        """() => {
-        document.body.innerHTML = `<button id="go">go</button>`;
+    page.set_content("""<button id="go">go</button><script>
         document.querySelector("#go").onclick = async () => {
           document.body.dataset.fetchDone = "pending";
           await fetch("/slow-timeout");
           document.body.dataset.fetchDone = "yes";
         };
-    }"""
-    )
-    started = time.monotonic()
-    page.click("#go")
+        window.onload = () => document.querySelector("#go").click();
+    </script>""")
     page.wait_for_function("() => document.body.dataset.fetchDone === 'pending'", timeout=500)
+    started = time.monotonic()
     with pytest.raises(TimeoutError):
         page.wait_for_load_state("networkidle", timeout=800)
     elapsed = time.monotonic() - started
 
     assert elapsed >= 0.7
     assert page.evaluate("() => document.body.dataset.fetchDone") == "pending"
+    page.set_content("<main>replacement</main>", wait_until="networkidle")
+    page.evaluate("() => { void fetch('/slow-timeout'); }")
+    page.wait_for_load_state("networkidle", timeout=100)
 
 
 def test_navigation_lifecycle_state_validation(page):
@@ -6683,6 +6683,23 @@ def test_page_framenavigated_event_for_document_and_hash_navigation(page, http_s
     assert same_document_info.value.page is page
     assert same_document_info.value.url.endswith("#target")
     wait_until(lambda: any(url.endswith("#target") for url in seen))
+
+
+def test_framenavigated_preserves_a_child_removed_before_context_exit(page):
+    page.set_content('<iframe name="gone"></iframe>')
+    with page.expect_event("framenavigated", timeout=3_000) as info:
+        page.evaluate("""async () => {
+          const child = document.querySelector('iframe');
+          const loaded = new Promise(resolve => child.addEventListener('load', resolve, {once: true}));
+          child.srcdoc = '<main>ready</main>';
+          await loaded;
+          child.remove();
+        }""")
+    frame = info.value
+    assert frame.name == "gone"
+    assert frame.url == "about:srcdoc"
+    assert frame.parent_frame is page.main_frame
+    assert frame.is_detached()
 
 
 def test_page_frameattached_and_framedetached_events(page):
@@ -9370,8 +9387,6 @@ def test_event_pump_overflow_warns_and_reconciles_bookkeeping_without_browser(as
         core = _LifecycleCore()
         page = Page(core, _start_event_pump=not async_mode)
         wrapper = AsyncPage(page) if async_mode else None
-        page._network_idle_active_requests.add("request-1")
-        page._network_idle_last_activity = 0.0
         actions_at_listener = []
 
         def listener(dialog):
@@ -9402,8 +9417,6 @@ def test_event_pump_overflow_warns_and_reconciles_bookkeeping_without_browser(as
                 else:
                     await asyncio.to_thread(page._event_pump_thread.join, 2)
                     assert not page._event_pump_thread.is_alive()
-            assert page._network_idle_active_requests == set()
-            assert page._network_idle_last_activity > 0
             assert actions_at_listener == ([[]] if owned else [])
             assert core.dialog_actions == [owned]
         finally:
@@ -25939,7 +25952,7 @@ def test_page_goto_crash_url_maps_aborted_without_crash_listener(monkeypatch, as
     monkeypatch.setattr(Page, "_trace_begin_action", lambda _self, *_args, **_kwargs: None)
     monkeypatch.setattr(Page, "_trace_end_action", lambda _self, *_args, **_kwargs: None)
     monkeypatch.setattr(Page, "_page_cdp_event_generation", lambda _self, *_args: None)
-    monkeypatch.setattr(Page, "_prepare_navigation", lambda _self, timeout_ms: timeout_ms)
+    monkeypatch.setattr(Page, "_prepare_navigation", lambda _self, timeout: None)
     monkeypatch.setattr(Page, "_clear_context_pageload_pending", lambda _self: None)
     monkeypatch.setattr(Page, "_download_event_waiter", lambda _self: None)
     monkeypatch.setattr(Page, "_slow_mo", lambda _self: None)
@@ -26257,7 +26270,7 @@ def test_wait_for_url_argument_validation_matches_playwright(page):
     )
     expect_error(lambda: page.wait_for_url(123, timeout=50), "'int' object is not callable", TypeError)
     expect_error(lambda: page.wait_for_url(True, timeout=50), "'bool' object is not callable", TypeError)
-    expect_error(lambda: page.wait_for_url(lambda url: False, timeout=50), "Timeout 50ms exceeded.", TimeoutError)
+    expect_error(lambda: page.wait_for_url(lambda url: False, timeout=50), "Page.wait_for_url: Timeout 50ms exceeded.", TimeoutError)
     expect_error(
         lambda: page.wait_for_url(lambda url: (_ for _ in ()).throw(ValueError("bad predicate")), timeout=50),
         "bad predicate",
@@ -26266,7 +26279,7 @@ def test_wait_for_url_argument_validation_matches_playwright(page):
 
     assert page.main_frame.wait_for_url(None, timeout=50) is None
     expect_error(lambda: page.main_frame.wait_for_url(123, timeout=50), "'int' object is not callable", TypeError)
-    expect_error(lambda: page.main_frame.wait_for_url(lambda url: False, timeout=50), "Timeout 50ms exceeded.", TimeoutError)
+    expect_error(lambda: page.main_frame.wait_for_url(lambda url: False, timeout=50), "Frame.wait_for_url: Timeout 50ms exceeded.", TimeoutError)
 
 
 def test_navigation_argument_validation_matches_playwright(page):
@@ -35250,9 +35263,9 @@ def test_async_native_goto_setup_never_blocks_owner_loop(http_server):
             original_prepare = page._sync._prepare_navigation
             original_download_waiter = page._sync._download_event_waiter
 
-            def slow_prepare(timeout_ms):
+            def slow_prepare(timeout):
                 time.sleep(0.2)
-                return original_prepare(timeout_ms)
+                return original_prepare(timeout)
 
             def slow_download_waiter():
                 time.sleep(0.2)
@@ -37795,7 +37808,10 @@ def test_async_expect_navigation_none_value_is_awaitable(http_server):
             await page.set_content('<a id="hash" href="#target">hash</a><main id="target">Target</main>')
 
             async with page.expect_navigation(url="**#target") as navigation_info:
+                assert not navigation_info.is_done()
                 await page.click("#hash")
+                assert await navigation_info.value is None
+                assert navigation_info.is_done()
 
             assert inspect.isawaitable(navigation_info.value)
             navigation = await navigation_info.value
@@ -37803,6 +37819,56 @@ def test_async_expect_navigation_none_value_is_awaitable(http_server):
             assert navigation_info.value == navigation
             assert (await page.evaluate("() => location.href")).endswith("#target")
             await browser.close()
+
+    asyncio.run(run())
+
+
+def test_async_frame_navigation_waits_leave_one_worker_free():
+    async def run() -> None:
+        from rustwright import async_api
+
+        async_api.configure_async_executor(max_workers=1)
+        try:
+            async with async_api.async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.wait_for_url("about:blank", wait_until="commit", timeout=3_000)
+                async with page.expect_event("framenavigated", timeout=3_000) as info:
+                    await page.goto(data_url("<main>one</main>"))
+                    assert await info.value is page.main_frame
+                assert await page.reload() is None
+                await page.goto(data_url("<main>two</main>"))
+                seen = []
+
+                async def match(frame):
+                    seen.append(frame)
+                    return len(seen) == 2
+
+                event = asyncio.create_task(page.wait_for_event("framenavigated", predicate=match, timeout=3_000))
+                registered = asyncio.Event()
+                asyncio.get_running_loop().call_soon(registered.set)
+                await registered.wait()
+                assert await page.reload() is None
+                assert await page.go_back() is None
+                assert await event is page.main_frame
+                assert seen == [page.main_frame, page.main_frame]
+                for error, timeout in [(asyncio.TimeoutError("predicate"), 0), (async_api.TimeoutError("nested wait"), 3_000)]:
+                    async def fail(frame):
+                        raise error
+
+                    with pytest.raises(type(error)) as failure:
+                        async with page.expect_event("framenavigated", predicate=fail, timeout=timeout):
+                            await page.reload()
+                    assert failure.value is error
+                await page.set_content('<iframe name="child"></iframe>')
+                child = page.frame(name="child")
+                assert child is not None
+                with pytest.raises(async_api.Error, match=r"^Frame\.expect_navigation: Navigating frame was detached!$"):
+                    async with child.expect_navigation(timeout=3_000):
+                        await page.evaluate("() => document.querySelector('iframe').remove()")
+                await browser.close()
+        finally:
+            async_api.configure_async_executor()
 
     asyncio.run(run())
 
@@ -37825,7 +37891,7 @@ def test_async_expect_navigation_timeout_message_matches_playwright():
             else:
                 raise AssertionError("async expect_navigation unexpectedly succeeded")
 
-            assert first_line == "Timeout 50ms exceeded."
+            assert first_line == "Page.expect_navigation: Timeout 50ms exceeded."
             await browser.close()
 
     asyncio.run(run())
@@ -37853,7 +37919,7 @@ def test_async_wait_for_url_argument_validation_matches_playwright():
                 TypeError,
             )
             await expect_error(lambda: page.wait_for_url(123, timeout=50), "'int' object is not callable", TypeError)
-            await expect_error(lambda: page.wait_for_url(lambda url: False, timeout=50), "Timeout 50ms exceeded.", AsyncTimeoutError)
+            await expect_error(lambda: page.wait_for_url(lambda url: False, timeout=50), "Page.wait_for_url: Timeout 50ms exceeded.", AsyncTimeoutError)
             await expect_error(
                 lambda: page.wait_for_url(lambda url: (_ for _ in ()).throw(ValueError("bad predicate")), timeout=50),
                 "bad predicate",
@@ -37864,7 +37930,7 @@ def test_async_wait_for_url_argument_validation_matches_playwright():
             await expect_error(lambda: page.main_frame.wait_for_url(123, timeout=50), "'int' object is not callable", TypeError)
             await expect_error(
                 lambda: page.main_frame.wait_for_url(lambda url: False, timeout=50),
-                "Timeout 50ms exceeded.",
+                "Frame.wait_for_url: Timeout 50ms exceeded.",
                 AsyncTimeoutError,
             )
             await browser.close()
@@ -38093,13 +38159,14 @@ def test_async_set_content_and_load_state_timeout_messages_match_playwright():
             )
             await page.unroute("**/async-frame-set-content-slow.png", slow_asset)
 
+            await page.set_content("<main>fresh document</main>", wait_until="commit")
             await expect_timeout(
                 lambda: page.wait_for_load_state("networkidle", timeout=50),
-                "Timeout 50ms exceeded.",
+                "Page.wait_for_load_state: Timeout 50ms exceeded.",
             )
             await expect_timeout(
                 lambda: page.main_frame.wait_for_load_state("networkidle", timeout=50),
-                "Timeout 50ms exceeded.",
+                "Frame.wait_for_load_state: Timeout 50ms exceeded.",
             )
             await browser.close()
 
@@ -38853,7 +38920,7 @@ def test_async_wait_helper_timeout_messages_preserve_playwright_prefixes():
             assert root is not None
 
             checks = [
-                (lambda: page.wait_for_url(lambda url: False, timeout=120), "Timeout 120ms exceeded."),
+                (lambda: page.wait_for_url(lambda url: False, timeout=120), "Page.wait_for_url: Timeout 120ms exceeded."),
                 (lambda: page.wait_for_selector("#missing", timeout=120), "Page.wait_for_selector: Timeout 120ms exceeded."),
                 (lambda: page.main_frame.wait_for_selector("#missing", timeout=120), "Frame.wait_for_selector: Timeout 120ms exceeded."),
                 (lambda: page.locator("#missing").wait_for(timeout=120), "Locator.wait_for: Timeout 120ms exceeded."),

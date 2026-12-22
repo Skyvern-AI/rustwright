@@ -502,10 +502,12 @@ impl Page {
 
     /// Starts to record the navigations of the main frame. `waitForURL()` reads them.
     #[napi(js_name = "watchNavigations")]
-    pub fn watch_navigations(&self) -> NavigationWatcher {
-        NavigationWatcher {
-            inner: Mutex::new(Some(Arc::new(self.inner.navigation_details()))),
-        }
+    pub fn watch_navigations(&self, timeout: Option<f64>) -> Result<NavigationWatcher> {
+        let limit = self.inner.navigation_timeout(timeout);
+        let watch = self.inner.watch_document(limit).map_err(engine_error)?;
+        Ok(NavigationWatcher {
+            inner: Mutex::new(Some(Arc::new(watch))),
+        })
     }
 
     #[napi]
@@ -590,30 +592,30 @@ impl Page {
 /// the call of `close()`.
 #[napi]
 pub struct NavigationWatcher {
-    inner: Mutex<Option<Arc<rw::RustwrightNavigationDetailReceiver>>>,
+    inner: Mutex<Option<Arc<rw::RustwrightDocumentWatch>>>,
 }
 
 #[napi]
 impl NavigationWatcher {
-    /// The URL of the next navigation, also of one in the same document. `null` after
-    /// `timeout` milliseconds with no navigation, and after `close()`. Fails when no further
-    /// navigation can come, for example after the browser disconnected.
     #[napi]
-    pub async fn next(&self, timeout: f64) -> Result<Option<String>> {
-        let Some(receiver) = self.inner.lock().unwrap().clone() else {
-            return Ok(None);
-        };
-        // 24 hours is the longest limit of the engine, and it means "no limit". `max` and
-        // `min` also turn a value that is not a number into 0; `Duration` panics on it.
-        let limit = Duration::from_secs_f64(timeout.max(0.0).min(86_400_000.0) / 1000.0);
-        blocking(move || match receiver.recv_timeout(limit) {
-            Some(detail) => Ok(Some(detail.url)),
-            None if receiver.is_closed() => {
-                Err(rw::RwError::TargetClosed(rw::TargetClosedKind::Page))
-            }
-            None => Ok(None),
-        })
-        .await
+    pub fn current(&self) -> Result<String> {
+        let guard = self.inner.lock().unwrap();
+        let watch = guard.as_ref().ok_or_else(|| napi_error("watch closed"))?;
+        Ok(watch.current_url())
+    }
+
+    #[napi]
+    pub async fn next(&self) -> Result<String> {
+        let watch = self.inner.lock().unwrap().clone();
+        let watch = watch.ok_or_else(|| napi_error("watch closed"))?;
+        blocking(move || watch.next_url()).await
+    }
+
+    #[napi(js_name = "waitForState")]
+    pub async fn wait_for_state(&self, state: Option<String>) -> Result<()> {
+        let watch = self.inner.lock().unwrap().clone();
+        let watch = watch.ok_or_else(|| napi_error("watch closed"))?;
+        blocking(move || watch.wait_for_state(state.as_deref().unwrap_or("load"))).await
     }
 
     /// Stops the recording. The engine then drops the navigations that nobody read.
