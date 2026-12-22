@@ -81,9 +81,9 @@ GENERATED_METHODS = {
     "AsyncTracing": ("start", "stop", "start_chunk", "stop_chunk", "group", "group_end"),
     "AsyncBrowser": ("new_browser_cdp_session", "start_tracing", "stop_tracing", "bind", "unbind"),
     "AsyncBrowserContext": ("add_init_script", "cookies", "add_cookies", "clear_cookies", "storage_state", "set_storage_state", "set_extra_http_headers", "grant_permissions", "clear_permissions", "set_geolocation", "set_offline", "route_from_har", "new_cdp_session"),
-    "AsyncPage": ("reload", "go_back", "go_forward", "wait_for_timeout", "set_content", "add_init_script", "evaluate_handle", "set_extra_http_headers", "set_viewport_size", "emulate_media", "title", "content", "query_selector", "query_selector_all", "eval_on_selector", "eval_on_selector_all", "dispatch_event", "get_attribute", "inner_html", "text_content", "input_value", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "route_from_har", "pdf", "bring_to_front", "requests", "console_messages", "clear_console_messages", "page_errors", "clear_page_errors", "request_gc", "pick_locator", "cancel_pick_locator", "aria_snapshot", "wait_for_url", "wait_for_function", "dblclick", "type", "press", "hover", "tap", "drag_and_drop", "focus", "check", "uncheck", "select_option", "set_input_files", "set_checked", "opener"),
+    "AsyncPage": ("reload", "go_back", "go_forward", "wait_for_timeout", "set_content", "add_init_script", "evaluate_handle", "set_extra_http_headers", "set_viewport_size", "emulate_media", "title", "content", "query_selector", "query_selector_all", "eval_on_selector", "eval_on_selector_all", "dispatch_event", "get_attribute", "inner_html", "text_content", "input_value", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "route_from_har", "pdf", "bring_to_front", "requests", "console_messages", "clear_console_messages", "page_errors", "clear_page_errors", "request_gc", "pick_locator", "cancel_pick_locator", "aria_snapshot", "wait_for_function", "dblclick", "type", "press", "hover", "tap", "drag_and_drop", "focus", "check", "uncheck", "select_option", "set_input_files", "set_checked", "opener"),
     "AsyncJSHandle": ("json_value", "get_property", "get_properties", "evaluate", "evaluate_handle", "dispose"),
-    "AsyncFrame": ("query_selector", "query_selector_all", "evaluate", "evaluate_handle", "eval_on_selector", "eval_on_selector_all", "dispatch_event", "content", "title", "set_content", "goto", "wait_for_timeout", "add_script_tag", "add_style_tag", "text_content", "inner_text", "inner_html", "get_attribute", "input_value", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "frame_element", "wait_for_selector", "wait_for_url", "wait_for_function", "click", "dblclick", "fill", "type", "press", "hover", "tap", "focus", "check", "uncheck", "set_checked", "select_option", "set_input_files", "drag_and_drop"),
+    "AsyncFrame": ("query_selector", "query_selector_all", "evaluate", "evaluate_handle", "eval_on_selector", "eval_on_selector_all", "dispatch_event", "content", "title", "set_content", "goto", "wait_for_timeout", "add_script_tag", "add_style_tag", "text_content", "inner_text", "inner_html", "get_attribute", "input_value", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "frame_element", "wait_for_selector", "wait_for_function", "click", "dblclick", "fill", "type", "press", "hover", "tap", "focus", "check", "uncheck", "set_checked", "select_option", "set_input_files", "drag_and_drop"),
     "AsyncLocator": ("count", "evaluate", "evaluate_handle", "evaluate_all", "dispatch_event", "inner_text", "inner_html", "text_content", "get_attribute", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "input_value", "all_inner_texts", "all_text_contents", "all", "element_handles", "bounding_box", "highlight", "aria_snapshot", "element_handle", "normalize", "click", "dblclick", "fill", "type", "press", "hover", "tap", "focus", "blur", "clear", "check", "uncheck", "set_checked", "select_option", "set_input_files", "scroll_into_view_if_needed", "select_text", "press_sequentially", "screenshot", "wait_for"),
     "AsyncElementHandle": ("dispatch_event", "evaluate", "evaluate_handle", "eval_on_selector", "eval_on_selector_all", "query_selector", "query_selector_all", "focus", "text_content", "inner_text", "inner_html", "get_attribute", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_editable", "input_value", "is_checked", "bounding_box", "get_property", "get_properties", "json_value", "content_frame", "owner_frame", "dispose", "click", "dblclick", "fill", "type", "press", "hover", "tap", "wait_for_selector", "check", "uncheck", "set_checked", "select_option", "set_input_files", "scroll_into_view_if_needed", "select_text", "wait_for_element_state", "screenshot"),
     "AsyncKeyboard": ("type", "insert_text", "press", "down", "up"),
@@ -107,8 +107,8 @@ HAND_METHODS = {
     "AsyncExpectation": ("_run_sync_assertion", "to_have_text", "to_contain_text", "to_be_visible", "to_be_hidden", "to_be_enabled", "to_be_disabled", "to_be_editable", "to_be_checked", "to_be_attached", "to_be_empty", "to_be_focused", "to_have_count", "to_have_value", "to_have_values", "to_have_attribute", "to_have_id", "to_have_class", "to_contain_class", "to_have_role", "to_have_accessible_name", "to_have_accessible_description", "to_have_accessible_error_message", "to_match_aria_snapshot", "to_have_css", "to_have_js_property", "to_be_in_viewport", "to_be_ok", "to_have_title", "to_have_url"),
     "AsyncBrowser": ("__aenter__", "__aexit__", "new_page", "new_context", "close", "_close_native"),
     "AsyncBrowserContext": ("__aenter__", "__aexit__", "new_page", "close", "_close_for_browser_close", "_close_native", "_close_native_impl", "expose_function", "expose_binding", "route", "unroute", "unroute_all", "wait_for_event", "route_web_socket"),
-    "AsyncPage": ("__aenter__", "__aexit__", "_event_pump", "_consume_event_batch", "pause", "goto", "wait_for_load_state", "evaluate", "add_script_tag", "add_style_tag", "expose_function", "expose_binding", "wait_for_selector", "click", "fill", "inner_text", "wait_for_event", "route", "unroute", "unroute_all", "route_web_socket", "screenshot", "add_locator_handler", "remove_locator_handler", "close", "_close_native"),
-    "AsyncFrame": ("wait_for_load_state",),
+    "AsyncPage": ("__aenter__", "__aexit__", "_event_pump", "_consume_event_batch", "pause", "goto", "wait_for_load_state", "wait_for_url", "evaluate", "add_script_tag", "add_style_tag", "expose_function", "expose_binding", "wait_for_selector", "click", "fill", "inner_text", "wait_for_event", "route", "unroute", "unroute_all", "route_web_socket", "screenshot", "add_locator_handler", "remove_locator_handler", "close", "_close_native"),
+    "AsyncFrame": ("wait_for_load_state", "wait_for_url"),
     "AsyncLocator": ("drag_to",),
     "AsyncAPIRequestContext": ("_run_request", "fetch", "get", "post", "put", "patch", "delete", "head"),
     "AsyncWebSocket": ("wait_for_event",),
@@ -122,6 +122,8 @@ HAND_ASYNC_HELPERS = (
     "_run_sync_call",
     "_run_sync_action",
     "_await_native",
+    "_start_document_wait",
+    "_await_document",
     "_await_native_method",
     "_await_native_action",
     "_await_cleanup_completion",
@@ -204,13 +206,12 @@ UNWRAP_ARGUMENTS = {
 
 # A sliced wait calls the sync method again after each slice times out. Only a
 # wait that loses nothing when it restarts may be sliced: the engine re-checks a
-# condition that it owns, such as a selector state or the page URL.
+# condition that it owns, such as a selector state.
 # Mutations must receive their full timeout once, because a timeout can follow
 # physical input. `wait_for_function` runs caller-supplied code that can be slow
 # or stateful, so a restart can drop its result. It is a single dispatch.
 SLICED_WAIT_METHODS = {
-    "AsyncPage": ("wait_for_url",),
-    "AsyncFrame": ("wait_for_selector", "wait_for_url"),
+    "AsyncFrame": ("wait_for_selector",),
     "AsyncLocator": ("wait_for",),
     "AsyncElementHandle": ("wait_for_selector", "wait_for_element_state"),
 }
@@ -221,13 +222,13 @@ SLICED_WAIT_METHODS = {
 # The executor keeps the event loop free while the operation waits.
 SINGLE_DISPATCH_METHODS = {
     "AsyncPage": (
-        "wait_for_function",
+        "wait_for_function", "set_content", "reload", "go_back", "go_forward",
         "dblclick", "type", "press",
         "hover", "tap", "drag_and_drop", "focus", "check", "uncheck",
         "select_option", "set_input_files", "set_checked",
     ),
     "AsyncFrame": (
-        "wait_for_function",
+        "wait_for_function", "set_content", "goto",
         "click",
         "dblclick", "fill", "type", "press", "hover", "tap", "focus",
         "check", "uncheck", "set_checked", "select_option",
@@ -308,7 +309,6 @@ SIGNATURE_OVERRIDES = {
     "AsyncRoute.fulfill": "async def fulfill(self, *, status: Optional[int] = None, headers: Optional[dict[str, str]] = None, body: Any = None, json: Any = None, path: Any = None, content_type: Optional[str] = None, response: Optional[Any] = None) -> None: ...",
     "AsyncAPIRequest.new_context": "async def new_context(self, *, base_url: Optional[str] = None, extra_http_headers: Optional[dict[str, str]] = None, http_credentials: Optional[dict[str, Any]] = None, ignore_https_errors: Optional[bool] = None, proxy: Optional[dict[str, Any]] = None, user_agent: Optional[str] = None, timeout: Optional[float] = None, storage_state: Any = None, client_certificates: Optional[list[Any]] = None, fail_on_status_code: Optional[bool] = None, max_redirects: Optional[int] = None) -> 'AsyncAPIRequestContext': ...",
     "AsyncAPIRequestContext.storage_state": "async def storage_state(self, *, path: Any = None, indexed_db: Optional[bool] = None) -> dict[str, Any]: ...",
-    "AsyncPage.wait_for_url": "async def wait_for_url(self, url: Any, *, wait_until: Optional[str] = None, timeout: Optional[float] = None) -> None: ...",
     "AsyncPage.wait_for_function": "async def wait_for_function(self, expression: str, *, arg: Any = None, timeout: Optional[float] = None, polling: Any = None) -> 'AsyncJSHandle': ...",
     "AsyncPage.dblclick": "async def dblclick(self, selector: str, *, modifiers: Any = None, position: Any = None, delay: Optional[float] = None, button: Optional[str] = None, timeout: Optional[float] = None, force: Optional[bool] = None, no_wait_after: Optional[bool] = None, strict: Optional[bool] = None, trial: Optional[bool] = None) -> None: ...",
     "AsyncPage.hover": "async def hover(self, selector: str, *, modifiers: Any = None, position: Any = None, timeout: Optional[float] = None, no_wait_after: Optional[bool] = None, force: Optional[bool] = None, strict: Optional[bool] = None, trial: Optional[bool] = None) -> None: ...",
@@ -318,7 +318,6 @@ SIGNATURE_OVERRIDES = {
     "AsyncPage.uncheck": "async def uncheck(self, selector: str, *, position: Any = None, timeout: Optional[float] = None, force: Optional[bool] = None, no_wait_after: Optional[bool] = None, strict: Optional[bool] = None, trial: Optional[bool] = None) -> None: ...",
     "AsyncPage.set_checked": "async def set_checked(self, selector: str, checked: bool, *, position: Any = None, timeout: Optional[float] = None, force: Optional[bool] = None, no_wait_after: Optional[bool] = None, strict: Optional[bool] = None, trial: Optional[bool] = None) -> None: ...",
     "AsyncPage.opener": "async def opener(self) -> Any: ...",
-    "AsyncFrame.wait_for_url": "async def wait_for_url(self, url: Any, *, wait_until: Optional[str] = None, timeout: Optional[float] = None) -> None: ...",
     "AsyncFrame.click": "async def click(self, selector: str, *, modifiers: Any = None, position: Any = None, delay: Optional[float] = None, button: Optional[str] = None, click_count: Optional[int] = None, timeout: Optional[float] = None, force: Optional[bool] = None, no_wait_after: Optional[bool] = None, strict: Optional[bool] = None, trial: Optional[bool] = None) -> None: ...",
     "AsyncFrame.dblclick": "async def dblclick(self, selector: str, *, modifiers: Any = None, position: Any = None, delay: Optional[float] = None, button: Optional[str] = None, timeout: Optional[float] = None, force: Optional[bool] = None, no_wait_after: Optional[bool] = None, strict: Optional[bool] = None, trial: Optional[bool] = None) -> None: ...",
     "AsyncFrame.type": "async def type(self, selector: str, text: str, *, delay: Optional[float] = None, strict: Optional[bool] = None, timeout: Optional[float] = None, no_wait_after: Optional[bool] = None) -> None: ...",
