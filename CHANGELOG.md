@@ -41,6 +41,11 @@ All notable user-facing changes to Rustwright are documented in this file.
   there are no extra HTTP headers to set. This also applies when the async
   API uses the sync API to create a page, for example with a custom viewport
   or a route on the browser context.
+- Python: `to_be_attached()` and single-element text assertions now fail
+  immediately if the locator matches several elements, even when negated.
+  Narrow the locator or use `.first` if you want the first match. Checks such
+  as `not_to_have_text("Loading")` and `to_have_text("")` now wait for an
+  element. Use `to_have_count(0)` to check that there are no matches.
 
 ### Fixed
 
@@ -159,6 +164,10 @@ All notable user-facing changes to Rustwright are documented in this file.
   its status. It returns `None` when the document made no request.
 - In Rust and Node.js, `networkidle` now tracks pending requests in the
   page and its frames. A second wait on an idle document returns immediately.
+- Python: Title and URL assertions now check for page closure, crashes and
+  lost connections before each read. Negated assertions no longer pass when
+  a read fails. Once the locator finds an element, `to_be_checked()` reports
+  an error if you pass both `indeterminate=True` and a `checked` value.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 
