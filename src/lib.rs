@@ -468,7 +468,15 @@ struct QueuedCdpCommand {
 
 impl QueuedCdpCommand {
     async fn wait(self) -> RwResult<Value> {
-        match tokio::time::timeout(self.timeout, self.response).await {
+        self.wait_with_deadline(None).await
+    }
+
+    async fn wait_with_deadline(self, deadline: Option<tokio::time::Instant>) -> RwResult<Value> {
+        let response = match deadline {
+            Some(at) => tokio::time::timeout_at(at, self.response),
+            None => tokio::time::timeout(self.timeout, self.response),
+        };
+        match response.await {
             Ok(Ok(result)) => result.map_err(|error| match error {
                 RwError::Message(message) => RwError::Cdp {
                     method: self.method,
@@ -53806,18 +53814,12 @@ async fn attach_existing_page_unregistered(
     if new_target {
         initialize_new_page_session(&browser, &session_id).await?;
     } else {
-        initialize_attached_page_session(
-            &browser.client,
-            &session_id,
-            Duration::from_secs(5),
-            browser.startup_probe.as_deref(),
-        )
-        .await?;
+        let version = initialize_attached_page_session(&browser, &session_id).await?;
         startup_timing::measure_phase_async(
             browser.startup_probe.as_deref(),
             startup_timing::Phase::PageStealth,
             Some(startup_timing::ParentPhase::PageCreate),
-            install_stealth_defaults(&browser, &session_id),
+            install_stealth_defaults_with_version(&browser, &session_id, version),
         )
         .await?;
         startup_timing::measure_phase_async(
@@ -54026,18 +54028,26 @@ fn enqueue_action_dispatch_binding(
         .map(ActionDispatchBindingRegistration)
 }
 
+fn enqueue_file_chooser_intercept(
+    client: &CdpClient,
+    session_id: &str,
+    timeout: Duration,
+) -> RwResult<QueuedCdpCommand> {
+    client.enqueue(
+        "Page.setInterceptFileChooserDialog",
+        json!({ "enabled": true }),
+        Some(session_id),
+        timeout,
+    )
+}
+
 async fn enable_file_chooser_intercept_for_session(
     client: &CdpClient,
     session_id: &str,
     timeout: Duration,
 ) -> RwResult<()> {
-    client
-        .send(
-            "Page.setInterceptFileChooserDialog",
-            json!({ "enabled": true }),
-            Some(session_id),
-            timeout,
-        )
+    enqueue_file_chooser_intercept(client, session_id, timeout)?
+        .wait()
         .await
         .map(|_| ())
 }
@@ -54190,7 +54200,7 @@ fn register_attached_iframe_session_at_sequence(
 
 const DEFAULT_ATTACHED_SESSION_DOMAINS: [&str; 3] = ["Page.enable", "DOM.enable", "Network.enable"];
 
-// Only a target protected by CreatedTargetGuard can run later commands
+// Only a target protected by CreatedTargetGuard can run later mutations
 // before an earlier command has succeeded.
 async fn initialize_new_page_session(browser: &BrowserInner, session_id: &str) -> RwResult<()> {
     let client = &browser.client;
@@ -54201,10 +54211,7 @@ async fn initialize_new_page_session(browser: &BrowserInner, session_id: &str) -
     let domains = DEFAULT_ATTACHED_SESSION_DOMAINS.map(|method| enqueue(method, json!({})));
     let binding = enqueue_action_dispatch_binding(client, session_id, timeout);
     let focus = enqueue_focus_emulation(client, session_id, timeout);
-    let chooser = enqueue(
-        "Page.setInterceptFileChooserDialog",
-        json!({ "enabled": true }),
-    );
+    let chooser = enqueue_file_chooser_intercept(client, session_id, timeout);
 
     let enqueue_identity = |identity: Value| {
         let overrides = (!identity.is_null()).then(|| {
@@ -54320,12 +54327,18 @@ async fn initialize_new_page_session(browser: &BrowserInner, session_id: &str) -
     Ok(())
 }
 
+struct PendingBrowserVersion {
+    command: RwResult<QueuedCdpCommand>,
+    deadline: tokio::time::Instant,
+}
+
 async fn initialize_attached_page_session(
-    client: &Arc<CdpClient>,
+    browser: &BrowserInner,
     session_id: &str,
-    timeout: Duration,
-    startup_probe: Option<&startup_timing::StartupProbe>,
-) -> RwResult<()> {
+) -> RwResult<Option<PendingBrowserVersion>> {
+    let client = &browser.client;
+    let startup_probe = browser.startup_probe.as_deref();
+    let timeout = Duration::from_secs(5);
     startup_timing::measure_phase_async(
         startup_probe,
         startup_timing::Phase::PageDomains,
@@ -54339,7 +54352,7 @@ async fn initialize_attached_page_session(
         Some(startup_timing::ParentPhase::PageCreate),
         async {
             enable_action_dispatch_binding_for_session(client, session_id, timeout).await?;
-            finish_attached_page_session_initialization(client, session_id, timeout).await
+            finish_attached_page_session_initialization(browser, session_id, timeout).await
         },
     )
     .await
@@ -54360,14 +54373,28 @@ async fn enable_attached_session_domains(
 }
 
 async fn finish_attached_page_session_initialization(
-    client: &Arc<CdpClient>,
+    browser: &BrowserInner,
     session_id: &str,
     timeout: Duration,
-) -> RwResult<()> {
+) -> RwResult<Option<PendingBrowserVersion>> {
+    let client = &browser.client;
     if let Ok(focus_enqueued) = enqueue_focus_emulation(client, session_id, timeout) {
         focus_enqueued.absorb_response();
     }
-    enable_file_chooser_intercept_for_session(client, session_id, timeout).await
+    let chooser = enqueue_file_chooser_intercept(client, session_id, timeout)?;
+    let chooser_deadline = tokio::time::Instant::now() + timeout;
+    let cold = browser
+        .stealth_user_agent_override
+        .lock()
+        .unwrap()
+        .is_none();
+    // Defer even an enqueue error until the chooser succeeds and we recheck the cache.
+    let version = cold.then(|| PendingBrowserVersion {
+        command: client.enqueue("Browser.getVersion", json!({}), None, timeout),
+        deadline: tokio::time::Instant::now() + timeout,
+    });
+    chooser.wait_with_deadline(Some(chooser_deadline)).await?;
+    Ok(version)
 }
 
 fn enqueue_focus_emulation(
@@ -58176,19 +58203,35 @@ fn stealth_identity_override(browser_user_agent: &str) -> Value {
 }
 
 async fn install_stealth_defaults(browser: &BrowserInner, session_id: &str) -> RwResult<()> {
+    install_stealth_defaults_with_version(browser, session_id, None).await
+}
+
+async fn install_stealth_defaults_with_version(
+    browser: &BrowserInner,
+    session_id: &str,
+    version: Option<PendingBrowserVersion>,
+) -> RwResult<()> {
     let cached_override = browser.stealth_user_agent_override.lock().unwrap().clone();
     let user_agent_override = if let Some(cached_override) = cached_override {
+        drop(version);
         cached_override
     } else {
-        let version = browser
-            .client
-            .send(
-                "Browser.getVersion",
-                json!({}),
-                None,
-                Duration::from_secs(5),
-            )
-            .await?;
+        let version = if let Some(pending) = version {
+            pending
+                .command?
+                .wait_with_deadline(Some(pending.deadline))
+                .await?
+        } else {
+            browser
+                .client
+                .send(
+                    "Browser.getVersion",
+                    json!({}),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await?
+        };
         browser.keyboard_platform.set_once_from_version(&version);
         let override_value = version
             .get("userAgent")
