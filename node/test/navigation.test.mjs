@@ -19,12 +19,21 @@ class FakeWatcher {
     this.page = page;
   }
 
-  // Gives the next URL of the script. A null says that the time ended, and an Error fails.
-  async next(left) {
-    calls.push(['watcher.next', left > 0]);
+  current() {
+    return this.page.url();
+  }
+
+  async next() {
+    calls.push(['watcher.next']);
     const step = this.page.navigations.shift();
     if (step instanceof Error) throw step;
-    return step === undefined ? null : step;
+    if (step === undefined) throw addonError('timeout:12', '');
+    return step;
+  }
+
+  async waitForState(state) {
+    calls.push(['watcher.waitForState', state]);
+    if (this.page.loadStateFailure) throw this.page.loadStateFailure;
   }
 
   close() {
@@ -49,7 +58,8 @@ class FakePage {
     return timeout == null ? 30_000 : timeout;
   }
 
-  watchNavigations() {
+  watchNavigations(timeout) {
+    assert.ok(timeout > 0);
     calls.push(['page.watchNavigations']);
     return new FakeWatcher(this);
   }
@@ -176,16 +186,15 @@ test('the URL matcher takes a glob, a regular expression, or a function', () => 
   assert.throws(() => urlMatcher(5), /url parameter should be string, RegExp, URLPattern or function/);
 });
 
-test('waitForURL starts no watcher when the URL already matches', async () => {
+test('waitForURL uses the registration snapshot when the URL already matches', async () => {
   const page = await newPage();
   page._inner.urls = ['https://example.test/done'];
   await page.waitForURL('**/done');
-  assert.deepEqual(calls, [['page.waitForLoadState', undefined, true]]);
+  assert.deepEqual(calls, [['page.watchNavigations'], ['watcher.waitForState', undefined], ['watcher.close']]);
 
-  // `commit` needs no wait for a load state: a page always has a committed document.
   calls.length = 0;
   await page.waitForURL('**/done', { waitUntil: 'commit' });
-  assert.deepEqual(calls, []);
+  assert.deepEqual(calls, [['page.watchNavigations'], ['watcher.waitForState', 'commit'], ['watcher.close']]);
 });
 
 test('waitForURL takes each navigation of the watcher until one matches', async () => {
@@ -194,26 +203,26 @@ test('waitForURL takes each navigation of the watcher until one matches', async 
   await page.waitForURL('**/done', { waitUntil: 'domcontentloaded', timeout: 5_000 });
   assert.deepEqual(calls, [
     ['page.watchNavigations'],
-    ['watcher.next', true],
-    ['watcher.next', true],
-    // The watcher ends before the wait for the load state.
-    ['watcher.close'],
-    ['page.waitForLoadState', 'domcontentloaded', true]
+    ['watcher.next'],
+    ['watcher.next'],
+    ['watcher.waitForState', 'domcontentloaded'],
+    ['watcher.close']
   ]);
   assert.deepEqual(page._inner.navigations, ['https://example.test/later']);
 });
 
-test('waitForURL checks the URL again after the start of the watcher', async () => {
+test('waitForURL keeps the match when the predicate changes the URL', async () => {
   const page = await newPage();
-  // The navigation ends between the first check and the start of the watcher.
-  page._inner.urls = ['about:blank', 'https://example.test/done'];
-  await page.waitForURL('**/done');
-  assert.deepEqual(names(), ['page.watchNavigations', 'watcher.close', 'page.waitForLoadState']);
+  page._inner.urls = ['https://example.test/done'];
+  await page.waitForURL(url => {
+    page._inner.urls = ['https://example.test/later'];
+    return url.pathname === '/done';
+  });
+  assert.deepEqual(names(), ['page.watchNavigations', 'watcher.waitForState', 'watcher.close']);
 });
 
 test('waitForURL reports a timeout with the whole limit', async () => {
   const page = await newPage();
-  // The watcher gives null: its time ended.
   await assert.rejects(page.waitForURL('**/done', { timeout: 250 }), (error) => {
     assert.ok(error instanceof errors.TimeoutError);
     assert.equal(error.message, 'page.waitForURL: Timeout 250ms exceeded.');
@@ -221,7 +230,7 @@ test('waitForURL reports a timeout with the whole limit', async () => {
   });
   assert.deepEqual(names(), ['page.watchNavigations', 'watcher.next', 'watcher.close']);
 
-  // The engine names the time that was left for the load state. The error names the limit.
+  // A timeout in the state wait uses the same limit as the URL wait.
   calls.length = 0;
   page._inner.urls = ['https://example.test/done'];
   page._inner.loadStateFailure = addonError('timeout:12', '');
