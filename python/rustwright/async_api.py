@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Callable, Optional, Type, Union
+from typing import Any, Callable, Literal, Optional, Type, Union
 
 from . import _bind_exports, _rustwright
 from .sync_api import (
@@ -64,6 +64,8 @@ from .sync_api import (
     ViewportSize,
     Video as SyncVideo,
     WebError as SyncWebError,
+    WebErrorLocation,
+    WebStorageItem,
     WebSocket as SyncWebSocket,
     WebSocketRoute as SyncWebSocketRoute,
     Worker as SyncWorker,
@@ -142,6 +144,7 @@ from ._async_generated import (
     _AsyncTracingGeneratedMixin,
     _AsyncVideoGeneratedMixin,
     _AsyncWebSocketRouteGeneratedMixin,
+    _AsyncWebStorageGeneratedMixin,
     _AsyncWorkerGeneratedMixin,
 )
 
@@ -509,10 +512,12 @@ def _native_page_hot_path_supported(page: Any) -> bool:
     )
 
 
-async def _native_context_page(context: SyncBrowserContext) -> SyncPage:
+async def _native_context_page(context: SyncBrowserContext, background: Optional[bool] = None) -> SyncPage:
     context._begin_page_creation(method="BrowserContext.new_page")
     try:
-        core = await _await_native(context._core.new_page_async())
+        background = _normalize_action_boolean(background, method="BrowserContext.new_page", name="background")
+        create = context._core.new_page_async
+        core = await _await_native(create(background=True) if background else create())
         return await _finish_native_page(context, core)
     finally:
         context._finish_page_creation()
@@ -1982,7 +1987,15 @@ class AsyncConsoleMessage(_AsyncWrapper):
         return self._sync.timestamp
 
 
+class AsyncWebStorage(_AsyncWebStorageGeneratedMixin, _AsyncWrapper):
+    pass
+
+
 class AsyncWebError(_AsyncWrapper):
+    @property
+    def location(self) -> WebErrorLocation:
+        return self._sync.location
+
     @property
     def error(self) -> Error:
         return self._sync.error
@@ -2507,6 +2520,7 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
                 raise
             else:
                 context._finish_page_creation()
+            context._owned_by_page = True
             page._owns_context = True
             page._rustwright_sync_close_default_context_cleaned = False
             return _wrap_async_page(page)
@@ -2672,10 +2686,11 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
     def debugger(self) -> Any:
         return _wrap_async_debugger(self._sync.debugger)
 
-    async def new_page(self) -> "AsyncPage":
+    async def new_page(self, *, background: Optional[bool] = None) -> "AsyncPage":
         if _native_page_options_supported(self._sync):
-            return _wrap_async_page(await _native_context_page(self._sync))
-        return _wrap_async_page(await _run_sync_call(self._sync.new_page))
+            return _wrap_async_page(await _native_context_page(self._sync, background))
+        options = {} if background is None else {"background": background}
+        return _wrap_async_page(await _run_sync_call(self._sync.new_page, **options))
 
     async def close(self, *, reason: Optional[str] = None) -> None:
         if _async_close_is_terminal(self._sync):
@@ -2979,6 +2994,14 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
     def video(self) -> Optional[AsyncVideo]:
         video = self._sync.video
         return None if video is None else AsyncVideo(video)
+
+    @functools.cached_property
+    def local_storage(self) -> AsyncWebStorage:
+        return AsyncWebStorage(self._sync.local_storage)
+
+    @functools.cached_property
+    def session_storage(self) -> AsyncWebStorage:
+        return AsyncWebStorage(self._sync.session_storage)
 
     @property
     def main_frame(self) -> "AsyncFrame":
@@ -3582,8 +3605,8 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         self,
         *,
         timeout: Optional[float] = None,
-        type: Optional[str] = None,
-        path: Optional[str] = None,
+        type: Optional[Literal["jpeg", "png", "webp"]] = None,
+        path: Optional[Union[str, Path]] = None,
         quality: Optional[int] = None,
         omit_background: Optional[bool] = None,
         full_page: Optional[bool] = None,
@@ -4492,6 +4515,10 @@ class AsyncWebSocketRoute(_AsyncWebSocketRouteGeneratedMixin, _AsyncWrapper):
     def url(self) -> str:
         return self._sync.url
 
+    @property
+    def protocols(self) -> list[str]:
+        return self._sync.protocols
+
     def connect_to_server(self) -> "AsyncWebSocketRoute":
         return AsyncWebSocketRoute(self._sync.connect_to_server())
 
@@ -4574,6 +4601,7 @@ Touchscreen = AsyncTouchscreen
 WebError = AsyncWebError
 WebSocket = AsyncWebSocket
 WebSocketRoute = AsyncWebSocketRoute
+WebStorage = AsyncWebStorage
 Worker = AsyncWorker
 Video = AsyncVideo
 expect = AsyncExpect()
@@ -4635,8 +4663,11 @@ __all__ = [
     "ViewportSize",
     "Video",
     "WebError",
+    "WebErrorLocation",
     "WebSocket",
     "WebSocketRoute",
+    "WebStorage",
+    "WebStorageItem",
     "Worker",
     "async_playwright",
     "backend_marker",

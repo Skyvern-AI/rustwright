@@ -21,6 +21,8 @@ from rustwright.sync_api import (  # noqa: F401
     SourceLocation,
     StorageState,
     ViewportSize,
+    WebErrorLocation,
+    WebStorageItem,
 )
 
 
@@ -92,4 +94,6 @@ __all__ = [
     "SourceLocation",
     "StorageState",
     "ViewportSize",
+    "WebErrorLocation",
+    "WebStorageItem",
 ]
