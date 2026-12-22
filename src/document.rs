@@ -64,12 +64,12 @@ impl PageInner {
                     return Err(RwError::Message("Frame was detached".into()));
                 }
             }
-            return Err(frame_ownership_changed_error());
+            return Err(RwError::FrameOwnershipChanged);
         };
         if let Some(root) = pending {
             let owner = wait_for_frame_session(self, &root, None, None, deadline).await?;
             if owner.as_deref() != Some(target.session_id.as_str()) {
-                return Err(frame_ownership_changed_error());
+                return Err(RwError::FrameOwnershipChanged);
             }
         }
         Ok(target)
@@ -98,7 +98,7 @@ impl PageInner {
                     execution_context_for_locator_resolution(self, &target, deadline).await?;
                 reconcile_frame_cache_invalidations(self);
                 if !locator_resolution_ownership_is_current(self, &target) {
-                    return Err(frame_ownership_changed_error());
+                    return Err(RwError::FrameOwnershipChanged);
                 }
                 Ok((target, world))
             }
@@ -106,12 +106,9 @@ impl PageInner {
             if let Some(terminal) = locator_wait_terminal_error(self) {
                 return Err(terminal);
             }
-            let (target, world) = match setup {
+            let (target, (world, context_id)) = match setup {
                 Ok(ready) => ready,
-                Err(error)
-                    if retries < ACTION_RESOLUTION_RETRY_LIMIT
-                        && is_frame_ownership_changed(&error) =>
-                {
+                Err(RwError::FrameOwnershipChanged) if retries < ACTION_RESOLUTION_RETRY_LIMIT => {
                     retries += 1;
                     continue;
                 }
@@ -122,20 +119,25 @@ impl PageInner {
                 .client
                 .send(
                     "Runtime.evaluate",
-                    json!({"contextId": world, "expression": expression, "returnByValue": true}),
+                    json!({"contextId": context_id, "expression": expression, "returnByValue": true}),
                     Some(&target.session_id),
                     deadline.remaining()?,
                 )
                 .await
             {
-                Ok(reply) => break reply,
+                Ok(reply) => {
+                    check_evaluation_reply(
+                        &self.browser.client,
+                        &target.session_id,
+                        &reply,
+                        ExceptionStack::Raw,
+                    )?;
+                    break reply;
+                }
                 Err(error) if is_locator_wait_context_loss(&error) => error,
                 Err(error) => return Err(error),
             };
-            self.frame_state
-                .lock()
-                .unwrap()
-                .invalidate_execution_context(&target.session_id, &world);
+            self.browser.client.worlds().lock().unwrap().retire(&world);
             if let Some(terminal) = locator_wait_terminal_error(self) {
                 return Err(terminal);
             }
@@ -155,9 +157,6 @@ impl PageInner {
             }
             retries += 1;
         };
-        if let Some(exception) = reply.get("exceptionDetails") {
-            return Err(RwError::Message(runtime_exception_message(exception)));
-        }
         Ok(reply
             .pointer_mut("/result/value")
             .map(Value::take)

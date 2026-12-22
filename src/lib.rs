@@ -297,6 +297,7 @@ enum ClosePhase {
 }
 
 struct CloseLifecycle {
+    changed: watch::Sender<()>,
     phase: Mutex<ClosePhase>,
     next_generation: AtomicU64,
 }
@@ -314,6 +315,7 @@ impl CloseLifecycle {
     fn new() -> Self {
         Self {
             phase: Mutex::new(ClosePhase::Open),
+            changed: watch::channel(()).0,
             next_generation: AtomicU64::new(0),
         }
     }
@@ -336,6 +338,9 @@ impl CloseLifecycle {
                     generation,
                     before_unload_generation: before_unload.then_some(generation),
                 };
+                if !before_unload {
+                    self.changed.send_replace(());
+                }
                 CloseStart::Lead { sender, generation }
             }
             ClosePhase::Closing { sender, .. } => CloseStart::Wait(sender.subscribe()),
@@ -385,6 +390,19 @@ impl CloseLifecycle {
 
     fn is_closing_or_closed(&self) -> bool {
         !matches!(*self.phase.lock().unwrap(), ClosePhase::Open)
+    }
+
+    fn blocks_evaluation(&self) -> bool {
+        matches!(
+            *self.phase.lock().unwrap(),
+            ClosePhase::Closing {
+                before_unload_generation: None,
+                ..
+            } | ClosePhase::Closed {
+                before_unload_generation: None,
+                ..
+            }
+        )
     }
 
     fn clear_before_unload(&self) {
@@ -487,10 +505,11 @@ impl QueuedCdpCommand {
 
     async fn wait_with_deadline(self, deadline: Option<tokio::time::Instant>) -> RwResult<Value> {
         let response = match deadline {
-            Some(at) => tokio::time::timeout_at(at, self.response),
-            None => tokio::time::timeout(self.timeout, self.response),
+            Some(at) => tokio::time::timeout_at(at, self.response).await,
+            None if self.timeout == Duration::MAX => Ok(self.response.await),
+            None => tokio::time::timeout(self.timeout, self.response).await,
         };
-        match response.await {
+        match response {
             Ok(Ok(result)) => result.map_err(|error| match error {
                 RwError::Message(message) => RwError::Cdp {
                     method: self.method,
@@ -1606,7 +1625,7 @@ const allRequestedFound =
   indexes.every(index => foundIndexes.has(index));
 const ready = !hasRequests || (el.multiple ? allRequestedFound : selectedOptions.length > 0);
 if (!ready) {
-  throw new Error('__rustwright_action_dispatch_not_started__: option list changed');
+  return { optionListChanged: true };
 }
 const committedOptions = el.multiple ? selectedOptions : selectedOptions.slice(0, 1);
 const committedOptionSet = new Set(committedOptions);
@@ -2572,6 +2591,8 @@ pub enum RwError {
     StrictViolation(String),
     #[error("{0}")]
     FrameNotReady(String),
+    #[error("{0}")]
+    JavaScript(String),
     #[error("CDP connection failed")]
     ConnectFailed,
     #[error("{0}")]
@@ -2593,6 +2614,12 @@ pub enum RwError {
     /// the same text, so classifiers match the variant and never the message.
     #[error("Execution context was destroyed, most likely because of a navigation.")]
     ExecutionContextDestroyed,
+    #[error("frame ownership changed during locator resolution")]
+    FrameOwnershipChanged,
+    #[error("Execution context was destroyed before evaluation.")]
+    EvaluationNotDispatched,
+    #[error("No element matches locator")]
+    LocatorMissing,
     #[error("timed out after {0} ms")]
     Timeout(u64),
     #[error("operation cancelled")]
@@ -2784,6 +2811,10 @@ fn py_err(error: RwError) -> PyErr {
         RwError::Message(message)
         | RwError::StrictViolation(message)
         | RwError::FrameNotReady(message) => PyRuntimeError::new_err(message),
+        RwError::JavaScript(message) => PyRuntimeError::new_err(format!(
+            "__rustwright_javascript__:{}",
+            json!({"message":message})
+        )),
         RwError::InvalidInput(message) => PyValueError::new_err(message),
         other => PyRuntimeError::new_err(ffi_error_message(other)),
     }
@@ -3422,8 +3453,7 @@ mod tests {
                     .unwrap_or(""),
                 _ => "",
             };
-            let installing_serializer =
-                evaluation_source.contains("__rustwright_serializer_factory__");
+            let installing_serializer = evaluation_source.contains(RUNTIME_VALUE_SERIALIZER);
             let delete_raw_down = command["method"] == "Input.dispatchKeyEvent"
                 && command["params"]["type"] == "rawKeyDown"
                 && command["params"]["key"] == "Delete";
@@ -3620,7 +3650,7 @@ mod tests {
                     .as_str()
                     .or_else(|| command["params"]["functionDeclaration"].as_str())
                     .unwrap_or("");
-                if source.contains("__rustwright_serializer_factory__") {
+                if source.contains(RUNTIME_VALUE_SERIALIZER) {
                     continue;
                 }
                 return command;
@@ -3655,7 +3685,7 @@ mod tests {
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -5975,7 +6005,7 @@ multiline-compatible = """4.5.6"""
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -6138,7 +6168,7 @@ multiline-compatible = """4.5.6"""
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -6254,7 +6284,7 @@ multiline-compatible = """4.5.6"""
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -6489,7 +6519,7 @@ multiline-compatible = """4.5.6"""
                 payload: "blocker".to_string(),
                 tracker: Some(CdpWriteTracker {
                     state: Arc::clone(&blocker_state),
-                    ack: blocker_ack_tx,
+                    ack: Some(blocker_ack_tx),
                 }),
                 diagnostic_id: None,
             })
@@ -6655,7 +6685,7 @@ multiline-compatible = """4.5.6"""
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -6735,7 +6765,7 @@ multiline-compatible = """4.5.6"""
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -6838,7 +6868,7 @@ multiline-compatible = """4.5.6"""
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
                 delivery: Arc::default(),
-                next_id: AtomicU64::new(1),
+                next_id: Arc::new(AtomicU64::new(1)),
                 sent_runtime_enable_count: AtomicU64::new(0),
                 sent_target_close_count: AtomicU64::new(0),
                 sent_context_dispose_count: AtomicU64::new(0),
@@ -7095,7 +7125,7 @@ multiline-compatible = """4.5.6"""
         let (ack_tx, ack_rx) = oneshot::channel();
         let tracker = CdpWriteTracker {
             state: Arc::clone(&state),
-            ack: ack_tx,
+            ack: Some(ack_tx),
         };
         assert!(tracker.begin_write());
         tracker.finish(false);
@@ -7415,7 +7445,7 @@ multiline-compatible = """4.5.6"""
             "CDP session is detached",
             "No frame for given id found",
         ] {
-            assert!(is_locator_wait_context_loss(&RwError::Cdp {
+            assert!(EvaluationKind::EngineRead.can_retry(&RwError::Cdp {
                 method: "Runtime.evaluate".to_string(),
                 message: message.to_string(),
             }));
@@ -7427,15 +7457,15 @@ multiline-compatible = """4.5.6"""
             "CDP websocket is closed",
             "Invalid selector",
         ] {
-            assert!(!is_locator_wait_context_loss(&RwError::Cdp {
+            assert!(!EvaluationKind::EngineRead.can_retry(&RwError::Cdp {
                 method: "Runtime.evaluate".to_string(),
                 message: message.to_string(),
             }));
         }
-        assert!(!is_locator_wait_context_loss(&RwError::Message(
+        assert!(!EvaluationKind::EngineRead.can_retry(&RwError::Message(
             "Execution context was destroyed.".to_string()
         )));
-        assert!(!is_locator_wait_context_loss(&RwError::Timeout(100)));
+        assert!(!EvaluationKind::EngineRead.can_retry(&RwError::Timeout(100)));
     }
 
     #[test]
@@ -7447,10 +7477,14 @@ multiline-compatible = """4.5.6"""
         );
         // A wait or a read-only probe may re-arm, but the outcome is not proof
         // that the code did not run, so an action step must not run again.
-        assert!(is_locator_wait_context_loss(&destroyed));
+        assert!(EvaluationKind::EngineRead.can_retry(&destroyed));
         assert!(is_transient_probe_error(&destroyed));
         assert!(!is_protocol_context_loss(&destroyed));
         assert!(!is_transient_action_resolution_error(&destroyed));
+        assert!(!EvaluationKind::User.can_retry(&destroyed));
+        assert!(!EvaluationKind::EngineWrite.can_retry(&destroyed));
+        assert!(EvaluationKind::User
+            .can_retry(&evaluation_setup_error(RwError::ExecutionContextDestroyed)));
         assert_eq!(
             action_dispatch_reply_disposition(&destroyed),
             ActionDispatchReplyDisposition::AmbiguousContextLoss
@@ -7458,8 +7492,8 @@ multiline-compatible = """4.5.6"""
 
         // Page JavaScript can throw an error with the same text. It is an
         // ordinary evaluation failure and must stop a wait.
-        let thrown_by_page = RwError::Message(destroyed.to_string());
-        assert!(!is_locator_wait_context_loss(&thrown_by_page));
+        let thrown_by_page = RwError::JavaScript(destroyed.to_string());
+        assert!(!EvaluationKind::EngineRead.can_retry(&thrown_by_page));
         assert!(!is_protocol_context_loss(&thrown_by_page));
     }
 
@@ -9559,7 +9593,7 @@ multiline-compatible = """4.5.6"""
             .split("\nasync fn evaluate_locator_fill_for_page(")
             .nth(1)
             .and_then(|tail| {
-                tail.split("\nasync fn evaluate_locator_handle_for_page(")
+                tail.split("\nconst LOCATOR_RESOLUTION_RERESOLVE_LIMIT:")
                     .next()
             })
             .expect("native fill evaluator source");
@@ -9591,7 +9625,7 @@ multiline-compatible = """4.5.6"""
             .split("\nasync fn evaluate_locator_fill_for_page(")
             .nth(1)
             .and_then(|tail| {
-                tail.split("\nasync fn evaluate_locator_handle_for_page(")
+                tail.split("\nconst LOCATOR_RESOLUTION_RERESOLVE_LIMIT:")
                     .next()
             })
             .expect("native fill evaluator source");
@@ -9901,6 +9935,7 @@ multiline-compatible = """4.5.6"""
             panic!("first close must own the lifecycle");
         };
         assert!(lifecycle.allows_events_during_close());
+        assert!(!lifecycle.blocks_evaluation());
         lifecycle.finish(
             sender,
             generation,
@@ -9915,6 +9950,7 @@ multiline-compatible = """4.5.6"""
             panic!("failed close must allow a retry");
         };
         assert!(!lifecycle.allows_events_during_close());
+        assert!(lifecycle.blocks_evaluation());
         lifecycle.finish(sender, generation, &Ok(()), false);
         assert!(lifecycle.is_closed());
     }
@@ -9941,7 +9977,7 @@ multiline-compatible = """4.5.6"""
                     traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                     runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
                     delivery: Arc::default(),
-                    next_id: AtomicU64::new(1),
+                    next_id: Arc::new(AtomicU64::new(1)),
                     sent_runtime_enable_count: AtomicU64::new(0),
                     sent_target_close_count: AtomicU64::new(0),
                     sent_context_dispose_count: AtomicU64::new(0),
@@ -10014,7 +10050,7 @@ multiline-compatible = """4.5.6"""
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
                 delivery: Arc::default(),
-                next_id: AtomicU64::new(1),
+                next_id: Arc::new(AtomicU64::new(1)),
                 sent_runtime_enable_count: AtomicU64::new(0),
                 sent_target_close_count: AtomicU64::new(0),
                 sent_context_dispose_count: AtomicU64::new(0),
@@ -10105,7 +10141,7 @@ multiline-compatible = """4.5.6"""
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -10424,7 +10460,7 @@ multiline-compatible = """4.5.6"""
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
                 delivery: Arc::default(),
-                next_id: AtomicU64::new(1),
+                next_id: Arc::new(AtomicU64::new(1)),
                 sent_runtime_enable_count: AtomicU64::new(0),
                 sent_target_close_count: AtomicU64::new(0),
                 sent_context_dispose_count: AtomicU64::new(0),
@@ -10568,7 +10604,7 @@ multiline-compatible = """4.5.6"""
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -10655,7 +10691,7 @@ multiline-compatible = """4.5.6"""
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -10732,7 +10768,7 @@ multiline-compatible = """4.5.6"""
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -11093,7 +11129,7 @@ multiline-compatible = """4.5.6"""
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
                 delivery: Arc::default(),
-                next_id: AtomicU64::new(1),
+                next_id: Arc::new(AtomicU64::new(1)),
                 sent_runtime_enable_count: AtomicU64::new(0),
                 sent_target_close_count: AtomicU64::new(0),
                 sent_context_dispose_count: AtomicU64::new(0),
@@ -13303,11 +13339,9 @@ multiline-compatible = """4.5.6"""
         ) {
             let command = self.next_command("Runtime.evaluate").await;
             assert_eq!(command["sessionId"], expected_session_id);
-            assert!(
-                command["params"]["expression"].as_str().is_some_and(
-                    |expression| expression.contains("__rustwright_serializer_factory__")
-                )
-            );
+            assert!(command["params"]["expression"]
+                .as_str()
+                .is_some_and(|expression| expression.contains(RUNTIME_VALUE_SERIALIZER)));
             if let Some(context_id) = expected_context_id {
                 assert_eq!(command["params"]["contextId"], context_id);
             } else {
@@ -13387,7 +13421,8 @@ multiline-compatible = """4.5.6"""
                 json!({"result": {"type": "boolean", "value": same_origin}}),
             )
             .await;
-            self.reply_next("Runtime.releaseObject", json!({})).await;
+            self.reply_next("Runtime.releaseObjectGroup", json!({}))
+                .await;
         }
 
         fn observe_runtime_event(&self, event: &Value) {
@@ -14395,7 +14430,7 @@ multiline-compatible = """4.5.6"""
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -14419,14 +14454,17 @@ multiline-compatible = """4.5.6"""
             next_native_network_index: AtomicU64::new(1),
         });
         let page = Arc::new(PageInner {
-            browser,
+            browser: browser.clone(),
             target_id: "test-target".to_string(),
             registry_generation: 0,
             session_id: "page-session".to_string(),
             context_id: None,
             main_frame_id: Arc::new(Mutex::new(None)),
             navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-            frame_state: Mutex::new(PageFrameState::new("page-session".to_string())),
+            frame_state: Mutex::new(PageFrameState::for_client(
+                "page-session".into(),
+                &browser.client,
+            )),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
             network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
             console_records: Mutex::new(ConsoleRecordStore::default()),
@@ -14607,6 +14645,7 @@ true
             assert_eq!(installed, "true");
 
             let main_result = evaluate_locator_for_page(
+                EvaluationKind::EngineRead,
                 Arc::clone(&page),
                 json!({"kind": "css", "selector": "#target"}).to_string(),
                 0,
@@ -14622,6 +14661,7 @@ return this.dataset.mainWorldOverride === "observed";
             assert_eq!(main_result, "true");
 
             let frame_result = evaluate_locator_for_page(
+                EvaluationKind::EngineRead,
                 page,
                 json!({
                     "kind": "frame",
@@ -14752,6 +14792,7 @@ return this.dataset.mainWorldOverride === "observed";
             // Both calls need the full runtime. The assertion probe uses referencedText.
             let locator = json!({"kind": "role", "role": "button"}).to_string();
             let action = evaluate_locator_for_page(
+                EvaluationKind::EngineRead,
                 Arc::clone(&page),
                 locator.clone(),
                 0,
@@ -14880,6 +14921,7 @@ return this.dataset.mainWorldOverride === "observed";
 
         let page = Arc::clone(&harness.page);
         let action = evaluate_locator_for_page(
+            EvaluationKind::EngineRead,
             page,
             json!({"kind": "css", "selector": "#target"}).to_string(),
             0,
@@ -14991,7 +15033,7 @@ return this.dataset.mainWorldOverride === "observed";
     async fn check_locator_install_after_exception(warm: bool) {
         let mut harness = navigation_test_harness(4);
         let client = Arc::clone(&harness.page.browser.client);
-        let realm = client.serializer_realm_key("page-session", None);
+        let realm = client.root_world("page-session", None);
         let evaluate = |body: &str| {
             evaluate_serialized_expression_before(
                 &client,
@@ -14999,6 +15041,7 @@ return this.dataset.mainWorldOverride === "observed";
                 None,
                 cached_locator_script(r#"{"kind":"css","selector":"button"}"#, 0, body),
                 OperationDeadline::new(Duration::from_secs(1)),
+                None,
             )
         };
         let calls = async {
@@ -15198,47 +15241,205 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[tokio::test]
     async fn locator_evaluation_never_resends_its_body_after_context_destruction() {
-        for stale_first in [false, true] {
-            let mut harness = navigation_test_harness(8);
-            warm_main_frame_cache(&harness.page);
+        let mut harness = navigation_test_harness(8);
+        warm_main_frame_cache(&harness.page);
 
-            // `Locator.evaluate` sends caller-supplied code through this path.
-            let evaluation = evaluate_locator_for_page(
-                Arc::clone(&harness.page),
-                json!({"kind": "css", "selector": "#beacon"}).to_string(),
-                0,
-                "return globalThis.beaconCount += 1;".to_string(),
-                Duration::from_millis(500),
-            );
-            let responder = async move {
+        let evaluation = evaluate_locator_for_page(
+            EvaluationKind::User,
+            Arc::clone(&harness.page),
+            json!({"kind": "css", "selector": "#beacon"}).to_string(),
+            0,
+            "return globalThis.beaconCount += 1;".to_string(),
+            Duration::from_millis(500),
+        );
+        let responder = async move {
+            harness
+                .reply_serializer_install("page-session", None, "serializer-before-navigation")
+                .await;
+            let interrupted = harness.next_command("Runtime.callFunctionOn").await;
+            harness.reply_error(&interrupted, "Execution context was destroyed.");
+            harness
+        };
+        let (result, mut harness) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(evaluation, responder)
+        })
+        .await
+        .expect("interrupted locator evaluation must return");
+        assert!(matches!(result, Err(RwError::ExecutionContextDestroyed)));
+        assert!(
+            harness.try_next_command_any().is_none(),
+            "the evaluation body must not be sent a second time"
+        );
+
+        let read = evaluate_expression_for_page_async(
+            EvaluationKind::EngineRead,
+            harness.page.clone(),
+            "document.title".into(),
+            Duration::from_secs(1),
+        );
+        let replies = async {
+            for (index, id) in ["old", "new"].into_iter().enumerate() {
                 harness
-                    .reply_serializer_install("page-session", None, "serializer-before-navigation")
+                    .reply_serializer_install("page-session", None, id)
                     .await;
-                if stale_first {
-                    let rejected = harness.next_command("Runtime.callFunctionOn").await;
-                    harness.reply_error(&rejected, "Could not find object with given id");
-                    harness
-                        .reply_serializer_install("page-session", None, "replacement")
-                        .await;
+                let call = harness.next_command("Runtime.callFunctionOn").await;
+                assert_eq!(call["params"]["objectId"], id);
+                if index == 0 {
+                    harness.reply_error(&call, "Execution context was destroyed.");
+                } else {
+                    harness.reply(
+                        &call,
+                        json!({"result":{"type":"string","value":"\"ready\""}}),
+                    );
                 }
-                let interrupted = harness.next_command("Runtime.callFunctionOn").await;
-                if stale_first {
-                    assert_eq!(interrupted["params"]["objectId"], "replacement");
-                }
-                harness.reply_error(&interrupted, "Execution context was destroyed.");
-                harness
+            }
+        };
+        let (title, ()) = tokio::join!(read, replies);
+        assert_eq!(title.unwrap(), "\"ready\"");
+        assert!(harness.try_next_command_any().is_none());
+
+        let page = harness.page.clone();
+        let start = |kind, deadline| {
+            evaluate_request(
+                &page.browser.client,
+                Some(&page),
+                "page-session",
+                "el => ++window.runs",
+                "null",
+                EvaluationRequest {
+                    kind,
+                    locator: Some(r#"{"kind":"css","selector":"div"}"#.into()),
+                    ..Default::default()
+                },
+                deadline,
+            )
+        };
+        let deadline = OperationDeadline::new(Duration::from_millis(500));
+        let mut pair = Box::pin(start(EvaluationKind::User, deadline));
+        assert!(futures_util::poll!(&mut pair).is_pending());
+        let lookup = harness.next_command("Runtime.callFunctionOn").await;
+        let callback = harness.next_command("Runtime.callFunctionOn").await;
+        assert!(!lookup["params"]["functionDeclaration"]
+            .as_str()
+            .unwrap()
+            .contains("window.runs"));
+        assert!(callback["params"]["functionDeclaration"]
+            .as_str()
+            .unwrap()
+            .contains("window.runs"));
+        harness.reply(&lookup, json!({"result":{"value":"found"}}));
+        assert!(futures_util::poll!(&mut pair).is_pending());
+        let (tx, mut releases) = mpsc::unbounded_channel();
+        page.browser.client.worlds().lock().unwrap().release_tx = Some(tx);
+        // Leave both commands in the queue until the lookup expires.
+        let stalled = start(
+            EvaluationKind::User,
+            OperationDeadline::new(Duration::from_millis(500)),
+        );
+        assert!(matches!(stalled.await, Err(RwError::Timeout(_))));
+        for _ in 0..2 {
+            let CdpOutgoing::Text {
+                tracker: Some(tracker),
+                ..
+            } = harness.write_rx.try_recv().unwrap()
+            else {
+                panic!("expected a tracked command");
             };
-            let (result, mut harness) = tokio::time::timeout(Duration::from_secs(1), async {
-                tokio::join!(evaluation, responder)
-            })
-            .await
-            .expect("interrupted locator evaluation must return");
-            assert!(matches!(result, Err(RwError::ExecutionContextDestroyed)));
-            assert!(
-                harness.try_next_command_any().is_none(),
-                "the evaluation must stop after context destruction"
-            );
+            assert!(!tracker.begin_write());
         }
+        assert!(releases.try_recv().unwrap().slot.is_some());
+        assert!(futures_util::poll!(&mut pair).is_pending());
+        harness.reply(&callback, json!({"result":{"value":"!missing"}}));
+        assert_eq!(pair.await.unwrap(), "!missing");
+        assert!(releases.try_recv().is_err());
+
+        for kind in [EvaluationKind::EngineRead, EvaluationKind::EngineWrite] {
+            let mut call = Box::pin(start(kind, OperationDeadline::new(Duration::from_secs(2))));
+            assert!(futures_util::poll!(&mut call).is_pending());
+            let command = harness.next_command("Runtime.callFunctionOn").await;
+            let script = command["params"]["functionDeclaration"].as_str().unwrap();
+            assert!(script.contains("window.runs") && script.contains("all(spec)"));
+            assert!(harness.try_next_command_any().is_none());
+            harness.reply(&command, json!({"result":{"value":"1"}}));
+            assert_eq!(call.await.unwrap(), "1");
+        }
+
+        let mut failed = Box::pin(start(
+            EvaluationKind::User,
+            OperationDeadline::new(Duration::from_secs(2)),
+        ));
+        assert!(futures_util::poll!(&mut failed).is_pending());
+        let a = harness.next_command("Runtime.callFunctionOn").await;
+        let b = harness.next_command("Runtime.callFunctionOn").await;
+        harness.reply(&a, json!({"result":{"value":"found"}}));
+        harness.reply(&b, json!({
+            "result":{"objectId":"bad-result"},
+            "exceptionDetails":{"exception":{"objectId":"bad-throw","description":"SyntaxError"}}
+        }));
+        assert!(matches!(failed.await, Err(RwError::JavaScript(_))));
+        assert_eq!(releases.try_recv().unwrap().object_id, "bad-result");
+        assert_eq!(releases.try_recv().unwrap().object_id, "bad-throw");
+        assert!(releases.try_recv().unwrap().slot.is_some());
+        assert!(releases.try_recv().is_err());
+
+        let replies = async {
+            let a = harness.next_command("Runtime.callFunctionOn").await;
+            let b = harness.next_command("Runtime.callFunctionOn").await;
+            harness.reply(&b, json!({"result":{"type":"undefined"}}));
+            harness.reply(&a, json!({"result":{"value":"missing"}}));
+            let query = harness.next_command("Runtime.callFunctionOn").await;
+            assert_eq!(query["params"]["arguments"].as_array().unwrap().len(), 1);
+            assert!(!query["params"]["functionDeclaration"]
+                .as_str()
+                .unwrap()
+                .contains("]=e;"));
+            assert!(harness.try_next_command_any().is_none());
+            harness.reply(&query, json!({"result":{"value":"found"}}));
+            let a = harness.next_command("Runtime.callFunctionOn").await;
+            let b = harness.next_command("Runtime.callFunctionOn").await;
+            (a, b)
+        };
+        let mut call = Box::pin(start(
+            EvaluationKind::User,
+            OperationDeadline::new(Duration::from_secs(2)),
+        ));
+        let (a, b) = tokio::select! {
+            result = &mut call => panic!("evaluation finished before lookup: {result:?}"),
+            pair = replies => pair,
+        };
+        harness.reply(&a, json!({"result":{"value":"found"}}));
+        // Consume A, leaving B's reply pending before the world retires.
+        assert!(futures_util::poll!(&mut call).is_pending());
+        assert!(!page
+            .browser
+            .client
+            .outstanding
+            .lock()
+            .unwrap()
+            .contains_key(&a["id"].as_u64().unwrap()));
+        harness.reply_error(&b, "Execution context was destroyed.");
+        harness.observe_runtime_event(&json!({
+            "sessionId":"page-session","method":"Runtime.executionContextsCleared","params":{}
+        }));
+        assert!(matches!(
+            call.await,
+            Err(RwError::ExecutionContextDestroyed)
+        ));
+        assert!(harness.try_next_command_any().is_none());
+
+        // Deliver a reply between the two branches of the same select. Only a
+        // second poll can observe it once the retirement branch wins.
+        let world = ExecutionWorld::new("page-session");
+        let mut ready = None;
+        let reply = std::future::poll_fn(|_| {
+            if let Some(value) = ready.take() {
+                return std::task::Poll::Ready(Ok(value));
+            }
+            ready = Some(json!("found"));
+            world.retired.send_replace(true);
+            std::task::Poll::Pending
+        });
+        assert_eq!(world.queued_reply(reply).await.unwrap(), "found");
     }
 
     #[test]
@@ -15440,6 +15641,7 @@ return this.dataset.mainWorldOverride === "observed";
             .expect("destroyed event must reach the page listener");
 
             let first = evaluate_locator_for_page(
+                EvaluationKind::EngineRead,
                 Arc::clone(&page),
                 json!({"kind": "css", "selector": "#target"}).to_string(),
                 0,
@@ -15484,6 +15686,7 @@ return this.dataset.mainWorldOverride === "observed";
             .expect("cleared event must reach the page listener");
 
             let second = evaluate_locator_for_page(
+                EvaluationKind::EngineRead,
                 Arc::clone(&page),
                 json!({"kind": "css", "selector": "#target"}).to_string(),
                 0,
@@ -15667,7 +15870,9 @@ return this.dataset.mainWorldOverride === "observed";
         .await
         .expect("nested OOPIF context acquisition must finish");
         assert_eq!(
-            context_id.expect("the descendant must remain owned by the live OOPIF session"),
+            context_id
+                .expect("the descendant must remain owned by the live OOPIF session")
+                .1,
             json!(42)
         );
 
@@ -15952,7 +16157,7 @@ return this.dataset.mainWorldOverride === "observed";
                 &same_origin,
                 json!({"result": {"type": "boolean", "value": true}}),
             );
-            let release = harness.next_command("Runtime.releaseObject").await;
+            let release = harness.next_command("Runtime.releaseObjectGroup").await;
             harness.reply(&release, json!({}));
             assert!(harness.write_rx.try_recv().is_err());
         };
@@ -16418,6 +16623,12 @@ return this.dataset.mainWorldOverride === "observed";
                 Some("https://example.test/stale".to_string()),
                 "page-session".to_string(),
             );
+            state
+                .worlds
+                .lock()
+                .unwrap()
+                .frame_loaders
+                .insert(("page-session".into(), "stale-frame".into()), "old".into());
             let pin = state
                 .session_pin_for_frame("stale-frame")
                 .expect("stale attachment pin");
@@ -16494,6 +16705,12 @@ return this.dataset.mainWorldOverride === "observed";
         let mut state = harness.page.frame_state.lock().unwrap();
         assert!(!state.frames.contains_key("stale-frame"));
         assert!(!state.frame_sessions.contains_key("stale-frame"));
+        assert!(!state
+            .worlds
+            .lock()
+            .unwrap()
+            .frame_loaders
+            .contains_key(&("page-session".into(), "stale-frame".into())));
         state.unregister_frame_session_waiter("stale-frame", stale_pin.generation);
     }
 
@@ -19663,6 +19880,7 @@ return this.dataset.mainWorldOverride === "observed";
         let page = Arc::clone(&harness.page);
         let responder_page = Arc::clone(&harness.page);
         let action = evaluate_locator_for_page(
+            EvaluationKind::EngineRead,
             page,
             json!({
                 "kind": "frame",
@@ -19715,26 +19933,18 @@ return this.dataset.mainWorldOverride === "observed";
                 }
             }));
             reconcile_frame_cache_invalidations(&responder_page);
-            let mut saw_recovered_prearm = false;
-            let mut rejected_stale_serializer_reinstall = false;
-            while !saw_recovered_prearm || !rejected_stale_serializer_reinstall {
-                let command = harness.next_command_any().await;
-                match (command["method"].as_str(), command["sessionId"].as_str()) {
-                    (Some("Target.setAutoAttach"), Some("session-b")) => {
-                        saw_recovered_prearm = true;
-                    }
-                    (Some("Runtime.evaluate"), Some("session-a")) => {
-                        assert_eq!(command["params"]["contextId"], 41);
-                        assert!(command["params"]["expression"]
-                            .as_str()
-                            .is_some_and(|expression| expression
-                                .contains("__rustwright_serializer_factory__")));
-                        harness.reply_error(&command, "Cannot find context with specified id");
-                        rejected_stale_serializer_reinstall = true;
-                    }
-                    _ => panic!("unexpected handoff recovery command: {command}"),
-                }
-            }
+            // The outgoing world is gone. No codec may be installed there.
+            let first = harness.next_command_any().await;
+            let (prearm, refresh) = if first["method"] == "Page.getFrameTree" {
+                (
+                    harness.next_command("Target.setAutoAttach").await,
+                    Some(first),
+                )
+            } else {
+                (first, None)
+            };
+            assert_eq!(prearm["method"], "Target.setAutoAttach");
+            assert_eq!(prearm["sessionId"], "session-b");
             {
                 let mut state = responder_page.frame_state.lock().unwrap();
                 assert_eq!(
@@ -19748,7 +19958,10 @@ return this.dataset.mainWorldOverride === "observed";
                 state.mark_iframe_session_ready_for_session("outer-frame", "session-b");
             }
 
-            let parent_refresh = harness.next_command("Page.getFrameTree").await;
+            let parent_refresh = match refresh {
+                Some(refresh) => refresh,
+                None => harness.next_command("Page.getFrameTree").await,
+            };
             assert_eq!(parent_refresh["sessionId"], "page-session");
             harness.reply(
                 &parent_refresh,
@@ -19837,6 +20050,7 @@ return this.dataset.mainWorldOverride === "observed";
         };
         let page = Arc::clone(&harness.page);
         let evaluation = evaluate_locator_resolution(
+            EvaluationKind::EngineWrite,
             &page,
             &resolution,
             "true".to_string(),
@@ -20077,7 +20291,7 @@ return this.dataset.mainWorldOverride === "observed";
                 "Runtime.callFunctionOn",
                 json!({ "result": { "type": "boolean", "value": false } }),
             ),
-            ("Runtime.releaseObject", json!({})),
+            ("Runtime.releaseObjectGroup", json!({})),
             (
                 "Target.getTargets",
                 json!({
@@ -20182,7 +20396,7 @@ return this.dataset.mainWorldOverride === "observed";
                 "Runtime.callFunctionOn",
                 json!({ "result": { "type": "boolean", "value": false } }),
             ),
-            ("Runtime.releaseObject", json!({})),
+            ("Runtime.releaseObjectGroup", json!({})),
             (
                 "Target.getTargets",
                 json!({
@@ -20396,7 +20610,7 @@ return this.dataset.mainWorldOverride === "observed";
                 "Runtime.callFunctionOn",
                 json!({ "result": { "type": "boolean", "value": false } }),
             ),
-            ("Runtime.releaseObject", json!({})),
+            ("Runtime.releaseObjectGroup", json!({})),
         ] {
             harness.reply_next(method, result).await;
         }
@@ -20491,7 +20705,7 @@ return this.dataset.mainWorldOverride === "observed";
                 "Runtime.callFunctionOn",
                 json!({ "result": { "type": "boolean", "value": false } }),
             ),
-            ("Runtime.releaseObject", json!({})),
+            ("Runtime.releaseObjectGroup", json!({})),
             (
                 "Target.getTargets",
                 json!({
@@ -21388,7 +21602,7 @@ return this.dataset.mainWorldOverride === "observed";
                 "Runtime.callFunctionOn",
                 json!({ "result": { "type": "boolean", "value": false } }),
             ),
-            ("Runtime.releaseObject", json!({})),
+            ("Runtime.releaseObjectGroup", json!({})),
         ] {
             harness.reply_next(method, result).await;
         }
@@ -21643,7 +21857,7 @@ return this.dataset.mainWorldOverride === "observed";
                             {
                                 let expression = input_command_expression(&command)
                                     .expect("evaluation expression");
-                                if expression.contains("__rustwright_serializer_factory__") {
+                                if expression.contains(RUNTIME_VALUE_SERIALIZER) {
                                     harness.reply(
                                         &command,
                                         json!({
@@ -21671,7 +21885,7 @@ return this.dataset.mainWorldOverride === "observed";
                                 let function = command["params"]["functionDeclaration"]
                                     .as_str()
                                     .expect("function declaration");
-                                if function.contains("__rustwright_serializer_factory__") {
+                                if function.contains(RUNTIME_VALUE_SERIALIZER) {
                                     harness.reply(
                                         &command,
                                         json!({
@@ -21694,7 +21908,7 @@ return this.dataset.mainWorldOverride === "observed";
                                 &command,
                                 json!({ "model": { "border": [10, 15, 14, 15, 14, 21, 10, 21] } }),
                             ),
-                            "Runtime.releaseObject" => harness.reply(&command, json!({})),
+                            "Runtime.releaseObject" | "Runtime.releaseObjectGroup" => harness.reply(&command, json!({})),
                             "Input.dispatchMouseEvent" => {
                                 if stealth.is_none() {
                                     // Resolution has reached production input dispatch while focus
@@ -21867,7 +22081,7 @@ return this.dataset.mainWorldOverride === "observed";
                                 &command,
                                 json!({ "node": { "frameId": "fill-child-frame" } }),
                             ),
-                            "Runtime.releaseObject" => harness.reply(&command, json!({})),
+                            "Runtime.releaseObject" | "Runtime.releaseObjectGroup" => harness.reply(&command, json!({})),
                             other => panic!("unexpected fill-resolution command: {other}: {command}"),
                         }
                     }
@@ -23588,7 +23802,7 @@ return this.dataset.mainWorldOverride === "observed";
                 "Runtime.callFunctionOn",
                 json!({ "result": { "type": "boolean", "value": false } }),
             ),
-            ("Runtime.releaseObject", json!({})),
+            ("Runtime.releaseObjectGroup", json!({})),
             (
                 "Target.getTargets",
                 json!({
@@ -24257,6 +24471,7 @@ return this.dataset.mainWorldOverride === "observed";
             )
             .await?;
             let snapshot = evaluate_expression_for_page_async(
+                EvaluationKind::EngineRead,
                 page,
                 "document.body.textContent".to_owned(),
                 Duration::from_secs(1),
@@ -24325,7 +24540,7 @@ return this.dataset.mainWorldOverride === "observed";
         assert!(serializer
             .pointer("/params/expression")
             .and_then(Value::as_str)
-            .is_some_and(|expression| expression.contains("__rustwright_serializer_factory__")));
+            .is_some_and(|expression| expression.contains(RUNTIME_VALUE_SERIALIZER)));
         harness.reply(
             &serializer,
             json!({
@@ -24346,7 +24561,7 @@ return this.dataset.mainWorldOverride === "observed";
             .is_some_and(|function| function.contains("document.body.textContent")));
         harness.reply(
             &snapshot,
-            json!({ "result": { "type": "string", "value": "Goto complete" } }),
+            json!({ "result": { "type": "string", "value": r#""Goto complete""# } }),
         );
 
         let std::task::Poll::Ready(result) = futures_util::poll!(&mut operation) else {
@@ -24427,6 +24642,7 @@ return this.dataset.mainWorldOverride === "observed";
             )
             .await?;
             let snapshot = evaluate_expression_for_page_async(
+                EvaluationKind::EngineRead,
                 page,
                 "document.body.textContent".to_owned(),
                 Duration::from_secs(1),
@@ -24492,7 +24708,7 @@ return this.dataset.mainWorldOverride === "observed";
         assert!(serializer
             .pointer("/params/expression")
             .and_then(Value::as_str)
-            .is_some_and(|expression| expression.contains("__rustwright_serializer_factory__")));
+            .is_some_and(|expression| expression.contains(RUNTIME_VALUE_SERIALIZER)));
         harness.reply(
             &serializer,
             json!({
@@ -24513,7 +24729,7 @@ return this.dataset.mainWorldOverride === "observed";
             .is_some_and(|function| function.contains("document.body.textContent")));
         harness.reply(
             &snapshot,
-            json!({ "result": { "type": "string", "value": "Status waiting" } }),
+            json!({ "result": { "type": "string", "value": r#""Status waiting""# } }),
         );
 
         let std::task::Poll::Ready(result) = futures_util::poll!(&mut operation) else {
@@ -25563,23 +25779,12 @@ return this.dataset.mainWorldOverride === "observed";
             harness.reply_next("Runtime.releaseObject", json!({})).await;
 
             if matches!(action, PublicSettledAction::Check) {
-                let utility_world = harness.next_command("Page.createIsolatedWorld").await;
-                assert_eq!(
-                    utility_world.pointer("/params/frameId").and_then(Value::as_str),
-                    Some("frame-main")
-                );
-                harness.reply(&utility_world, json!({ "executionContextId": 1 }));
-                harness
-                    .reply_next(
-                        "Runtime.callFunctionOn",
-                        json!({
-                            "result": {
-                                "type": "string",
-                                "value": "{\"valid\":true,\"checked\":false,\"native_radio\":false}"
-                            }
-                        }),
-                    )
-                    .await;
+                let check = harness.next_command("Runtime.callFunctionOn").await;
+                assert_eq!(check["params"]["objectId"], "public-action-serializer");
+                assert!(check["params"]["functionDeclaration"].as_str().unwrap().contains(NATIVE_CHECKED_STATE_JS));
+                let state = json!({"valid": true, "checked": false, "native_radio": false});
+                let value = json!(state.to_string()).to_string();
+                harness.reply(&check, json!({"result":{"type":"string","value":value}}));
             }
 
             loop {
@@ -25608,18 +25813,10 @@ return this.dataset.mainWorldOverride === "observed";
                 )
                 .await;
             if matches!(action, PublicSettledAction::Check) {
-                let utility_world = harness.next_command("Page.createIsolatedWorld").await;
-                assert_eq!(
-                    utility_world.pointer("/params/frameId").and_then(Value::as_str),
-                    Some("frame-main")
-                );
-                harness.reply(&utility_world, json!({ "executionContextId": 1 }));
-                harness
-                    .reply_next(
-                        "Runtime.callFunctionOn",
-                        json!({ "result": { "type": "boolean", "value": true } }),
-                    )
-                    .await;
+                let check = harness.next_command("Runtime.callFunctionOn").await;
+                assert_eq!(check["params"]["objectId"], "public-action-serializer");
+                assert!(check["params"]["functionDeclaration"].as_str().unwrap().contains(NATIVE_CHECKED_STATE_JS));
+                harness.reply(&check, json!({"result":{"type":"string","value":"true"}}));
             }
         });
 
@@ -25675,15 +25872,15 @@ return this.dataset.mainWorldOverride === "observed";
             json!({
                 "result": {
                     "type": "function",
-                    "objectId": "serializer-main",
+                    "objectId": "1.3.1",
                 },
             }),
         );
         let warmup_command = harness.next_command("Runtime.callFunctionOn").await;
-        assert_eq!(warmup_command["params"]["objectId"], "serializer-main");
+        assert_eq!(warmup_command["params"]["objectId"], "1.3.1");
         assert_eq!(
             warmup_command["params"]["arguments"],
-            json!([{ "objectId": "serializer-main" }])
+            json!([{ "objectId": "1.3.1" }])
         );
         harness.reply(
             &warmup_command,
@@ -25703,11 +25900,11 @@ return this.dataset.mainWorldOverride === "observed";
             .await
         });
         let object_command = harness.next_command("Runtime.callFunctionOn").await;
-        assert_eq!(object_command["params"]["objectId"], "serializer-main");
+        assert_eq!(object_command["params"]["objectId"], "1.3.1");
         assert_eq!(object_command["params"]["returnByValue"], true);
         assert_eq!(
             object_command["params"]["arguments"],
-            json!([{ "objectId": "serializer-main" }])
+            json!([{ "objectId": "1.3.1" }])
         );
         assert_eq!(
             object_command["params"]["functionDeclaration"],
@@ -25716,7 +25913,7 @@ return this.dataset.mainWorldOverride === "observed";
         assert!(object_command["params"]["functionDeclaration"]
             .as_str()
             .unwrap()
-            .contains("__rustwright_evaluate_wrapper__"));
+            .contains("function()"));
         assert!(!object_command["params"]["functionDeclaration"]
             .as_str()
             .unwrap()
@@ -25762,10 +25959,10 @@ return this.dataset.mainWorldOverride === "observed";
             .await
         });
         let primitive_command = harness.next_command("Runtime.callFunctionOn").await;
-        assert_eq!(primitive_command["params"]["objectId"], "serializer-main");
+        assert_eq!(primitive_command["params"]["objectId"], "1.3.1");
         assert_eq!(
             primitive_command["params"]["arguments"],
-            json!([{ "objectId": "serializer-main" }])
+            json!([{ "objectId": "1.3.1" }])
         );
         harness.reply(
             &primitive_command,
@@ -25788,7 +25985,7 @@ return this.dataset.mainWorldOverride === "observed";
         let call_function_evaluate = tokio::spawn(async move {
             evaluate_locator_for_element_handle(
                 page,
-                "element-handle-1".to_string(),
+                "1.3.2".to_string(),
                 Some("page-session".to_string()),
                 r##"{"kind":"css","selector":"#target"}"##.to_string(),
                 0,
@@ -25801,18 +25998,15 @@ return this.dataset.mainWorldOverride === "observed";
             .await
         });
         let call_function_command = harness.next_command("Runtime.callFunctionOn").await;
-        assert_eq!(
-            call_function_command["params"]["objectId"],
-            "element-handle-1"
-        );
+        assert_eq!(call_function_command["params"]["objectId"], "1.3.2");
         assert_eq!(
             call_function_command["params"]["arguments"],
-            json!([{ "objectId": "serializer-main" }])
+            json!([{ "objectId": "1.3.1" }])
         );
         assert!(call_function_command["params"]["functionDeclaration"]
             .as_str()
             .unwrap()
-            .contains("__rustwright_evaluate_wrapper__"));
+            .contains("function()"));
         assert!(!call_function_command["params"]["functionDeclaration"]
             .as_str()
             .unwrap()
@@ -25922,12 +26116,13 @@ return this.dataset.mainWorldOverride === "observed";
     async fn serializer_cache_is_one_install_per_realm_across_new_handles() {
         let mut harness = navigation_test_harness(4);
         let client = Arc::clone(&harness.page.browser.client);
-        let realm = client.serializer_realm_key("page-session", Some("frame:main"));
+        let realm = client.root_world("page-session", Some("frame:main"));
 
+        realm.state.lock().unwrap().context_id = Some(json!(7));
         for index in 0..8 {
             let client = Arc::clone(&client);
-            let realm = realm.clone();
-            let object_id = format!("handle-{index}");
+            let object_id = format!("1.7.{index}");
+            let realm = client.handle_world("page-session", &object_id);
             let call = tokio::spawn(async move {
                 call_function_with_serialized_result_before(
                     &client,
@@ -25941,26 +26136,26 @@ return this.dataset.mainWorldOverride === "observed";
             });
             if index == 0 {
                 let install = harness.next_command("Runtime.callFunctionOn").await;
-                assert_eq!(install["params"]["objectId"], "handle-0");
+                assert_eq!(install["params"]["objectId"], "1.7.0");
                 assert!(install["params"]["functionDeclaration"]
                     .as_str()
                     .unwrap()
-                    .contains("__rustwright_serializer_factory__"));
+                    .contains(RUNTIME_VALUE_SERIALIZER));
                 harness.reply(
                     &install,
                     json!({
                         "result": {
                             "type": "function",
-                            "objectId": "realm-serializer",
+                            "objectId": "1.7.19",
                         },
                     }),
                 );
             }
             let command = harness.next_command("Runtime.callFunctionOn").await;
-            assert_eq!(command["params"]["objectId"], format!("handle-{index}"));
+            assert_eq!(command["params"]["objectId"], format!("1.7.{index}"));
             assert_eq!(
                 command["params"]["arguments"],
-                json!([{ "objectId": "realm-serializer" }])
+                json!([{ "objectId": "1.7.19" }])
             );
             harness.reply(
                 &command,
@@ -25972,95 +26167,171 @@ return this.dataset.mainWorldOverride === "observed";
             );
         }
 
-        assert_eq!(client.runtime_state.lock().unwrap().serializers.len(), 1);
+        let missing = RwError::Cdp {
+            method: "Runtime.getProperties".into(),
+            message: "Could not find object with given id".into(),
+        };
+        let error = client
+            .worlds()
+            .lock()
+            .unwrap()
+            .handle_failure(&realm, missing);
+        assert!(matches!(error, RwError::Cdp { .. }));
+        assert_eq!(realm.codec().as_deref(), Some("1.7.19"));
+        assert!(!realm.state.lock().unwrap().gone);
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[test]
+    fn object_ids_identify_exact_worlds() {
         assert_eq!(
-            client
-                .runtime_state
-                .lock()
-                .unwrap()
-                .serializer_install_locks
-                .len(),
-            1
+            execution_context_of("-102.7.43"),
+            Some(ContextToken(-102, 7))
         );
-        assert!(matches!(
-            harness.write_rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
+        for malformed in ["", "1.2", "1.x.3", "1.2.3.extra", "handle"] {
+            assert_eq!(execution_context_of(malformed), None);
+        }
+        assert_eq!(
+            cdp_frame(br#"{"id":3,"value":"\ud800x\ud83d\ude00"}"#).unwrap()["value"],
+            "�x😀"
+        );
+        assert_eq!(cdp_frame(br#"{"id":4,"value":broken}"#).unwrap()["id"], 4);
+        assert!(cdp_frame(br#"{"params":{"id":4},"value":broken}"#).is_none());
+    }
+
+    #[tokio::test]
+    async fn frame_and_handle_share_the_codec_in_either_order() {
+        for handle_first in [false, true] {
+            let mut harness = navigation_test_harness(4);
+            let client = harness.page.browser.client.clone();
+            let session = "page-session";
+            let deadline = OperationDeadline::new(Duration::from_secs(2));
+            let page = client.root_world(session, Some("frame:main"));
+            page.state.lock().unwrap().context_id = Some(json!(7));
+            let handle = client.handle_world(session, "-1.7.1");
+            let utility =
+                client
+                    .worlds()
+                    .lock()
+                    .unwrap()
+                    .frame(session, "main", WorldKind::Utility);
+            utility.state.lock().unwrap().context_id = Some(json!(8));
+            assert!(Arc::ptr_eq(
+                &utility,
+                &client.handle_world(session, "-1.8.1")
+            ));
+            assert!(!Arc::ptr_eq(&page, &utility));
+            let first = if handle_first { &handle } else { &page };
+            let mut install = Box::pin(world_codec(
+                &client,
+                first,
+                None,
+                handle_first.then_some("-1.7.1"),
+                deadline,
+            ));
+            assert!(futures_util::poll!(&mut install).is_pending());
+            let command = harness
+                .next_command(if handle_first {
+                    "Runtime.callFunctionOn"
+                } else {
+                    "Runtime.evaluate"
+                })
+                .await;
+            harness.reply(&command, json!({"result":{"objectId":"-1.7.2"}}));
+            assert_eq!(install.await.unwrap(), "-1.7.2");
+            assert_eq!(
+                world_codec(&client, &page, None, None, deadline)
+                    .await
+                    .unwrap(),
+                "-1.7.2"
+            );
+            assert_eq!(
+                world_codec(&client, &handle, None, Some("-1.7.1"), deadline)
+                    .await
+                    .unwrap(),
+                "-1.7.2"
+            );
+            assert!(utility.codec().is_none());
+            assert!(harness.try_next_command_any().is_none());
+            let registry = client.worlds();
+            let mut registry = registry.lock().unwrap();
+            assert!(Arc::ptr_eq(
+                &registry.receiver(session, "-1.7.2").unwrap(),
+                &page
+            ));
+            let next = registry.register(session, "main", WorldKind::Main, &json!(9), None);
+            assert!(!Arc::ptr_eq(&page, &next));
+            assert!(registry.receiver(session, "-1.7.2").is_err());
+            assert!(page.state.lock().unwrap().gone);
+        }
     }
 
     #[tokio::test]
     async fn serializer_waiter_takes_over_after_timeout_or_cancellation() {
         for cancel in [false, true] {
             let mut harness = navigation_test_harness(4);
-            let client = Arc::clone(&harness.page.browser.client);
-            let realm = client.serializer_realm_key("page-session", None);
-            let context = json!(7);
-            let install = |timeout| {
-                serializer_for_realm(
-                    &client,
-                    &realm,
-                    Some(&context),
-                    None,
-                    OperationDeadline::new(timeout),
-                )
-            };
+            let client = harness.page.browser.client.clone();
+            let world = client.root_world("page-session", None);
+            world.state.lock().unwrap().context_id = Some(json!(7));
+            let install =
+                |timeout| world_codec(&client, &world, None, None, OperationDeadline::new(timeout));
             let mut first = Box::pin(install(Duration::from_millis(50)));
             assert!(futures_util::poll!(&mut first).is_pending());
             harness.next_command("Runtime.evaluate").await;
-            let generation = client.runtime_state.lock().unwrap().serializer_generations[&realm];
             let mut waiter = Box::pin(install(Duration::from_secs(2)));
             assert!(futures_util::poll!(&mut waiter).is_pending());
             assert!(harness.try_next_command_any().is_none());
-
             if cancel {
                 drop(first);
             } else {
                 assert!(matches!(first.await, Err(RwError::Timeout(_))));
             }
-            assert_eq!(
-                client.runtime_state.lock().unwrap().serializer_generations[&realm],
-                generation
-            );
-            let reply = harness.reply_serializer_install("page-session", Some(7), "replacement");
+            assert!(Arc::ptr_eq(
+                &world,
+                &client.root_world("page-session", None)
+            ));
+            harness.next_command("Runtime.releaseObjectGroup").await;
+            let reply = harness.reply_serializer_install("page-session", Some(7), "1.7.2");
             let (result, ()) = tokio::join!(waiter, reply);
-            assert_eq!(result.unwrap(), "replacement");
+            assert_eq!(result.unwrap(), "1.7.2");
         }
     }
 
     #[tokio::test]
     async fn concurrent_dead_serializer_errors_share_one_replacement() {
         let mut harness = navigation_test_harness(4);
-        let client = Arc::clone(&harness.page.browser.client);
-        let realm = client.serializer_realm_key("page-session", Some("frame:main"));
-        let context = json!(7);
+        let client = harness.page.browser.client.clone();
+        let session = "page-session";
+        let world = client.root_world(session, None);
+        world.state.lock().unwrap().context_id = Some(json!(7));
         let deadline = OperationDeadline::new(Duration::from_secs(2));
-        let (initial, ()) = tokio::join!(
-            serializer_for_realm(&client, &realm, Some(&context), None, deadline),
-            harness.reply_serializer_install("page-session", Some(7), "dead"),
+        let (result, ()) = tokio::join!(
+            world_codec(&client, &world, None, None, deadline),
+            harness.reply_serializer_install(session, Some(7), "1.7.1")
         );
-        assert_eq!(initial.unwrap(), "dead");
-        let mut first = Box::pin(call_function_in_context_with_serialized_result_before(
-            &client,
-            &realm,
-            Some(&context),
-            "function() { globalThis.a ??= 0; return ++globalThis.a; }",
-            None,
-            deadline,
-        ));
-        let mut second = Box::pin(call_function_with_serialized_result_before(
-            &client,
-            &realm,
-            "receiver",
-            "function() { this.b ??= 0; return ++this.b; }",
-            None,
-            deadline,
-        ));
+        assert_eq!(result.unwrap(), "1.7.1");
+        let call = |receiver| {
+            evaluate_request(
+                &client,
+                None,
+                session,
+                "() => ++globalThis.calls",
+                "null",
+                EvaluationRequest {
+                    receiver,
+                    ..Default::default()
+                },
+                deadline,
+            )
+        };
+        let mut first = Box::pin(call(None));
+        let mut second = Box::pin(call(Some(json!({"objectId":"1.7.9"}))));
         assert!(futures_util::poll!(&mut first).is_pending());
         assert!(futures_util::poll!(&mut second).is_pending());
         let a = harness.next_command("Runtime.callFunctionOn").await;
         let b = harness.next_command("Runtime.callFunctionOn").await;
-        for call in [&a, &b] {
-            assert_eq!(call["params"]["arguments"][0]["objectId"], "dead");
+        for c in [&a, &b] {
+            assert_eq!(c["params"]["arguments"][0]["objectId"], "1.7.1");
         }
         harness.reply_error(&a, "Could not find object with given id");
         assert!(futures_util::poll!(&mut first).is_pending());
@@ -26069,180 +26340,221 @@ return this.dataset.mainWorldOverride === "observed";
         harness.reply_error(&b, "Could not find object with given id");
         assert!(futures_util::poll!(&mut second).is_pending());
         assert!(harness.try_next_command_any().is_none());
-        harness.reply(&install, json!({"result": {"objectId": "new"}}));
-
-        // CDP rejected both stale arguments before it dispatched either body.
+        harness.reply(&install, json!({"result":{"objectId":"1.7.2"}}));
         let replies = async {
-            for (receiver, body) in [("new", "++globalThis.a"), ("receiver", "++this.b")] {
+            for _ in 0..2 {
                 let call = harness.next_command("Runtime.callFunctionOn").await;
-                let params = &call["params"];
-                assert_eq!(params["objectId"], receiver);
-                assert_eq!(params["arguments"][0]["objectId"], "new");
-                assert!(params["functionDeclaration"]
+                assert_eq!(call["params"]["objectId"], "1.7.2");
+                assert_eq!(call["params"]["arguments"][0]["objectId"], "1.7.2");
+                assert!(call["params"]["functionDeclaration"]
                     .as_str()
                     .unwrap()
-                    .contains(body));
-                harness.reply(&call, json!({"result": {"type": "number", "value": 1}}));
+                    .contains("++globalThis.calls"));
+                harness.reply(&call, json!({"result":{"type":"string","value":"1"}}));
             }
         };
         let (a, b, ()) = tokio::join!(first, second, replies);
-        assert_eq!(a.unwrap()["result"]["value"], 1);
-        assert_eq!(b.unwrap()["result"]["value"], 1);
+        assert_eq!(a.unwrap(), "1");
+        assert_eq!(b.unwrap(), "1");
         assert!(harness.try_next_command_any().is_none());
     }
 
     #[tokio::test]
     async fn late_serializer_rejection_cannot_move_a_bound_evaluation_to_the_next_document() {
         let mut harness = navigation_test_harness(4);
-        let client = Arc::clone(&harness.page.browser.client);
-        let realm = client.serializer_realm_key("page-session", Some("frame:main"));
-        let (release_tx, mut releases) = mpsc::unbounded_channel();
-        client.runtime_state.lock().unwrap().release_tx = Some(release_tx);
+        let client = harness.page.browser.client.clone();
+        let session = "page-session";
+        let (tx, mut releases) = mpsc::unbounded_channel();
+        client.worlds().lock().unwrap().release_tx = Some(tx);
         let deadline = OperationDeadline::new(Duration::from_secs(2));
-        let old_context = json!(7);
-        let new_context = json!(8);
+        let old = client.root_world(session, Some("frame:main"));
+        let context = json!(7);
+        old.state.lock().unwrap().context_id = Some(context.clone());
         let mut evaluation = Box::pin(evaluate_serialized_expression_before(
             &client,
-            &realm,
-            Some(&old_context),
+            &old,
+            Some(&context),
             make_evaluate_expression("document.title", None).into(),
             deadline,
+            None,
         ));
         assert!(futures_util::poll!(&mut evaluation).is_pending());
+        let mut waiter = Box::pin(world_codec(&client, &old, None, None, deadline));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
         harness
-            .reply_serializer_install("page-session", Some(7), "old")
+            .reply_serializer_install(session, Some(7), "1.7.1")
             .await;
         assert!(futures_util::poll!(&mut evaluation).is_pending());
         let old_call = harness.next_command("Runtime.callFunctionOn").await;
-        assert_eq!(old_call["params"]["objectId"], "old");
-        harness.observe_runtime_event(&json!({
-            "sessionId": "page-session",
-            "method": "Runtime.executionContextsCleared",
-            "params": {}
-        }));
+        assert_eq!(old_call["params"]["objectId"], "1.7.1");
 
-        let mut replacement = Box::pin(serializer_for_realm(
-            &client,
-            &realm,
-            Some(&new_context),
-            None,
-            deadline,
-        ));
-        let mut waiter = Box::pin(serializer_for_realm(
-            &client,
-            &realm,
-            Some(&old_context),
-            None,
-            deadline,
-        ));
-        assert!(futures_util::poll!(&mut replacement).is_pending());
-        assert!(futures_util::poll!(&mut waiter).is_pending());
-        harness
-            .reply_serializer_install("page-session", Some(8), "new")
-            .await;
-        assert_eq!(replacement.await.unwrap(), "new");
-
-        harness.reply_error(&old_call, "Could not find object with given id");
-        let refuse_installs = async {
-            // Both the queued waiter and the late retry must target context 7.
-            for _ in 0..2 {
-                let install = harness.next_command("Runtime.evaluate").await;
-                assert_eq!(install["params"]["contextId"], 7);
-                harness.reply_error(&install, "Cannot find context with specified id");
-            }
-        };
-        let (waiter, evaluation, ()) = tokio::join!(waiter, evaluation, refuse_installs);
-        for result in [waiter, evaluation] {
-            assert!(matches!(
-                result,
-                Err(RwError::Cdp { method, message })
-                    if method == "Runtime.evaluate" && message == "Cannot find context with specified id"
-            ));
-        }
-        assert_eq!(
-            client.serializer_handle(&realm, Some("8")).as_deref(),
-            Some("new")
+        // Leave both futures unpolled until the new document has its own serializer.
+        harness.observe_runtime_event(
+            &json!({"sessionId":session,"method":"Runtime.executionContextsCleared","params":{}}),
         );
+        let new = client.worlds().lock().unwrap().register(
+            session,
+            "main",
+            WorldKind::Main,
+            &json!(8),
+            None,
+        );
+        let (installed, ()) = tokio::join!(
+            world_codec(&client, &new, None, None, deadline),
+            harness.reply_serializer_install(session, Some(8), "1.8.1")
+        );
+        assert_eq!(installed.unwrap(), "1.8.1");
+        harness.reply_error(&old_call, "Could not find object with given id");
+        assert!(matches!(
+            evaluation.await,
+            Err(RwError::EvaluationNotDispatched)
+        ));
+        assert!(matches!(
+            waiter.await,
+            Err(RwError::ExecutionContextDestroyed)
+        ));
+        assert_eq!(
+            client.root_world(session, None).codec().as_deref(),
+            Some("1.8.1")
+        );
+        assert_eq!(releases.try_recv().unwrap().object_id, "1.7.1");
         assert!(releases.try_recv().is_err());
         assert!(harness.try_next_command_any().is_none());
     }
 
     #[tokio::test]
-    async fn new_context_replaces_and_releases_serializer_without_an_eviction_event() {
+    async fn unbound_evaluation_reinstalls_after_contexts_clear_during_install() {
         let mut harness = navigation_test_harness(4);
-        let client = Arc::clone(&harness.page.browser.client);
-        let realm = client.serializer_realm_key("page-session", Some("frame:main"));
-        let (release_tx, mut releases) = mpsc::unbounded_channel();
-        client.runtime_state.lock().unwrap().release_tx = Some(release_tx);
+        let client = harness.page.browser.client.clone();
+        let (tx, mut releases) = mpsc::unbounded_channel();
+        client.worlds().lock().unwrap().release_tx = Some(tx);
+        let session = "page-session";
+        let world = client.root_world(session, None);
         let deadline = OperationDeadline::new(Duration::from_secs(2));
-        for (id, handle) in [(7, "old"), (8, "new")] {
-            let context = json!(id);
-            let (result, ()) = tokio::join!(
-                serializer_for_realm(&client, &realm, Some(&context), None, deadline),
-                harness.reply_serializer_install("page-session", Some(id), handle),
-            );
-            assert_eq!(result.unwrap(), handle);
-        }
-        assert!(client.serializer_handle(&realm, Some("7")).is_none());
-        assert_eq!(
-            client.serializer_handle(&realm, Some("8")).as_deref(),
-            Some("new")
+        let mut first = Box::pin(evaluate_request(
+            &client,
+            None,
+            session,
+            "++globalThis.calls",
+            "null",
+            Default::default(),
+            deadline,
+        ));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let install = harness.next_command("Runtime.evaluate").await;
+        let mut bound = Box::pin(world_codec(&client, &world, None, Some("1.7.2"), deadline));
+        assert!(futures_util::poll!(&mut bound).is_pending());
+        harness.observe_runtime_event(
+            &json!({"sessionId":session,"method":"Runtime.executionContextsCleared","params":{}}),
         );
-        assert_eq!(releases.try_recv().unwrap().object_id, "old");
-        assert!(releases.try_recv().is_err());
+        harness.reply(&install, json!({"result":{"objectId":"1.7.1"}}));
+        let replies = async {
+            harness
+                .reply_serializer_install(session, None, "1.8.1")
+                .await;
+            let call = harness.next_command("Runtime.callFunctionOn").await;
+            assert_eq!(call["params"]["objectId"], "1.8.1");
+            harness.reply(&call, json!({"result":{"type":"string","value":"1"}}));
+        };
+        let (a, b, ()) = tokio::join!(first, bound, replies);
+        assert_eq!(a.unwrap(), "1");
+        assert!(matches!(b, Err(RwError::ExecutionContextDestroyed)));
+        assert_eq!(releases.try_recv().unwrap().object_id, "1.7.1");
+        assert_eq!(
+            client.root_world(session, None).codec().as_deref(),
+            Some("1.8.1")
+        );
+        assert!(harness.try_next_command_any().is_none());
     }
 
     #[tokio::test]
-    async fn unbound_evaluation_reinstalls_after_contexts_clear_during_install() {
+    async fn child_document_is_resolved_in_main_world_and_restarted_after_navigation() {
         let mut harness = navigation_test_harness(4);
-        let client = Arc::clone(&harness.page.browser.client);
-        let (release_tx, mut releases) = mpsc::unbounded_channel();
-        client.runtime_state.lock().unwrap().release_tx = Some(release_tx);
-        let realm = client.serializer_realm_key("page-session", None);
-        let deadline = OperationDeadline::new(Duration::from_secs(2));
-        let mut evaluate = Box::pin(evaluate_serialized_expression_before(
-            &client,
-            &realm,
+        let page = harness.page.clone();
+        let client = &page.browser.client;
+        warm_main_frame_cache(&page);
+        page.frame_state.lock().unwrap().record_frame(
+            "child".into(),
+            Some("main-frame".into()),
             None,
-            make_evaluate_expression(
-                "() => { globalThis.calls ??= 0; return ++globalThis.calls; }",
-                None,
-            )
-            .into(),
-            deadline,
-        ));
-        assert!(futures_util::poll!(&mut evaluate).is_pending());
-        let install = harness.next_command("Runtime.evaluate").await;
-        let mut bound = Box::pin(serializer_for_realm(
-            &client,
-            &realm,
             None,
-            Some("old-receiver"),
-            deadline,
-        ));
-        assert!(futures_util::poll!(&mut bound).is_pending());
-        harness.observe_runtime_event(&json!({
-            "sessionId": "page-session",
-            "method": "Runtime.executionContextsCleared",
-            "params": {}
-        }));
-        harness.reply(&install, json!({"result": {"objectId": "old"}}));
-        let replies = async {
-            harness
-                .reply_serializer_install("page-session", None, "new")
-                .await;
-            let call = harness.next_command("Runtime.callFunctionOn").await;
-            assert_eq!(call["params"]["objectId"], "new");
-            harness.reply(&call, json!({"result": {"type": "number", "value": 1}}));
-        };
-        let (result, bound, ()) = tokio::join!(evaluate, bound, replies);
-        assert_eq!(result.unwrap(), "1");
-        assert!(matches!(bound, Err(RwError::ExecutionContextDestroyed)));
-        assert_eq!(releases.try_recv().unwrap().object_id, "old");
-        assert_eq!(
-            client.serializer_handle(&realm, None).as_deref(),
-            Some("new")
+            "page-session".into(),
         );
+        let request = EvaluationRequest {
+            frame: Some("child".into()),
+            ..Default::default()
+        };
+        let call = evaluate_request(
+            client,
+            Some(&page),
+            "page-session",
+            "() => window.answer",
+            "null",
+            request,
+            OperationDeadline::new(Duration::from_secs(2)),
+        );
+        let replies = async {
+            for n in 0..2 {
+                let create = harness.next_command("Page.createIsolatedWorld").await;
+                assert_eq!(create["params"]["frameId"], "child");
+                harness.reply(&create, json!({"executionContextId":n+7}));
+                let doc = harness.next_command("Runtime.evaluate").await;
+                assert_eq!(doc["params"]["expression"], "document");
+                assert_eq!(doc["params"]["contextId"], n + 7);
+                harness.reply(&doc, json!({"result":{"objectId":format!("1.{}.2",n+7)}}));
+                let describe = harness.next_command("DOM.describeNode").await;
+                if n == 0 {
+                    harness.observe_runtime_event(&json!({"sessionId":"page-session","method":"Runtime.executionContextsCleared","params":{}}));
+                    harness.reply_error(&describe, "Cannot find context with specified id");
+                    let release = harness.next_command("Runtime.releaseObjectGroup").await;
+                    assert_eq!(
+                        release["params"]["objectGroup"],
+                        doc["params"]["objectGroup"]
+                    );
+                    continue;
+                }
+                harness.reply(&describe, json!({"node":{"backendNodeId":22}}));
+                let resolve = harness.next_command("DOM.resolveNode").await;
+                assert!(resolve["params"].get("executionContextId").is_none());
+                assert_eq!(resolve["params"]["backendNodeId"], 22);
+                harness.reply(&resolve, json!({"object":{"objectId":"1.9.3"}}));
+            }
+            let install = harness.next_command("Runtime.callFunctionOn").await;
+            assert_eq!(install["params"]["objectId"], "1.9.3");
+            harness.reply(&install, json!({"result":{"objectId":"1.9.4"}}));
+            harness.next_command("Runtime.releaseObjectGroup").await;
+            let call = harness.next_command("Runtime.callFunctionOn").await;
+            assert_eq!(call["params"]["objectId"], "1.9.4");
+            assert!(!call["params"]["functionDeclaration"]
+                .as_str()
+                .unwrap()
+                .contains("rustwright"));
+            harness.reply(&call, json!({"result":{"type":"string","value":"42"}}));
+        };
+        let (result, ()) = tokio::join!(call, replies);
+        assert_eq!(result.unwrap(), "42");
+        page.frame_state.lock().unwrap().remove_frame("child");
+        let result = evaluate_request(
+            client,
+            Some(&page),
+            "page-session",
+            "42",
+            "null",
+            EvaluationRequest {
+                frame: Some("child".into()),
+                ..Default::default()
+            },
+            OperationDeadline::new(Duration::from_secs(1)),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "Frame was detached");
+        assert!(!client
+            .worlds()
+            .lock()
+            .unwrap()
+            .by_frame
+            .keys()
+            .any(|(_, frame, _)| frame == "child"));
         assert!(harness.try_next_command_any().is_none());
     }
 
@@ -26251,13 +26563,14 @@ return this.dataset.mainWorldOverride === "observed";
         let mut harness = navigation_test_harness(4);
         let client = Arc::clone(&harness.page.browser.client);
 
-        for index in 0..8 {
-            let realm =
-                client.serializer_realm_key("page-session", Some(&format!("frame:child-{index}")));
+        let (tx, mut released) = mpsc::unbounded_channel();
+        client.worlds().lock().unwrap().release_tx = Some(tx);
+        for index in 0..1000 {
+            let realm = client.root_world("page-session", Some(&format!("frame:child-{index}")));
             let install_client = Arc::clone(&client);
             let install_realm = realm.clone();
             let install = tokio::spawn(async move {
-                serializer_for_realm(
+                world_codec(
                     &install_client,
                     &install_realm,
                     None,
@@ -26267,12 +26580,13 @@ return this.dataset.mainWorldOverride === "observed";
                 .await
             });
             let install_command = harness.next_command("Runtime.evaluate").await;
+            let _handle = client.handle_world("page-session", "42.1.1");
             harness.reply(
                 &install_command,
                 json!({
                     "result": {
                         "type": "function",
-                        "objectId": format!("invalidated-serializer-{index}"),
+                        "objectId": format!("42.1.{}",index+2),
                     },
                 }),
             );
@@ -26282,25 +26596,18 @@ return this.dataset.mainWorldOverride === "observed";
                 "method": "Target.detachedFromTarget",
                 "params": { "sessionId": "page-session" },
             }));
-            {
-                let state = client.runtime_state.lock().unwrap();
-                assert!(!state.serializer_generations.contains_key(&realm));
-                assert!(state.serializer_install_locks.is_empty());
-            }
-
+            assert!(matches!(
+                install.await.unwrap(),
+                Err(RwError::TargetClosed(_))
+            ));
+            assert!(realm.state.lock().unwrap().gone);
+            let registry = client.worlds();
+            let registry = registry.lock().unwrap();
+            assert!(registry.by_frame.is_empty() && registry.by_context.is_empty());
+            assert!(registry.discovery.is_empty() && registry.roots.is_empty());
             assert_eq!(
-                install.await.unwrap().unwrap_err().to_string(),
-                "Execution context was destroyed, most likely because of a navigation."
-            );
-            let state = client.runtime_state.lock().unwrap();
-            assert!(state.serializers.is_empty());
-            assert!(
-                state.serializer_install_locks.is_empty(),
-                "cycle {index} retained an install lock"
-            );
-            assert!(
-                state.serializer_generations.is_empty(),
-                "cycle {index} retained a serializer generation"
+                released.try_recv().unwrap().object_id,
+                format!("42.1.{}", index + 2)
             );
         }
     }
@@ -26309,30 +26616,47 @@ return this.dataset.mainWorldOverride === "observed";
     async fn failed_serializer_install_removes_exact_install_lock() {
         let mut harness = navigation_test_harness(4);
         let client = Arc::clone(&harness.page.browser.client);
-        let realm = client.serializer_realm_key("page-session", Some("frame:main"));
-        let install_client = Arc::clone(&client);
-        let install_realm = realm.clone();
-        let install = tokio::spawn(async move {
-            serializer_for_realm(
-                &install_client,
-                &install_realm,
-                None,
-                None,
-                OperationDeadline::new(Duration::from_secs(1)),
-            )
-            .await
-        });
-        let install_command = harness.next_command("Runtime.evaluate").await;
-        harness.reply_error_with_code(&install_command, -32_000, "serializer install failed");
-
-        assert!(install.await.unwrap().is_err());
-        let assert_empty = || {
-            let state = client.runtime_state.lock().unwrap();
-            assert!(state.serializer_install_locks.is_empty());
-            assert!(state.serializer_generations.is_empty());
-        };
-        assert_empty();
-        let mut cancelled = Box::pin(serializer_for_realm(
+        let realm = client.root_world("page-session", Some("frame:main"));
+        for exception in [false, true] {
+            let install_client = Arc::clone(&client);
+            let install_realm = realm.clone();
+            let install = tokio::spawn(async move {
+                world_codec(
+                    &install_client,
+                    &install_realm,
+                    None,
+                    None,
+                    OperationDeadline::new(Duration::from_secs(1)),
+                )
+                .await
+            });
+            let install_command = harness.next_command("Runtime.evaluate").await;
+            if exception {
+                let failure = json!({
+                    "result": {"objectId": "1.7.2"},
+                    "exceptionDetails": {
+                        "text": "serializer install failed",
+                        "exception": {"objectId": "1.7.3"}
+                    }
+                });
+                harness.reply(&install_command, failure);
+            } else {
+                harness.reply_error_with_code(
+                    &install_command,
+                    -32_000,
+                    "serializer install failed",
+                );
+            }
+            assert!(install.await.unwrap().is_err());
+            let cleanup = harness.next_command("Runtime.releaseObjectGroup").await;
+            assert_eq!(
+                cleanup["params"]["objectGroup"],
+                install_command["params"]["objectGroup"]
+            );
+            assert!(realm.install.try_lock().is_ok());
+            assert!(realm.codec().is_none());
+        }
+        let mut cancelled = Box::pin(world_codec(
             &client,
             &realm,
             None,
@@ -26342,31 +26666,31 @@ return this.dataset.mainWorldOverride === "observed";
         assert!(futures_util::poll!(&mut cancelled).is_pending());
         harness.next_command("Runtime.evaluate").await;
         drop(cancelled);
-        assert_empty();
+        harness.next_command("Runtime.releaseObjectGroup").await;
+        assert!(realm.install.try_lock().is_ok());
+        assert!(realm.codec().is_none());
 
-        let context = json!(7);
-        let mut bound = Box::pin(serializer_for_realm(
+        let stale = client.handle_world("page-session", "9.7.2");
+        let install = world_codec(
             &client,
-            &realm,
-            Some(&context),
+            &stale,
             None,
+            Some("9.7.2"),
             OperationDeadline::new(Duration::from_secs(1)),
-        ));
-        assert!(futures_util::poll!(&mut bound).is_pending());
-        let install = harness.next_command("Runtime.evaluate").await;
-        harness.observe_runtime_event(&json!({
-            "sessionId": "page-session",
-            "method": "Runtime.executionContextsCleared",
-            "params": {}
-        }));
-        harness.reply_error(&install, "Cannot find context with specified id");
-        assert!(matches!(
-            bound.await,
-            Err(RwError::Cdp { method, message })
-                if method == "Runtime.evaluate" && message == "Cannot find context with specified id"
-        ));
-        assert_empty();
-        assert!(harness.try_next_command_any().is_none());
+        );
+        let replies = async {
+            let call = harness.next_command("Runtime.callFunctionOn").await;
+            harness.reply_error(&call, "Could not find object with given id");
+        };
+        let (result, ()) = tokio::join!(install, replies);
+        assert!(result.is_err());
+        assert!(stale.state.lock().unwrap().gone);
+        assert!(!client
+            .worlds()
+            .lock()
+            .unwrap()
+            .by_context
+            .contains_key(&("page-session".into(), ContextToken(9, 7))));
     }
 
     #[tokio::test]
@@ -26374,26 +26698,97 @@ return this.dataset.mainWorldOverride === "observed";
         let mut harness = navigation_test_harness(4);
         let client = Arc::clone(&harness.page.browser.client);
         let (release_tx, release_rx) = mpsc::unbounded_channel();
-        client.runtime_state.lock().unwrap().release_tx = Some(release_tx);
-        spawn_serializer_release_pump(release_rx, client.write_tx.clone());
-        let realm = client.serializer_realm_key("page-session", Some("frame:main"));
-        let (generation, install_lock) = client.serializer_install_lock(&realm);
-        {
-            let _install_guard = install_lock.mutex.lock().await;
-            assert!(client.remember_serializer(
-                &realm,
-                generation,
-                &install_lock,
-                "live-serializer".to_string(),
-                Some("7".to_string()),
-            ));
+        client.worlds().lock().unwrap().release_tx = Some(release_tx);
+        spawn_serializer_release_pump(release_rx, client.write_tx.clone(), client.next_id.clone());
+        let mut ids = HashSet::new();
+        let mut record = |command: &Value| {
+            let id = command["id"].as_u64().unwrap();
+            assert!(i32::try_from(id).is_ok());
+            assert!(ids.insert(id), "duplicate CDP command {id}");
+        };
+        let mut query = Box::pin(query_selector_for_element_handle(
+            harness.page.clone(),
+            "1.7.1".into(),
+            None,
+            r#"{"kind":"css","selector":"div"}"#.into(),
+            false,
+            Duration::from_secs(2),
+        ));
+        assert!(futures_util::poll!(&mut query).is_pending());
+        let lookup = harness.next_command("Runtime.callFunctionOn").await;
+        record(&lookup);
+        assert_eq!(lookup["id"].as_u64().unwrap() % 2, 1);
+        harness.reply(&lookup, json!({
+            "result": {"objectId": "exception-result"},
+            "exceptionDetails": {"exception":{"description":"Error: Session closed","objectId":"exception"}}
+        }));
+        assert!(
+            matches!(query.await, Err(RwError::JavaScript(message)) if message == "Error: Session closed")
+        );
+        for id in ["exception-result", "exception"] {
+            let command = harness.next_command("Runtime.releaseObject").await;
+            record(&command);
+            assert_eq!(command["params"]["objectId"], id);
         }
+        client
+            .worlds()
+            .lock()
+            .unwrap()
+            .enqueue_serializer_release(SerializerRelease {
+                session_id: "page-session".into(),
+                object_id: "live-serializer".into(),
+                slot: Some(7),
+            });
+        let delete = harness.next_command("Runtime.callFunctionOn").await;
+        record(&delete);
+        assert_eq!(delete["id"].as_u64().unwrap() % 2, 0);
+        assert_eq!(
+            delete["params"]["functionDeclaration"],
+            "function(){delete this[7]}"
+        );
+        let mut events = client.events.subscribe();
+        let cursor = client.event_log.lock().unwrap().cursor();
+        let traffic = client.traffic_log.lock().unwrap().entries.len();
+        dispatch_cdp_payload_with_diagnostics(
+            json!({"id":delete["id"],"result":{}}),
+            client.pending.clone(),
+            client.outstanding.clone(),
+            client.events.clone(),
+            client.event_log.clone(),
+            client.traffic_log.clone(),
+            client.runtime_state.clone(),
+            None,
+        );
+        assert_eq!(client.traffic_log.lock().unwrap().entries.len(), traffic);
+        assert!(client.outstanding.lock().unwrap().is_empty());
+        assert_eq!(client.event_log.lock().unwrap().cursor(), cursor);
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
 
+        let realm = client.root_world("page-session", Some("frame:main"));
+        realm.state.lock().unwrap().codec = Some("live-serializer".into());
+        let stale = client.handle_world("page-session", "9.7.2");
+        client
+            .worlds()
+            .lock()
+            .unwrap()
+            .frame_loaders
+            .insert(("page-session".into(), "main".into()), "loader-a".into());
+        harness
+            .page
+            .frame_state
+            .lock()
+            .unwrap()
+            .record_frame_loader("main", Some("loader-a"));
         harness.observe_runtime_event(&json!({
             "method": "Page.frameNavigated",
             "sessionId": "page-session",
             "params": { "frame": { "id": "main", "loaderId": "loader-a" } }
         }));
+        assert_eq!(realm.codec().as_deref(), Some("live-serializer"));
+        assert!(!stale.state.lock().unwrap().gone);
         harness.observe_runtime_event(&json!({
             "method": "Page.frameNavigated",
             "sessionId": "page-session",
@@ -26401,15 +26796,37 @@ return this.dataset.mainWorldOverride === "observed";
         }));
 
         let release = harness.next_command("Runtime.releaseObject").await;
+        record(&release);
+        assert_eq!(release["id"].as_u64().unwrap() % 2, 0);
+        assert_eq!(next_command_id(&client.next_id) % 2, 1);
         assert_eq!(release["sessionId"], "page-session");
         assert_eq!(release["params"]["objectId"], "live-serializer");
-        assert!(client.serializer_handle(&realm, None).is_none());
-        assert!(client
-            .runtime_state
+        assert!(realm.codec().is_none());
+        assert!(realm.state.lock().unwrap().gone);
+        assert!(stale.state.lock().unwrap().gone);
+        let replacement = client.worlds().lock().unwrap().register(
+            "page-session",
+            "main",
+            WorldKind::Main,
+            &json!(7),
+            None,
+        );
+        assert!(!Arc::ptr_eq(&stale, &replacement));
+        assert!(Arc::ptr_eq(
+            &replacement,
+            &client.handle_world("page-session", "10.7.1")
+        ));
+        harness
+            .page
+            .frame_state
             .lock()
             .unwrap()
-            .serializer_install_locks
-            .is_empty());
+            .record_frame_loader("main", Some("loader-b"));
+        assert!(!replacement.state.lock().unwrap().gone);
+        assert!(Arc::ptr_eq(
+            &replacement,
+            &client.root_world("page-session", Some("frame:main"))
+        ));
     }
 
     #[tokio::test]
@@ -26418,11 +26835,13 @@ return this.dataset.mainWorldOverride === "observed";
         let client = Arc::clone(&harness.page.browser.client);
         let evaluate_client = Arc::clone(&client);
         let evaluate = tokio::spawn(async move {
-            evaluate_expression_in_session_before(
+            evaluate_request(
                 &evaluate_client,
+                None,
                 "page-session",
-                Some("frame:main"),
-                make_evaluate_expression("globalThis.beaconCount += 1", None),
+                "globalThis.beaconCount += 1",
+                "null",
+                Default::default(),
                 OperationDeadline::new(Duration::from_secs(1)),
             )
             .await
@@ -26448,8 +26867,55 @@ return this.dataset.mainWorldOverride === "observed";
             harness.write_rx.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
-        let realm = client.serializer_realm_key("page-session", Some("frame:main"));
-        assert!(client.serializer_handle(&realm, None).is_none());
+        assert!(client
+            .root_world("page-session", Some("frame:main"))
+            .codec()
+            .is_none());
+        let session = "page-session";
+        let mut pending = Box::pin(evaluate_request(
+            &client,
+            None,
+            session,
+            "() => new Promise(() => {})",
+            "null",
+            Default::default(),
+            OperationDeadline::new(Duration::from_secs(5)),
+        ));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        harness
+            .reply_serializer_install(session, None, "1.9.2")
+            .await;
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        harness.next_command("Runtime.callFunctionOn").await;
+        harness.observe_runtime_event(
+            &json!({"sessionId":session,"method":"Runtime.executionContextsCleared","params":{}}),
+        );
+        assert!(matches!(
+            futures_util::poll!(&mut pending),
+            std::task::Poll::Ready(Err(RwError::ExecutionContextDestroyed))
+        ));
+        assert!(harness.try_next_command_any().is_none());
+        let mut installing = Box::pin(evaluate_request(
+            &client,
+            None,
+            session,
+            "42",
+            "null",
+            Default::default(),
+            OperationDeadline::new(Duration::from_secs(5)),
+        ));
+        assert!(futures_util::poll!(&mut installing).is_pending());
+        let command = harness.next_command("Runtime.evaluate").await;
+        harness.observe_runtime_event(
+            &json!({"sessionId":session,"method":"Inspector.targetCrashed","params":{}}),
+        );
+        assert_eq!(installing.await.unwrap_err().to_string(), "Target crashed");
+        let release = harness.next_command("Runtime.releaseObjectGroup").await;
+        assert_eq!(
+            release["params"]["objectGroup"],
+            command["params"]["objectGroup"]
+        );
+        assert!(harness.try_next_command_any().is_none());
     }
 
     #[tokio::test]
@@ -27769,7 +28235,10 @@ return this.dataset.mainWorldOverride === "observed";
             .runtime_state
             .lock()
             .unwrap()
-            .serializers
+            .worlds
+            .lock()
+            .unwrap()
+            .by_frame
             .is_empty());
     }
 
@@ -29905,7 +30374,7 @@ impl CdpWriteState {
 /// The sender's half of the write handshake, carried with the payload.
 struct CdpWriteTracker {
     state: Arc<CdpWriteState>,
-    ack: oneshot::Sender<()>,
+    ack: Option<oneshot::Sender<()>>,
 }
 
 impl CdpWriteTracker {
@@ -29915,8 +30384,8 @@ impl CdpWriteTracker {
 
     fn finish(self, written: bool) {
         self.state.finish(written);
-        if written {
-            let _ = self.ack.send(());
+        if let Some(ack) = self.ack.filter(|_| written) {
+            let _ = ack.send(());
         }
     }
 }
@@ -30135,87 +30604,417 @@ impl CdpTrafficLog {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct SerializerRealmKey {
-    session_id: String,
-    realm_identity: String,
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ContextToken(i128, i64);
+
+fn execution_context_of(object_id: &str) -> Option<ContextToken> {
+    if object_id.contains('+') {
+        return None;
+    }
+    let mut parts = object_id.split('.');
+    let isolate = parts.next()?.parse().ok()?;
+    let context = parts.next()?.parse().ok()?;
+    parts.next()?.parse::<u64>().ok()?;
+    parts
+        .next()
+        .is_none()
+        .then_some(ContextToken(isolate, context))
 }
 
-impl SerializerRealmKey {
-    fn new(session_id: &str, realm_identity: impl Into<String>) -> Self {
-        Self {
-            session_id: session_id.to_string(),
-            realm_identity: realm_identity.into(),
-        }
-    }
-
-    fn in_world(mut self, world_name: &str) -> Self {
-        self.realm_identity = format!("{}|world:{world_name}", self.realm_identity);
-        self
-    }
-
-    fn frame_id(&self) -> Option<&str> {
-        self.realm_identity
-            .strip_prefix("frame:")
-            .and_then(|identity| identity.split("|world:").next())
-    }
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum WorldKind {
+    Main,
+    Utility,
 }
 
-#[cfg(test)]
-mod serializer_realm_key_tests {
-    use super::*;
-
-    #[test]
-    fn utility_world_key_does_not_alias_the_default_frame_realm() {
-        let default_realm = SerializerRealmKey::new("page-session", "frame:main");
-        let utility_realm = default_realm.clone().in_world(FRAME_UTILITY_WORLD_NAME);
-
-        assert_ne!(utility_realm, default_realm);
-        assert_eq!(default_realm.frame_id(), Some("main"));
-        assert_eq!(utility_realm.frame_id(), Some("main"));
-    }
-}
-
-#[derive(Clone, Debug)]
-struct SerializerCacheEntry {
-    object_id: String,
-    execution_context_id: Option<String>,
+#[derive(Debug, Default)]
+struct WorldState {
+    gone: bool,
+    end: Option<PageEnd>,
+    context_id: Option<Value>,
+    token: Option<ContextToken>,
+    unique_id: Option<String>,
+    codec: Option<String>,
     confirmed_locator_kinds: u32,
 }
 
-#[derive(Default)]
-struct SerializerInstallLock {
-    mutex: tokio::sync::Mutex<()>,
-    evicted: AtomicBool,
-    detached: AtomicBool,
+#[derive(Debug)]
+struct ExecutionWorld {
+    session_id: String,
+    install: tokio::sync::Mutex<()>,
+    retired: watch::Sender<bool>,
+    state: Mutex<WorldState>,
 }
 
-struct SerializerInstallGuard<'a> {
-    client: &'a CdpClient,
-    realm: &'a SerializerRealmKey,
-    lock: Option<Arc<SerializerInstallLock>>,
-}
+type World = Arc<ExecutionWorld>;
 
-impl Drop for SerializerInstallGuard<'_> {
-    fn drop(&mut self) {
-        let mut state = self.client.runtime_state.lock().unwrap();
-        // Drop our reference under the mutex so simultaneous cancellations
-        // cannot both leave cleanup to the other caller.
-        drop(self.lock.take());
-        state.prune_serializer_install(self.realm);
+impl ExecutionWorld {
+    fn new(session: &str) -> World {
+        Arc::new(Self {
+            session_id: session.into(),
+            install: Default::default(),
+            retired: watch::channel(false).0,
+            state: Default::default(),
+        })
+    }
+
+    fn end_error(&self) -> RwError {
+        match self.state.lock().unwrap().end {
+            Some(PageEnd::Crashed) => RwError::Message("Target crashed".into()),
+            Some(PageEnd::Closed) => RwError::TargetClosed(TargetClosedKind::Target),
+            None => RwError::ExecutionContextDestroyed,
+        }
+    }
+
+    async fn until_retired<T>(&self, operation: impl Future<Output = RwResult<T>>) -> RwResult<T> {
+        let mut retired = self.retired.subscribe();
+        let gone = *retired.borrow();
+        if gone {
+            return Err(self.end_error());
+        }
+        tokio::select! {
+            biased;
+            reply = operation => reply,
+            _ = retired.changed() => Err(self.end_error()),
+        }
+    }
+
+    // B may have replied before the caller finished reading A.
+    async fn queued_reply(&self, reply: impl Future<Output = RwResult<Value>>) -> RwResult<Value> {
+        let mut retired = self.retired.subscribe();
+        let mut reply = std::pin::pin!(reply);
+        tokio::select! {
+            biased;
+            result = &mut reply => result,
+            // The reader may have delivered the reply between the two polls.
+            _ = async { let _ = retired.wait_for(|gone| *gone).await; } =>
+                futures_util::FutureExt::now_or_never(tokio::task::unconstrained(reply))
+                    .unwrap_or_else(|| Err(self.end_error())),
+        }
+    }
+
+    async fn installer(
+        &self,
+        deadline: OperationDeadline,
+    ) -> RwResult<tokio::sync::MutexGuard<'_, ()>> {
+        let mut retired = self.retired.subscribe();
+        let gone = *retired.borrow();
+        if gone {
+            return Err(self.end_error());
+        }
+        tokio::select! {
+            biased;
+            _ = retired.changed() => Err(self.end_error()),
+            _ = tokio::time::sleep_until(deadline.at) => Err(RwError::Timeout(deadline.timeout.as_millis() as u64)),
+            guard = self.install.lock() => Ok(guard),
+        }
+    }
+
+    fn codec(&self) -> Option<String> {
+        self.state.lock().unwrap().codec.clone()
+    }
+
+    fn context_id(&self) -> Option<Value> {
+        self.state.lock().unwrap().context_id.clone()
+    }
+
+    fn forget(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.codec.as_deref() == Some(id) {
+            state.codec = None;
+            state.confirmed_locator_kinds = 0;
+        }
     }
 }
 
-#[derive(Clone, Debug)]
-struct RuntimeExecutionRealm {
-    realm_identity: String,
-    frame_id: Option<String>,
+#[derive(Default, Debug)]
+struct WorldRegistry {
+    release_tx: Option<mpsc::UnboundedSender<SerializerRelease>>,
+    #[cfg(any(test, feature = "test-support"))]
+    serializer_release_count: usize,
+    frame_loaders: HashMap<(String, String), String>,
+    by_frame: HashMap<(String, String, WorldKind), World>,
+    by_context: HashMap<(String, ContextToken), World>,
+    isolates: HashMap<String, i128>,
+    roots: HashMap<String, String>,
+    iframe_sessions: HashSet<String>,
+    // Before a default world has an id, a handle can arrive for the same context.
+    discovery: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    frames: HashMap<(String, String), String>,
+}
+
+impl WorldRegistry {
+    fn enqueue_serializer_release(&mut self, release: SerializerRelease) {
+        let release_enqueued = self
+            .release_tx
+            .as_ref()
+            .is_some_and(|release_tx| release_tx.send(release).is_ok());
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.serializer_release_count += usize::from(release_enqueued);
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = release_enqueued;
+    }
+
+    fn frame(&mut self, session: &str, frame: &str, kind: WorldKind) -> World {
+        let key = (session.to_owned(), frame.to_owned(), kind);
+        self.by_frame
+            .entry(key)
+            .or_insert_with(|| ExecutionWorld::new(session))
+            .clone()
+    }
+
+    fn root(&mut self, session: &str, frame: Option<&str>) -> World {
+        if let Some(id) = frame {
+            self.roots.insert(session.into(), id.into());
+            if let Some(world) =
+                self.by_frame
+                    .remove(&(session.into(), String::new(), WorldKind::Main))
+            {
+                let current = self
+                    .by_frame
+                    .entry((session.into(), id.into(), WorldKind::Main))
+                    .or_insert_with(|| world.clone());
+                if !Arc::ptr_eq(current, &world) {
+                    self.retire(&world);
+                }
+            }
+        }
+        let id = self.roots.get(session).cloned().unwrap_or_default();
+        self.frame(session, &id, WorldKind::Main)
+    }
+
+    fn register(
+        &mut self,
+        session: &str,
+        frame: &str,
+        kind: WorldKind,
+        id: &Value,
+        unique: Option<&str>,
+    ) -> World {
+        let mut world = self.frame(session, frame, kind);
+        let changed = {
+            let state = world.state.lock().unwrap();
+            state
+                .unique_id
+                .as_deref()
+                .zip(unique)
+                .is_some_and(|(previous, current)| previous != current)
+                || state
+                    .context_id
+                    .as_ref()
+                    .is_some_and(|previous| previous != id)
+                || state
+                    .token
+                    .is_some_and(|token| Some(token.1) != id.as_i64())
+        };
+        if changed {
+            self.retire(&world);
+            world = self.frame(session, frame, kind);
+        }
+        {
+            let mut state = world.state.lock().unwrap();
+            state.context_id = Some(id.clone());
+            if let Some(unique) = unique {
+                state.unique_id = Some(unique.into());
+            }
+        }
+        if let (Some(&isolate), Some(number)) = (self.isolates.get(session), id.as_i64()) {
+            let token = ContextToken(isolate, number);
+            if self.by_context.contains_key(&(session.into(), token)) {
+                return self.bind(&world, token);
+            }
+        }
+        world
+    }
+
+    fn receiver(&self, session: &str, key: &str) -> RwResult<World> {
+        let world = if let Some(token) = execution_context_of(key) {
+            self.by_context.get(&(session.into(), token))
+        } else {
+            self.by_frame.values().find(|w| {
+                w.session_id == session && w.state.lock().unwrap().unique_id.as_deref() == Some(key)
+            })
+        };
+        world.cloned().ok_or(RwError::ExecutionContextDestroyed)
+    }
+
+    fn object(&mut self, session: &str, id: &str) -> World {
+        let Some(token) = execution_context_of(id) else {
+            return ExecutionWorld::new(session);
+        };
+        if let Some(world) = self.by_context.get(&(session.into(), token)) {
+            return world.clone();
+        }
+        let world = self
+            .by_frame
+            .values()
+            .find(|world| {
+                let state = world.state.lock().unwrap();
+                world.session_id == session
+                    && self
+                        .isolates
+                        .get(session)
+                        .is_none_or(|isolate| *isolate == token.0)
+                    && state.token.is_none()
+                    && state.context_id.as_ref().and_then(Value::as_i64) == Some(token.1)
+            })
+            .cloned()
+            .unwrap_or_else(|| ExecutionWorld::new(session));
+        self.bind(&world, token)
+    }
+
+    fn bind(&mut self, world: &World, token: ContextToken) -> World {
+        let key = (world.session_id.clone(), token);
+        let conflict = {
+            let state = world.state.lock().unwrap();
+            state.token.is_some_and(|old| old != token)
+                || state
+                    .context_id
+                    .as_ref()
+                    .and_then(Value::as_i64)
+                    .is_some_and(|id| id != token.1)
+        };
+        let current = self
+            .by_context
+            .entry(key)
+            .or_insert_with(|| {
+                if conflict {
+                    ExecutionWorld::new(&world.session_id)
+                } else {
+                    world.clone()
+                }
+            })
+            .clone();
+        if !Arc::ptr_eq(&current, world) {
+            for entry in self.by_frame.values_mut() {
+                if Arc::ptr_eq(entry, world) {
+                    *entry = current.clone();
+                }
+            }
+            if !conflict {
+                let mut old = world.state.lock().unwrap();
+                let mut state = current.state.lock().unwrap();
+                if old.context_id.is_some() {
+                    state.context_id = old.context_id.take();
+                }
+                if old.unique_id.is_some() {
+                    state.unique_id = old.unique_id.take();
+                }
+            }
+            self.retire(world);
+        }
+        current.state.lock().unwrap().token = Some(token);
+        current
+    }
+
+    fn handle_failure(&mut self, world: &World, error: RwError) -> RwError {
+        let orphan = rejected_call(&error) == Some(RejectedCall::MissingObject)
+            && world.codec().is_none()
+            && !self.by_frame.values().any(|w| Arc::ptr_eq(w, world));
+        if is_cdp_session_loss(&error) {
+            self.end_session(&world.session_id, PageEnd::Closed);
+        } else if orphan || EvaluationKind::EngineRead.can_retry(&error) {
+            self.retire(world);
+        }
+        if world.state.lock().unwrap().gone {
+            world.end_error()
+        } else {
+            error
+        }
+    }
+
+    fn retire(&mut self, world: &World) {
+        let mut state = world.state.lock().unwrap();
+        state.gone = true;
+        if let Some(object_id) = state.codec.take() {
+            self.enqueue_serializer_release(SerializerRelease {
+                slot: None,
+                session_id: world.session_id.clone(),
+                object_id,
+            });
+        }
+        world.retired.send_replace(true);
+        self.by_context.retain(|_, w| !Arc::ptr_eq(w, world));
+        self.by_frame.retain(|_, w| !Arc::ptr_eq(w, world));
+    }
+
+    fn remove_frame(&mut self, session: &str, frame: &str) {
+        self.frame_loaders.remove(&(session.into(), frame.into()));
+        self.evict(Some(session), Some(frame), None);
+    }
+
+    fn evict_frame(&mut self, session: &str, frame: &str) {
+        let root = self.roots.get(session).is_some_and(|id| id == frame);
+        self.evict(Some(session), (!root).then_some(frame), None);
+    }
+
+    fn end_session(&mut self, session: &str, end: PageEnd) {
+        let child = self.iframe_sessions.remove(session);
+        for world in self.by_frame.values().chain(self.by_context.values()) {
+            if world.session_id == session {
+                world.state.lock().unwrap().end =
+                    (!child || end == PageEnd::Crashed).then_some(end);
+            }
+        }
+        self.evict(Some(session), None, None);
+        self.roots.remove(session);
+        self.discovery.remove(session);
+        self.frame_loaders.retain(|(s, _), _| s != session);
+    }
+
+    fn evict(&mut self, session: Option<&str>, frame: Option<&str>, context: Option<&str>) {
+        let mut releases = Vec::new();
+        if frame.is_none() && context.is_none() {
+            self.isolates
+                .retain(|s, _| session.is_some_and(|id| s != id));
+        }
+        let matches =
+            |s: &str, f: &str| session.is_none_or(|id| s == id) && frame.is_none_or(|id| f == id);
+        let mut retire = |world: &World| {
+            let mut state = world.state.lock().unwrap();
+            if context.is_some_and(|id| {
+                state.context_id.as_ref().map(Value::to_string).as_deref() != Some(id)
+                    && !state.token.is_some_and(|token| token.1.to_string() == id)
+            }) {
+                return;
+            }
+            state.gone = true;
+            world.retired.send_replace(true);
+            if let Some(object_id) = state.codec.take() {
+                releases.push(SerializerRelease {
+                    slot: None,
+                    session_id: world.session_id.clone(),
+                    object_id,
+                });
+            }
+        };
+        self.by_frame.retain(|(s, f, _), world| {
+            if matches(s, f) {
+                retire(world);
+            }
+            !world.state.lock().unwrap().gone
+        });
+        self.by_context.retain(|(s, _), world| {
+            if frame.is_none() && matches(s, "") {
+                retire(world);
+            }
+            !world.state.lock().unwrap().gone
+        });
+        self.frames
+            .retain(|(s, id), f| !matches(s, f) || context.is_some_and(|c| c != id));
+        for release in releases {
+            self.enqueue_serializer_release(release);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct SerializerRelease {
     session_id: String,
     object_id: String,
+    slot: Option<u64>,
 }
 
 /// A target that the browser attached to this client, through auto-attach or
@@ -30322,13 +31121,7 @@ impl PendingPopupOpeners {
 
 struct CdpRuntimeState {
     users: UserSessions,
-    serializers: HashMap<SerializerRealmKey, SerializerCacheEntry>,
-    serializer_install_locks: HashMap<SerializerRealmKey, Arc<SerializerInstallLock>>,
-    serializer_generations: HashMap<SerializerRealmKey, u64>,
-    next_serializer_generation: u64,
-    execution_realms: HashMap<(String, String), RuntimeExecutionRealm>,
-    session_realms: HashMap<String, String>,
-    frame_loaders: HashMap<(String, String), String>,
+    worlds: Arc<Mutex<WorldRegistry>>,
     pending_popup_openers: PendingPopupOpeners,
     /// The session of the engine on which the browser reports every page
     /// target (see `track_page_targets`). No consumer sees its events.
@@ -30342,143 +31135,67 @@ struct CdpRuntimeState {
     /// says in each answer if the navigation became a download, so no caller has to wait for
     /// a download event to know it.
     navigate_answer_names_download: bool,
-    release_tx: Option<mpsc::UnboundedSender<SerializerRelease>>,
-    #[cfg(any(test, feature = "test-support"))]
-    serializer_release_count: usize,
 }
 
 impl CdpRuntimeState {
     fn new(release_tx: Option<mpsc::UnboundedSender<SerializerRelease>>) -> Self {
         Self {
             users: UserSessions::default(),
-            serializers: HashMap::new(),
-            serializer_install_locks: HashMap::new(),
-            serializer_generations: HashMap::new(),
-            next_serializer_generation: 0,
-            execution_realms: HashMap::new(),
-            session_realms: HashMap::new(),
-            frame_loaders: HashMap::new(),
+            worlds: Arc::new(Mutex::new(WorldRegistry {
+                release_tx,
+                ..Default::default()
+            })),
             pending_popup_openers: PendingPopupOpeners::default(),
             target_tracking_session: None,
             #[cfg(any(feature = "python", test))]
             history_readers: page_history::HistoryReaders::default(),
             attached_target_tx: None,
             navigate_answer_names_download: false,
-            #[cfg(any(test, feature = "test-support"))]
-            serializer_release_count: 0,
-            release_tx,
         }
-    }
-
-    fn default_realm_identity(&self, session_id: &str) -> Option<String> {
-        self.session_realms.get(session_id).cloned()
-    }
-
-    fn execution_context_for_realm(&self, realm: &SerializerRealmKey) -> Option<String> {
-        self.execution_realms
-            .iter()
-            .find_map(|((session_id, context_id), execution_realm)| {
-                (session_id == &realm.session_id
-                    && execution_realm.realm_identity == realm.realm_identity)
-                    .then(|| context_id.clone())
-            })
-    }
-
-    fn frame_id_for_execution_context(
-        &self,
-        session_id: &str,
-        execution_context_id: &str,
-    ) -> Option<String> {
-        self.execution_realms
-            .get(&(session_id.to_string(), execution_context_id.to_string()))
-            .and_then(|realm| realm.frame_id.clone())
-    }
-
-    fn next_serializer_generation(&mut self) -> u64 {
-        self.next_serializer_generation = self
-            .next_serializer_generation
-            .checked_add(1)
-            .expect("serializer generation counter exhausted");
-        self.next_serializer_generation
-    }
-
-    fn ensure_serializer_generation(&mut self, realm: &SerializerRealmKey) -> u64 {
-        if let Some(generation) = self.serializer_generations.get(realm) {
-            return *generation;
-        }
-        let generation = self.next_serializer_generation();
-        self.serializer_generations
-            .insert(realm.clone(), generation);
-        generation
-    }
-
-    fn enqueue_serializer_release(&mut self, release: SerializerRelease) {
-        let release_enqueued = self
-            .release_tx
-            .as_ref()
-            .is_some_and(|release_tx| release_tx.send(release).is_ok());
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.serializer_release_count += usize::from(release_enqueued);
-        }
-        #[cfg(not(any(test, feature = "test-support")))]
-        let _ = release_enqueued;
-    }
-
-    fn prune_serializer_install(&mut self, realm: &SerializerRealmKey) {
-        if !self.serializers.contains_key(realm)
-            && self
-                .serializer_install_locks
-                .get(realm)
-                .is_some_and(|lock| Arc::strong_count(lock) == 1)
-        {
-            self.serializer_install_locks.remove(realm);
-            self.serializer_generations.remove(realm);
-        }
-    }
-
-    fn evict_serializer_realms(
-        &mut self,
-        realms: impl IntoIterator<Item = SerializerRealmKey>,
-        release_live: bool,
-    ) {
-        for realm in realms.into_iter().collect::<HashSet<_>>() {
-            self.serializer_generations.remove(&realm);
-            if let Some(lock) = self.serializer_install_locks.remove(&realm) {
-                lock.evicted.store(true, Ordering::Release);
-            }
-            let entry = self.serializers.remove(&realm);
-            if release_live {
-                if let Some(entry) = entry {
-                    self.enqueue_serializer_release(SerializerRelease {
-                        session_id: realm.session_id,
-                        object_id: entry.object_id,
-                    });
-                }
-            }
-        }
-    }
-
-    fn evict_matching_serializer_realms(
-        &mut self,
-        mut should_evict: impl FnMut(&SerializerRealmKey) -> bool,
-        release_live: bool,
-    ) {
-        let evicted = self
-            .serializers
-            .keys()
-            .chain(self.serializer_install_locks.keys())
-            .chain(self.serializer_generations.keys())
-            .filter(|realm| should_evict(realm))
-            .cloned()
-            .collect::<Vec<_>>();
-        self.evict_serializer_realms(evicted, release_live);
     }
 
     /// The first step for each event that the reader receives, before a
     /// consumer can see the event. Returns false for an event that no consumer
     /// may see.
     fn ingest_event(&mut self, event: &mut Value) -> bool {
+        // Live history and event handlers must see the same handle owner.
+        if event["method"] == "Runtime.consoleAPICalled" {
+            if let (Some(session), Some(id)) = (
+                event["sessionId"].as_str(),
+                event.pointer("/params/executionContextId"),
+            ) {
+                #[cfg(any(feature = "python", test))]
+                if self.history_readers.is_reader(session) {
+                    self.ingest_history_event(event);
+                    return false;
+                }
+                let worlds = self.worlds.lock().unwrap();
+                let frame = worlds
+                    .frames
+                    .get(&(session.into(), id.to_string()))
+                    .or_else(|| worlds.roots.get(session))
+                    .cloned()
+                    .unwrap_or_default();
+                let key = [WorldKind::Main, WorldKind::Utility]
+                    .iter()
+                    .find_map(|kind| {
+                        let world = worlds
+                            .by_frame
+                            .get(&(session.into(), frame.clone(), *kind))?;
+                        let state = world.state.lock().unwrap();
+                        if state.context_id.as_ref() != Some(id) {
+                            return None;
+                        }
+                        state.unique_id.clone().or_else(|| state.codec.clone())
+                    });
+                if let Some(key) = key {
+                    event["__rustwright_world"] = json!(key);
+                }
+                if !frame.is_empty() {
+                    event["__rustwright_frame_id"] = json!(frame);
+                }
+            }
+        }
         #[cfg(any(feature = "python", test))]
         if self.ingest_history_event(event) {
             return false;
@@ -30547,16 +31264,14 @@ impl CdpRuntimeState {
                 let target_id = target_info.get("targetId").and_then(Value::as_str);
                 let target_type = target_info.get("type").and_then(Value::as_str);
                 if let (Some(target_id), Some(target_type)) = (target_id, target_type) {
-                    let realm_identity = match target_type {
-                        "page" | "iframe" => Some(format!("frame:{target_id}")),
-                        "worker" | "service_worker" | "shared_worker" => {
-                            Some(format!("worker:{target_id}"))
+                    if matches!(target_type, "page" | "iframe") {
+                        let mut worlds = self.worlds.lock().unwrap();
+                        if target_type == "iframe" {
+                            worlds.iframe_sessions.insert(child_session_id.into());
                         }
-                        _ => None,
-                    };
-                    if let Some(realm_identity) = realm_identity {
-                        self.session_realms
-                            .insert(child_session_id.to_string(), realm_identity);
+                        worlds
+                            .roots
+                            .insert(child_session_id.into(), target_id.into());
                     }
                 }
             }
@@ -30576,12 +31291,7 @@ impl CdpRuntimeState {
             if let Some(detached_session_id) =
                 event.pointer("/params/sessionId").and_then(Value::as_str)
             {
-                for (realm, lock) in &self.serializer_install_locks {
-                    if realm.session_id == detached_session_id {
-                        lock.detached.store(true, Ordering::Release);
-                    }
-                }
-                self.evict_session(detached_session_id, false);
+                self.evict_session(detached_session_id, true);
             }
             return;
         }
@@ -30591,64 +31301,55 @@ impl CdpRuntimeState {
         };
         let params = event.get("params").unwrap_or(&Value::Null);
         match method {
+            "Inspector.targetCrashed" => self
+                .worlds
+                .lock()
+                .unwrap()
+                .end_session(session_id, PageEnd::Crashed),
             "Runtime.executionContextCreated" => {
                 let context = params.get("context").unwrap_or(&Value::Null);
                 let Some(context_id) = context.get("id") else {
                     return;
                 };
-                let context_id = context_id.to_string();
-                let frame_id = context
-                    .pointer("/auxData/frameId")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let realm_identity = frame_id
-                    .as_deref()
-                    .map(|frame_id| format!("frame:{frame_id}"))
-                    .or_else(|| self.session_realms.get(session_id).cloned())
-                    .unwrap_or_else(|| format!("session:{session_id}"));
-                self.execution_realms.insert(
-                    (session_id.to_string(), context_id),
-                    RuntimeExecutionRealm {
-                        realm_identity,
-                        frame_id,
-                    },
-                );
+                if let Some(frame) = context.pointer("/auxData/frameId").and_then(Value::as_str) {
+                    let mut worlds = self.worlds.lock().unwrap();
+                    worlds
+                        .frames
+                        .insert((session_id.into(), context_id.to_string()), frame.into());
+                    let kind = if context.pointer("/auxData/isDefault") == Some(&Value::Bool(true))
+                    {
+                        WorldKind::Main
+                    } else if context["name"] == FRAME_UTILITY_WORLD_NAME {
+                        WorldKind::Utility
+                    } else {
+                        return;
+                    };
+                    worlds.register(
+                        session_id,
+                        frame,
+                        kind,
+                        context_id,
+                        context["uniqueId"].as_str(),
+                    );
+                } else if context.pointer("/auxData/isDefault") != Some(&Value::Bool(false)) {
+                    let mut worlds = self.worlds.lock().unwrap();
+                    let root = worlds.roots.get(session_id).cloned().unwrap_or_default();
+                    worlds.register(
+                        session_id,
+                        &root,
+                        WorldKind::Main,
+                        context_id,
+                        context["uniqueId"].as_str(),
+                    );
+                }
             }
             "Runtime.executionContextDestroyed" => {
-                let context_id = params
-                    .get("executionContextId")
-                    .map(Value::to_string)
-                    .or_else(|| {
-                        params
-                            .get("executionContextUniqueId")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                    });
-                if let Some(context_id) = context_id {
-                    let execution_realm = self
-                        .execution_realms
-                        .remove(&(session_id.to_string(), context_id.clone()));
-                    let mut evicted = self
-                        .serializers
-                        .iter()
-                        .filter(|(realm, entry)| {
-                            realm.session_id == session_id
-                                && entry.execution_context_id.as_deref()
-                                    == Some(context_id.as_str())
-                        })
-                        .map(|(realm, _)| realm.clone())
-                        .collect::<Vec<_>>();
-                    if let Some(execution_realm) = execution_realm {
-                        let realm =
-                            SerializerRealmKey::new(session_id, execution_realm.realm_identity);
-                        if self.serializer_generations.contains_key(&realm)
-                            || self.serializer_install_locks.contains_key(&realm)
-                            || self.serializers.contains_key(&realm)
-                        {
-                            evicted.push(realm);
-                        }
-                    }
-                    self.evict_serializer_realms(evicted, false);
+                if let Some(id) = params.get("executionContextId") {
+                    self.worlds.lock().unwrap().evict(
+                        Some(session_id),
+                        None,
+                        Some(&id.to_string()),
+                    );
                 }
             }
             "Runtime.executionContextsCleared" => self.evict_session(session_id, false),
@@ -30657,71 +31358,74 @@ impl CdpRuntimeState {
                 let frame_id = frame.get("id").and_then(Value::as_str);
                 let loader_id = frame.get("loaderId").and_then(Value::as_str);
                 if let (Some(frame_id), Some(loader_id)) = (frame_id, loader_id) {
-                    let loader_key = (session_id.to_string(), frame_id.to_string());
-                    let loader_changed = self
+                    let mut worlds = self.worlds.lock().unwrap();
+                    let root_changed = if frame.get("parentId").is_none() {
+                        let changed = worlds
+                            .roots
+                            .get(session_id)
+                            .is_some_and(|old| old != frame_id);
+                        worlds.root(session_id, Some(frame_id));
+                        changed
+                    } else {
+                        false
+                    };
+                    let previous = worlds
                         .frame_loaders
-                        .insert(loader_key, loader_id.to_string())
-                        .is_some_and(|previous| previous != loader_id);
-                    if loader_changed {
-                        self.evict_frame(session_id, frame_id, true);
+                        .insert((session_id.into(), frame_id.into()), loader_id.into());
+                    if root_changed || previous.is_none_or(|id| id != loader_id) {
+                        worlds.evict_frame(session_id, frame_id);
                     }
                 }
             }
             "Page.frameDetached" => {
                 let reason = params.get("reason").and_then(Value::as_str);
-                let release_live = match reason {
-                    Some("remove") => Some(false),
-                    Some("swap") => Some(true),
-                    _ => None,
-                };
-                if let (Some(frame_id), Some(release_live)) =
-                    (params.get("frameId").and_then(Value::as_str), release_live)
+                if let (Some(frame_id), Some("remove" | "swap")) =
+                    (params.get("frameId").and_then(Value::as_str), reason)
                 {
-                    self.evict_frame(session_id, frame_id, release_live);
+                    self.worlds
+                        .lock()
+                        .unwrap()
+                        .evict_frame(session_id, frame_id);
                     if reason == Some("remove") {
-                        self.frame_loaders
+                        self.worlds
+                            .lock()
+                            .unwrap()
+                            .frame_loaders
                             .remove(&(session_id.to_string(), frame_id.to_string()));
                     }
                 }
             }
             "Page.frameSwapped" | "Page.frameSwappedByActivation" => {
                 if let Some(frame_id) = params.get("frameId").and_then(Value::as_str) {
-                    self.evict_frame(session_id, frame_id, true);
+                    self.worlds
+                        .lock()
+                        .unwrap()
+                        .evict_frame(session_id, frame_id);
                 }
             }
             _ => {}
         }
     }
 
-    fn evict_frame(&mut self, session_id: &str, frame_id: &str, release_live: bool) {
-        self.evict_matching_serializer_realms(
-            |realm| realm.session_id == session_id && realm.frame_id() == Some(frame_id),
-            release_live,
-        );
-        self.execution_realms
-            .retain(|(realm_session_id, _), realm| {
-                realm_session_id != session_id || realm.frame_id.as_deref() != Some(frame_id)
-            });
-    }
-
-    fn evict_session(&mut self, session_id: &str, release_live: bool) {
-        self.evict_matching_serializer_realms(|realm| realm.session_id == session_id, release_live);
-        self.execution_realms
-            .retain(|(realm_session_id, _), _| realm_session_id != session_id);
-        self.session_realms.remove(session_id);
-        self.frame_loaders
-            .retain(|(loader_session_id, _), _| loader_session_id != session_id);
+    fn evict_session(&mut self, session_id: &str, detached: bool) {
+        let mut worlds = self.worlds.lock().unwrap();
+        if detached {
+            worlds.end_session(session_id, PageEnd::Closed);
+        } else {
+            worlds.evict(Some(session_id), None, None);
+        }
     }
     fn clear_for_close(&mut self) {
-        self.serializers = HashMap::new();
-        for lock in self.serializer_install_locks.values() {
-            lock.detached.store(true, Ordering::Release);
+        let mut worlds = self.worlds.lock().unwrap();
+        for world in worlds.by_frame.values().chain(worlds.by_context.values()) {
+            world.state.lock().unwrap().end = Some(PageEnd::Closed);
         }
-        self.serializer_install_locks = HashMap::new();
-        self.serializer_generations = HashMap::new();
-        self.execution_realms = HashMap::new();
-        self.session_realms = HashMap::new();
-        self.frame_loaders = HashMap::new();
+        worlds.evict(None, None, None);
+        worlds.frame_loaders.clear();
+        worlds.discovery.clear();
+        worlds.roots.clear();
+        worlds.iframe_sessions.clear();
+        drop(worlds);
         self.pending_popup_openers = PendingPopupOpeners::default();
         self.users.disconnect();
         self.target_tracking_session = None;
@@ -30733,22 +31437,39 @@ impl CdpRuntimeState {
     }
 }
 
-const SERIALIZER_RELEASE_ID_START: u64 = 8_000_000_000_000_000;
+// Keep late history and cleanup replies separate from ordinary replies.
+fn next_command_id(next_id: &AtomicU64) -> u64 {
+    let step = if cfg!(any(feature = "python", test)) {
+        2
+    } else {
+        1
+    };
+    next_id.fetch_add(step, Ordering::SeqCst)
+}
+
+fn next_private_command_id(next_id: &AtomicU64) -> u64 {
+    next_command_id(next_id) + u64::from(cfg!(any(feature = "python", test)))
+}
 
 fn spawn_serializer_release_pump(
     mut release_rx: mpsc::UnboundedReceiver<SerializerRelease>,
     write_tx: mpsc::UnboundedSender<CdpOutgoing>,
+    next_id: Arc<AtomicU64>,
 ) {
-    static NEXT_RELEASE_ID: AtomicU64 = AtomicU64::new(SERIALIZER_RELEASE_ID_START);
     tokio::spawn(async move {
         while let Some(release) = release_rx.recv().await {
-            let id = NEXT_RELEASE_ID.fetch_add(1, Ordering::SeqCst);
-            let payload = json!({
+            let id = next_private_command_id(&next_id);
+            let mut payload = json!({
                 "id": id,
                 "method": "Runtime.releaseObject",
                 "params": { "objectId": release.object_id },
                 "sessionId": release.session_id,
             });
+            if let Some(key) = release.slot {
+                payload["method"] = json!("Runtime.callFunctionOn");
+                payload["params"]["functionDeclaration"] =
+                    json!(format!("function(){{delete this[{key}]}}"));
+            }
             if write_tx
                 .send(CdpOutgoing::Text {
                     payload: payload.to_string(),
@@ -30884,7 +31605,7 @@ struct CdpClient {
     event_log: Arc<Mutex<CdpEventLog>>,
     traffic_log: Arc<Mutex<CdpTrafficLog>>,
     runtime_state: Arc<Mutex<CdpRuntimeState>>,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     sent_runtime_enable_count: AtomicU64,
     sent_target_close_count: AtomicU64,
     sent_context_dispose_count: AtomicU64,
@@ -31868,7 +32589,7 @@ fn dispatch_cdp_payload_with_diagnostics(
                 let CdpRuntimeState {
                     users,
                     target_tracking_session,
-                    session_realms,
+                    worlds,
                     ..
                 } = &mut *runtime;
                 _late_cleanup = users.reply(
@@ -31876,7 +32597,7 @@ fn dispatch_cdp_payload_with_diagnostics(
                     result,
                     &payload["error"],
                     target_tracking_session.as_deref(),
-                    session_realms,
+                    &worlds.lock().unwrap().roots,
                 );
                 if attaching {
                     runtime.finish_attachment();
@@ -31984,173 +32705,93 @@ fn ensure_ws_request_path(
     }
 }
 
-impl CdpClient {
-    fn serializer_realm_key(
-        &self,
-        session_id: &str,
-        realm_identity: Option<&str>,
-    ) -> SerializerRealmKey {
-        let realm_identity = realm_identity
-            .map(ToString::to_string)
-            .or_else(|| {
-                self.runtime_state
-                    .lock()
-                    .unwrap()
-                    .default_realm_identity(session_id)
-            })
-            .unwrap_or_else(|| format!("session:{session_id}"));
-        SerializerRealmKey::new(session_id, realm_identity)
+fn cdp_frame(bytes: &[u8]) -> Option<Value> {
+    if let Ok(value) = serde_json::from_slice(bytes) {
+        return Some(value);
     }
-
-    fn serializer_handle(
-        &self,
-        realm: &SerializerRealmKey,
-        context_id: Option<&str>,
-    ) -> Option<String> {
-        let state = self.runtime_state.lock().unwrap();
-        let entry = state.serializers.get(realm)?;
-        // Only the browser can tell which context is still alive.
-        if context_id
-            .zip(entry.execution_context_id.as_deref())
-            .is_some_and(|(requested, cached)| requested != cached)
-        {
-            return None;
+    let mut repaired = bytes.to_vec();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
         }
-        Some(entry.object_id.clone())
+        let escape = |offset: usize| {
+            let hex = bytes.get(offset..offset + 6)?.strip_prefix(b"\\u")?;
+            u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+        };
+        match escape(i) {
+            Some(0xd800..=0xdbff) if matches!(escape(i + 6), Some(0xdc00..=0xdfff)) => i += 12,
+            Some(0xd800..=0xdfff) => {
+                repaired[i + 2..i + 6].copy_from_slice(b"fffd");
+                i += 6;
+            }
+            _ => i += 2,
+        }
+    }
+    if let Ok(value) = serde_json::from_slice(&repaired) {
+        return Some(value);
+    }
+    #[derive(Deserialize)]
+    struct ResponseId {
+        id: u64,
+    }
+    let id = serde_json::from_slice::<ResponseId>(&repaired)
+        .ok()
+        .map(|response| response.id)
+        .or_else(|| {
+            // Chrome puts id first on replies. A malformed tail can defeat even IgnoredAny.
+            let text = std::str::from_utf8(&repaired)
+                .ok()?
+                .trim_start()
+                .strip_prefix('{')?
+                .trim_start();
+            let tail = text
+                .strip_prefix("\"id\"")?
+                .trim_start()
+                .strip_prefix(':')?
+                .trim_start();
+            let length = tail.bytes().take_while(u8::is_ascii_digit).count();
+            if !tail[length..].trim_start().starts_with([',', '}']) {
+                return None;
+            }
+            tail[..length].parse().ok()
+        })?;
+    Some(json!({"id":id,"error":{"message":"Invalid JSON in browser protocol response"}}))
+}
+
+fn websocket_config() -> WebSocketConfig {
+    let limit = Some(CDP_WEBSOCKET_MAX_BYTES);
+    WebSocketConfig::default()
+        .max_frame_size(limit)
+        .max_message_size(limit)
+}
+
+impl CdpClient {
+    fn worlds(&self) -> Arc<Mutex<WorldRegistry>> {
+        self.runtime_state.lock().unwrap().worlds.clone()
     }
 
-    fn locator_helpers_confirmed(
-        &self,
-        realm: &SerializerRealmKey,
-        object_id: &str,
-        bit: u32,
-    ) -> bool {
-        self.runtime_state
+    fn root_world(&self, session: &str, identity: Option<&str>) -> World {
+        self.worlds()
             .lock()
             .unwrap()
-            .serializers
-            .get(realm)
-            .is_some_and(|entry| {
-                entry.object_id == object_id && entry.confirmed_locator_kinds & bit != 0
-            })
+            .root(session, identity.and_then(|id| id.strip_prefix("frame:")))
     }
 
-    fn serializer_install_lock(
-        &self,
-        realm: &SerializerRealmKey,
-    ) -> (u64, Arc<SerializerInstallLock>) {
-        let mut runtime_state = self.runtime_state.lock().unwrap();
-        let generation = runtime_state.ensure_serializer_generation(realm);
-        let install_lock = runtime_state
-            .serializer_install_locks
-            .entry(realm.clone())
-            .or_default()
-            .clone();
-        (generation, install_lock)
+    fn handle_world(&self, session: &str, id: &str) -> World {
+        self.worlds().lock().unwrap().object(session, id)
     }
 
-    fn serializer_install_is_current(
-        &self,
-        realm: &SerializerRealmKey,
-        generation: u64,
-        install_lock: &Arc<SerializerInstallLock>,
-    ) -> bool {
-        let runtime_state = self.runtime_state.lock().unwrap();
-        runtime_state.serializer_generations.get(realm) == Some(&generation)
-            && runtime_state
-                .serializer_install_locks
-                .get(realm)
-                .is_some_and(|current| Arc::ptr_eq(current, install_lock))
-    }
-
-    fn remember_serializer(
-        &self,
-        realm: &SerializerRealmKey,
-        generation: u64,
-        install_lock: &Arc<SerializerInstallLock>,
-        object_id: String,
-        execution_context_id: Option<String>,
-    ) -> bool {
-        let mut runtime_state = self.runtime_state.lock().unwrap();
-        let generation_is_current =
-            runtime_state.serializer_generations.get(realm) == Some(&generation);
-        let lock_is_current = runtime_state
-            .serializer_install_locks
-            .get(realm)
-            .is_some_and(|current| Arc::ptr_eq(current, install_lock));
-        if !generation_is_current || !lock_is_current {
-            return false;
-        }
-        let execution_context_id =
-            execution_context_id.or_else(|| runtime_state.execution_context_for_realm(realm));
-        if let Some(previous) = runtime_state
-            .serializers
-            .remove(realm)
-            .filter(|previous| previous.object_id != object_id)
-        {
-            runtime_state.enqueue_serializer_release(SerializerRelease {
-                session_id: realm.session_id.clone(),
-                object_id: previous.object_id,
-            });
-        }
-        runtime_state.serializers.insert(
-            realm.clone(),
-            SerializerCacheEntry {
-                object_id,
-                execution_context_id,
-                confirmed_locator_kinds: 0,
-            },
-        );
-        true
-    }
-
-    fn release_uncommitted_serializer(&self, realm: &SerializerRealmKey, object_id: String) {
-        self.runtime_state
+    fn release_object(&self, session: &str, object_id: String) {
+        self.worlds()
             .lock()
             .unwrap()
             .enqueue_serializer_release(SerializerRelease {
-                session_id: realm.session_id.clone(),
+                slot: None,
+                session_id: session.into(),
                 object_id,
             });
-    }
-
-    fn forget_serializer(&self, realm: &SerializerRealmKey, object_id: &str) {
-        let mut state = self.runtime_state.lock().unwrap();
-        if state
-            .serializers
-            .get(realm)
-            .is_some_and(|entry| entry.object_id == object_id)
-        {
-            state.serializers.remove(realm);
-            state.prune_serializer_install(realm);
-        }
-    }
-
-    fn classify_serializer_error(
-        &self,
-        realm: &SerializerRealmKey,
-        object_id: &str,
-        error: RwError,
-    ) -> RwError {
-        if execution_context_destroyed_error(&error) {
-            self.forget_serializer(realm, object_id);
-            return RwError::ExecutionContextDestroyed;
-        }
-        if invalid_serializer_handle_error(&error) {
-            self.forget_serializer(realm, object_id);
-        }
-        error
-    }
-
-    fn frame_id_for_execution_context(
-        &self,
-        session_id: &str,
-        execution_context_id: &str,
-    ) -> Option<String> {
-        self.runtime_state
-            .lock()
-            .unwrap()
-            .frame_id_for_execution_context(session_id, execution_context_id)
     }
 
     async fn connect(ws_endpoint: &str) -> RwResult<Arc<Self>> {
@@ -32221,10 +32862,6 @@ impl CdpClient {
             CONNECT_DNS_RESOLUTION_COUNT.fetch_add(1, Ordering::SeqCst);
         }
 
-        // Chromium can send a whole CDP reply in a single frame.
-        let ws_config = WebSocketConfig::default()
-            .max_frame_size(Some(CDP_WEBSOCKET_MAX_BYTES))
-            .max_message_size(Some(CDP_WEBSOCKET_MAX_BYTES));
         #[cfg(feature = "test-support")]
         if request.uri().scheme_str() == Some("wss") {
             if let Some(test_ca_pem) = test_ca_pem {
@@ -32262,7 +32899,7 @@ impl CdpClient {
                 let (stream, _) = tokio_tungstenite::client_async_tls_with_config(
                     request,
                     tcp_stream,
-                    Some(ws_config),
+                    Some(websocket_config()),
                     Some(connector),
                 )
                 .await
@@ -32272,7 +32909,7 @@ impl CdpClient {
             }
         }
 
-        let (mut stream, _) = connect_async_with_config(request, Some(ws_config), false)
+        let (mut stream, _) = connect_async_with_config(request, Some(websocket_config()), true)
             .await
             .map_err(|_| RwError::ConnectFailed)?;
         if let MaybeTlsStream::Plain(tcp_stream) = stream.get_mut() {
@@ -32311,7 +32948,8 @@ impl CdpClient {
             serializer_release_tx,
         ))));
         let runtime_state_reader = Arc::clone(&runtime_state);
-        spawn_serializer_release_pump(serializer_release_rx, write_tx.clone());
+        let next_id = Arc::new(AtomicU64::new(1));
+        spawn_serializer_release_pump(serializer_release_rx, write_tx.clone(), next_id.clone());
         let alive = Arc::new(AtomicBool::new(true));
         let (alive_tx, _) = watch::channel(true);
         let client = Arc::new(Self {
@@ -32323,7 +32961,7 @@ impl CdpClient {
             traffic_log,
             runtime_state,
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id,
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -32394,7 +33032,7 @@ impl CdpClient {
                 let Ok(text) = message.into_text() else {
                     continue;
                 };
-                let Ok(payload) = serde_json::from_str::<Value>(&text) else {
+                let Some(payload) = cdp_frame(text.as_bytes()) else {
                     continue;
                 };
 
@@ -32442,7 +33080,8 @@ impl CdpClient {
             serializer_release_tx,
         ))));
         let runtime_state_dispatcher = Arc::clone(&runtime_state);
-        spawn_serializer_release_pump(serializer_release_rx, write_tx.clone());
+        let next_id = Arc::new(AtomicU64::new(1));
+        spawn_serializer_release_pump(serializer_release_rx, write_tx.clone(), next_id.clone());
         let alive = Arc::new(AtomicBool::new(true));
         let (alive_tx, _) = watch::channel(true);
         let client = Arc::new(Self {
@@ -32454,7 +33093,7 @@ impl CdpClient {
             traffic_log,
             runtime_state,
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id,
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -32531,9 +33170,9 @@ impl CdpClient {
                     if buffer.is_empty() {
                         continue;
                     }
-                    let payload = serde_json::from_slice::<Value>(&buffer);
+                    let payload = cdp_frame(&buffer);
                     buffer.clear();
-                    let Ok(payload) = payload else {
+                    let Some(payload) = payload else {
                         continue;
                     };
                     if incoming_tx.send(payload).is_err() {
@@ -32708,16 +33347,6 @@ impl CdpClient {
         self.outstanding.lock().unwrap().clear();
     }
 
-    fn next_command_id(&self) -> u64 {
-        // Reserve even ids for private history replies, including replies after detach.
-        let step = if cfg!(any(feature = "python", test)) {
-            2
-        } else {
-            1
-        };
-        self.next_id.fetch_add(step, Ordering::SeqCst)
-    }
-
     fn record_sent_command(&self, method: &str) {
         if method == "Page.getFrameTree" {
             self.sent_get_frame_tree_count
@@ -32838,9 +33467,7 @@ impl CdpClient {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> RwResult<QueuedCdpCommand> {
-        let mut queued = self.enqueue_user(method, params, session_id, None)?;
-        queued.timeout = timeout;
-        Ok(queued)
+        self.enqueue_with_state(method, params, session_id, timeout, None, None)
     }
 
     fn enqueue_user(
@@ -32850,6 +33477,18 @@ impl CdpClient {
         session_id: Option<&str>,
         user: Option<UserCommand>,
     ) -> RwResult<QueuedCdpCommand> {
+        self.enqueue_with_state(method, params, session_id, Duration::ZERO, None, user)
+    }
+
+    fn enqueue_with_state(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Duration,
+        state: Option<&Arc<CdpWriteState>>,
+        user: Option<UserCommand>,
+    ) -> RwResult<QueuedCdpCommand> {
         let retention_gate = self.retention_gate();
         let retention_guard = retention_gate
             .lock_for_write()
@@ -32857,7 +33496,7 @@ impl CdpClient {
         if !self.is_connected() {
             return Err(RwError::Disconnected);
         }
-        let id = self.next_command_id();
+        let id = next_command_id(&self.next_id);
         let (tx, response) = oneshot::channel();
         match &user {
             Some(UserCommand::Attach(session, _)) => {
@@ -32886,7 +33525,9 @@ impl CdpClient {
                 method: method.to_string(),
                 session_id: session_id.map(ToString::to_string),
                 started_at: Instant::now(),
-                write_state: Arc::new(CdpWriteState::new()),
+                write_state: state
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(CdpWriteState::new())),
             },
         );
         let pending_guard = PendingCommandGuard::new(
@@ -32914,7 +33555,10 @@ impl CdpClient {
             let _event_log = self.event_log.lock().unwrap();
             self.write_tx.send(CdpOutgoing::Text {
                 payload: payload.to_string(),
-                tracker: None,
+                tracker: state.map(|state| CdpWriteTracker {
+                    state: state.clone(),
+                    ack: None,
+                }),
                 diagnostic_id: Some(id),
             })
         };
@@ -32932,7 +33576,7 @@ impl CdpClient {
         Ok(QueuedCdpCommand {
             cursor: tree_cursor,
             method: method.to_string(),
-            timeout: Duration::ZERO,
+            timeout,
             response,
             _pending_guard: pending_guard,
         })
@@ -32982,7 +33626,7 @@ impl CdpClient {
                 timeout,
                 Some(CdpWriteTracker {
                     state: Arc::clone(&state),
-                    ack: ack_tx,
+                    ack: Some(ack_tx),
                 }),
                 None,
                 None,
@@ -33017,7 +33661,7 @@ impl CdpClient {
         if !self.is_connected() {
             return Err(RwError::Disconnected);
         }
-        let id = self.next_command_id();
+        let id = next_command_id(&self.next_id);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, (tx, None));
         let write_state = tracker
@@ -33110,7 +33754,7 @@ impl CdpClient {
             Some(session_id) => Some(serde_json::to_string(session_id)?),
             None => None,
         };
-        let id = self.next_command_id();
+        let id = next_command_id(&self.next_id);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, (tx, None));
         self.outstanding.lock().unwrap().insert(
@@ -33191,7 +33835,7 @@ impl CdpClient {
         }
         let mut receivers = Vec::with_capacity(params_json_list.len());
         for params_json in params_json_list {
-            let id = self.next_command_id();
+            let id = next_command_id(&self.next_id);
             let (tx, rx) = oneshot::channel();
             self.pending.lock().unwrap().insert(id, (tx, None));
             self.outstanding.lock().unwrap().insert(
@@ -33731,6 +34375,27 @@ impl BrowserInner {
         // not initialize Python, and shutdown may make attachment unavailable, so fall back to the
         // raw runtime path instead of panicking.
         run_blocking_detached(&self.runtime, future)
+    }
+
+    #[cfg(feature = "python")]
+    fn wait_for_evaluation(
+        &self,
+        py: Python<'_>,
+        call: impl Future<Output = RwResult<String>> + Send,
+    ) -> PyResult<Option<String>> {
+        let mut call = std::pin::pin!(call);
+        loop {
+            let slice = py.detach(|| {
+                self.block_on_raw(async {
+                    tokio::time::timeout(Duration::from_millis(250), call.as_mut()).await
+                })
+            });
+            match slice {
+                Ok(Err(RwError::LocatorMissing)) => return Ok(None),
+                Ok(result) => return result.map(Some).map_err(py_err),
+                Err(_) => py.check_signals()?,
+            }
+        }
     }
 
     fn command_timeout(timeout_ms: Option<f64>) -> Duration {
@@ -34731,6 +35396,7 @@ impl PageInner {
         self.target_closed.store(true, Ordering::SeqCst);
         #[cfg(any(feature = "python", test))]
         page_history::release(self);
+        self.lifecycle.changed.send_replace(());
         let retention_gate = self.browser.client.retention_gate();
         let _retention_guard = retention_gate.lock_for_release();
         self.browser
@@ -35617,7 +36283,7 @@ struct PageFrameState {
     frames: HashMap<String, PageFrameRecord>,
     child_order: HashMap<String, Vec<String>>,
     frame_loader_ids: HashMap<String, String>,
-    execution_contexts: HashMap<(String, String), Value>,
+    worlds: Arc<Mutex<WorldRegistry>>,
     frame_session_errors: HashMap<String, String>,
     iframe_sessions_armed: HashSet<String>,
     iframe_sessions_routable: HashSet<String>,
@@ -35638,6 +36304,13 @@ struct PageFrameState {
 }
 
 impl PageFrameState {
+    fn for_client(session: String, client: &CdpClient) -> Self {
+        Self {
+            worlds: client.worlds(),
+            ..Self::new(session)
+        }
+    }
+
     fn new(main_session_id: String) -> Self {
         let (session_updates, _) = watch::channel(0);
         Self {
@@ -35659,7 +36332,7 @@ impl PageFrameState {
             frames: HashMap::new(),
             child_order: HashMap::new(),
             frame_loader_ids: HashMap::new(),
-            execution_contexts: HashMap::new(),
+            worlds: Default::default(),
             frame_session_errors: HashMap::new(),
             iframe_sessions_armed: HashSet::new(),
             iframe_sessions_routable: HashSet::new(),
@@ -35693,7 +36366,7 @@ impl PageFrameState {
         self.frames = HashMap::new();
         self.child_order = HashMap::new();
         self.frame_loader_ids = HashMap::new();
-        self.execution_contexts = HashMap::new();
+        self.invalidate_execution_contexts_for_session(&self.main_session_id.clone());
         self.frame_session_errors = HashMap::new();
         self.iframe_sessions_armed = HashSet::new();
         self.iframe_sessions_routable = HashSet::new();
@@ -36121,61 +36794,56 @@ impl PageFrameState {
             && self.frame_sessions.get(frame_id).map(String::as_str) == Some(session_id)
     }
 
-    fn cached_execution_context(&self, frame_id: &str, session_id: &str) -> Option<Value> {
-        self.execution_contexts
-            .get(&(session_id.to_string(), frame_id.to_string()))
-            .cloned()
+    #[cfg(test)]
+    fn cached_execution_context(&self, frame: &str, session: &str) -> Option<Value> {
+        self.worlds
+            .lock()
+            .unwrap()
+            .by_frame
+            .get(&(session.into(), frame.into(), WorldKind::Utility))?
+            .context_id()
     }
 
-    fn cache_execution_context(
-        &mut self,
-        frame_id: &str,
-        session_id: &str,
-        context_id: Value,
-    ) -> bool {
-        if !self.session_owns_frame(frame_id, session_id) {
+    #[cfg(test)]
+    fn cache_execution_context(&mut self, frame: &str, session: &str, id: Value) -> bool {
+        if !self.session_owns_frame(frame, session) {
             return false;
         }
-        self.execution_contexts
-            .insert((session_id.to_string(), frame_id.to_string()), context_id);
+        let world = self
+            .worlds
+            .lock()
+            .unwrap()
+            .frame(session, frame, WorldKind::Utility);
+        world.state.lock().unwrap().context_id = Some(id);
         true
     }
 
-    fn invalidate_execution_context(&mut self, session_id: &str, context_id: &Value) {
-        self.execution_contexts
-            .retain(|(cached_session_id, _), cached_context_id| {
-                cached_session_id != session_id || cached_context_id != context_id
-            });
+    fn invalidate_execution_contexts_for_frame(&mut self, frame: &str) {
+        if let Some(owner) = self.frame_sessions.get(frame) {
+            self.worlds.lock().unwrap().remove_frame(owner, frame);
+        }
     }
 
-    fn invalidate_execution_contexts_for_frame(&mut self, frame_id: &str) {
-        self.execution_contexts
-            .retain(|(_, cached_frame_id), _| cached_frame_id != frame_id);
-    }
-
-    fn invalidate_execution_contexts_for_session(&mut self, session_id: &str) {
-        self.execution_contexts
-            .retain(|(cached_session_id, _), _| cached_session_id != session_id);
+    fn invalidate_execution_contexts_for_session(&mut self, session: &str) {
+        self.worlds.lock().unwrap().evict(Some(session), None, None);
     }
 
     fn record_frame_loader(&mut self, frame_id: &str, loader_id: Option<&str>) {
         let Some(loader_id) = loader_id else {
             return;
         };
-        let previous = self
-            .frame_loader_ids
-            .insert(frame_id.to_string(), loader_id.to_string());
-        if previous
-            .as_deref()
-            .is_some_and(|previous| previous != loader_id)
-        {
-            self.invalidate_execution_contexts_for_frame(frame_id);
-        }
+        self.frame_loader_ids
+            .insert(frame_id.to_owned(), loader_id.to_owned());
     }
 
-    fn record_frame_swap(&mut self, frame_id: &str) {
-        self.invalidate_execution_contexts_for_frame(frame_id);
-        advance_lifetime_counter(&mut self.frame_ownership_generation);
+    fn record_frame_swap(&mut self, frame_id: &str, session: &str) {
+        if self
+            .frame_sessions
+            .get(frame_id)
+            .is_some_and(|owner| owner == session)
+        {
+            advance_lifetime_counter(&mut self.frame_ownership_generation);
+        }
     }
 
     fn frame_swap_event_completes_adoption(&self, frame_id: &str, event_session_id: &str) -> bool {
@@ -36490,7 +37158,7 @@ impl PageFrameState {
                     .then_some(session_id.clone())
             })
             .collect::<HashSet<_>>();
-        let mut invalidated_frame_ids = removed_frame_ids.clone();
+        let mut invalidated_frame_ids = HashSet::new();
         let mut dirty_session_ids = HashSet::new();
 
         for frame_id in &removed_frame_ids {
@@ -36527,13 +37195,29 @@ impl PageFrameState {
                 }
             }
         }
-        for (frame_id, loader_id) in &tree.frame_loader_ids {
-            if self
-                .frame_loader_ids
-                .get(frame_id)
-                .is_some_and(|previous| previous != loader_id)
-            {
-                invalidated_frame_ids.insert(frame_id.clone());
+        {
+            let mut worlds = self.worlds.lock().unwrap();
+            for (frame, loader) in &tree.frame_loader_ids {
+                let session = tree
+                    .frame_sessions
+                    .get(frame)
+                    .map(String::as_str)
+                    .unwrap_or(refreshed_session_id);
+                let key = (session.to_string(), frame.clone());
+                if worlds.frame_loaders.get(&key) == self.frame_loader_ids.get(frame)
+                    && worlds
+                        .frame_loaders
+                        .insert(key, loader.clone())
+                        .is_some_and(|old| old != *loader)
+                {
+                    worlds.evict(Some(session), Some(frame), None);
+                }
+            }
+        }
+
+        for frame in &invalidated_frame_ids {
+            if let Some(session) = self.frame_sessions.get(frame) {
+                self.worlds.lock().unwrap().remove_frame(session, frame);
             }
         }
 
@@ -36574,7 +37258,6 @@ impl PageFrameState {
                     .as_deref()
                     != Some(session_id.as_str());
                 if ownership_changed {
-                    self.invalidate_execution_contexts_for_frame(&root_frame_id);
                     advance_lifetime_counter(&mut self.frame_ownership_generation);
                 }
             } else {
@@ -36592,7 +37275,6 @@ impl PageFrameState {
                 .as_deref()
                 != Some(session_id.as_str());
             if ownership_changed {
-                self.invalidate_execution_contexts_for_frame(&frame_id);
                 descendant_ownership_changed = true;
             }
         }
@@ -36609,9 +37291,9 @@ impl PageFrameState {
             );
         }
         self.frame_loader_ids.extend(tree.frame_loader_ids.drain());
-        self.execution_contexts.retain(|(session_id, frame_id), _| {
-            !removed_session_ids.contains(session_id) && !invalidated_frame_ids.contains(frame_id)
-        });
+        for session in &removed_session_ids {
+            self.invalidate_execution_contexts_for_session(session);
+        }
 
         for session_id in dirty_session_ids {
             if self.owns_session(&session_id) {
@@ -36712,7 +37394,11 @@ impl PageFrameState {
                     self.frame_attachment_generations.remove(&previous_frame_id);
                     self.frame_session_errors.remove(&previous_frame_id);
                     self.frame_swaps.remove(&previous_frame_id);
-                    self.invalidate_execution_contexts_for_frame(&previous_frame_id);
+                    self.worlds.lock().unwrap().evict(
+                        Some(session_id),
+                        Some(&previous_frame_id),
+                        None,
+                    );
                 }
             }
         }
@@ -36732,9 +37418,12 @@ impl PageFrameState {
             record.session_id = Some(session_id.to_string());
         }
         if session_changed {
-            self.invalidate_execution_contexts_for_frame(frame_id);
             advance_lifetime_counter(&mut self.frame_ownership_generation);
             if let Some(previous_session_id) = previous_session_id {
+                self.worlds
+                    .lock()
+                    .unwrap()
+                    .remove_frame(&previous_session_id, frame_id);
                 self.mark_frame_cache_dirty_at_sequence(&previous_session_id, sequence);
                 if previous_session_id != self.main_session_id
                     && !self.session_frames.contains_key(&previous_session_id)
@@ -37099,6 +37788,7 @@ impl PageFrameState {
                 self.frame_attachment_locks.remove(id);
             }
             if let Some(session) = self.frame_sessions.remove(id) {
+                self.worlds.lock().unwrap().remove_frame(&session, id);
                 advance_lifetime_counter(&mut self.frame_ownership_generation);
                 sessions.insert(session);
             }
@@ -37113,8 +37803,6 @@ impl PageFrameState {
         for owner in self.frame_sessions.values() {
             sessions.remove(owner);
         }
-        self.execution_contexts
-            .retain(|(session, id), _| !ids.contains(id) && !sessions.contains(session));
         for session in sessions {
             self.invalidate_iframe_session_markers(&session);
             if session != self.main_session_id {
@@ -38739,16 +39427,15 @@ impl PyNavigationWaiter {
 }
 
 fn evaluate_expression_for_page(
+    kind: EvaluationKind,
     page: Arc<PageInner>,
     expression: String,
     timeout_ms: Option<f64>,
-    cancel: Option<CancelToken>,
 ) -> RwResult<String> {
     let timeout = BrowserInner::command_timeout(timeout_ms);
     let browser = Arc::clone(&page.browser);
-    browser.block_on(cancelable(
-        cancel,
-        evaluate_expression_for_page_async(page, expression, timeout),
+    browser.block_on(evaluate_expression_for_page_async(
+        kind, page, expression, timeout,
     ))
 }
 
@@ -38770,7 +39457,7 @@ fn evaluate_expression_for_page_raw_cancelable(
     let browser = Arc::clone(&page.browser);
     browser.block_on_raw(cancelable(
         cancel.cloned(),
-        evaluate_expression_for_page_async(page, expression, timeout),
+        evaluate_expression_for_page_async(EvaluationKind::EngineRead, page, expression, timeout),
     ))
 }
 
@@ -38809,23 +39496,31 @@ fn evaluate_locator_wait_probe_for_page(
 }
 
 async fn evaluate_expression_for_page_async(
+    kind: EvaluationKind,
     page: Arc<PageInner>,
     expression: String,
     timeout: Duration,
 ) -> RwResult<String> {
-    let realm_identity = page
-        .main_frame_id
-        .lock()
-        .unwrap()
-        .as_deref()
-        .map(|frame_id| format!("frame:{frame_id}"));
-    evaluate_expression_in_session(
-        &page.browser.client,
-        &page.session_id,
-        realm_identity.as_deref(),
-        expression,
-        timeout,
-    )
+    let deadline = OperationDeadline::new(timeout);
+    run_evaluation(&page, kind, deadline, || async {
+        let frame = page.main_frame_id.lock().unwrap().clone();
+        let world = page
+            .browser
+            .client
+            .worlds()
+            .lock()
+            .unwrap()
+            .root(&page.session_id, frame.as_deref());
+        evaluate_serialized_expression_before(
+            &page.browser.client,
+            &world,
+            None,
+            expression.clone().into(),
+            deadline,
+            None,
+        )
+        .await
+    })
     .await
 }
 
@@ -39275,31 +39970,22 @@ async fn resolve_locator_point(
     } else {
         ""
     };
-    let body = format!(
-        "{strict_guard} if (!el) throw new Error('No element matches locator'); return el;"
-    );
-    let mut first_attempt = true;
-    let (resolution, remote) = loop {
-        let resolution =
-            resolve_locator_action_session(Arc::clone(&page), locator_json, deadline).await?;
-        let expression = locator_script(&resolution.locator_json, index, &body);
-        // The world of the frame comes from the context cache of the page. So after an
-        // earlier action in the same document, this lookup needs no setup command.
-        match evaluate_handle_locator_resolution(&page, &resolution, expression, deadline).await {
-            // The browser can replace the document before the engine gets the event, and
-            // then the cache still has the world of the old document. A lookup that fails
-            // with a context loss removes that entry. The lookup changes nothing in the
-            // page, so it runs one more time, with a new resolution and a new world.
-            Err(error) if first_attempt && is_protocol_context_loss(&error) => {
-                first_attempt = false;
-            }
-            result => break (resolution, result?),
-        }
-    };
+    let body = format!("{strict_guard} return el;");
+    let (resolution, remote) =
+        run_evaluation(&page, EvaluationKind::EngineRead, deadline, || async {
+            let resolution =
+                resolve_locator_action_session(Arc::clone(&page), locator_json, deadline).await?;
+            let expression = locator_script(&resolution.locator_json, index, &body);
+            let remote =
+                evaluate_handle_locator_resolution(&page, &resolution, expression, deadline)
+                    .await?;
+            Ok((resolution, remote))
+        })
+        .await?;
     let object_id = remote
         .get("objectId")
         .and_then(Value::as_str)
-        .ok_or_else(|| RwError::Message("locator did not resolve to an element".to_string()))?
+        .ok_or(RwError::LocatorMissing)?
         .to_string();
     // The release goes out directly after the measurement, without a wait for the
     // answer. The renderer runs the commands of one session in order. So the
@@ -39387,6 +40073,7 @@ fn translate_hit_tested_point(
 }
 
 async fn evaluate_resolved_locator_body(
+    kind: EvaluationKind,
     page: &Arc<PageInner>,
     resolved: &ResolvedLocatorPoint,
     body: &str,
@@ -39401,7 +40088,7 @@ async fn evaluate_resolved_locator_body(
             expression,
             deadline,
         )
-        .await?
+        .await
     } else {
         evaluate_expression_in_session_before(
             &page.browser.client,
@@ -39410,8 +40097,15 @@ async fn evaluate_resolved_locator_body(
             expression,
             deadline,
         )
-        .await?
-    };
+        .await
+    }
+    .map_err(|error| {
+        if kind == EvaluationKind::EngineRead && kind.can_retry(&error) {
+            RwError::ExecutionContextDestroyed
+        } else {
+            error
+        }
+    })?;
     Ok(serde_json::from_str(&json)?)
 }
 
@@ -39431,9 +40125,15 @@ async fn evaluate_actionability_probe(
         index,
         &actionability_probe_body(strict, position_x, position_y),
     );
-    let value =
-        evaluate_locator_resolution(page, &resolution, expression, deadline, Duration::ZERO)
-            .await?;
+    let value = evaluate_locator_resolution(
+        EvaluationKind::EngineRead,
+        page,
+        &resolution,
+        expression,
+        deadline,
+        Duration::ZERO,
+    )
+    .await?;
     let value = serde_json::from_str::<Value>(&value)?;
     let state = value.get("entries").cloned().unwrap_or(value);
     Ok(serde_json::from_value(state)?)
@@ -39447,7 +40147,7 @@ async fn evaluate_actionability_probe(
 /// step did not run, so it is not transient here. A read-only probe uses
 /// `is_transient_probe_error`.
 fn is_transient_action_resolution_error(error: &RwError) -> bool {
-    if is_protocol_context_loss(error) {
+    if EvaluationKind::EngineWrite.can_retry(error) {
         return true;
     }
     let message = match error {
@@ -39467,8 +40167,7 @@ fn is_transient_action_resolution_error(error: &RwError) -> bool {
 /// A read-only probe changes nothing, so it may also run again when its
 /// context was destroyed while it ran.
 fn is_transient_probe_error(error: &RwError) -> bool {
-    matches!(error, RwError::ExecutionContextDestroyed)
-        || is_transient_action_resolution_error(error)
+    EvaluationKind::EngineRead.can_retry(error) || is_transient_action_resolution_error(error)
 }
 
 fn is_transient_actionability_target_error(error: &RwError) -> bool {
@@ -39477,6 +40176,7 @@ fn is_transient_actionability_target_error(error: &RwError) -> bool {
     }
     let message = match error {
         RwError::Cdp { message, .. } | RwError::Message(message) => message.to_ascii_lowercase(),
+        RwError::LocatorMissing => return true,
         _ => return false,
     };
     [
@@ -39777,7 +40477,7 @@ async fn page_set_checked_actionable_async(
 ) -> RwResult<()> {
     let deadline = OperationDeadline::new(timeout);
     let action = PhysicalPointerAction::Click { click_count: 1 };
-    let resolved = cancelable(cancel.clone(), async {
+    let prepare = || async {
         let resolved = wait_for_actionable_locator_point(
             Arc::clone(&page),
             &locator_json,
@@ -39791,6 +40491,7 @@ async fn page_set_checked_actionable_async(
         )
         .await?;
         let state = evaluate_resolved_locator_body(
+            EvaluationKind::EngineRead,
             &page,
             &resolved,
             &format!("return JSON.stringify(({NATIVE_CHECKED_STATE_JS})(el));"),
@@ -39824,7 +40525,11 @@ async fn page_set_checked_actionable_async(
             ));
         }
         Ok(Some(resolved))
-    })
+    };
+    let resolved = cancelable(
+        cancel.clone(),
+        run_evaluation(&page, EvaluationKind::EngineRead, deadline, prepare),
+    )
     .await?;
     let Some(resolved) = resolved else {
         return Ok(());
@@ -39835,13 +40540,30 @@ async fn page_set_checked_actionable_async(
     // complete as one owned phase.
     dispatch_committed_physical_action(cancel.as_ref(), async {
         dispatch_actionable_pointer_action(&page, &resolved, action, deadline).await?;
-        let updated = evaluate_resolved_locator_body(
+        let body = format!("return ({NATIVE_CHECKED_STATE_JS})(el).checked;");
+        let updated = match evaluate_resolved_locator_body(
+            EvaluationKind::EngineRead,
             &page,
             &resolved,
-            &format!("return ({NATIVE_CHECKED_STATE_JS})(el).checked;"),
+            &body,
             deadline,
         )
-        .await?
+        .await
+        {
+            Err(RwError::ExecutionContextDestroyed) => {
+                let (value, _) = evaluate_locator_action_with_deadline(
+                    EvaluationKind::EngineRead,
+                    &page,
+                    &locator_json,
+                    0,
+                    &body,
+                    deadline,
+                )
+                .await?;
+                serde_json::from_str::<Value>(&value)?
+            }
+            result => result?,
+        }
         .as_bool()
         .unwrap_or(false);
         if updated != checked {
@@ -40114,22 +40836,24 @@ async fn settle_after_pointer_action(
     }
 }
 
-fn invalid_serializer_handle_error(error: &RwError) -> bool {
-    // CDP resolves the Runtime.callFunctionOn receiver and every object/context
-    // argument before it dispatches the function. These two protocol rejections
-    // therefore prove that user JavaScript did not start. They are the complete
-    // retry allow-list: navigation-time context destruction is not proof of
-    // pre-dispatch failure and must never resend user code.
-    matches!(
-        error,
-        RwError::Cdp { method, message }
-            if method == "Runtime.callFunctionOn"
-                && matches!(
-                    message.as_str(),
-                    "Could not find object with given id"
-                        | "Cannot find context with specified id"
-                )
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RejectedCall {
+    MissingObject,
+    MissingContext,
+}
+
+// CDP resolves the receiver and all object arguments before calling the function.
+fn rejected_call(error: &RwError) -> Option<RejectedCall> {
+    if let RwError::Cdp { method, message } = error {
+        if method == "Runtime.callFunctionOn" || method == "Runtime.getProperties" {
+            return match message.as_str() {
+                "Could not find object with given id" => Some(RejectedCall::MissingObject),
+                "Cannot find context with specified id" => Some(RejectedCall::MissingContext),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 fn execution_context_destroyed_error(error: &RwError) -> bool {
@@ -40151,6 +40875,7 @@ async fn install_runtime_value_serializer(
     receiver_object_id: Option<&str>,
     timeout: Duration,
 ) -> RwResult<String> {
+    let mut guard = TemporaryObjects::new(client, session_id);
     let result = if let Some(object_id) = receiver_object_id {
         client
             .send(
@@ -40158,16 +40883,18 @@ async fn install_runtime_value_serializer(
                 json!({
                     "objectId": object_id,
                     "functionDeclaration": runtime_value_serializer_factory(),
+                    "objectGroup": guard.group(),
                     "awaitPromise": false,
                     "returnByValue": false,
                 }),
                 Some(session_id),
                 timeout,
             )
-            .await?
+            .await
     } else {
         let mut params = json!({
             "expression": format!("({})()", runtime_value_serializer_factory()),
+            "objectGroup": guard.group(),
             "awaitPromise": false,
             "returnByValue": false,
         });
@@ -40176,85 +40903,276 @@ async fn install_runtime_value_serializer(
         }
         client
             .send("Runtime.evaluate", params, Some(session_id), timeout)
-            .await?
+            .await
     };
+    let result = result?;
     if let Some(exception) = result.get("exceptionDetails") {
-        return Err(RwError::Message(runtime_exception_message(exception)));
+        return Err(javascript_exception(exception, ExceptionStack::Raw));
     }
-    result
+    let id = result
         .pointer("/result/objectId")
         .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .ok_or_else(|| {
-            RwError::Message("CDP did not return a serializer object handle".to_string())
-        })
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RwError::Message("CDP did not return a serializer object handle".into()))?;
+    guard.group = None;
+    Ok(id.into())
 }
 
-async fn serializer_for_realm(
+struct TemporaryObjects<'a> {
+    client: &'a CdpClient,
+    session: &'a str,
+    group: Option<String>,
+    one_off: Option<String>,
+}
+
+impl<'a> TemporaryObjects<'a> {
+    fn new(client: &'a CdpClient, session: &'a str) -> Self {
+        Self {
+            client,
+            session,
+            group: None,
+            one_off: None,
+        }
+    }
+
+    fn group(&mut self) -> &str {
+        static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
+        self.group
+            .get_or_insert_with(|| format!("eval-{}", NEXT_GROUP.fetch_add(1, Ordering::Relaxed)))
+    }
+}
+
+impl Drop for TemporaryObjects<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.one_off.take() {
+            self.client.release_object(self.session, id);
+        }
+        if let Some(group) = self.group.take() {
+            let id = next_private_command_id(&self.client.next_id);
+            let payload = json!({"id":id,"method":"Runtime.releaseObjectGroup","sessionId":self.session,"params":{"objectGroup":group}});
+            let _ = self.client.write_tx.send(CdpOutgoing::Text {
+                payload: payload.to_string(),
+                tracker: None,
+                diagnostic_id: None,
+            });
+        }
+    }
+}
+
+async fn utility_context(
     client: &CdpClient,
-    realm: &SerializerRealmKey,
-    context_id: Option<&Value>,
-    receiver_object_id: Option<&str>,
+    session: &str,
+    frame: &str,
+    deadline: OperationDeadline,
+) -> RwResult<(World, Value)> {
+    let world = client
+        .worlds()
+        .lock()
+        .unwrap()
+        .frame(session, frame, WorldKind::Utility);
+    let _guard = world.installer(deadline).await?;
+    if let Some(id) = world.context_id() {
+        return Ok((world.clone(), id));
+    }
+    let id = world
+        .until_retired(create_isolated_world_for_frame(
+            client,
+            session,
+            frame,
+            deadline.remaining()?,
+        ))
+        .await?;
+    let registry = client.worlds();
+    let mut registry = registry.lock().unwrap();
+    if world.state.lock().unwrap().gone {
+        return Err(RwError::ExecutionContextDestroyed);
+    }
+    let owner = registry.register(session, frame, WorldKind::Utility, &id, None);
+    Ok((owner, id))
+}
+
+async fn resolve_node(
+    client: &CdpClient,
+    session: &str,
+    object: &str,
+    context: Option<Value>,
+    deadline: OperationDeadline,
+    temp: &mut TemporaryObjects<'_>,
+) -> RwResult<String> {
+    let node = client
+        .send(
+            "DOM.describeNode",
+            json!({"objectId":object}),
+            Some(session),
+            deadline.remaining()?,
+        )
+        .await?;
+    let mut params =
+        json!({"backendNodeId": node["node"]["backendNodeId"],"objectGroup":temp.group()});
+    if let Some(id) = context {
+        params["executionContextId"] = id;
+    }
+    let result = client
+        .send(
+            "DOM.resolveNode",
+            params,
+            Some(session),
+            deadline.remaining()?,
+        )
+        .await?;
+    result["object"]["objectId"]
+        .as_str()
+        .map(String::from)
+        .ok_or(RwError::ExecutionContextDestroyed)
+}
+
+async fn world_codec(
+    client: &CdpClient,
+    world: &World,
+    local_frame: Option<&str>,
+    receiver: Option<&str>,
     deadline: OperationDeadline,
 ) -> RwResult<String> {
-    let requested_context = context_id.map(Value::to_string);
-    if let Some(object_id) = client.serializer_handle(realm, requested_context.as_deref()) {
-        return Ok(object_id);
+    if let Some(id) = world.codec() {
+        return Ok(id);
     }
-    let bound = context_id.is_some() || receiver_object_id.is_some();
-    loop {
-        let (generation, lock) = client.serializer_install_lock(realm);
-        let guard = SerializerInstallGuard {
+    world
+        .until_retired(install_world_codec(
             client,
-            realm,
-            lock: Some(lock),
-        };
-        let lock = guard.lock.as_ref().unwrap();
-        let _install_guard = tokio::time::timeout(deadline.remaining()?, lock.mutex.lock())
-            .await
-            .map_err(|_| RwError::Timeout(duration_millis_u64(deadline.timeout)))?;
-        // Validate the generation after the lookup in case a new document
-        // already has a handle under the same realm key.
-        let cached = client.serializer_handle(realm, requested_context.as_deref());
-        if client.serializer_install_is_current(realm, generation, lock) {
-            if let Some(object_id) = cached {
-                return Ok(object_id);
-            }
-            let result = install_runtime_value_serializer(
-                client,
-                &realm.session_id,
-                context_id,
-                receiver_object_id,
-                deadline.remaining()?,
-            )
-            .await;
-            match result {
-                Ok(object_id) => {
-                    if client.remember_serializer(
-                        realm,
-                        generation,
-                        lock,
-                        object_id.clone(),
-                        requested_context.clone(),
-                    ) {
-                        return Ok(object_id);
-                    }
-                    client.release_uncommitted_serializer(realm, object_id);
-                }
-                Err(error)
-                    if bound || client.serializer_install_is_current(realm, generation, lock) =>
-                {
-                    return Err(error);
-                }
-                Err(_) => {}
-            }
-        }
-        // Only the helper has run. An unbound call can use the next document.
-        if lock.detached.load(Ordering::Acquire) || (bound && lock.evicted.load(Ordering::Acquire))
-        {
+            world,
+            local_frame,
+            receiver,
+            deadline,
+        ))
+        .await
+}
+
+async fn install_world_codec(
+    client: &CdpClient,
+    world: &World,
+    local_frame: Option<&str>,
+    receiver: Option<&str>,
+    deadline: OperationDeadline,
+) -> RwResult<String> {
+    let _guard = world.installer(deadline).await?;
+    let session = &world.session_id;
+    let _discovery = if world.context_id().is_none() {
+        let lock = client
+            .worlds()
+            .lock()
+            .unwrap()
+            .discovery
+            .entry(session.clone())
+            .or_default()
+            .clone();
+        Some(
+            tokio::time::timeout_at(deadline.at, lock.lock_owned())
+                .await
+                .map_err(|_| RwError::Timeout(deadline.timeout.as_millis() as u64))?,
+        )
+    } else {
+        None
+    };
+    let context = {
+        let state = world.state.lock().unwrap();
+        if state.gone {
             return Err(RwError::ExecutionContextDestroyed);
         }
+        if let Some(id) = &state.codec {
+            return Ok(id.clone());
+        }
+        state
+            .context_id
+            .clone()
+            .or_else(|| state.token.map(|token| json!(token.1)))
+    };
+    let mut temp = TemporaryObjects::new(client, session);
+    let mut anchor = receiver.map(String::from);
+    if receiver.is_none() && context.is_none() {
+        let orphan = {
+            let registry = client.worlds();
+            let registry = registry.lock().unwrap();
+            registry.by_context.values().any(|w| {
+                w.session_id == *session && !registry.by_frame.values().any(|f| Arc::ptr_eq(f, w))
+            })
+        };
+        if local_frame.is_some() || orphan {
+            let mut params = json!({"expression":"globalThis"});
+            if let Some(frame) = local_frame {
+                params = json!({"expression":"document","contextId":utility_context(client, session, frame, deadline).await?.1});
+            }
+            params["objectGroup"] = json!(temp.group());
+            let result = client
+                .send(
+                    "Runtime.evaluate",
+                    params,
+                    Some(session),
+                    deadline.remaining()?,
+                )
+                .await?;
+            let mut id = result["result"]["objectId"]
+                .as_str()
+                .ok_or(RwError::ExecutionContextDestroyed)?
+                .to_owned();
+            if local_frame.is_some() {
+                id = resolve_node(client, session, &id, None, deadline, &mut temp).await?;
+            }
+            if let Some(token) = execution_context_of(&id) {
+                let registry = client.worlds();
+                let mut registry = registry.lock().unwrap();
+                let gone = world.state.lock().unwrap().gone;
+                if gone || !Arc::ptr_eq(world, &registry.bind(world, token)) {
+                    return Err(RwError::ExecutionContextDestroyed);
+                }
+            }
+            anchor = Some(id);
+        }
     }
+    let id = install_runtime_value_serializer(
+        client,
+        session,
+        context.as_ref(),
+        anchor.as_deref(),
+        deadline.remaining()?,
+    )
+    .await
+    .map_err(|error| {
+        if receiver.is_some() {
+            client.worlds().lock().unwrap().handle_failure(world, error)
+        } else {
+            error
+        }
+    })?;
+    if receiver.is_some_and(|id| execution_context_of(id).is_none()) {
+        return Ok(id);
+    }
+    let committed = {
+        let registry = client.worlds();
+        let mut registry = registry.lock().unwrap();
+        let gone = world.state.lock().unwrap().gone;
+        if gone {
+            false
+        } else {
+            let owner = execution_context_of(&id)
+                .map(|token| {
+                    registry.isolates.insert(session.clone(), token.0);
+                    registry.bind(world, token)
+                })
+                .unwrap_or_else(|| world.clone());
+            let mut state = owner.state.lock().unwrap();
+            if state.codec.is_some() {
+                false
+            } else {
+                state.codec = Some(id.clone());
+                true
+            }
+        }
+    };
+    if !committed {
+        client.release_object(session, id);
+        return Err(world.end_error());
+    }
+    Ok(id)
 }
 
 async fn send_inline_serialized_evaluate(
@@ -40281,8 +41199,7 @@ async fn send_inline_serialized_evaluate(
 // Dropping an in-flight command on cancellation must invalidate the same
 // confirmations as a failed reply. No cache lock is held across the send.
 struct LocatorCommandGuard<'a> {
-    client: &'a CdpClient,
-    realm: &'a SerializerRealmKey,
+    realm: &'a World,
     object_id: &'a str,
     installed: u32,
     succeeded: bool,
@@ -40293,11 +41210,8 @@ impl Drop for LocatorCommandGuard<'_> {
         if self.succeeded && self.installed == 0 {
             return;
         }
-        let mut state = self.client.runtime_state.lock().unwrap();
-        let Some(entry) = state.serializers.get_mut(self.realm) else {
-            return;
-        };
-        if entry.object_id != self.object_id {
+        let mut entry = self.realm.state.lock().unwrap();
+        if entry.codec.as_deref() != Some(self.object_id) {
             return;
         }
         if self.succeeded {
@@ -40308,19 +41222,768 @@ impl Drop for LocatorCommandGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum EvaluationKind {
+    #[default]
+    User,
+    EngineRead,
+    EngineWrite,
+}
+
+impl EvaluationKind {
+    fn can_retry(self, error: &RwError) -> bool {
+        match error {
+            RwError::EvaluationNotDispatched | RwError::FrameOwnershipChanged => true,
+            RwError::ExecutionContextDestroyed => self == Self::EngineRead,
+            _ => self != Self::User && is_protocol_context_loss(error),
+        }
+    }
+}
+
+fn evaluation_setup_error(error: RwError) -> RwError {
+    if EvaluationKind::EngineRead.can_retry(&error) {
+        RwError::EvaluationNotDispatched
+    } else {
+        error
+    }
+}
+
+async fn run_evaluation<T, F, Fut>(
+    page: &PageInner,
+    kind: EvaluationKind,
+    deadline: OperationDeadline,
+    mut attempt: F,
+) -> RwResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = RwResult<T>>,
+{
+    let mut retried = false;
+    loop {
+        deadline.remaining()?;
+        match attempt().await {
+            Err(error)
+                if kind.can_retry(&error) && (!retried || kind != EvaluationKind::EngineWrite) =>
+            {
+                if let Some(error) = locator_wait_terminal_error(page) {
+                    return Err(error);
+                }
+                if retried {
+                    wait_before_rearming_locator_wait(page, deadline).await?;
+                } else {
+                    tokio::task::yield_now().await;
+                    retried = true;
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct EvaluationRequest {
+    kind: EvaluationKind,
+    frame: Option<String>,
+    scope: Option<String>,
+    locator: Option<String>,
+    index: usize,
+    all: bool,
+    strict: bool,
+    property_read: bool,
+    report_miss: bool,
+    probe: bool,
+    polling: Option<f64>,
+    receiver: Option<Value>,
+    handles: Vec<Value>,
+    handle: bool,
+    snapshot: bool,
+    wire: bool,
+}
+
+fn evaluation_declaration(source: &str) -> String {
+    // Keep the first source character at line 2, column 1 for both forms.
+    let thunk = if is_confident_function_expression(source.trim()) {
+        format!("function(){{return (\n{source}\n);}}")
+    } else {
+        json!(wrap_declaration_helper_script(source)
+            .map(|script| format!("{script}\nvoid 0"))
+            .unwrap_or_else(|| format!("\n{source}")))
+        .to_string()
+    };
+    format!("function(){{return arguments[0].run({thunk},arguments)}}")
+}
+
+async fn adopt(
+    temp: &mut TemporaryObjects<'_>,
+    world: &World,
+    remote: &Value,
+    deadline: OperationDeadline,
+) -> RwResult<Value> {
+    let Some(id) = remote["objectId"].as_str() else {
+        return Ok(if let Some(value) = remote.get("value") {
+            json!({"value":value})
+        } else if let Some(value) = remote.get("unserializableValue") {
+            json!({"unserializableValue":value})
+        } else {
+            json!({})
+        });
+    };
+    let same_session = remote["__rustwright_session_id"]
+        .as_str()
+        .is_none_or(|s| s == temp.session);
+    let token = world.state.lock().unwrap().token;
+    if same_session && token.is_some() && execution_context_of(id) == token {
+        return Ok(json!({"objectId":id}));
+    }
+    if remote["subtype"] != "node" {
+        return Err(RwError::Message(
+            "JSHandles can be evaluated only in the context they were created!".into(),
+        ));
+    }
+    let failure =
+        || RwError::Message("Unable to adopt element handle from a different document".into());
+    if !same_session {
+        return Err(failure());
+    }
+    let target = world.context_id().or_else(|| token.map(|t| json!(t.1)));
+    let id = world
+        .until_retired(resolve_node(
+            temp.client,
+            temp.session,
+            id,
+            target,
+            deadline,
+            temp,
+        ))
+        .await
+        .map_err(|e| {
+            if world.state.lock().unwrap().gone {
+                world.end_error()
+            } else if matches!(
+                e,
+                RwError::Timeout(_)
+                    | RwError::TargetClosed(_)
+                    | RwError::Disconnected
+                    | RwError::PageCrashed
+            ) {
+                e
+            } else {
+                failure()
+            }
+        })?;
+    if token.is_some() && execution_context_of(&id) != token {
+        return Err(failure());
+    }
+    Ok(json!({"objectId":id}))
+}
+
+async fn evaluate_request(
+    client: &CdpClient,
+    page: Option<&Arc<PageInner>>,
+    session: &str,
+    source: &str,
+    input: &str,
+    request: EvaluationRequest,
+    deadline: OperationDeadline,
+) -> RwResult<String> {
+    let operation = evaluate_in_world(client, page, session, source, input, request, deadline);
+    until_page_end(page, operation).await
+}
+
+async fn until_page_end<T>(
+    page: Option<&Arc<PageInner>>,
+    operation: impl Future<Output = RwResult<T>>,
+) -> RwResult<T> {
+    let Some(page) = page else {
+        return operation.await;
+    };
+    let terminal = || {
+        locator_wait_terminal_error(page).map(|error| match error {
+            RwError::PageCrashed => RwError::Message("Target crashed".into()),
+            error => error,
+        })
+    };
+    let mut state = page.lifecycle.changed.subscribe();
+    let mut alive = page.browser.client.alive_tx.subscribe();
+    if let Some(error) = terminal() {
+        return Err(error);
+    }
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut operation => return match result {
+                Err(RwError::PageCrashed) => Err(RwError::Message("Target crashed".into())),
+                Err(RwError::ExecutionContextDestroyed) => Err(terminal().unwrap_or(RwError::ExecutionContextDestroyed)),
+                result => result,
+            },
+            _ = state.changed() => if let Some(error) = terminal() { return Err(error); },
+            _ = alive.changed() => return Err(RwError::TargetClosed(TargetClosedKind::Page)),
+        }
+    }
+}
+
+enum ExceptionStack {
+    Raw,
+    Codec,
+    Wrapper(usize),
+}
+
+fn javascript_exception(details: &Value, stack: ExceptionStack) -> RwError {
+    RwError::JavaScript(match stack {
+        ExceptionStack::Raw => runtime_exception_message(details),
+        ExceptionStack::Codec => clean_evaluation_stack(&runtime_exception_message(details)),
+        ExceptionStack::Wrapper(line) => {
+            normalize_serialized_evaluate_exception_stack(details, 1, line)
+        }
+    })
+}
+
+fn check_evaluation_reply<'a>(
+    client: &CdpClient,
+    session: &str,
+    reply: &'a Value,
+    stack: ExceptionStack,
+) -> RwResult<&'a Value> {
+    let Some(error) = reply.get("exceptionDetails") else {
+        return Ok(&reply["result"]);
+    };
+    let result_id = reply.pointer("/result/objectId").and_then(Value::as_str);
+    let exception_id = error.pointer("/exception/objectId").and_then(Value::as_str);
+    if let Some(id) = result_id {
+        client.release_object(session, id.into());
+    }
+    if let Some(id) = exception_id.filter(|id| Some(*id) != result_id) {
+        client.release_object(session, id.into());
+    }
+    Err(javascript_exception(error, stack))
+}
+
+async fn evaluate_in_world(
+    client: &CdpClient,
+    page: Option<&Arc<PageInner>>,
+    session: &str,
+    source: &str,
+    input: &str,
+    request: EvaluationRequest,
+    deadline: OperationDeadline,
+) -> RwResult<String> {
+    let receiver = request.receiver.as_ref();
+    let bound = receiver.and_then(|v| v["objectId"].as_str());
+    let declaration = evaluation_declaration(source);
+    let spec = request.locator.as_ref().or(request.scope.as_ref());
+    let single = request.locator.is_some() && !request.all;
+    let paired = single && request.kind == EvaluationKind::User;
+    let mut probe = paired && request.probe;
+    let mut retried = false;
+    loop {
+        deadline.remaining()?;
+        if let Some(error) = page.and_then(|p| locator_wait_terminal_error(p)) {
+            return Err(error);
+        }
+        let resolution = if let (Some(page), Some(spec)) = (page, spec) {
+            if simple_css_locator_spec(&serde_json::from_str(spec)?) {
+                let ownership_generation =
+                    page.frame_state.lock().unwrap().frame_ownership_generation;
+                Some(LocatorSessionResolution {
+                    frame_scope: None,
+                    session_id: session.into(),
+                    frame_id: None,
+                    locator_json: spec.clone(),
+                    ownership_generation,
+                })
+            } else {
+                Some(
+                    run_evaluation(page, EvaluationKind::EngineRead, deadline, || {
+                        resolve_locator_session_with_frame_mode(page.clone(), spec, deadline, true)
+                    })
+                    .await?,
+                )
+            }
+        } else {
+            None
+        };
+        // A remaining frame boundary means that the owner lookup missed.
+        let unresolved = resolution.as_ref().is_some_and(|r| {
+            r.locator_json.contains("\"frame\"")
+                && serde_json::from_str::<Value>(&r.locator_json)
+                    .is_ok_and(|s| s["kind"] == "frame")
+        });
+        if unresolved && single {
+            if request.report_miss {
+                return Err(RwError::LocatorMissing);
+            }
+            probe = paired;
+            tokio::time::sleep(deadline.remaining_capped(Duration::from_millis(20))?).await;
+            continue;
+        }
+        let origin = resolution
+            .as_ref()
+            .filter(|_| unresolved && request.all)
+            .and_then(|r| r.frame_scope.as_deref())
+            .and_then(|spec| spec["origin_frame_id"].as_str())
+            .map(str::to_owned);
+        let resolution = resolution.filter(|_| !unresolved);
+        let frame = resolution
+            .as_ref()
+            .and_then(|r| r.frame_id.as_deref())
+            .or(origin.as_deref())
+            .or(request.frame.as_deref());
+        if request.scope.is_some() && frame.is_none() {
+            return Err(RwError::Message("Frame was detached".into()));
+        }
+        let session = if let Some(s) = receiver.and_then(|v| v["__rustwright_session_id"].as_str())
+        {
+            s.to_owned()
+        } else if let Some(r) = &resolution {
+            r.session_id.clone()
+        } else if let (Some(page), Some(frame)) = (page, frame) {
+            if page.frame_cache_is_behind_received_events() {
+                reconcile_frame_cache_invalidations(page);
+            }
+            let unknown = || {
+                let state = page.frame_state.lock().unwrap();
+                !state.frames.contains_key(frame) && !state.frame_sessions.contains_key(frame)
+            };
+            if unknown() {
+                ensure_frame_tree_session_after_reconcile(
+                    page,
+                    &page.session_id,
+                    deadline,
+                    deadline.remaining()?,
+                )
+                .await?;
+                if unknown() {
+                    return Err(RwError::Message("Frame was detached".into()));
+                }
+            }
+            match page.session_for_frame_id(frame) {
+                Err(_)
+                    if receiver.is_none()
+                        && page.frame_state.lock().unwrap().frames.contains_key(frame) =>
+                {
+                    wait_before_rearming_locator_wait(page, deadline).await?;
+                    continue;
+                }
+                result => result?,
+            }
+        } else {
+            session.to_owned()
+        };
+        let local = frame.filter(|f| {
+            page.is_some_and(|page| {
+                let state = page.frame_state.lock().unwrap();
+                state
+                    .session_frames
+                    .get(&session)
+                    .is_none_or(|root| root != *f)
+            })
+        });
+        let world = if let Some(id) = bound {
+            client.handle_world(&session, id)
+        } else if let Some(remote) = receiver {
+            match (
+                remote["__rustwright_world"].as_str(),
+                remote["__rustwright_history_document"].as_u64(),
+            ) {
+                (Some(key), _) => client.worlds().lock().unwrap().receiver(&session, key)?,
+                #[cfg(any(feature = "python", test))]
+                (None, Some(document)) => {
+                    let page = page
+                        .filter(|p| p.session_id == session)
+                        .ok_or(RwError::ExecutionContextDestroyed)?;
+                    page_history::replay_world(page, document)?
+                }
+                _ => return Err(RwError::ExecutionContextDestroyed),
+            }
+        } else if let Some(frame) = local {
+            client
+                .worlds()
+                .lock()
+                .unwrap()
+                .frame(&session, frame, WorldKind::Main)
+        } else {
+            let root = frame
+                .map(String::from)
+                .or_else(|| page.and_then(|p| p.main_frame_id.lock().unwrap().clone()));
+            client
+                .worlds()
+                .lock()
+                .unwrap()
+                .root(&session, root.as_deref())
+        };
+        let codec = match world_codec(client, &world, local, bound, deadline).await {
+            Err(_)
+                if world.state.lock().unwrap().end.is_some()
+                    && page.is_none_or(|p| session == p.session_id) =>
+            {
+                return Err(world.end_error());
+            }
+            Err(e)
+                if receiver.is_some()
+                    && (rejected_call(&e).is_some()
+                        || EvaluationKind::EngineRead.can_retry(&e)) =>
+            {
+                return Err(world.end_error());
+            }
+            Err(RwError::Cdp { method, message })
+                if method == "Page.createIsolatedWorld"
+                    && message.contains("No frame")
+                    && page.is_some_and(|p| {
+                        local.is_some_and(|f| !p.frame_state.lock().unwrap().frames.contains_key(f))
+                    }) =>
+            {
+                let registry = client.worlds();
+                let mut registry = registry.lock().unwrap();
+                if !world.state.lock().unwrap().gone {
+                    registry.evict(Some(&session), local, None);
+                }
+                return Err(RwError::Message("Frame was detached".into()));
+            }
+            Err(e) if is_cdp_session_loss(&e) => {
+                client
+                    .runtime_state
+                    .lock()
+                    .unwrap()
+                    .evict_session(&session, true);
+                if let Some(page) = page.filter(|p| receiver.is_none() && session != p.session_id) {
+                    reconcile_frame_cache_invalidations(page);
+                    wait_before_rearming_locator_wait(page, deadline).await?;
+                    continue;
+                }
+                return Err(world.end_error());
+            }
+            Err(e)
+                if receiver.is_none()
+                    && (EvaluationKind::EngineRead.can_retry(&e)
+                        || matches!(&e, RwError::Cdp { message, .. }
+                        if message.contains("Could not find object") || message.contains("No node with given id"))
+                        || rejected_call(&e).is_some()) =>
+            {
+                let registry = client.worlds();
+                {
+                    let mut registry = registry.lock().unwrap();
+                    if !world.state.lock().unwrap().gone {
+                        let root = registry.roots.get(&session).cloned().unwrap_or_default();
+                        registry.evict(Some(&session), Some(local.unwrap_or(&root)), None);
+                    }
+                }
+                tokio::task::yield_now().await;
+                continue;
+            }
+            result => result?,
+        };
+        let mut temp = TemporaryObjects::new(client, &session);
+        if bound.is_some_and(|id| execution_context_of(id).is_none()) {
+            temp.one_off = Some(codec.clone());
+        }
+        if world.state.lock().unwrap().gone {
+            if receiver.is_some() {
+                return Err(world.end_error());
+            }
+            continue;
+        }
+        let flags = u8::from(request.handle)
+            | (u8::from(request.wire) << 1)
+            | (u8::from(receiver.is_some()) << 2)
+            | (u8::from(request.snapshot) << 3)
+            | (u8::from(request.property_read) << 4);
+        let mut args = Vec::with_capacity(4 + request.handles.len());
+        args.push(json!({"objectId":codec}));
+        if !probe {
+            args.push(json!({"value":flags}));
+            args.push(json!({"value":input}));
+            if let Some(remote) = receiver {
+                args.push(if let Some(id) = bound {
+                    json!({"objectId":id})
+                } else {
+                    adopt(&mut temp, &world, remote, deadline).await?
+                });
+            }
+            for handle in &request.handles {
+                args.push(adopt(&mut temp, &world, handle, deadline).await?);
+            }
+        }
+        let mut callback = None;
+        let mut script = declaration.as_str();
+        let mut selected;
+        let mut runtime = None;
+        if let (Some(_), Some(r)) = (&request.locator, &resolution) {
+            let body = if request.all {
+                "return matches;"
+            } else if paired && request.strict {
+                "return matches.length > 1 ? matches.length : el;"
+            } else if request.strict {
+                "if (matches.length>1) throw new Error('strict mode violation: locator resolved to '+matches.length+' elements while trying to evaluate'); return el;"
+            } else {
+                "return el;"
+            };
+            let template = locator_template(&r.locator_json, body);
+            runtime = Some(template.runtime());
+            let query = template.script(&r.locator_json, request.index, body, "document", runtime);
+            if paired {
+                static NEXT_LOOKUP: AtomicU64 = AtomicU64::new(1);
+                let mut keep = String::new();
+                if !probe {
+                    let key = NEXT_LOOKUP.fetch_add(1, Ordering::Relaxed);
+                    keep = format!("this[{key}]=e;");
+                    let mut body = declaration.clone();
+                    body.insert_str(body.len() - 2, &format!(",{key}"));
+                    callback = Some(LocatorPair {
+                        client,
+                        world: &world,
+                        codec: &codec,
+                        key,
+                        body,
+                        armed: false,
+                        writes: std::array::from_fn(|_| Arc::new(CdpWriteState::new())),
+                    });
+                }
+                selected = format!(
+                    "function(){{const e={query};if(!e)return 'missing';if(typeof e==='number')return {{count:e}};{keep}return 'found'}}"
+                );
+            } else {
+                selected = declaration.clone();
+                selected.insert_str(selected.len() - 2, &format!(",{query}"));
+            }
+            script = &selected;
+        } else if unresolved && request.all {
+            selected = declaration.clone();
+            selected.insert_str(selected.len() - 2, ",[]");
+            script = &selected;
+        }
+        if world.state.lock().unwrap().gone
+            || page
+                .zip(resolution.as_ref())
+                .is_some_and(|(p, r)| !locator_resolution_ownership_is_current(p, r))
+        {
+            if receiver.is_some() {
+                return Err(world.end_error());
+            }
+            continue;
+        }
+        let (mut result, pending) = match send_serialized_evaluate(
+            client,
+            &world,
+            &codec,
+            script,
+            runtime,
+            deadline,
+            Value::Array(args),
+            !request.handle || probe,
+            !request.property_read,
+            callback.as_mut(),
+        )
+        .await
+        {
+            Err(e) if is_cdp_session_loss(&e) => {
+                client
+                    .runtime_state
+                    .lock()
+                    .unwrap()
+                    .evict_session(&session, true);
+                if let Some(page) = page.filter(|p| {
+                    receiver.is_none()
+                        && session != p.session_id
+                        && (paired || request.kind == EvaluationKind::EngineRead)
+                }) {
+                    reconcile_frame_cache_invalidations(page);
+                    wait_before_rearming_locator_wait(page, deadline).await?;
+                    continue;
+                }
+                return Err(world.end_error());
+            }
+            Err(RwError::Cdp { message, .. })
+                if !request.handle && message.contains("Object couldn't be returned by value") =>
+            {
+                return Ok("null".into())
+            }
+            Err(e) if rejected_call(&e).is_some() => {
+                // CDP rejected the receiver or an argument before calling the function.
+                if rejected_call(&e) == Some(RejectedCall::MissingContext)
+                    || world.state.lock().unwrap().gone
+                {
+                    client.worlds().lock().unwrap().retire(&world);
+                    if receiver.is_some() {
+                        return Err(world.end_error());
+                    }
+                } else if receiver.is_some() || (!paired && !request.handles.is_empty()) {
+                    if retried || world.codec().as_deref() == Some(codec.as_str()) {
+                        return Err(e);
+                    }
+                } else {
+                    world.forget(&codec);
+                    if retried && !paired && request.kind != EvaluationKind::EngineRead {
+                        return Err(e);
+                    }
+                }
+                if retried {
+                    if let Some(page) = page {
+                        wait_before_rearming_locator_wait(page, deadline).await?;
+                    }
+                }
+                retried = true;
+                continue;
+            }
+            Err(e)
+                if execution_context_destroyed_error(&e)
+                    || matches!(e, RwError::ExecutionContextDestroyed) =>
+            {
+                client.worlds().lock().unwrap().retire(&world);
+                if receiver.is_none()
+                    && (paired || request.kind.can_retry(&RwError::ExecutionContextDestroyed))
+                {
+                    if retried {
+                        if let Some(page) = page {
+                            wait_before_rearming_locator_wait(page, deadline).await?;
+                        }
+                    }
+                    retried = true;
+                    continue;
+                }
+                return Err(world.end_error());
+            }
+            result => result?,
+        };
+        retried = false;
+        check_evaluation_reply(client, &session, &result, ExceptionStack::Codec)?;
+        if single {
+            let status = result.pointer("/result/value").and_then(Value::as_str);
+            if status == Some(if paired { "missing" } else { "!missing" }) {
+                if let Some(pair) = &mut callback {
+                    pair.armed = false;
+                }
+                if request.report_miss {
+                    return Err(RwError::LocatorMissing);
+                }
+                probe = paired;
+                tokio::time::sleep(deadline.remaining_capped(Duration::from_millis(20))?).await;
+                continue;
+            }
+            if paired && status != Some("found") {
+                if let Some(error) =
+                    strict_violation_error(&result["result"]["value"], request.strict, "evaluate")
+                {
+                    // The lookup did not put an element in the callback slot.
+                    if let Some(pair) = &mut callback {
+                        pair.armed = false;
+                    }
+                    return Err(error);
+                }
+                return Err(RwError::Message("Invalid locator lookup result".into()));
+            }
+            if probe {
+                probe = false;
+                continue;
+            }
+        }
+        // Once the lookup succeeds the callback is never sent again.
+        if let Some(mut pair) = callback {
+            result = world
+                .queued_reply(pending.expect("paired callback").wait())
+                .await
+                .map_err(|e| client.worlds().lock().unwrap().handle_failure(&world, e))?;
+            check_evaluation_reply(client, &session, &result, ExceptionStack::Codec)?;
+            pair.armed = !result["result"].is_object();
+        }
+        if request.handle {
+            let mut remote = result["result"].clone();
+            if let Some(interval) = request.polling {
+                let truthy = match remote["type"].as_str() {
+                    Some("undefined") => false,
+                    Some("boolean") => remote["value"] == true,
+                    Some("string") => remote["value"] != "",
+                    Some("number" | "bigint") => {
+                        remote["value"].as_f64() != Some(0.0)
+                            && !matches!(
+                                remote["unserializableValue"].as_str(),
+                                Some("NaN" | "-0" | "0n")
+                            )
+                    }
+                    _ => remote["subtype"] != "null",
+                };
+                if !truthy {
+                    if let Some(id) = remote["objectId"].as_str() {
+                        client.release_object(&session, id.into());
+                    }
+                    drop(temp);
+                    let interval =
+                        Duration::try_from_secs_f64(interval).unwrap_or(DISABLED_ACTION_TIMEOUT);
+                    let sleep = deadline.remaining_capped(interval)?;
+                    match world
+                        .until_retired(async {
+                            tokio::time::sleep(sleep).await;
+                            Ok(())
+                        })
+                        .await
+                    {
+                        Ok(()) | Err(RwError::ExecutionContextDestroyed) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            remote["__rustwright_world"] = json!(codec);
+            if page.is_some() {
+                remote["__rustwright_session_id"] = json!(session);
+            }
+            if let Some(frame) =
+                frame.or_else(|| receiver.and_then(|r| r["__rustwright_frame_id"].as_str()))
+            {
+                remote["__rustwright_frame_id"] = json!(frame);
+            }
+            return Ok(remote.to_string());
+        }
+        if let Some(Value::String(text)) = result.pointer_mut("/result/value") {
+            return Ok(std::mem::take(text));
+        }
+        return Ok(runtime_serialized_value_to_json(&result["result"]));
+    }
+}
+
+struct LocatorPair<'a> {
+    client: &'a CdpClient,
+    world: &'a World,
+    codec: &'a str,
+    key: u64,
+    body: String,
+    armed: bool,
+    writes: [Arc<CdpWriteState>; 2],
+}
+
+impl Drop for LocatorPair<'_> {
+    fn drop(&mut self) {
+        self.writes[1].abandon();
+        self.writes[0].abandon();
+        if self.armed && self.client.is_connected() && !self.world.state.lock().unwrap().gone {
+            if let Some(tx) = &self.client.worlds().lock().unwrap().release_tx {
+                let _ = tx.send(SerializerRelease {
+                    session_id: self.world.session_id.clone(),
+                    object_id: self.codec.into(),
+                    slot: Some(self.key),
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn send_serialized_evaluate(
     client: &CdpClient,
-    realm: &SerializerRealmKey,
+    realm: &World,
     serializer_object_id: &str,
     function_declaration: &str,
     locator: Option<&LocatorRuntime>,
     deadline: OperationDeadline,
-) -> RwResult<Value> {
-    let install = locator.filter(|runtime| {
-        !client.locator_helpers_confirmed(realm, serializer_object_id, runtime.bit)
-    });
+    arguments: Value,
+    by_value: bool,
+    await_promise: bool,
+    callback: Option<&mut LocatorPair<'_>>,
+) -> RwResult<(Value, Option<QueuedCdpCommand>)> {
+    let install = locator
+        .filter(|runtime| realm.state.lock().unwrap().confirmed_locator_kinds & runtime.bit == 0);
     let mut guard = locator.map(|_| LocatorCommandGuard {
-        client,
         realm,
         object_id: serializer_object_id,
         installed: install.map_or(0, |runtime| runtime.bit),
@@ -40329,31 +41992,68 @@ async fn send_serialized_evaluate(
     let mut installed;
     let declaration = if let Some(runtime) = install {
         installed = function_declaration.to_string();
-        let params = installed.find('(').expect("evaluation wrapper parameters");
-        installed.insert_str(params + 1, &runtime.installer);
+        let body = installed.find('{').expect("evaluation wrapper body");
+        installed.insert_str(body + 1, &runtime.installer);
         installed.as_str()
     } else {
         function_declaration
     };
-    let result = client
-        .send(
-            "Runtime.callFunctionOn",
-            json!({
+    let enqueue =
+        |source: &str, args: Value, value: bool, timeout, state: Option<&Arc<CdpWriteState>>| {
+            let params = json!({
                 "objectId": serializer_object_id,
-                "functionDeclaration": declaration,
-                "arguments": [{ "objectId": serializer_object_id }],
-                "awaitPromise": true,
-                "returnByValue": true,
-                "userGesture": true,
-            }),
-            Some(&realm.session_id),
+                "functionDeclaration": source,
+                "arguments": args,
+                "awaitPromise": await_promise,
+                "returnByValue": value,
+                "userGesture": true
+            });
+            client.enqueue_with_state(
+                "Runtime.callFunctionOn",
+                params,
+                Some(&realm.session_id),
+                timeout,
+                state,
+                None,
+            )
+        };
+    // Cancellation can withdraw queued commands. A pair already written can still
+    // run when a blocked renderer resumes.
+    let (mut first, pending) = if let Some(pair) = callback {
+        let lookup = enqueue(
+            declaration,
+            json!([{"objectId":serializer_object_id}]),
+            true,
             deadline.remaining()?,
+            Some(&pair.writes[0]),
+        )?;
+        pair.armed = true;
+        let body = enqueue(
+            &pair.body,
+            arguments,
+            by_value,
+            Duration::MAX,
+            Some(&pair.writes[1]),
+        )?;
+        (lookup, Some(body))
+    } else {
+        (
+            enqueue(
+                declaration,
+                arguments,
+                by_value,
+                deadline.remaining()?,
+                None,
+            )?,
+            None,
         )
-        .await?;
+    };
+    first.timeout = deadline.remaining()?;
+    let result = realm.queued_reply(first.wait()).await?;
     if let Some(guard) = &mut guard {
         guard.succeeded = result.get("exceptionDetails").is_none();
     }
-    Ok(result)
+    Ok((result, pending))
 }
 
 #[derive(Clone)]
@@ -40370,10 +42070,11 @@ impl From<String> for EvaluationExpression {
 
 async fn evaluate_serialized_expression_before(
     client: &CdpClient,
-    realm: &SerializerRealmKey,
+    realm: &World,
     context_id: Option<&Value>,
     expression: EvaluationExpression,
     deadline: OperationDeadline,
+    owner: Option<(&PageInner, &LocatorSessionResolution)>,
 ) -> RwResult<String> {
     let (expression, locator) = match &expression {
         EvaluationExpression::Plain(source) => (source.as_str(), None),
@@ -40388,40 +42089,81 @@ async fn evaluate_serialized_expression_before(
             deadline.remaining()?,
         )
         .await?;
-        return runtime_inline_evaluate_serialized_result_to_json(&result);
+        return check_evaluation_reply(client, &realm.session_id, &result, ExceptionStack::Raw)
+            .map(runtime_serialized_value_to_json);
     }
 
     let function_declaration = serialize_evaluate_result_function(expression);
     let expected_wrapper_line = function_declaration.lines().count();
-    let serializer = serializer_for_realm(client, realm, context_id, None, deadline).await?;
-    let result = match send_serialized_evaluate(
-        client,
-        realm,
-        &serializer,
-        &function_declaration,
-        locator,
-        deadline,
-    )
-    .await
-    .map_err(|error| client.classify_serializer_error(realm, &serializer, error))
-    {
-        Err(error) if invalid_serializer_handle_error(&error) => {
-            let serializer =
-                serializer_for_realm(client, realm, context_id, None, deadline).await?;
-            send_serialized_evaluate(
-                client,
-                realm,
-                &serializer,
-                &function_declaration,
-                locator,
-                deadline,
-            )
-            .await
-            .map_err(|error| client.classify_serializer_error(realm, &serializer, error))?
+    let mut current = realm.clone();
+    let mut reinstalled = false;
+    let result = loop {
+        let serializer = match world_codec(client, &current, None, None, deadline).await {
+            Err(RwError::ExecutionContextDestroyed)
+                if owner.is_none()
+                    && context_id.is_none()
+                    && current.state.lock().unwrap().gone =>
+            {
+                deadline.remaining()?;
+                current = client.root_world(&realm.session_id, None);
+                continue;
+            }
+            Err(error) if EvaluationKind::EngineRead.can_retry(&error) => {
+                client.worlds().lock().unwrap().retire(&current);
+                return Err(evaluation_setup_error(error));
+            }
+            result => result?,
+        };
+        if owner.is_some_and(|(page, resolution)| {
+            !locator_resolution_ownership_is_current(page, resolution)
+        }) {
+            return Err(RwError::FrameOwnershipChanged);
         }
-        result => result?,
+        if current.state.lock().unwrap().gone {
+            return Err(RwError::EvaluationNotDispatched);
+        }
+        match send_serialized_evaluate(
+            client,
+            &current,
+            &serializer,
+            &function_declaration,
+            locator,
+            deadline,
+            json!([{"objectId": serializer}]),
+            true,
+            true,
+            None,
+        )
+        .await
+        {
+            Err(error) if rejected_call(&error).is_some() => {
+                if current.state.lock().unwrap().gone
+                    || (context_id.is_some()
+                        && rejected_call(&error) == Some(RejectedCall::MissingContext))
+                {
+                    client.worlds().lock().unwrap().retire(&current);
+                    return Err(RwError::EvaluationNotDispatched);
+                }
+                current.forget(&serializer);
+                if reinstalled {
+                    return Err(error);
+                }
+                reinstalled = true;
+            }
+            Err(error) if execution_context_destroyed_error(&error) => {
+                client.worlds().lock().unwrap().retire(&current);
+                return Err(RwError::ExecutionContextDestroyed);
+            }
+            result => break result?.0,
+        }
     };
-    runtime_evaluate_serialized_result_to_json(&result, 1, expected_wrapper_line)
+    check_evaluation_reply(
+        client,
+        &realm.session_id,
+        &result,
+        ExceptionStack::Wrapper(expected_wrapper_line),
+    )
+    .map(runtime_serialized_value_to_json)
 }
 
 fn arguments_with_serializer(arguments: Option<&Value>, serializer_object_id: &str) -> Value {
@@ -40461,131 +42203,32 @@ async fn send_serialized_call_function(
 
 async fn call_function_with_serialized_result_before(
     client: &CdpClient,
-    realm: &SerializerRealmKey,
+    realm: &World,
     object_id: &str,
     function_declaration: &str,
     arguments: Option<&Value>,
     deadline: OperationDeadline,
 ) -> RwResult<Value> {
-    let serializer = serializer_for_realm(client, realm, None, Some(object_id), deadline).await?;
-    match send_serialized_call_function(
-        client,
-        &realm.session_id,
-        object_id,
-        &serializer,
-        function_declaration,
-        arguments,
-        deadline.remaining()?,
-    )
-    .await
-    .map_err(|error| client.classify_serializer_error(realm, &serializer, error))
-    {
-        Err(error) if invalid_serializer_handle_error(&error) => {
-            let serializer =
-                serializer_for_realm(client, realm, None, Some(object_id), deadline).await?;
-            send_serialized_call_function(
-                client,
-                &realm.session_id,
-                object_id,
-                &serializer,
-                function_declaration,
-                arguments,
-                deadline.remaining()?,
-            )
-            .await
-            .map_err(|error| client.classify_serializer_error(realm, &serializer, error))
-        }
-        result => result,
+    let mut temp = TemporaryObjects::new(client, &realm.session_id);
+    let serializer = world_codec(client, realm, None, Some(object_id), deadline).await?;
+    if execution_context_of(object_id).is_none() {
+        temp.one_off = Some(serializer.clone());
     }
-}
-
-async fn call_function_in_context_with_serialized_result_before(
-    client: &CdpClient,
-    realm: &SerializerRealmKey,
-    context_id: Option<&Value>,
-    function_declaration: &str,
-    arguments: Option<&Value>,
-    deadline: OperationDeadline,
-) -> RwResult<Value> {
-    let serializer = serializer_for_realm(client, realm, context_id, None, deadline).await?;
-    match send_serialized_call_function(
-        client,
-        &realm.session_id,
-        &serializer,
-        &serializer,
-        function_declaration,
-        arguments,
-        deadline.remaining()?,
-    )
-    .await
-    .map_err(|error| client.classify_serializer_error(realm, &serializer, error))
-    {
-        Err(error) if invalid_serializer_handle_error(&error) => {
-            let serializer =
-                serializer_for_realm(client, realm, context_id, None, deadline).await?;
-            send_serialized_call_function(
-                client,
-                &realm.session_id,
-                &serializer,
-                &serializer,
-                function_declaration,
-                arguments,
-                deadline.remaining()?,
-            )
-            .await
-            .map_err(|error| client.classify_serializer_error(realm, &serializer, error))
-        }
-        result => result,
-    }
-}
-
-fn evaluate_expression_for_frame(
-    page: Arc<PageInner>,
-    frame_id: String,
-    expression: String,
-    timeout_ms: Option<f64>,
-    cancel: Option<CancelToken>,
-) -> RwResult<String> {
-    let timeout = BrowserInner::command_timeout(timeout_ms);
-    let browser = Arc::clone(&page.browser);
-    let client = Arc::clone(&browser.client);
-    let session_id = page.session_for_frame_id(&frame_id)?;
-    let realm_identity = format!("frame:{frame_id}");
-    browser.block_on(cancelable(cancel, async move {
-        let deadline = OperationDeadline::new(timeout);
-        enable_console_capture_for_session_if_requested(&page, &session_id, deadline.remaining()?)
-            .await?;
-        let world = client
-            .send(
-                "Page.createIsolatedWorld",
-                json!({
-                    "frameId": frame_id,
-                    "worldName": FRAME_UTILITY_WORLD_NAME,
-                }),
-                Some(&session_id),
-                deadline.remaining()?,
-            )
-            .await?;
-        let context_id = world
-            .get("executionContextId")
-            .ok_or_else(|| {
-                RwError::Message("CDP did not return an executionContextId".to_string())
-            })?
-            .clone();
-        let realm = client
-            .serializer_realm_key(&session_id, Some(&realm_identity))
-            .in_world(FRAME_UTILITY_WORLD_NAME);
-        evaluate_serialized_expression_before(
-            &client,
-            &realm,
-            Some(&context_id),
-            expression.into(),
-            deadline,
-        )
+    realm
+        .until_retired(send_serialized_call_function(
+            client,
+            &realm.session_id,
+            object_id,
+            &serializer,
+            function_declaration,
+            arguments,
+            deadline.remaining()?,
+        ))
         .await
-    }))
+        .map_err(|e| client.worlds().lock().unwrap().handle_failure(realm, e))
 }
 
+#[cfg(test)]
 async fn evaluate_expression_in_session(
     client: &CdpClient,
     session_id: &str,
@@ -40610,8 +42253,9 @@ async fn evaluate_expression_in_session_before(
     expression: impl Into<EvaluationExpression>,
     deadline: OperationDeadline,
 ) -> RwResult<String> {
-    let realm = client.serializer_realm_key(session_id, realm_identity);
-    evaluate_serialized_expression_before(client, &realm, None, expression.into(), deadline).await
+    let realm = client.root_world(session_id, realm_identity);
+    evaluate_serialized_expression_before(client, &realm, None, expression.into(), deadline, None)
+        .await
 }
 
 async fn evaluate_handle_expression_in_session(
@@ -40633,8 +42277,7 @@ async fn evaluate_handle_expression_in_session(
             deadline.remaining()?,
         )
         .await?;
-    let remote_json = runtime_result_to_remote_object(&result)?;
-    Ok(serde_json::from_str::<Value>(&remote_json)?)
+    check_evaluation_reply(client, session_id, &result, ExceptionStack::Raw).cloned()
 }
 
 async fn evaluate_expression_in_frame_context(
@@ -40644,61 +42287,16 @@ async fn evaluate_expression_in_frame_context(
     expression: EvaluationExpression,
     deadline: OperationDeadline,
 ) -> RwResult<String> {
-    let context_id =
-        create_isolated_world_for_frame(client, session_id, frame_id, deadline.remaining()?)
-            .await?;
-    evaluate_expression_in_context_before(
+    let (world, context_id) = utility_context(client, session_id, frame_id, deadline).await?;
+    evaluate_serialized_expression_before(
         client,
-        session_id,
-        Some(format!("frame:{frame_id}").as_str()),
-        context_id,
+        &world,
+        Some(&context_id),
         expression,
         deadline,
+        None,
     )
     .await
-}
-
-async fn evaluate_expression_in_context_before(
-    client: &CdpClient,
-    session_id: &str,
-    realm_identity: Option<&str>,
-    context_id: Value,
-    expression: EvaluationExpression,
-    deadline: OperationDeadline,
-) -> RwResult<String> {
-    let realm = client
-        .serializer_realm_key(session_id, realm_identity)
-        .in_world(FRAME_UTILITY_WORLD_NAME);
-    evaluate_serialized_expression_before(client, &realm, Some(&context_id), expression, deadline)
-        .await
-}
-
-async fn evaluate_handle_expression_in_frame_context(
-    client: &CdpClient,
-    session_id: &str,
-    frame_id: &str,
-    expression: String,
-    deadline: OperationDeadline,
-) -> RwResult<Value> {
-    let context_id =
-        create_isolated_world_for_frame(client, session_id, frame_id, deadline.remaining()?)
-            .await?;
-    let result = client
-        .send(
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "contextId": context_id,
-                "awaitPromise": true,
-                "returnByValue": false,
-                "userGesture": true,
-            }),
-            Some(session_id),
-            deadline.remaining()?,
-        )
-        .await?;
-    let remote_json = runtime_result_to_remote_object(&result)?;
-    Ok(serde_json::from_str::<Value>(&remote_json)?)
 }
 
 async fn call_expression_in_context_before(
@@ -40782,115 +42380,73 @@ fn locator_resolution_ownership_is_current(
             })
 }
 
-fn frame_ownership_changed_error() -> RwError {
-    RwError::Cdp {
-        method: "Runtime.evaluate".to_string(),
-        message: "frame ownership changed during locator resolution".to_string(),
-    }
-}
-
 async fn execution_context_for_locator_resolution(
     page: &PageInner,
     resolution: &LocatorSessionResolution,
     deadline: OperationDeadline,
-) -> RwResult<Value> {
+) -> RwResult<(World, Value)> {
     if !locator_resolution_ownership_is_current(page, resolution) {
-        return Err(frame_ownership_changed_error());
+        return Err(RwError::FrameOwnershipChanged);
     }
     let frame_id = resolution.frame_id.as_deref().ok_or_else(|| {
         RwError::Message("locator frame execution context is unavailable".to_string())
     })?;
-    if let Some(context_id) = page
-        .frame_state
-        .lock()
-        .unwrap()
-        .cached_execution_context(frame_id, &resolution.session_id)
-    {
-        return Ok(context_id);
-    }
-    let context_id = create_isolated_world_for_frame(
+    let result = utility_context(
         &page.browser.client,
         &resolution.session_id,
         frame_id,
-        deadline.remaining()?,
+        deadline,
     )
-    .await?;
+    .await;
     if !locator_resolution_ownership_is_current(page, resolution) {
-        return Err(frame_ownership_changed_error());
+        if let Ok((world, _)) = result {
+            page.browser.client.worlds().lock().unwrap().retire(&world);
+        }
+        return Err(RwError::FrameOwnershipChanged);
     }
-    let cached = page.frame_state.lock().unwrap().cache_execution_context(
-        frame_id,
-        &resolution.session_id,
-        context_id.clone(),
-    );
-    if !cached {
-        return Err(frame_ownership_changed_error());
-    }
-    Ok(context_id)
+    result.map_err(evaluation_setup_error)
 }
 
 async fn evaluate_locator_resolution(
+    kind: EvaluationKind,
     page: &PageInner,
     resolution: &LocatorSessionResolution,
     expression: impl Into<EvaluationExpression>,
     setup_deadline: OperationDeadline,
     transport_slack: Duration,
 ) -> RwResult<String> {
-    let expression = expression.into();
-    if resolution.frame_id.is_none() {
+    let client = &page.browser.client;
+    let (world, context) = if resolution.frame_id.is_some() {
+        let (world, id) =
+            execution_context_for_locator_resolution(page, resolution, setup_deadline).await?;
+        (world, Some(id))
+    } else {
         if !locator_resolution_ownership_is_current(page, resolution) {
-            return Err(frame_ownership_changed_error());
+            return Err(RwError::FrameOwnershipChanged);
         }
-        let transport_deadline = if transport_slack.is_zero() {
-            setup_deadline
-        } else {
-            OperationDeadline::new(setup_deadline.remaining()?.saturating_add(transport_slack))
-        };
-        return evaluate_expression_in_session_before(
-            &page.browser.client,
-            &resolution.session_id,
-            None,
-            expression,
-            transport_deadline,
-        )
-        .await;
-    }
-
-    let context_id =
-        execution_context_for_locator_resolution(page, resolution, setup_deadline).await?;
-    // Page.createIsolatedWorld is awaited setup. Re-read the in-memory owner
-    // immediately before dispatch so a handoff applied during that roundtrip
-    // cannot send the action through the outgoing session.
-    if !locator_resolution_ownership_is_current(page, resolution) {
-        return Err(frame_ownership_changed_error());
-    }
-    let transport_deadline = if transport_slack.is_zero() {
+        (client.root_world(&resolution.session_id, None), None)
+    };
+    let deadline = if transport_slack.is_zero() {
         setup_deadline
     } else {
         OperationDeadline::new(setup_deadline.remaining()?.saturating_add(transport_slack))
     };
-    let result = evaluate_expression_in_context_before(
-        &page.browser.client,
-        &resolution.session_id,
-        resolution
-            .frame_id
-            .as_deref()
-            .map(|frame_id| format!("frame:{frame_id}"))
-            .as_deref(),
-        context_id.clone(),
-        expression,
-        transport_deadline,
+    let result = evaluate_serialized_expression_before(
+        client,
+        &world,
+        context.as_ref(),
+        expression.into(),
+        deadline,
+        Some((page, resolution)),
     )
     .await;
     if result
         .as_ref()
         .err()
-        .is_some_and(is_locator_wait_context_loss)
+        .is_some_and(|error| kind.can_retry(error))
+        && !locator_resolution_ownership_is_current(page, resolution)
     {
-        page.frame_state
-            .lock()
-            .unwrap()
-            .invalidate_execution_context(&resolution.session_id, &context_id);
+        return Err(RwError::FrameOwnershipChanged);
     }
     result
 }
@@ -40903,7 +42459,7 @@ async fn evaluate_handle_locator_resolution(
 ) -> RwResult<Value> {
     if resolution.frame_id.is_none() {
         if !locator_resolution_ownership_is_current(page, resolution) {
-            return Err(frame_ownership_changed_error());
+            return Err(RwError::FrameOwnershipChanged);
         }
         return evaluate_handle_expression_in_session(
             &page.browser.client,
@@ -40914,14 +42470,15 @@ async fn evaluate_handle_locator_resolution(
         .await;
     }
 
-    let context_id = execution_context_for_locator_resolution(page, resolution, deadline).await?;
-    if !locator_resolution_ownership_is_current(page, resolution) {
-        return Err(frame_ownership_changed_error());
+    let (world, context_id) =
+        execution_context_for_locator_resolution(page, resolution, deadline).await?;
+    if world.state.lock().unwrap().gone {
+        return Err(RwError::EvaluationNotDispatched);
     }
     let result = call_expression_in_context_before(
         &page.browser.client,
         &resolution.session_id,
-        context_id.clone(),
+        context_id,
         expression,
         deadline,
     )
@@ -40929,18 +42486,21 @@ async fn evaluate_handle_locator_resolution(
     if result
         .as_ref()
         .err()
-        .is_some_and(is_locator_wait_context_loss)
+        .is_some_and(|error| EvaluationKind::EngineRead.can_retry(error))
     {
-        page.frame_state
-            .lock()
-            .unwrap()
-            .invalidate_execution_context(&resolution.session_id, &context_id);
+        page.browser.client.worlds().lock().unwrap().retire(&world);
     }
-    let remote_json = runtime_result_to_remote_object(&result?)?;
-    Ok(serde_json::from_str::<Value>(&remote_json)?)
+    check_evaluation_reply(
+        &page.browser.client,
+        &resolution.session_id,
+        &result?,
+        ExceptionStack::Raw,
+    )
+    .cloned()
 }
 
 async fn evaluate_locator_for_page(
+    kind: EvaluationKind,
     page: Arc<PageInner>,
     locator_json: String,
     index: usize,
@@ -40948,27 +42508,22 @@ async fn evaluate_locator_for_page(
     timeout: Duration,
 ) -> RwResult<String> {
     let deadline = OperationDeadline::new(timeout);
-    for attempt in 0..=1 {
-        let resolution =
-            resolve_locator_session(Arc::clone(&page), &locator_json, deadline).await?;
-        let expression = cached_locator_script(&resolution.locator_json, index, &body);
-        match evaluate_locator_resolution(&page, &resolution, expression, deadline, Duration::ZERO)
+    run_evaluation(&page, kind, deadline, || async {
+        let resolution = resolve_locator_session(Arc::clone(&page), &locator_json, deadline)
             .await
-        {
-            // The body can carry caller-supplied code (`Locator.evaluate`), so
-            // re-resolve only when the protocol proves that the body did not
-            // run. `ExecutionContextDestroyed` is not such a proof and
-            // propagates to the caller.
-            Err(error)
-                if attempt == 0
-                    && (is_frame_ownership_changed(&error) || is_protocol_context_loss(&error)) =>
-            {
-                continue;
-            }
-            result => return result,
-        }
-    }
-    unreachable!("locator action performs at most one ownership retry")
+            .map_err(evaluation_setup_error)?;
+        let expression = cached_locator_script(&resolution.locator_json, index, &body);
+        evaluate_locator_resolution(
+            kind,
+            &page,
+            &resolution,
+            expression,
+            deadline,
+            Duration::ZERO,
+        )
+        .await
+    })
+    .await
 }
 
 const ACTION_RESOLUTION_RETRY_LIMIT: usize = 3;
@@ -40979,6 +42534,7 @@ const ACTION_RESOLUTION_RETRY_LIMIT: usize = 3;
 // between resolution and evaluation, so discard transient resolutions and retry
 // against a refreshed frame tree without extending the original action deadline.
 async fn evaluate_locator_action_with_deadline(
+    kind: EvaluationKind,
     page: &Arc<PageInner>,
     locator_json: &str,
     index: usize,
@@ -40992,6 +42548,7 @@ async fn evaluate_locator_action_with_deadline(
                 resolve_locator_action_session(Arc::clone(page), locator_json, deadline).await?;
             let expression = cached_locator_script(&resolution.locator_json, index, body);
             let value = evaluate_locator_resolution(
+                kind,
                 page,
                 &resolution,
                 expression,
@@ -41005,8 +42562,9 @@ async fn evaluate_locator_action_with_deadline(
         match evaluation {
             Ok(result) => return Ok(result),
             Err(error)
-                if retries < ACTION_RESOLUTION_RETRY_LIMIT
-                    && is_transient_action_resolution_error(&error) =>
+                if (kind == EvaluationKind::EngineRead && is_transient_probe_error(&error))
+                    || (retries < ACTION_RESOLUTION_RETRY_LIMIT
+                        && is_transient_action_resolution_error(&error)) =>
             {
                 retries += 1;
                 verify_locator_wait_target_liveness(page, deadline).await?;
@@ -41022,7 +42580,7 @@ async fn evaluate_locator_action_with_deadline(
     }
 }
 
-async fn evaluate_locator_action_for_page(
+async fn evaluate_locator_read_for_page(
     page: Arc<PageInner>,
     locator_json: String,
     index: usize,
@@ -41030,9 +42588,16 @@ async fn evaluate_locator_action_for_page(
     timeout: Duration,
 ) -> RwResult<String> {
     let deadline = OperationDeadline::new(timeout);
-    evaluate_locator_action_with_deadline(&page, &locator_json, index, &body, deadline)
-        .await
-        .map(|(value, _)| value)
+    evaluate_locator_action_with_deadline(
+        EvaluationKind::EngineRead,
+        &page,
+        &locator_json,
+        index,
+        &body,
+        deadline,
+    )
+    .await
+    .map(|(value, _)| value)
 }
 
 struct ResolvedLocatorActionElement {
@@ -41085,11 +42650,14 @@ async fn resolve_locator_action_element(
             deadline.remaining()?,
         )
         .await?;
-    if let Some(exception) = result.get("exceptionDetails") {
-        return Err(RwError::Message(runtime_exception_message(exception)));
-    }
-    let object_id = result
-        .pointer("/result/objectId")
+    let remote = check_evaluation_reply(
+        &page.browser.client,
+        &resolution.session_id,
+        &result,
+        ExceptionStack::Raw,
+    )?;
+    let object_id = remote
+        .get("objectId")
         .and_then(Value::as_str)
         .ok_or_else(|| {
             RwError::Message("locator did not resolve to an element handle".to_string())
@@ -41153,7 +42721,11 @@ async fn call_locator_action_element(
             deadline.remaining()?,
         )
         .await?;
-    runtime_result_to_json(&result)
+    runtime_result_to_json(
+        &page.browser.client,
+        &resolved.resolution.session_id,
+        &result,
+    )
 }
 
 async fn call_locator_action_element_for_dispatch(
@@ -41173,7 +42745,18 @@ async fn call_locator_action_element_for_dispatch(
             deadline.remaining()?,
         )
         .await?;
-    runtime_result_to_json(&result)
+    if result.get("exceptionDetails").is_none()
+        && result.pointer("/result/value/optionListChanged") == Some(&Value::Bool(true))
+    {
+        return Err(RwError::Message(
+            ACTION_DISPATCH_OPTION_LIST_CHANGED_MARKER.into(),
+        ));
+    }
+    runtime_result_to_json(
+        &page.browser.client,
+        &resolved.resolution.session_id,
+        &result,
+    )
 }
 
 const LOCATOR_ACTION_RELEASE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -41486,7 +43069,6 @@ async fn evaluate_locator_for_element_handle(
 ) -> RwResult<String> {
     let deadline = OperationDeadline::new(timeout);
     let session_id = session_id.unwrap_or_else(|| page.session_id.clone());
-    let realm = page.browser.client.serializer_realm_key(&session_id, None);
     let expression = locator_script_for_root(&locator_json, index, &body, "this");
     let expression = expression.trim();
     let attached_guard = if require_attached {
@@ -41505,6 +43087,7 @@ async fn evaluate_locator_for_element_handle(
     );
     let transport_timeout = deadline.remaining()?.saturating_add(transport_slack);
     let result = if return_by_value {
+        let realm = page.browser.client.handle_world(&session_id, &object_id);
         call_function_with_serialized_result_before(
             &page.browser.client,
             &realm,
@@ -41531,11 +43114,20 @@ async fn evaluate_locator_for_element_handle(
             )
             .await?
     };
+    let remote = check_evaluation_reply(
+        &page.browser.client,
+        &session_id,
+        &result,
+        ExceptionStack::Raw,
+    )?;
     if return_by_value {
-        runtime_serialized_result_to_json(&result)
-    } else {
-        runtime_result_to_remote_object_with_session(&result, &session_id)
+        return Ok(runtime_serialized_value_to_json(remote));
     }
+    let mut remote = remote.clone();
+    if let Some(object) = remote.as_object_mut() {
+        object.insert("__rustwright_session_id".into(), Value::String(session_id));
+    }
+    Ok(remote.to_string())
 }
 
 async fn query_selector_for_element_handle(
@@ -41715,6 +43307,7 @@ async fn cleanup_fill_guards_for_page(
     let resolution =
         resolve_locator_fill_session(Arc::clone(&page), locator_json, deadline).await?;
     evaluate_locator_resolution(
+        EvaluationKind::EngineWrite,
         &page,
         &resolution,
         fill_guard_cleanup_expression(guard_key)?,
@@ -41739,6 +43332,7 @@ async fn cleanup_retained_fill_guard(
         resolve_locator_fill_session(Arc::clone(&page), locator_json, deadline).await?
     };
     evaluate_locator_resolution(
+        EvaluationKind::EngineWrite,
         &page,
         &resolution,
         fill_guard_cleanup_expression(guard_key)?,
@@ -41764,6 +43358,7 @@ async fn cleanup_fill_guard_after_success(
     let cleanup_expression = fill_guard_cleanup_expression(guard_key)?;
     for _ in 0..2 {
         if evaluate_locator_resolution(
+            EvaluationKind::EngineWrite,
             page,
             resolution,
             cleanup_expression.clone(),
@@ -41782,6 +43377,7 @@ async fn cleanup_fill_guard_after_success(
     // its retry, and passivation all fail against a renderer stalled for over a
     // second; it then expires within the TTL.
     let _ = evaluate_locator_resolution(
+        EvaluationKind::EngineWrite,
         page,
         resolution,
         fill_guard_passivation_expression(guard_key)?,
@@ -41877,7 +43473,7 @@ async fn evaluate_locator_fill_for_page(
         let mut action_dispatch_guard = None;
         if reentering_dispatch {
             *current_attempt_evidence = FillAttemptEvidence::SettleWritten;
-            let observation = evaluate_locator_resolution(
+            let observation = evaluate_locator_resolution(EvaluationKind::EngineRead,
                 &page,
                 &resolution,
                 fill_guard_reentry_observation_expression(&guard_key)?,
@@ -41907,7 +43503,7 @@ async fn evaluate_locator_fill_for_page(
                         *pinned_resolution = Some(resolution.clone());
                     }
                 }
-                Err(error) if is_locator_wait_context_loss(&error) => {
+                Err(error) if EvaluationKind::EngineRead.can_retry(&error) => {
                     pinned_resolution.take();
                     *current_attempt_evidence = FillAttemptEvidence::Resolve;
                     resolution =
@@ -41961,7 +43557,7 @@ async fn evaluate_locator_fill_for_page(
                 }
                 let (registration, evaluation) = tokio::join!(
                     registration.wait(),
-                    evaluate_locator_resolution(
+                    evaluate_locator_resolution(EvaluationKind::EngineWrite,
                         &page,
                         &resolution,
                         expression,
@@ -42065,7 +43661,7 @@ return null;
             let settle_expression = format!(
                 "({ready_expression}).then(ready => {{\nif (ready) {commitment_expression};\nreturn ready;\n}})"
             );
-            let ready = match evaluate_locator_resolution(
+            let ready = match evaluate_locator_resolution(EvaluationKind::EngineWrite,
                 &page,
                 &resolution,
                 settle_expression,
@@ -42083,7 +43679,7 @@ return null;
                 // the answer. The insert was not sent, so the next attempt can start again.
                 Err(error)
                     if dispatch_guard.has_commencing_receipt()
-                        && is_locator_wait_context_loss(&error) =>
+                        && EvaluationKind::EngineRead.can_retry(&error) =>
                 {
                     if let Some(terminal) = locator_wait_terminal_error(&page) {
                         return Err(terminal);
@@ -42175,7 +43771,7 @@ return {{ actual, dispatch, info }};
 }})()
 "#
         );
-        let actual_json = match evaluate_locator_resolution(
+        let actual_json = match evaluate_locator_resolution(EvaluationKind::EngineRead,
             &page,
             &resolution,
             actual_body,
@@ -42186,7 +43782,7 @@ return {{ actual, dispatch, info }};
         {
             Ok(actual) => actual,
             Err(error) => {
-                if is_locator_wait_context_loss(&error) {
+                if EvaluationKind::EngineRead.can_retry(&error) {
                     if let Some(committed) = native_input_commitment.as_ref() {
                         if let Some(terminal) = locator_wait_terminal_error(&page) {
                             return Err(terminal);
@@ -42318,6 +43914,7 @@ return {{ actual, dispatch, info }};
     if retain_guard {
         if let Ok(passive_expression) = fill_guard_passivation_expression(&guard_key) {
             let _ = evaluate_locator_resolution(
+                EvaluationKind::EngineWrite,
                 &page,
                 &resolution,
                 passive_expression,
@@ -42338,6 +43935,7 @@ return {{ actual, dispatch, info }};
                     .await;
         } else {
             let _ = evaluate_locator_resolution(
+                EvaluationKind::EngineWrite,
                 &page,
                 &resolution,
                 fill_guard_cleanup_expression(&guard_key)?,
@@ -42349,42 +43947,6 @@ return {{ actual, dispatch, info }};
         pinned_resolution.take();
     }
     outcome
-}
-
-async fn evaluate_locator_handle_for_page(
-    page: Arc<PageInner>,
-    locator_json: String,
-    index: usize,
-    body: String,
-    timeout: Duration,
-) -> RwResult<String> {
-    let deadline = OperationDeadline::new(timeout);
-    for attempt in 0..=1 {
-        let resolution =
-            resolve_locator_session(Arc::clone(&page), &locator_json, deadline).await?;
-        let expression = locator_script(&resolution.locator_json, index, &body);
-        let remote =
-            evaluate_handle_locator_resolution(&page, &resolution, expression, deadline).await;
-        let mut remote = match remote {
-            // The body can carry caller-supplied code (`Locator.evaluate_handle`),
-            // so the rule of `evaluate_locator_for_page` applies here too.
-            Err(error)
-                if attempt == 0
-                    && (is_frame_ownership_changed(&error) || is_protocol_context_loss(&error)) =>
-            {
-                continue;
-            }
-            result => result?,
-        };
-        if let Some(object) = remote.as_object_mut() {
-            object.insert(
-                "__rustwright_session_id".to_string(),
-                Value::String(resolution.session_id),
-            );
-        }
-        return Ok(remote.to_string());
-    }
-    unreachable!("locator handle action performs at most one ownership retry")
 }
 
 const LOCATOR_RESOLUTION_RERESOLVE_LIMIT: usize = 2;
@@ -42455,7 +44017,7 @@ async fn resolve_locator_session_with_frame_mode(
                 {
                     if !leading_frame_chain(&spec).is_empty() {
                         if attempt < LOCATOR_RESOLUTION_RERESOLVE_LIMIT
-                            && is_locator_wait_context_loss(&error)
+                            && EvaluationKind::EngineRead.can_retry(&error)
                         {
                             stale_session = Some((session_id.clone(), is_cdp_session_loss(&error)));
                             break;
@@ -42477,7 +44039,7 @@ async fn resolve_locator_session_with_frame_mode(
                 Ok(next_frame) => next_frame,
                 Err(error)
                     if attempt < LOCATOR_RESOLUTION_RERESOLVE_LIMIT
-                        && is_locator_wait_context_loss(&error) =>
+                        && EvaluationKind::EngineRead.can_retry(&error) =>
                 {
                     stale_session = Some((session_id.clone(), is_cdp_session_loss(&error)));
                     break;
@@ -42971,18 +44533,40 @@ async fn describe_frame_owner(
     let body = frame_owner_resolution_body(frame_index, frame_strict);
     let owner_json = owner_spec.to_string();
     let expression = locator_script(&owner_json, 0, &body);
-    let remote = if let Some(current_frame_id) = current_frame_id {
-        evaluate_handle_expression_in_frame_context(
-            client,
-            session_id,
-            current_frame_id,
-            expression,
-            deadline,
-        )
-        .await?
+    let mut temp = TemporaryObjects::new(client, session_id);
+    let mut params = json!({"expression":expression,"awaitPromise":true,"returnByValue":false,"userGesture":true});
+    let world = if let Some(frame) = current_frame_id {
+        let (world, id) = utility_context(client, session_id, frame, deadline).await?;
+        params["contextId"] = id;
+        world
     } else {
-        evaluate_handle_expression_in_session(client, session_id, expression, deadline).await?
+        client.root_world(session_id, None)
     };
+    params["objectGroup"] = json!(temp.group());
+    let reply = world
+        .until_retired(client.send(
+            "Runtime.evaluate",
+            params,
+            Some(session_id),
+            deadline.remaining()?,
+        ))
+        .await;
+    if let Err(error) = &reply {
+        if matches!(error, RwError::Cdp { .. }) {
+            temp.group = None;
+        }
+        if EvaluationKind::EngineRead.can_retry(error) {
+            client.worlds().lock().unwrap().retire(&world);
+        }
+    }
+    let result = reply?;
+    if let Some(error) = result.get("exceptionDetails") {
+        return Err(javascript_exception(error, ExceptionStack::Raw));
+    }
+    if result.pointer("/result/objectId").is_none() {
+        temp.group = None;
+    }
+    let remote = &result["result"];
     if frame_strict {
         if let Some(count) = remote.get("value").and_then(Value::as_u64) {
             if count > 1 {
@@ -43008,16 +44592,6 @@ async fn describe_frame_owner(
     let same_origin_accessible = frame_owner_same_origin(client, session_id, object_id, deadline)
         .await
         .unwrap_or(false);
-    if let Ok(remaining) = deadline.remaining_capped(Duration::from_secs(1)) {
-        let _ = client
-            .send(
-                "Runtime.releaseObject",
-                json!({ "objectId": object_id }),
-                Some(session_id),
-                remaining,
-            )
-            .await;
-    }
     Ok(Some(FrameOwnerResolution {
         frame_id,
         same_origin_accessible,
@@ -43044,11 +44618,14 @@ async fn frame_owner_same_origin(
             deadline.remaining()?,
         )
         .await?;
-    Ok(
-        serde_json::from_str::<Value>(&runtime_result_to_json(&result)?)?
-            .as_bool()
-            .unwrap_or(false),
-    )
+    // The result inherits the frame owner's temporary object group.
+    if let Some(error) = result.get("exceptionDetails") {
+        return Err(javascript_exception(error, ExceptionStack::Raw));
+    }
+    Ok(result
+        .pointer("/result/value")
+        .and_then(Value::as_bool)
+        .unwrap_or(false))
 }
 
 async fn session_owns_frame(
@@ -43057,8 +44634,7 @@ async fn session_owns_frame(
     frame_id: &str,
     deadline: OperationDeadline,
 ) -> RwResult<bool> {
-    match create_isolated_world_for_frame(client, session_id, frame_id, deadline.remaining()?).await
-    {
+    match utility_context(client, session_id, frame_id, deadline).await {
         Ok(_) => Ok(true),
         Err(RwError::Cdp { method, message })
             if method == "Page.createIsolatedWorld"
@@ -43502,12 +45078,9 @@ fn is_cdp_session_loss(error: &RwError) -> bool {
     .any(|fragment| message.contains(fragment))
 }
 
+#[cfg(test)]
 fn is_frame_ownership_changed(error: &RwError) -> bool {
-    matches!(
-        error,
-        RwError::Cdp { message, .. }
-            if message == "frame ownership changed during locator resolution"
-    )
+    matches!(error, RwError::FrameOwnershipChanged)
 }
 
 async fn page_goto_observed_async(
@@ -43790,7 +45363,7 @@ impl RustwrightDocumentWatch {
             ))
             .await?;
         if method == "Runtime.evaluate" {
-            runtime_result_to_json(&result)?;
+            runtime_result_to_json(client, session, &result)?;
         }
         let end = reply.load(Ordering::Acquire);
         let mut log = client.event_log.lock().unwrap();
@@ -44056,15 +45629,8 @@ async fn page_history_observed_impl(
     })
 }
 
-/// The resolved execution environment disappeared, by any route.
-///
-/// Use this for evaluations that are safe to send again: waits, read-only
-/// probes, and reads of state that an earlier step already committed. It
-/// includes `RwError::ExecutionContextDestroyed`, which does not prove whether
-/// the evaluated code ran. An evaluation that changes page state or carries
-/// caller-supplied code must use `is_protocol_context_loss` instead.
 fn is_locator_wait_context_loss(error: &RwError) -> bool {
-    matches!(error, RwError::ExecutionContextDestroyed) || is_protocol_context_loss(error)
+    EvaluationKind::EngineRead.can_retry(error)
 }
 
 /// The protocol itself reported that the session, frame, or realm is gone.
@@ -44097,7 +45663,6 @@ fn is_protocol_context_loss(error: &RwError) -> bool {
         "no frame with given id",
         "cannot find frame with id",
         "frame was detached",
-        "frame ownership changed during locator resolution",
     ]
     .iter()
     .any(|fragment| message.contains(fragment))
@@ -44107,7 +45672,7 @@ fn locator_wait_terminal_error(page: &PageInner) -> Option<RwError> {
     if page.crashed.load(Ordering::SeqCst) {
         return Some(RwError::PageCrashed);
     }
-    if page.lifecycle.is_closing_or_closed()
+    if page.lifecycle.blocks_evaluation()
         || page.target_closed.load(Ordering::SeqCst)
         || !page.browser.client.is_connected()
     {
@@ -44195,6 +45760,7 @@ async fn evaluate_wait_for_selector_attempt(
     let body = wait_for_selector_body(state, strict, deadline.remaining()?);
     let expression = cached_locator_script(&resolution.locator_json, index, &body);
     evaluate_locator_resolution(
+        EvaluationKind::EngineRead,
         page,
         &resolution,
         expression,
@@ -44272,7 +45838,7 @@ where
         };
         match result {
             Ok(value) => return Ok(value),
-            Err(error) if is_locator_wait_context_loss(&error) => {
+            Err(error) if EvaluationKind::EngineRead.can_retry(&error) => {
                 verify_locator_wait_target_liveness(&page, deadline).await?;
                 wait_before_rearming_locator_wait(&page, deadline).await?;
             }
@@ -44384,9 +45950,15 @@ async fn evaluate_locator_assertion_attempt(
 ) -> RwResult<LocatorAssertionResult> {
     let resolution = resolve_locator_session(Arc::clone(&page), &locator_json, deadline).await?;
     let expression = cached_locator_script(&resolution.locator_json, index, &probe_body);
-    let wire_json =
-        evaluate_locator_resolution(&page, &resolution, expression, deadline, Duration::ZERO)
-            .await?;
+    let wire_json = evaluate_locator_resolution(
+        EvaluationKind::EngineRead,
+        &page,
+        &resolution,
+        expression,
+        deadline,
+        Duration::ZERO,
+    )
+    .await?;
     locator_assertion_result_from_wire(&wire_json)
 }
 
@@ -44885,6 +46457,7 @@ async fn frame_viewport_offset_for_page(
             json!({ "kind": "nth", "base": owner_spec, "index": owner_index })
         };
         let json = evaluate_locator_for_page(
+            EvaluationKind::EngineRead,
             Arc::clone(&page),
             scoped_owner_spec.to_string(),
             0,
@@ -44925,6 +46498,7 @@ async fn page_click_actionable_wait_async(
         let remaining = deadline.saturating_duration_since(Instant::now());
         let command_timeout = action_poll_timeout(timeout_ms, true, remaining);
         let evaluation = evaluate_locator_for_page(
+            EvaluationKind::EngineRead,
             Arc::clone(&page),
             locator_json.clone(),
             index,
@@ -45865,20 +47439,21 @@ impl PyPage {
     #[cfg(any(test, feature = "test-support"))]
     fn _runtime_state_test_hook(&self) -> String {
         let state = self.inner.browser.client.runtime_state.lock().unwrap();
-        let mut serializer_realms = state
-            .serializers
-            .keys()
-            .map(|realm| format!("{}|{}", realm.session_id, realm.realm_identity))
-            .collect::<Vec<_>>();
-        serializer_realms.sort();
+        let worlds = state.worlds.lock().unwrap();
+        let serializer_realms: Vec<_> = worlds
+            .by_frame
+            .iter()
+            .filter(|(_, w)| w.codec().is_some())
+            .map(|((s, f, _), _)| format!("{s}|frame:{f}"))
+            .collect();
         json!({
-            "serializers": state.serializers.len(),
-            "serializer_install_locks": state.serializer_install_locks.len(),
-            "serializer_generations": state.serializer_generations.len(),
-            "execution_realms": state.execution_realms.len(),
-            "frame_loaders": state.frame_loaders.len(),
+            "serializers": serializer_realms.len(),
+            "frame_worlds": worlds.by_frame.len(),
+            "context_worlds": worlds.by_context.len(),
+            "context_frames": worlds.frames.len(),
+            "frame_loaders": worlds.frame_loaders.len(),
             "serializer_realms": serializer_realms,
-            "release_object_count": state.serializer_release_count,
+            "release_object_count": worlds.serializer_release_count,
         })
         .to_string()
     }
@@ -45918,22 +47493,38 @@ impl PyPage {
         )
     }
 
-    #[pyo3(signature = (expression, arg_json=None, timeout_ms=None))]
+    #[pyo3(signature = (expression, input=None, timeout_ms=None, options=None))]
     fn evaluate_async(
         &self,
         py: Python<'_>,
-        expression: &str,
-        arg_json: Option<&str>,
+        expression: String,
+        input: Option<String>,
         timeout_ms: Option<f64>,
+        options: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
-        let expression = make_evaluate_expression(expression, arg_json);
-        let page = Arc::clone(&self.inner);
+        let page = self.inner.clone();
         let runtime = page.browser.runtime.handle().clone();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let input = input.unwrap_or_else(|| "null".into());
+        let request = serde_json::from_str(options.unwrap_or("{}"))
+            .map_err(RwError::from)
+            .map_err(py_err)?;
+        let deadline =
+            OperationDeadline::new(BrowserInner::command_timeout(timeout_ms.or(Some(0.0))));
         python_future_on(
             py,
             runtime,
-            evaluate_expression_for_page_async(page, expression, timeout),
+            async move {
+                evaluate_request(
+                    &page.browser.client,
+                    Some(&page),
+                    &page.session_id,
+                    &expression,
+                    &input,
+                    request,
+                    deadline,
+                )
+                .await
+            },
             |py, value| Ok(value.into_pyobject(py)?.unbind().into_any()),
         )
     }
@@ -46040,6 +47631,7 @@ impl PyPage {
             runtime,
             async move {
                 let json = evaluate_locator_for_page(
+                    EvaluationKind::EngineRead,
                     page,
                     locator_json,
                     index,
@@ -46569,6 +48161,7 @@ impl PyPage {
                             modifiers,
                             async {
                                 evaluate_resolved_locator_body(
+                                    EvaluationKind::EngineWrite,
                                     &page,
                                     &resolved,
                                     r#"
@@ -46624,6 +48217,7 @@ return true;
                                 )
                                 .await?;
                                 let started = evaluate_resolved_locator_body(
+                                    EvaluationKind::EngineWrite,
                                     &page,
                                     &resolved,
                                     r#"
@@ -47526,162 +49120,73 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (expression, arg_json=None, timeout_ms=None, cancel=None))]
+    #[pyo3(signature = (expression, arg_json=None, timeout_ms=None))]
     fn evaluate(
         &self,
         py: Python<'_>,
         expression: &str,
         arg_json: Option<&str>,
         timeout_ms: Option<f64>,
-        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
         let expression = make_evaluate_expression(expression, arg_json);
         let page = Arc::clone(&self.inner);
-        let cancel = cancel.map(|c| c.token.clone());
-        py.detach(move || evaluate_expression_for_page(page, expression, timeout_ms, cancel))
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (expression, arg_json=None, timeout_ms=None))]
-    fn evaluate_wait_probe(
-        &self,
-        py: Python<'_>,
-        expression: &str,
-        arg_json: Option<&str>,
-        timeout_ms: Option<f64>,
-    ) -> PyResult<String> {
-        let expression = make_evaluate_expression(expression, arg_json);
-        let page = Arc::clone(&self.inner);
-        py.detach(move || evaluate_locator_wait_probe_for_page(page, expression.into(), timeout_ms))
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (frame_id, expression, arg_json=None, timeout_ms=None, cancel=None))]
-    fn evaluate_frame(
-        &self,
-        py: Python<'_>,
-        frame_id: &str,
-        expression: &str,
-        arg_json: Option<&str>,
-        timeout_ms: Option<f64>,
-        cancel: Option<PyRef<'_, PyRustCancelToken>>,
-    ) -> PyResult<String> {
-        let expression = make_evaluate_expression(expression, arg_json);
-        let page = Arc::clone(&self.inner);
-        let frame_id = frame_id.to_string();
-        let cancel = cancel.map(|c| c.token.clone());
         py.detach(move || {
-            evaluate_expression_for_frame(page, frame_id, expression, timeout_ms, cancel)
+            evaluate_expression_for_page(EvaluationKind::User, page, expression, timeout_ms)
         })
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (frame_id, expression, timeout_ms=None))]
-    fn evaluate_frame_declaration_helper(
+    #[pyo3(signature = (expression, input, options, timeout_ms=None, cancel=None))]
+    fn evaluate_value(
         &self,
         py: Python<'_>,
-        frame_id: &str,
         expression: &str,
+        input: &str,
+        options: &str,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<Option<String>> {
-        let Some(expression) = wrap_declaration_helper_script(expression.trim()) else {
-            return Ok(None);
-        };
-        let page = Arc::clone(&self.inner);
-        let frame_id = frame_id.to_string();
-        py.detach(move || {
-            evaluate_expression_for_frame(page, frame_id, expression, timeout_ms, None)
-        })
-        .map(Some)
-        .map_err(py_err)
-    }
-
-    #[pyo3(signature = (expression, arg_json=None, timeout_ms=None, cancel=None))]
-    fn evaluate_handle(
-        &self,
-        expression: &str,
-        arg_json: Option<&str>,
-        timeout_ms: Option<f64>,
-        cancel: Option<PyRef<'_, PyRustCancelToken>>,
-    ) -> PyResult<String> {
-        let expression = make_evaluate_expression(expression, arg_json);
-        let cancel = cancel.map(|cancel| cancel.token.clone());
-        self.evaluate_handle_expression(&expression, timeout_ms, cancel)
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (function_declaration, arguments_json, return_by_value=true, timeout_ms=None, cancel=None))]
-    fn evaluate_with_call_arguments(
-        &self,
-        function_declaration: &str,
-        arguments_json: &str,
-        return_by_value: bool,
-        timeout_ms: Option<f64>,
-        cancel: Option<PyRef<'_, PyRustCancelToken>>,
-    ) -> PyResult<String> {
-        let arguments = serde_json::from_str::<Value>(arguments_json)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let cancel = cancel.map(|cancel| cancel.token.clone());
-        if return_by_value {
-            return self
-                .call_function_in_default_context(
-                    function_declaration,
-                    Some(arguments),
-                    timeout_ms,
-                    cancel,
-                )
-                .map_err(py_err);
-        }
-        let global_payload = self
-            .evaluate_handle_expression("globalThis", timeout_ms, cancel.clone())
+        let page = &self.inner;
+        let request = serde_json::from_str(options)
+            .map_err(RwError::from)
             .map_err(py_err)?;
-        let global = serde_json::from_str::<Value>(&global_payload)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let object_id = global
-            .get("objectId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PyRuntimeError::new_err("CDP did not return a global object handle"))?;
-        let result = self.call_function_on_handle_before_cancel(
-            object_id,
-            function_declaration,
-            Some(arguments),
-            return_by_value,
-            timeout_ms,
-            None,
-            None,
-            cancel,
+        let deadline =
+            OperationDeadline::new(BrowserInner::command_timeout(timeout_ms.or(Some(0.0))));
+        let call = evaluate_request(
+            &page.browser.client,
+            Some(page),
+            &page.session_id,
+            expression,
+            input,
+            request,
+            deadline,
         );
-        let _ = self.js_handle_dispose(object_id, timeout_ms, None);
-        result.map_err(py_err)
+        page.browser
+            .wait_for_evaluation(py, cancelable(cancel.map(|c| c.token.clone()), call))
     }
 
-    #[pyo3(signature = (object_id, locator_json, all_matches=false, timeout_ms=None, session_id=None))]
+    #[pyo3(signature = (object_id, locator_json, all_matches=false, timeout_ms=None, session_id=None, cancel=None))]
     fn element_handle_query_selector(
         &self,
-        py: Python<'_>,
         object_id: &str,
         locator_json: &str,
         all_matches: bool,
         timeout_ms: Option<f64>,
         session_id: Option<&str>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
-        let page = Arc::clone(&self.inner);
-        let object_id = object_id.to_string();
-        let session_id = session_id.map(ToString::to_string);
-        let locator_json = locator_json.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        py.detach(move || {
-            let browser = Arc::clone(&page.browser);
-            browser.block_on(query_selector_for_element_handle(
-                page,
-                object_id,
-                session_id,
-                locator_json,
-                all_matches,
-                timeout,
-            ))
-        })
-        .map_err(py_err)
+        let query = query_selector_for_element_handle(
+            self.inner.clone(),
+            object_id.into(),
+            session_id.map(String::from),
+            locator_json.into(),
+            all_matches,
+            BrowserInner::command_timeout(timeout_ms),
+        );
+        self.inner
+            .browser
+            .block_on(cancelable(cancel.map(|c| c.token.clone()), query))
+            .map_err(py_err)
     }
 
     #[pyo3(signature = (object_id, locator_json, index, state=None, timeout_ms=None, strict=None, session_id=None))]
@@ -47719,167 +49224,21 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (object_id, timeout_ms=None, session_id=None, realm_identity=None))]
-    fn js_handle_json_value(
-        &self,
-        object_id: &str,
-        timeout_ms: Option<f64>,
-        session_id: Option<&str>,
-        realm_identity: Option<&str>,
-    ) -> PyResult<String> {
-        self.call_function_on_handle(
-            object_id,
-            "function() { return this; }",
-            None,
-            true,
-            timeout_ms,
-            session_id,
-            realm_identity,
-        )
-        .map_err(py_err)
-    }
-
-    #[pyo3(signature = (object_id, name, timeout_ms=None, session_id=None))]
-    fn js_handle_get_property(
-        &self,
-        object_id: &str,
-        name: &str,
-        timeout_ms: Option<f64>,
-        session_id: Option<&str>,
-    ) -> PyResult<String> {
-        let args = json!([{ "value": name }]);
-        self.call_function_on_handle(
-            object_id,
-            "function(name) { return this == null ? undefined : this[name]; }",
-            Some(args),
-            false,
-            timeout_ms,
-            session_id,
-            None,
-        )
-        .map_err(py_err)
-    }
-
-    #[pyo3(signature = (object_id, timeout_ms=None, session_id=None))]
+    #[pyo3(signature = (object_id, timeout_ms=None, session_id=None, cancel=None))]
     fn js_handle_get_properties(
         &self,
         object_id: &str,
         timeout_ms: Option<f64>,
         session_id: Option<&str>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
-        let page = Arc::clone(&self.inner);
-        let object_id = object_id.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = session_id
-            .map(ToString::to_string)
-            .unwrap_or_else(|| page.session_id.clone());
-        browser
-            .block_on(async move {
-                let result = client
-                    .send(
-                        "Runtime.getProperties",
-                        json!({
-                            "objectId": object_id,
-                            "ownProperties": true,
-                            "accessorPropertiesOnly": false,
-                        }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                let mut properties = serde_json::Map::new();
-                if let Some(items) = result.get("result").and_then(Value::as_array) {
-                    for item in items {
-                        if !item
-                            .get("enumerable")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                        {
-                            continue;
-                        }
-                        let Some(name) = item.get("name").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let Some(value) = item.get("value") else {
-                            continue;
-                        };
-                        let mut value = value.clone();
-                        if let Some(object) = value.as_object_mut() {
-                            object.insert(
-                                "__rustwright_session_id".to_string(),
-                                Value::String(session_id.clone()),
-                            );
-                        }
-                        properties.insert(name.to_string(), value);
-                    }
-                }
-                Ok(Value::Object(properties).to_string())
-            })
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (object_id, expression, arg_json=None, return_by_value=true, timeout_ms=None, session_id=None, realm_identity=None))]
-    fn js_handle_evaluate(
-        &self,
-        object_id: &str,
-        expression: &str,
-        arg_json: Option<&str>,
-        return_by_value: bool,
-        timeout_ms: Option<f64>,
-        session_id: Option<&str>,
-        realm_identity: Option<&str>,
-    ) -> PyResult<String> {
-        let trimmed = expression.trim();
-        let function = if arg_json.is_some() {
-            format!(
-                "function(__rw_arg) {{ const __rw_fn = ({trimmed}); return __rw_fn(this, __rw_arg); }}"
-            )
-        } else {
-            format!("function() {{ const __rw_fn = ({trimmed}); return __rw_fn(this); }}")
-        };
-        let args = arg_json
-            .map(|value| {
-                serde_json::from_str::<Value>(value)
-                    .map(|parsed| json!([{ "value": parsed }]))
-                    .map_err(RwError::from)
-            })
-            .transpose()
-            .map_err(py_err)?;
-        self.call_function_on_handle(
+        handle_properties(
+            &self.inner.browser,
+            session_id.unwrap_or(&self.inner.session_id),
             object_id,
-            &function,
-            args,
-            return_by_value,
             timeout_ms,
-            session_id,
-            realm_identity,
-        )
-        .map_err(py_err)
-    }
-
-    #[pyo3(signature = (object_id, function_declaration, arguments_json, return_by_value=true, timeout_ms=None, session_id=None, realm_identity=None))]
-    fn js_handle_evaluate_with_call_arguments(
-        &self,
-        object_id: &str,
-        function_declaration: &str,
-        arguments_json: &str,
-        return_by_value: bool,
-        timeout_ms: Option<f64>,
-        session_id: Option<&str>,
-        realm_identity: Option<&str>,
-    ) -> PyResult<String> {
-        let arguments = serde_json::from_str::<Value>(arguments_json)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        self.call_function_on_handle(
-            object_id,
-            function_declaration,
-            Some(arguments),
-            return_by_value,
-            timeout_ms,
-            session_id,
-            realm_identity,
+            cancel.map(|token| token.token.clone()),
+            Some(&self.inner),
         )
         .map_err(py_err)
     }
@@ -48055,7 +49414,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         )
     }
 
-    #[pyo3(signature = (locator_json, index, body, timeout_ms=None))]
+    #[pyo3(signature = (locator_json, index, body, timeout_ms=None, write=false))]
     fn locator_eval(
         &self,
         py: Python<'_>,
@@ -48063,12 +49422,17 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         index: usize,
         body: &str,
         timeout_ms: Option<f64>,
+        write: bool,
     ) -> PyResult<String> {
-        // Release the GIL for the blocking CDP round-trip, as
-        // `locator_eval_handle` does. `evaluate_locator` already detaches inside
+        let kind = if write {
+            EvaluationKind::EngineWrite
+        } else {
+            EvaluationKind::EngineRead
+        };
+        // Release the GIL for the blocking CDP round-trip. `evaluate_locator` detaches inside
         // `block_on`, but an explicit binding-layer detach prevents a future
         // refactor from adding GIL-holding work before `block_on`.
-        py.detach(|| self.evaluate_locator(locator_json, index, body, timeout_ms))
+        py.detach(|| self.evaluate_locator(kind, locator_json, index, body, timeout_ms))
             .map_err(py_err)
     }
 
@@ -48090,6 +49454,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                             .await?;
                     let expression = cached_locator_script(&resolution.locator_json, 0, body);
                     let result = evaluate_locator_resolution(
+                        EvaluationKind::EngineWrite,
                         page,
                         &resolution,
                         expression,
@@ -48120,13 +49485,15 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let page = &self.inner;
         py.detach(|| {
             // Queue every removal even when the caller has no time left to wait.
+            let worlds = page.browser.client.worlds();
             let pending = frames.iter().filter_map(|frame| {
                 let session = page.session_for_frame_id(frame).ok()?;
-                let context = page
-                    .frame_state
+                let context = worlds
                     .lock()
                     .unwrap()
-                    .cached_execution_context(frame, &session)?;
+                    .by_frame
+                    .get(&(session.clone(), frame.clone(), WorldKind::Utility))?
+                    .context_id()?;
                 page.browser.client.enqueue(
                     "Runtime.evaluate",
                     json!({"contextId": context, "expression": expression, "returnByValue": true}),
@@ -48197,7 +49564,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                     )
                     .await;
                 }
-                evaluate_locator_action_for_page(page, locator_json, index, script.body, timeout)
+                evaluate_locator_read_for_page(page, locator_json, index, script.body, timeout)
                     .await
             }))
         })
@@ -48279,7 +49646,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         timeout_ms: Option<f64>,
     ) -> PyResult<String> {
         let body = locator_check_state_body();
-        py.detach(|| self.evaluate_locator_action(locator_json, index, &body, timeout_ms))
+        py.detach(|| self.evaluate_locator_read(locator_json, index, &body, timeout_ms))
             .map_err(py_err)
     }
 
@@ -48293,7 +49660,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
     ) -> PyResult<i64> {
         let body = "return el ? Array.from(el.ownerDocument.querySelectorAll('iframe,frame')).indexOf(el) : -1;";
         let result = py
-            .detach(|| self.evaluate_locator_action(locator_json, index, body, timeout_ms))
+            .detach(|| self.evaluate_locator_read(locator_json, index, body, timeout_ms))
             .map_err(py_err)?;
         serde_json::from_str(&result).map_err(|error| PyValueError::new_err(error.to_string()))
     }
@@ -48316,7 +49683,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         if operation == "css_bounding_box" {
             return py
                 .detach(|| {
-                    self.evaluate_locator_action(locator_json, index, &script.body, timeout_ms)
+                    self.evaluate_locator_read(locator_json, index, &script.body, timeout_ms)
                 })
                 .map_err(py_err);
         }
@@ -48331,31 +49698,17 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             } else {
                 let browser = Arc::clone(&page.browser);
                 browser.block_on(async move {
-                    evaluate_locator_for_page(page, locator_json, index, script.body, timeout).await
+                    evaluate_locator_for_page(
+                        EvaluationKind::EngineRead,
+                        page,
+                        locator_json,
+                        index,
+                        script.body,
+                        timeout,
+                    )
+                    .await
                 })
             }
-        })
-        .map_err(py_err)
-    }
-
-    #[pyo3(signature = (locator_json, index, body, timeout_ms=None))]
-    fn locator_eval_handle(
-        &self,
-        py: Python<'_>,
-        locator_json: &str,
-        index: usize,
-        body: &str,
-        timeout_ms: Option<f64>,
-    ) -> PyResult<String> {
-        let page = Arc::clone(&self.inner);
-        let locator_json = locator_json.to_string();
-        let body = body.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        py.detach(move || {
-            let browser = Arc::clone(&page.browser);
-            browser.block_on(async move {
-                evaluate_locator_handle_for_page(page, locator_json, index, body, timeout).await
-            })
         })
         .map_err(py_err)
     }
@@ -48598,7 +49951,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
     ) -> PyResult<Option<String>> {
         let body = "return el ? el.textContent : null;";
         let json = self
-            .evaluate_locator(locator_json, index, body, timeout_ms)
+            .evaluate_locator(
+                EvaluationKind::EngineRead,
+                locator_json,
+                index,
+                body,
+                timeout_ms,
+            )
             .map_err(py_err)?;
         Ok(serde_json::from_str::<Value>(&json)
             .ok()
@@ -48614,7 +49973,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
     ) -> PyResult<Option<String>> {
         let body = LOCATOR_INNER_TEXT;
         let json = self
-            .evaluate_locator(locator_json, index, body, timeout_ms)
+            .evaluate_locator(
+                EvaluationKind::EngineRead,
+                locator_json,
+                index,
+                body,
+                timeout_ms,
+            )
             .map_err(py_err)?;
         Ok(serde_json::from_str::<Value>(&json)
             .ok()
@@ -48624,7 +49989,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
     #[pyo3(signature = (locator_json, timeout_ms=None))]
     fn count(&self, locator_json: &str, timeout_ms: Option<f64>) -> PyResult<usize> {
         let json = self
-            .evaluate_locator(locator_json, 0, "return matches.length;", timeout_ms)
+            .evaluate_locator(
+                EvaluationKind::EngineRead,
+                locator_json,
+                0,
+                "return matches.length;",
+                timeout_ms,
+            )
             .map_err(py_err)?;
         Ok(serde_json::from_str::<Value>(&json)
             .ok()
@@ -48641,7 +50012,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
     ) -> PyResult<bool> {
         let body = "return !!el && visible(el);";
         let json = self
-            .evaluate_locator(locator_json, index, body, timeout_ms)
+            .evaluate_locator(
+                EvaluationKind::EngineRead,
+                locator_json,
+                index,
+                body,
+                timeout_ms,
+            )
             .map_err(py_err)?;
         Ok(serde_json::from_str::<Value>(&json)
             .ok()
@@ -48951,17 +50328,6 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             page: Some(Arc::clone(&self.inner)),
             page_state: Mutex::new(Some(page_wait_state)),
         })
-    }
-
-    fn execution_context_frame_id(
-        &self,
-        session_id: &str,
-        execution_context_id: &str,
-    ) -> Option<String> {
-        self.inner
-            .browser
-            .client
-            .frame_id_for_execution_context(session_id, execution_context_id)
     }
 
     #[pyo3(signature = (kind, request_id=None))]
@@ -49630,7 +50996,11 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
     }
 
     fn release_memory_buffers(&self) {
-        self.inner.release_memory_buffers();
+        if !self.inner.lifecycle.allows_events_during_close()
+            || self.inner.target_closed.load(Ordering::SeqCst)
+        {
+            self.inner.release_memory_buffers();
+        }
     }
 
     fn mark_delivered(&self) {
@@ -49715,230 +51085,48 @@ impl PyWorker {
         })
     }
 
-    #[pyo3(signature = (expression, arg_json=None, timeout_ms=None))]
-    fn evaluate(
+    #[pyo3(signature = (expression, input, options, timeout_ms=None, cancel=None))]
+    fn evaluate_value(
         &self,
         py: Python<'_>,
         expression: &str,
-        arg_json: Option<&str>,
+        input: &str,
+        options: &str,
         timeout_ms: Option<f64>,
-    ) -> PyResult<String> {
-        let expression = make_evaluate_expression(expression, arg_json);
-        let browser = Arc::clone(&self.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = self.session_id.clone();
-        let realm_identity = format!("worker:{}", self.target_id);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        py.detach(move || {
-            browser.block_on(evaluate_expression_in_session(
-                &client,
-                &session_id,
-                Some(&realm_identity),
-                expression,
-                timeout,
-            ))
-        })
-        .map_err(py_err)
-    }
-
-    #[pyo3(signature = (expression, arg_json=None, timeout_ms=None))]
-    fn evaluate_handle(
-        &self,
-        py: Python<'_>,
-        expression: &str,
-        arg_json: Option<&str>,
-        timeout_ms: Option<f64>,
-    ) -> PyResult<String> {
-        let expression = make_evaluate_expression(expression, arg_json);
-        let browser = Arc::clone(&self.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = self.session_id.clone();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        py.detach(move || {
-            browser.block_on(async move {
-                let result = client
-                    .send(
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": expression,
-                            "awaitPromise": true,
-                            "returnByValue": false,
-                            "userGesture": true,
-                        }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                runtime_result_to_remote_object(&result)
-            })
-        })
-        .map_err(py_err)
-    }
-
-    #[pyo3(signature = (function_declaration, arguments_json, return_by_value=true, timeout_ms=None))]
-    fn evaluate_with_call_arguments(
-        &self,
-        py: Python<'_>,
-        function_declaration: &str,
-        arguments_json: &str,
-        return_by_value: bool,
-        timeout_ms: Option<f64>,
-    ) -> PyResult<String> {
-        let arguments = serde_json::from_str::<Value>(arguments_json)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        if return_by_value {
-            return self
-                .call_function_in_default_context(function_declaration, Some(arguments), timeout_ms)
-                .map_err(py_err);
-        }
-        let global_payload = self
-            .evaluate_handle(py, "globalThis", None, timeout_ms)
-            .map_err(|error| error)?;
-        let global = serde_json::from_str::<Value>(&global_payload)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let object_id = global
-            .get("objectId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                PyRuntimeError::new_err("CDP did not return a worker global object handle")
-            })?;
-        let result = self.call_function_on_handle(
-            object_id,
-            function_declaration,
-            Some(arguments),
-            return_by_value,
-            timeout_ms,
-        );
-        let _ = self.js_handle_dispose(object_id, timeout_ms);
-        result.map_err(py_err)
-    }
-
-    #[pyo3(signature = (object_id, timeout_ms=None))]
-    fn js_handle_json_value(&self, object_id: &str, timeout_ms: Option<f64>) -> PyResult<String> {
-        self.call_function_on_handle(
-            object_id,
-            "function() { return this; }",
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<Option<String>> {
+        let request = serde_json::from_str(options)
+            .map_err(RwError::from)
+            .map_err(py_err)?;
+        let deadline =
+            OperationDeadline::new(BrowserInner::command_timeout(timeout_ms.or(Some(0.0))));
+        let call = evaluate_request(
+            &self.browser.client,
             None,
-            true,
-            timeout_ms,
-        )
-        .map_err(py_err)
+            &self.session_id,
+            expression,
+            input,
+            request,
+            deadline,
+        );
+        self.browser
+            .wait_for_evaluation(py, cancelable(cancel.map(|c| c.token.clone()), call))
     }
 
-    #[pyo3(signature = (object_id, name, timeout_ms=None))]
-    fn js_handle_get_property(
-        &self,
-        object_id: &str,
-        name: &str,
-        timeout_ms: Option<f64>,
-    ) -> PyResult<String> {
-        let name = json!(name);
-        self.call_function_on_handle(
-            object_id,
-            "function(name) { return this == null ? undefined : this[name]; }",
-            Some(json!([{ "value": name }])),
-            false,
-            timeout_ms,
-        )
-        .map_err(py_err)
-    }
-
-    #[pyo3(signature = (object_id, timeout_ms=None))]
+    #[pyo3(signature = (object_id, timeout_ms=None, cancel=None))]
     fn js_handle_get_properties(
         &self,
         object_id: &str,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
-        let browser = Arc::clone(&self.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = self.session_id.clone();
-        let object_id = object_id.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        browser
-            .block_on(async move {
-                let result = client
-                    .send(
-                        "Runtime.getProperties",
-                        json!({
-                            "objectId": object_id,
-                            "ownProperties": true,
-                            "accessorPropertiesOnly": false,
-                        }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                let mut properties = serde_json::Map::new();
-                if let Some(items) = result.get("result").and_then(Value::as_array) {
-                    for item in items {
-                        if !item
-                            .get("enumerable")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                        {
-                            continue;
-                        }
-                        let Some(name) = item.get("name").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let Some(value) = item.get("value") else {
-                            continue;
-                        };
-                        properties.insert(name.to_string(), value.clone());
-                    }
-                }
-                Ok(Value::Object(properties).to_string())
-            })
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (object_id, expression, arg_json=None, return_by_value=true, timeout_ms=None))]
-    fn js_handle_evaluate(
-        &self,
-        object_id: &str,
-        expression: &str,
-        arg_json: Option<&str>,
-        return_by_value: bool,
-        timeout_ms: Option<f64>,
-    ) -> PyResult<String> {
-        let function_declaration = format!(
-            "function(arg) {{ const __rw_fn = ({}); return __rw_fn(this, arg); }}",
-            expression.trim()
-        );
-        let arguments = if let Some(arg_json) = arg_json {
-            Some(
-                json!([{ "value": serde_json::from_str::<Value>(arg_json).map_err(RwError::from).map_err(py_err)? }]),
-            )
-        } else {
-            None
-        };
-        self.call_function_on_handle(
+        handle_properties(
+            &self.browser,
+            &self.session_id,
             object_id,
-            &function_declaration,
-            arguments,
-            return_by_value,
             timeout_ms,
-        )
-        .map_err(py_err)
-    }
-
-    #[pyo3(signature = (object_id, function_declaration, arguments_json, return_by_value=true, timeout_ms=None))]
-    fn js_handle_evaluate_with_call_arguments(
-        &self,
-        object_id: &str,
-        function_declaration: &str,
-        arguments_json: &str,
-        return_by_value: bool,
-        timeout_ms: Option<f64>,
-    ) -> PyResult<String> {
-        let arguments = serde_json::from_str::<Value>(arguments_json)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        self.call_function_on_handle(
-            object_id,
-            function_declaration,
-            Some(arguments),
-            return_by_value,
-            timeout_ms,
+            cancel.map(|token| token.token.clone()),
+            None,
         )
         .map_err(py_err)
     }
@@ -50021,87 +51209,47 @@ impl PyWorker {
 }
 
 #[cfg(feature = "python")]
-impl PyWorker {
-    fn call_function_in_default_context(
-        &self,
-        function_declaration: &str,
-        arguments: Option<Value>,
-        timeout_ms: Option<f64>,
-    ) -> RwResult<String> {
-        let browser = Arc::clone(&self.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = self.session_id.clone();
-        let realm = client.serializer_realm_key(
-            &session_id,
-            Some(format!("worker:{}", self.target_id).as_str()),
-        );
-        let function_declaration = function_declaration.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        browser.block_on(async move {
-            let result = call_function_in_context_with_serialized_result_before(
-                &client,
-                &realm,
-                None,
-                &function_declaration,
-                arguments.as_ref(),
-                OperationDeadline::new(timeout),
-            )
-            .await?;
-            runtime_serialized_result_to_json(&result)
-        })
-    }
-
-    fn call_function_on_handle(
-        &self,
-        object_id: &str,
-        function_declaration: &str,
-        arguments: Option<Value>,
-        return_by_value: bool,
-        timeout_ms: Option<f64>,
-    ) -> RwResult<String> {
-        let browser = Arc::clone(&self.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = self.session_id.clone();
-        let realm = client.serializer_realm_key(
-            &session_id,
-            Some(format!("worker:{}", self.target_id).as_str()),
-        );
-        let object_id = object_id.to_string();
-        let function_declaration = function_declaration.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        browser.block_on(async move {
-            let result = if return_by_value {
-                call_function_with_serialized_result_before(
-                    &client,
-                    &realm,
-                    &object_id,
-                    &function_declaration,
-                    arguments.as_ref(),
-                    OperationDeadline::new(timeout),
-                )
-                .await?
-            } else {
-                let mut params = json!({
-                    "objectId": object_id,
-                    "functionDeclaration": function_declaration,
-                    "awaitPromise": true,
-                    "returnByValue": false,
-                    "userGesture": true,
-                });
-                if let Some(arguments) = arguments {
-                    params["arguments"] = arguments;
-                }
-                client
-                    .send("Runtime.callFunctionOn", params, Some(&session_id), timeout)
-                    .await?
-            };
-            if return_by_value {
-                runtime_serialized_result_to_json(&result)
-            } else {
-                runtime_result_to_remote_object(&result)
+fn handle_properties(
+    browser: &BrowserInner,
+    session: &str,
+    id: &str,
+    timeout: Option<f64>,
+    cancel: Option<CancelToken>,
+    page: Option<&Arc<PageInner>>,
+) -> RwResult<String> {
+    let client = &browser.client;
+    let stamp = |mut remote: Value| {
+        remote["__rustwright_world"] = json!(id);
+        if page.is_some() {
+            remote["__rustwright_session_id"] = json!(session);
+        }
+        remote
+    };
+    let read = async {
+        let world = client.handle_world(session, id);
+        let result = world
+            .until_retired(client.send(
+                "Runtime.getProperties",
+                json!({"objectId":id,"ownProperties":true,"accessorPropertiesOnly":false}),
+                Some(session),
+                BrowserInner::command_timeout(timeout),
+            ))
+            .await
+            .map_err(|e| client.worlds().lock().unwrap().handle_failure(&world, e))?;
+        check_evaluation_reply(client, session, &result, ExceptionStack::Raw)?;
+        let mut props = json!({});
+        for entry in result["result"].as_array().into_iter().flatten() {
+            if let (Some(key), Some(value), Some(true)) = (
+                entry["name"].as_str(),
+                entry.get("value"),
+                entry["enumerable"].as_bool(),
+            ) {
+                props[key] = stamp(value.clone());
             }
-        })
-    }
+        }
+        Ok(props.to_string())
+    };
+    browser.block_on(cancelable(cancel, until_page_end(page, read)))
 }
 
 #[cfg(feature = "python")]
@@ -50893,10 +52041,10 @@ impl PyPage {
 
     fn evaluate_expression(&self, expression: &str, timeout_ms: Option<f64>) -> RwResult<String> {
         evaluate_expression_for_page(
+            EvaluationKind::EngineRead,
             Arc::clone(&self.inner),
             expression.to_string(),
             timeout_ms,
-            None,
         )
     }
 
@@ -50906,153 +52054,9 @@ impl PyPage {
     /// cancelled `cancel` token ends that wait at once, so the calling thread
     /// does not stay blocked on a promise that nobody awaits any more. The
     /// code in the page is not interrupted.
-    fn evaluate_handle_expression(
-        &self,
-        expression: &str,
-        timeout_ms: Option<f64>,
-        cancel: Option<CancelToken>,
-    ) -> RwResult<String> {
-        let page = Arc::clone(&self.inner);
-        let expression = expression.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser.block_on(cancelable(cancel, async move {
-            let result = client
-                .send(
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": expression,
-                        "awaitPromise": true,
-                        "returnByValue": false,
-                        "userGesture": true,
-                    }),
-                    Some(&session_id),
-                    timeout,
-                )
-                .await?;
-            runtime_result_to_remote_object_with_session(&result, &session_id)
-        }))
-    }
-
-    fn call_function_in_default_context(
-        &self,
-        function_declaration: &str,
-        arguments: Option<Value>,
-        timeout_ms: Option<f64>,
-        cancel: Option<CancelToken>,
-    ) -> RwResult<String> {
-        let page = Arc::clone(&self.inner);
-        let function_declaration = function_declaration.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        let realm_identity = page
-            .main_frame_id
-            .lock()
-            .unwrap()
-            .as_deref()
-            .map(|frame_id| format!("frame:{frame_id}"));
-        let realm = client.serializer_realm_key(&session_id, realm_identity.as_deref());
-        browser.block_on(cancelable(cancel, async move {
-            let result = call_function_in_context_with_serialized_result_before(
-                &client,
-                &realm,
-                None,
-                &function_declaration,
-                arguments.as_ref(),
-                OperationDeadline::new(timeout),
-            )
-            .await?;
-            runtime_serialized_result_to_json(&result)
-        }))
-    }
-
-    fn call_function_on_handle(
-        &self,
-        object_id: &str,
-        function_declaration: &str,
-        arguments: Option<Value>,
-        return_by_value: bool,
-        timeout_ms: Option<f64>,
-        session_id: Option<&str>,
-        realm_identity: Option<&str>,
-    ) -> RwResult<String> {
-        self.call_function_on_handle_before_cancel(
-            object_id,
-            function_declaration,
-            arguments,
-            return_by_value,
-            timeout_ms,
-            session_id,
-            realm_identity,
-            None,
-        )
-    }
-
-    /// Calls a function on a remote object. A cancelled `cancel` token ends the
-    /// wait for the reply at once, which matters when the function returns a
-    /// promise that the page never settles.
-    #[allow(clippy::too_many_arguments)]
-    fn call_function_on_handle_before_cancel(
-        &self,
-        object_id: &str,
-        function_declaration: &str,
-        arguments: Option<Value>,
-        return_by_value: bool,
-        timeout_ms: Option<f64>,
-        session_id: Option<&str>,
-        realm_identity: Option<&str>,
-        cancel: Option<CancelToken>,
-    ) -> RwResult<String> {
-        let page = Arc::clone(&self.inner);
-        let object_id = object_id.to_string();
-        let function_declaration = function_declaration.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = session_id
-            .map(ToString::to_string)
-            .unwrap_or_else(|| page.session_id.clone());
-        let realm = client.serializer_realm_key(&session_id, realm_identity);
-        browser.block_on(cancelable(cancel, async move {
-            let result = if return_by_value {
-                call_function_with_serialized_result_before(
-                    &client,
-                    &realm,
-                    &object_id,
-                    &function_declaration,
-                    arguments.as_ref(),
-                    OperationDeadline::new(timeout),
-                )
-                .await?
-            } else {
-                let mut params = json!({
-                    "objectId": object_id,
-                    "functionDeclaration": function_declaration,
-                    "awaitPromise": true,
-                    "returnByValue": false,
-                    "userGesture": true,
-                });
-                if let Some(arguments) = arguments {
-                    params["arguments"] = arguments;
-                }
-                client
-                    .send("Runtime.callFunctionOn", params, Some(&session_id), timeout)
-                    .await?
-            };
-            if return_by_value {
-                runtime_serialized_result_to_json(&result)
-            } else {
-                runtime_result_to_remote_object_with_session(&result, &session_id)
-            }
-        }))
-    }
-
     fn evaluate_locator(
         &self,
+        kind: EvaluationKind,
         locator_json: &str,
         index: usize,
         body: &str,
@@ -51064,11 +52068,11 @@ impl PyPage {
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
         browser.block_on(async move {
-            evaluate_locator_for_page(page, locator_json, index, body, timeout).await
+            evaluate_locator_for_page(kind, page, locator_json, index, body, timeout).await
         })
     }
 
-    fn evaluate_locator_action(
+    fn evaluate_locator_read(
         &self,
         locator_json: &str,
         index: usize,
@@ -51081,7 +52085,7 @@ impl PyPage {
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
         browser.block_on(async move {
-            evaluate_locator_action_for_page(page, locator_json, index, body, timeout).await
+            evaluate_locator_read_for_page(page, locator_json, index, body, timeout).await
         })
     }
 
@@ -51580,7 +52584,7 @@ impl RustwrightNavigationHarness {
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             delivery: Arc::default(),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             sent_runtime_enable_count: AtomicU64::new(0),
             sent_target_close_count: AtomicU64::new(0),
             sent_context_dispose_count: AtomicU64::new(0),
@@ -52739,6 +53743,7 @@ impl RustwrightBrowserContext {
         self.inner.browser.block_on_raw(async move {
             for page in pages.iter().filter_map(|known| known.page.upgrade()) {
                 page.target_closed.store(true, Ordering::SeqCst);
+                page.lifecycle.changed.send_replace(());
                 let finished = page_close_async(Arc::clone(&page), timeout, false).await;
                 if finished.is_err() {
                     // A close of this page was in progress, and it failed. This call leads
@@ -53698,13 +54703,17 @@ impl RustwrightPage {
         cancel: Option<&CancelToken>,
     ) -> RwResult<String> {
         let timeout_ms = self.resolve_timeout(timeout_ms, false);
-        let expression = make_evaluate_expression(expression, arg_json);
-        evaluate_expression_for_page_raw_cancelable(
-            Arc::clone(&self.inner),
+        let page = &self.inner;
+        let call = evaluate_request(
+            &page.browser.client,
+            Some(page),
+            &page.session_id,
             expression,
-            timeout_ms,
-            cancel,
-        )
+            arg_json.unwrap_or("undefined"),
+            EvaluationRequest::default(),
+            OperationDeadline::new(BrowserInner::command_timeout(timeout_ms)),
+        );
+        page.browser.block_on_raw(cancelable(cancel.cloned(), call))
     }
 
     pub fn click(&self, selector: &str, timeout_ms: Option<f64>) -> RwResult<()> {
@@ -54047,8 +55056,14 @@ el.dispatchEvent(new Event('change', {{ bubbles: true }}));
 return JSON.stringify(Array.from(el.selectedOptions).map(option => option.value));
 "#
         );
-        let json =
-            self.evaluate_locator_json_cancelable(locator_json, 0, body, timeout_ms, cancel)?;
+        let json = self.evaluate_locator_json_cancelable(
+            EvaluationKind::EngineWrite,
+            locator_json,
+            0,
+            body,
+            timeout_ms,
+            cancel,
+        )?;
         let selected_json: String = serde_json::from_str(&json)?;
         Ok(serde_json::from_str(&selected_json)?)
     }
@@ -54096,8 +55111,14 @@ el.dispatchEvent(new Event('change', {{ bubbles: true }}));
 return JSON.stringify(Array.from(el.selectedOptions).map(option => option.value));
 "#
         );
-        let json =
-            self.evaluate_locator_json_cancelable(locator_json, 0, body, timeout_ms, cancel)?;
+        let json = self.evaluate_locator_json_cancelable(
+            EvaluationKind::EngineWrite,
+            locator_json,
+            0,
+            body,
+            timeout_ms,
+            cancel,
+        )?;
         let selected_json: String = serde_json::from_str(&json)?;
         Ok(serde_json::from_str(&selected_json)?)
     }
@@ -54373,15 +55394,7 @@ return waitForScrollSettle();
         let page = Arc::clone(&self.inner);
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
-        let result = browser.block_on_raw(page_close_async(
-            Arc::clone(&page),
-            timeout,
-            run_before_unload,
-        ));
-        if result.is_ok() && run_before_unload {
-            page.release_memory_buffers();
-        }
-        result
+        browser.block_on_raw(page_close_async(page, timeout, run_before_unload))
     }
 
     fn evaluate_expression(&self, expression: &str, timeout_ms: Option<f64>) -> RwResult<String> {
@@ -54471,11 +55484,19 @@ return waitForScrollSettle();
         body: String,
         timeout_ms: Option<f64>,
     ) -> RwResult<String> {
-        self.evaluate_locator_json_cancelable(locator_json, index, body, timeout_ms, None)
+        self.evaluate_locator_json_cancelable(
+            EvaluationKind::EngineRead,
+            locator_json,
+            index,
+            body,
+            timeout_ms,
+            None,
+        )
     }
 
     fn evaluate_locator_json_cancelable(
         &self,
+        kind: EvaluationKind,
         locator_json: String,
         index: usize,
         body: String,
@@ -54487,7 +55508,7 @@ return waitForScrollSettle();
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
         browser.block_on_raw(cancelable(cancel.cloned(), async move {
-            evaluate_locator_for_page(page, locator_json, index, body, timeout).await
+            evaluate_locator_for_page(kind, page, locator_json, index, body, timeout).await
         }))
     }
 }
@@ -54698,8 +55719,15 @@ return waitForScrollSettle();"#
     // synchronously trigger navigation/lifecycle work, so subscribing after it
     // returns can miss the only ordering signal needed by settlement.
     let mut events = page.browser.client.subscribe();
-    let (_, resolution) =
-        evaluate_locator_action_with_deadline(page, locator_json, 0, &body, deadline).await?;
+    let (_, resolution) = evaluate_locator_action_with_deadline(
+        EvaluationKind::EngineWrite,
+        page,
+        locator_json,
+        0,
+        &body,
+        deadline,
+    )
+    .await?;
     settle_after_pointer_action(page, &resolution.session_id, &mut events, deadline).await
 }
 
@@ -54757,9 +55785,15 @@ if (!fallback) {
 fallback.focus();
 if (doc.activeElement !== fallback) throw new Error('Element could not be focused');
 return true;"#;
-    let (focus_json, resolution) =
-        evaluate_locator_action_with_deadline(page, locator_json, index, focus_body, deadline)
-            .await?;
+    let (focus_json, resolution) = evaluate_locator_action_with_deadline(
+        EvaluationKind::EngineWrite,
+        page,
+        locator_json,
+        index,
+        focus_body,
+        deadline,
+    )
+    .await?;
     let fallback_focused = serde_json::from_str::<Value>(&focus_json)?
         .as_bool()
         .unwrap_or(false);
@@ -54806,9 +55840,16 @@ for (const fallback of Array.from(doc.querySelectorAll('[data-rustwright-keyboar
 }
 return true;"#,
     );
-    evaluate_locator_resolution(page, resolution, expression, deadline, Duration::ZERO)
-        .await
-        .map(|_| ())
+    evaluate_locator_resolution(
+        EvaluationKind::EngineWrite,
+        page,
+        resolution,
+        expression,
+        deadline,
+        Duration::ZERO,
+    )
+    .await
+    .map(|_| ())
 }
 
 fn attach_keyboard_fallback_cleanup_error(error: RwError, cleanup: RwResult<()>) -> RwError {
@@ -56246,7 +57287,10 @@ async fn attach_existing_page_unregistered(
                 context_id,
                 main_frame_id,
                 navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-                frame_state: Mutex::new(PageFrameState::new(session_id.clone())),
+                frame_state: Mutex::new(PageFrameState::for_client(
+                    session_id.clone(),
+                    &browser.client,
+                )),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
                 network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(
                     event_stream_start_cursor,
@@ -58672,6 +59716,7 @@ async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
     // record target disposal while the beforeunload close lifecycle is active.
     if is_page_target_close_event(&page, &event) {
         page.target_closed.store(true, Ordering::SeqCst);
+        page.lifecycle.changed.send_replace(());
         page.browser
             .client
             .event_log
@@ -58718,12 +59763,14 @@ async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
             == Some(page.target_id.as_str())
     {
         page.crashed.store(true, Ordering::SeqCst);
+        page.lifecycle.changed.send_replace(());
         return;
     }
     if method == "Inspector.targetCrashed"
         && event.get("sessionId").and_then(Value::as_str) == Some(page.session_id.as_str())
     {
         page.crashed.store(true, Ordering::SeqCst);
+        page.lifecycle.changed.send_replace(());
         return;
     }
     if method == "Target.attachedToTarget" {
@@ -58975,7 +60022,7 @@ async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
                     let removed_generations = if reason == "swap" {
                         let removed_generation =
                             state.mark_frame_swap_pending(frame_id, event_session_id);
-                        state.record_frame_swap(frame_id);
+                        state.record_frame_swap(frame_id, event_session_id);
                         removed_generation.into_iter().collect()
                     } else {
                         state.remove_frame(frame_id)
@@ -58985,22 +60032,6 @@ async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
                         .abort_generations(removed_generations);
                 }
             }
-            None
-        }
-        "Runtime.executionContextDestroyed" => {
-            if let Some(context_id) = params.get("executionContextId") {
-                page.frame_state
-                    .lock()
-                    .unwrap()
-                    .invalidate_execution_context(event_session_id, context_id);
-            }
-            None
-        }
-        "Runtime.executionContextsCleared" => {
-            page.frame_state
-                .lock()
-                .unwrap()
-                .invalidate_execution_contexts_for_session(event_session_id);
             None
         }
         _ => None,
@@ -59415,7 +60446,7 @@ mod native_console_record_tests {
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
                 delivery: Arc::default(),
-                next_id: AtomicU64::new(1),
+                next_id: Arc::new(AtomicU64::new(1)),
                 sent_runtime_enable_count: AtomicU64::new(0),
                 sent_target_close_count: AtomicU64::new(0),
                 sent_context_dispose_count: AtomicU64::new(0),
@@ -60040,8 +61071,6 @@ fn is_frame_cache_invalidation_method(method: Option<&str>) -> bool {
                 | "Page.frameNavigated"
                 | "Page.navigatedWithinDocument"
                 | "Page.frameDetached"
-                | "Runtime.executionContextDestroyed"
-                | "Runtime.executionContextsCleared"
                 | "Target.attachedToTarget"
                 | "Target.detachedFromTarget"
         )
@@ -60202,7 +61231,7 @@ fn reconcile_frame_cache_invalidations_locked(
                                     reconciliation.removed_setup_generations.extend(
                                         state.mark_frame_swap_pending(frame_id, session_id),
                                     );
-                                    state.record_frame_swap(frame_id);
+                                    state.record_frame_swap(frame_id, session_id);
                                 } else {
                                     reconciliation
                                         .removed_setup_generations
@@ -60211,19 +61240,6 @@ fn reconcile_frame_cache_invalidations_locked(
                             }
                         }
                     }
-                }
-            }
-            "Runtime.executionContextDestroyed" => {
-                if let (Some(session_id), Some(context_id)) = (
-                    event.get("sessionId").and_then(Value::as_str),
-                    event.pointer("/params/executionContextId"),
-                ) {
-                    state.invalidate_execution_context(session_id, context_id);
-                }
-            }
-            "Runtime.executionContextsCleared" => {
-                if let Some(session_id) = event.get("sessionId").and_then(Value::as_str) {
-                    state.invalidate_execution_contexts_for_session(session_id);
                 }
             }
             "Target.attachedToTarget" => {
@@ -65378,6 +66394,11 @@ fn console_from_event(event: &Value, mode: ConsoleArgs) -> Option<Value> {
             .iter()
             .map(|arg| {
                 let mut remote = arg.clone();
+                for key in ["__rustwright_world", "__rustwright_frame_id"] {
+                    if let Some(value) = event.get(key) {
+                        remote[key] = value.clone();
+                    }
+                }
                 if let (Some(session_id), Some(remote)) = (session_id, remote.as_object_mut()) {
                     remote.insert(
                         "__rustwright_session_id".to_string(),
@@ -66596,6 +67617,29 @@ mod navigation_and_action_retry_tests {
         assert!(!is_transient_action_resolution_error(
             &RwError::TargetClosed(TargetClosedKind::Page)
         ));
+        assert!(is_transient_actionability_target_error(
+            &RwError::LocatorMissing
+        ));
+        let changed = RwError::Message(ACTION_DISPATCH_OPTION_LIST_CHANGED_MARKER.into());
+        assert!(action_dispatch_option_list_changed(&changed));
+        assert_eq!(
+            action_dispatch_reply_disposition(&changed),
+            ActionDispatchReplyDisposition::SafeRetry
+        );
+        for text in [
+            "Session with given id not found",
+            "Execution context was destroyed.",
+            "backend timed out",
+            "Error: No element matches locator",
+            ACTION_DISPATCH_OPTION_LIST_CHANGED_MARKER,
+        ] {
+            let thrown = RwError::JavaScript(text.into());
+            assert_eq!(
+                action_dispatch_reply_disposition(&thrown),
+                ActionDispatchReplyDisposition::DeterministicFailure
+            );
+            assert!(!is_transient_actionability_target_error(&thrown));
+        }
         assert_eq!(
             action_dispatch_reply_disposition(&RwError::Cdp {
                 method: "Runtime.callFunctionOn".to_string(),
@@ -67872,6 +68916,16 @@ mod wire_decode_tests {
     }
 
     #[test]
+    fn user_declarations_are_anonymous_and_do_not_embed_the_codec() {
+        for source in ["x => x", "1+2;", "class C {}", "42"] {
+            let call = super::evaluation_declaration(source);
+            assert!(call.starts_with("function(){return arguments[0].run("));
+            assert!(!call.contains("rustwright"));
+            assert!(!call.contains(super::RUNTIME_VALUE_SERIALIZER));
+        }
+    }
+
+    #[test]
     fn rejects_duplicate_unknown_and_malformed_wire_wrappers() {
         for input in [
             r#"[{"__rustwright_cdp_array__": 1, "items": []}, {"__rustwright_cdp_array__": 1, "items": []}]"#,
@@ -67888,112 +68942,231 @@ mod wire_decode_tests {
     }
 }
 
-const RUNTIME_VALUE_SERIALIZER: &str = r#"(function (value) {
-    const marker = "__rustwright_cdp_unserializable_value__";
-    const seen = new WeakMap();
-    let nextRef = 0;
-    const serialize = (item) => {
-        if (typeof item === "number") {
-            if (Number.isNaN(item)) return { [marker]: "NaN" };
-            if (item === Infinity) return { [marker]: "Infinity" };
-            if (item === -Infinity) return { [marker]: "-Infinity" };
-            if (Object.is(item, -0)) return { [marker]: "-0" };
-            return item;
-        }
-        if (typeof item === "undefined") return { "__rustwright_cdp_undefined__": true };
-        if (typeof item === "bigint") return { [marker]: `${item.toString()}n` };
-        if (typeof item === "symbol") return { "__rustwright_cdp_symbol__": true };
-        if (typeof item === "function") return { "__rustwright_cdp_function__": true };
-        if (item === null || typeof item !== "object") return item;
-        try {
-            if (item === globalThis || (typeof Window !== "undefined" && item instanceof Window)) {
-                return "ref: <Window>";
-            }
-        } catch (_) {
-            return "ref: <Window>";
-        }
-        if (item instanceof Date) return { "__rustwright_cdp_date__": item.toISOString() };
-        if (item instanceof RegExp) {
-            return { "__rustwright_cdp_regexp__": { p: item.source, f: item.flags } };
-        }
-        if (item instanceof URL) return { "__rustwright_cdp_url__": item.href };
-        if (item instanceof Error) {
-            return { "__rustwright_cdp_error__": {
-                name: item.name || "Error",
-                message: item.message || "",
-                stack: item.stack || "",
-            } };
-        }
-        if (ArrayBuffer.isView(item) && !(item instanceof DataView)) {
-            return Array.from(item, value => serialize(value));
-        }
-        if (typeof DOMRectReadOnly !== "undefined" && item instanceof DOMRectReadOnly) {
-            const mapped = {};
-            for (const key of ["x", "y", "width", "height", "top", "right", "bottom", "left"]) {
-                mapped[key] = serialize(item[key]);
-            }
-            return mapped;
-        }
-        if (typeof DOMPointReadOnly !== "undefined" && item instanceof DOMPointReadOnly) {
-            const mapped = {};
-            for (const key of ["x", "y", "z", "w"]) mapped[key] = serialize(item[key]);
-            return mapped;
-        }
-        if (typeof DOMMatrixReadOnly !== "undefined" && item instanceof DOMMatrixReadOnly) {
-            const mapped = {};
-            for (const key of [
-                "a", "b", "c", "d", "e", "f",
-                "m11", "m12", "m13", "m14",
-                "m21", "m22", "m23", "m24",
-                "m31", "m32", "m33", "m34",
-                "m41", "m42", "m43", "m44",
-                "is2D", "isIdentity",
-            ]) {
-                mapped[key] = serialize(item[key]);
-            }
-            return mapped;
-        }
-        if (typeof DOMQuad !== "undefined" && item instanceof DOMQuad) {
-            return {
-                p1: serialize(item.p1),
-                p2: serialize(item.p2),
-                p3: serialize(item.p3),
-                p4: serialize(item.p4),
-            };
-        }
-        if (
-            (typeof Node !== "undefined" && item instanceof Node) ||
-            (typeof item.nodeType === "number" && typeof item.nodeName === "string")
-        ) return "ref: <Node>";
-        const tag = Object.prototype.toString.call(item);
-        if (tag === "[object BigInt]") return { [marker]: `${item.valueOf().toString()}n` };
-        if (tag === "[object Symbol]") return { "__rustwright_cdp_symbol__": true };
-        if (seen.has(item)) return { "__rustwright_cdp_ref__": seen.get(item) };
-        const ref = ++nextRef;
-        seen.set(item, ref);
-        if (Array.isArray(item)) {
-            return { "__rustwright_cdp_array__": ref, items: item.map(value => serialize(value)) };
-        }
-        const prototype = Object.getPrototypeOf(item);
-        if (prototype === Object.prototype || prototype === null) {
-            const mapped = {};
-            for (const key of Object.keys(item)) {
-                try {
-                    mapped[key] = serialize(item[key]);
-                } catch (_) {
-                }
-            }
-            return { "__rustwright_cdp_object__": ref, entries: mapped };
-        }
-        return item;
+#[cfg(feature = "python")]
+const DISPATCH_EVENT: &str = r#"(el, [type, init]) => {
+    const view = el.ownerDocument.defaultView;
+    const options = {bubbles:true, cancelable:true, composed:true, ...init};
+    const events = {__proto__: null,
+        Mouse: "auxclick click dblclick mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup mousewheel",
+        Keyboard: "keydown keyup keypress textInput",
+        Touch: "touchstart touchmove touchend touchcancel",
+        Pointer: "pointerover pointerout pointerenter pointerleave pointerdown pointerup pointermove pointercancel gotpointercapture lostpointercapture",
+        Focus: "focus blur", Drag: "drag dragstart dragend dragover dragenter dragleave dragexit drop",
+        Wheel: "wheel", DeviceOrientation: "deviceorientation deviceorientationabsolute", DeviceMotion: "devicemotion"
     };
-    return serialize(value);
-})"#;
+    let kind = "";
+    for (const key in events) if (events[key].split(" ").includes(type)) kind = key;
+    if (kind === "Touch") {
+        for (const key of ["touches","targetTouches","changedTouches"]) {
+            if (options[key]) options[key] = options[key].map(t => t instanceof view.Touch ? t : new view.Touch({...t,target:t.target ?? el}));
+        }
+    }
+    let event;
+    try { event = new view[kind+"Event"](type,options); } catch (error) {
+        if (!kind.startsWith("Device")) throw error;
+        event = el.ownerDocument.createEvent(kind+"Event");
+        const args = kind === "DeviceMotion" ? [init.acceleration,init.accelerationIncludingGravity,init.rotationRate,init.interval]
+            : [init.alpha,init.beta,init.gamma,init.absolute];
+        event["init"+kind+"Event"](type,options.bubbles,options.cancelable,...args);
+    }
+    el.dispatchEvent(event);
+}"#;
+
+const RUNTIME_VALUE_SERIALIZER: &str = r#"
+"use strict";
+const { Date: DateClass, URL: URLClass, Error: Failure, Map: Table, Uint8Array: Bytes, atob: decode } = globalThis;
+const { apply, defineProperty: define, ownKeys, getOwnPropertyDescriptor: descriptor } = Reflect;
+const { propertyIsEnumerable: enumerable, toString: tag } = Object.prototype;
+const { get, set, has, delete: remove } = Table.prototype;
+const { isArray } = Array, { isView } = ArrayBuffer, { is } = Object;
+const tagKey = globalThis.Symbol?.toStringTag;
+const { charCodeAt, startsWith, trimStart } = String.prototype;
+let quote = quoteString, parseText;
+try {
+    const { stringify, parse } = globalThis.JSON;
+    if (parse("17") === 17) parseText = parse;
+    if (stringify('"\n') === '"\\"\\n"') quote = stringify;
+} catch {}
+function quoteString(text) {
+    const hex = "0123456789abcdef";
+    let out = '"';
+    for (let i = 0; i < text.length; ++i) {
+        const c = apply(charCodeAt,text,[i]);
+        if (c === 34 || c === 92) out += "\\" + text[i];
+        else if (c < 32 || (c >= 0xd800 && c <= 0xdfff))
+            out += "\\u" + hex[c >> 12] + hex[(c >> 8)&15] + hex[(c >> 4)&15] + hex[c&15];
+        else out += text[i];
+    }
+    return out + '"';
+}
+const compile = (function(){}).constructor, evaluate = globalThis.eval, Regex = /x/.constructor;
+const nodeType = globalThis.Node?.prototype && descriptor(Node.prototype, "nodeType")?.get;
+const windowGetter = descriptor(globalThis, "window")?.get;
+const bufferSize = descriptor(ArrayBuffer.prototype, "byteLength").get;
+const depthError = {};
+let DateCtor = DateClass;
+if (!DateCtor?.prototype?.getTime && globalThis.document) {
+    const input = document.createElement("input");
+    input.type = "date";
+    input.valueAsNumber = 0;
+    DateCtor = input.valueAsDate.constructor;
+}
+const Url = typeof URLClass === "function" ? URLClass : globalThis.webkitURL;
+
+function deserialize(node, args, offset, refs) {
+    if (node === null || typeof node !== "object") return node;
+    const key = ownKeys(node)[0], v = node[key];
+    switch (key) {
+        case "__rustwright_cdp_handle__": return args[offset + v];
+        case "__rustwright_cdp_ref__": return refs[v];
+        case "__rustwright_cdp_unserializable_value__": return +v;
+        case "__rustwright_cdp_date__": return new DateCtor(v);
+        case "__rustwright_cdp_url__": return new Url(v);
+        case "__rustwright_cdp_regexp__": return new Regex(v.p, v.f);
+        case "__rustwright_cdp_error__": {
+            const error = new Failure(v.message);
+            error.name = v.name;
+            error.stack = v.stack;
+            return error;
+        }
+        case "__rustwright_cdp_bytes__": {
+            const binary = decode(v), bytes = new Bytes(binary.length);
+            for (let i = 0; i < bytes.length; i++) bytes[i] = apply(charCodeAt, binary, [i]);
+            return bytes;
+        }
+    }
+    const array = key === "__rustwright_cdp_array__";
+    const target = refs[v] = array ? [] : {};
+    const entries = array ? node.items : node.entries;
+    for (let i = 0; i < entries.length; ++i) {
+        const name = array ? i : entries[i][0];
+        const value = deserialize(array ? entries[i] : entries[i][1], args, offset, refs);
+        if (name !== "__proto__") define(target, name, {__proto__:null, value, writable:true, enumerable:true, configurable:true});
+    }
+    return target;
+}
+
+function serialize(value) {
+    const seen = new Table();
+    let next = 0;
+    const leaf = (kind, data) => '{"__rustwright_cdp_' + kind + '__":' + data + '}';
+    function write(item, depth) {
+        if (item === null) return "null";
+        switch (typeof item) {
+            case "string": return quote(item);
+            case "boolean": return item ? "true" : "false";
+            case "number":
+                if (is(item, -0)) return leaf("unserializable_value", '"-0"');
+                if (item === item && item !== Infinity && item !== -Infinity) return "" + item;
+                return leaf("unserializable_value", quote("" + item));
+            case "bigint": return leaf("unserializable_value", quote(item + "n"));
+            case "object": break;
+            default: return leaf(typeof item, "true");
+        }
+        if (apply(has, seen, [item])) return leaf("ref", apply(get, seen, [item]));
+        if (depth >= 256) throw depthError;
+        const array = isArray(item);
+        if (item === globalThis) return '"ref: <Window>"';
+        const view = !array && isView(item);
+        const brand = array || view ? "" : apply(tag,item,[]);
+        let special = brand !== "[object Object]";
+        if (!special) try { special = tagKey in item; } catch {}
+        if (!array && special) {
+            if (windowGetter) try { if (apply(windowGetter,item,[]) === item) return '"ref: <Window>"'; } catch {}
+            if (nodeType) try { return apply(nodeType,item,[]) === 9 ? '"ref: <Document>"' : '"ref: <Node>"'; } catch {}
+            let bytes = view && typeof item.length === "number" ? item : null;
+            if (!bytes) try { apply(bufferSize,item,[]); bytes = new Bytes(item); } catch {}
+            if (bytes) {
+                let list = "[";
+                for (let i = 0; i < bytes.length; i++) list += (i ? "," : "") + write(bytes[i], depth + 1);
+                return list + "]";
+            }
+            if (brand === "[object Date]") return leaf("date", quote(item.toJSON() ?? "1970-01-01T00:00:00.000Z"));
+            if (brand === "[object URL]") return leaf("url",quote(item.href));
+            if (brand === "[object RegExp]") return leaf("regexp",'{"p":'+quote(item.source)+',"f":'+quote(item.flags)+'}');
+            if (brand === "[object Error]") {
+                const name = "" + item.name, message = "" + item.message, prefix = name + ": " + message;
+                let stack = "" + item.stack;
+                if (!apply(startsWith,stack,[prefix])) stack = prefix + "\n" + stack;
+                return leaf("error",'{"name":'+quote(name)+',"message":'+quote(message)+',"stack":'+quote(stack)+'}');
+            }
+        }
+        const ref = ++next;
+        apply(set, seen, [item, ref]);
+        if (array) {
+            let list = '{"__rustwright_cdp_array__":' + ref + ',"items":[';
+            for (let i = 0, n = item.length; i < n; ++i) list += (i ? "," : "") + write(item[i],depth+1);
+            return list + "]}";
+        }
+        let fields = "";
+        const keys = ownKeys(item);
+        for (let i = 0; i < keys.length; ++i) {
+            const key = keys[i];
+            if (typeof key !== "string" || !apply(enumerable,item,[key]) || key === "__proto__") continue;
+            let child;
+            try { child = item[key]; } catch { continue; }
+            if (key === "toJSON" && typeof child === "function") child = {};
+            fields += (fields ? "," : "") + quote(key) + ":" + write(child, depth+1);
+        }
+        if (!fields) {
+            let fallback = false, result;
+            try { if (typeof item.toJSON === "function") { result = item.toJSON(); fallback = true; } } catch {}
+            if (fallback) {
+                if (result === item) return leaf("undefined","true");
+                apply(remove,seen,[item]);
+                return write(result,depth+1);
+            }
+        }
+        return '{"__rustwright_cdp_object__":' + ref + ',"entries":{' + fields + '}}';
+    }
+    try { return write(value,0); } catch (error) {
+        if (error === depthError) throw new Failure("Cannot serialize result: object reference chain is too long.");
+        return leaf("undefined","true");
+    }
+}
+
+function finish(value, handle) {
+    if (value && (typeof value === "object" || typeof value === "function")) {
+        let then;
+        try { then = value.then; } catch (error) { if (handle) throw error; return serialize(undefined); }
+        if (typeof then === "function")
+            return (async () => { const result = await value; return handle ? result : serialize(result); })();
+    }
+    return handle ? value : serialize(value);
+}
+
+function run(source, args, element) {
+    if (element === null) return "!missing";
+    if (typeof element === "number") {
+        const key = element;
+        element = this[key];
+        delete this[key];
+        if (!element) return;
+    }
+    const flags = args[1], text = args[2];
+    if (flags & 8) return serialize(flags & 4 ? args[3] : element);
+    const raw = text === "undefined" ? undefined : parseText ? parseText(text) : evaluate("(" + text + ")");
+    const arg = flags & 2 ? deserialize(raw,args,flags & 4 ? 4 : 3,{__proto__:null}) : raw;
+    if (flags & 16) return args[3][arg];
+    let fn;
+    if (typeof source === "function") fn = source();
+    else {
+        let code = source;
+        if (!apply(startsWith,apply(trimStart,source,[]),["class "])) {
+            const wrapped = "(" + source + "\n)";
+            try { compile("return " + wrapped); code = wrapped; } catch {}
+        }
+        fn = evaluate(code);
+    }
+    const result = typeof fn !== "function" ? fn : flags & 4 ? fn(args[3], arg) :
+        element !== undefined ? fn(element, arg) : fn(arg);
+    return finish(result, flags & 1);
+}
+return { __proto__:null, run, serialize, finish, apply };
+"#;
 
 fn runtime_value_serializer_factory() -> String {
-    format!(
-        "function __rustwright_serializer_factory__(){{const holder=Object.create(null);holder.serialize={RUNTIME_VALUE_SERIALIZER};return holder;}}"
-    )
+    format!("function(){{{RUNTIME_VALUE_SERIALIZER}}}")
 }
 
 fn is_script_goal_evaluate_expression(expression: &str) -> bool {
@@ -68001,31 +69174,15 @@ fn is_script_goal_evaluate_expression(expression: &str) -> bool {
 }
 
 fn serialize_evaluate_result_expression(expression: &str) -> String {
-    format!("{expression}\n({RUNTIME_VALUE_SERIALIZER})(undefined)")
+    format!("{expression}\nvoid(undefined)")
 }
 
 fn serialize_evaluate_result_function(expression: &str) -> String {
-    format!(
-        "function __rustwright_evaluate_wrapper__(){{\
-var __rw_serializer=arguments[arguments.length-1].serialize;\
-var __rw_result=(function(){{return (\n{expression}\n);}}).call(globalThis);\
-return __rw_result!==null&&(typeof __rw_result==='object'||typeof __rw_result==='function')&&typeof __rw_result.then==='function'\
-?Promise.resolve(__rw_result).then(__rw_serializer):__rw_serializer(__rw_result);\
-}}"
-    )
+    format!("function(){{return arguments[0].finish(arguments[0].apply(function(){{return (\n{expression}\n);}},globalThis,arguments),false);}}")
 }
 
 fn serialize_call_function_result(function_declaration: &str) -> String {
-    format!(
-        "function __rustwright_evaluate_wrapper__(){{\
-var __rw_serializer=arguments[arguments.length-1].serialize;\
-var __rw_result=({function_declaration}).apply(\
-this===arguments[arguments.length-1]?globalThis:this,\
-Array.prototype.slice.call(arguments,0,-1));\
-return __rw_result!==null&&(typeof __rw_result==='object'||typeof __rw_result==='function')&&typeof __rw_result.then==='function'\
-?Promise.resolve(__rw_result).then(__rw_serializer):__rw_serializer(__rw_result);\
-}}"
-    )
+    format!("function(){{const codec=arguments[arguments.length-1];--arguments.length;return codec.finish(codec.apply(({function_declaration}),this,arguments),false);}}")
 }
 
 fn make_evaluate_expression(expression: &str, arg_json: Option<&str>) -> String {
@@ -68400,17 +69557,10 @@ mod evaluate_expression_additional_tests {
     #[test]
     fn serializer_wrappers_keep_the_serializer_in_function_arguments() {
         let evaluate = serialize_evaluate_result_function("typeof __rw_value");
-        assert!(evaluate.contains("__rustwright_evaluate_wrapper__"));
-        assert!(evaluate.contains("arguments[arguments.length-1]"));
-        assert!(evaluate.contains(".call(globalThis)"));
-
-        let call = serialize_call_function_result(
-            "function() { return typeof __rw_args + typeof __rw_value; }",
-        );
-        assert!(call.contains("__rustwright_evaluate_wrapper__"));
-        assert!(call.contains("Array.prototype.slice.call(arguments,0,-1)"));
-        assert!(call.contains("this===arguments[arguments.length-1]?globalThis:this"));
-        assert!(!call.contains("const __rw_"));
+        assert!(evaluate.contains("arguments[0].finish"));
+        let call = serialize_call_function_result("function() { return this; }");
+        assert!(call.contains("arguments[arguments.length-1]"));
+        assert!(!call.contains("rustwright"));
         assert!(!evaluate.contains("catch"));
         assert!(!evaluate.contains(".stack"));
         assert!(!call.contains("catch"));
@@ -68428,6 +69578,12 @@ mod evaluate_expression_additional_tests {
 
     #[test]
     fn generated_evaluate_stack_frame_is_removed_and_positions_are_restored() {
+        assert_eq!(super::clean_evaluation_stack(concat!(
+            "Error: boom\n    at third (eval at run (:157:14), <anonymous>:4:26)\n",
+            "    at eval (eval at run (:157:14), <anonymous>:5:1)\n",
+            "    at eval (<anonymous>)\n    at Object.run (<anonymous>:157:14)\n    at <anonymous>:1:33"
+        )), "Error: boom\n    at third (<anonymous>:3:26)\n    at <anonymous>:4:1");
+        assert_eq!(super::clean_evaluation_stack("SyntaxError: Illegal return statement\n    at eval (<anonymous>)\n    at Object.run (<anonymous>:157:14)"), "SyntaxError: Illegal return statement");
         let actual = concat!(
             "Error: boom\n",
             "    at __rw_fn (<anonymous>:102:47)\n",
@@ -68556,33 +69712,70 @@ fn runtime_exception_message(exception: &Value) -> String {
         .to_string()
 }
 
+#[cfg_attr(feature = "python", pyfunction(name = "_clean_evaluation_stack"))]
+fn clean_evaluation_stack(stack: &str) -> String {
+    let Some((user, _)) = stack.rsplit_once("\n    at Object.run (<anonymous>:") else {
+        return stack.to_owned();
+    };
+    let user = user
+        .strip_suffix("\n    at eval (<anonymous>)")
+        .unwrap_or(user);
+    let mut output = String::with_capacity(user.len());
+    for (index, line) in user.split('\n').enumerate() {
+        if index != 0 {
+            output.push('\n');
+        }
+        let Some(frame) = line.strip_prefix("    at ") else {
+            output.push_str(line);
+            continue;
+        };
+        let Some((prefix, location)) = frame.rsplit_once("<anonymous>:") else {
+            output.push_str(line);
+            continue;
+        };
+        let Some((number, column)) = location
+            .split_once(':')
+            .and_then(|(n, c)| Some((n.parse::<usize>().ok()?, c)))
+        else {
+            output.push_str(line);
+            continue;
+        };
+        // Indirect eval annotates each program frame with the location of its caller.
+        let name = prefix
+            .split_once(" (eval at run (")
+            .map(|(name, _)| name)
+            .or_else(|| prefix.strip_suffix(" ("));
+        if name.is_none() && !prefix.is_empty() {
+            output.push_str(line);
+            continue;
+        }
+        let number = number.saturating_sub(1).max(1);
+        let column = column.trim_end_matches(')');
+        match name {
+            Some(name) if name != "eval" => {
+                output.push_str(&format!("    at {name} (<anonymous>:{number}:{column})"))
+            }
+            _ => output.push_str(&format!("    at <anonymous>:{number}:{column}")),
+        }
+    }
+    output
+}
+
 fn normalize_serialized_evaluate_exception_stack(
     exception: &Value,
     line_offset: usize,
     expected_wrapper_line: usize,
 ) -> String {
-    const WRAPPER_FUNCTION: &str = "__rustwright_evaluate_wrapper__";
     let message = runtime_exception_message(exception);
     let source_lines = message.lines().collect::<Vec<_>>();
-    let Some(wrapper_index) = source_lines.iter().rposition(|line| {
-        let Some(callee) = line
-            .strip_prefix("    at ")
-            .and_then(|frame| frame.split_once(" ("))
-            .map(|(callee, _)| callee)
-        else {
-            return false;
-        };
-        // Runtime.callFunctionOn can qualify the generated function with the
-        // receiver class. The outermost exact-name frame is the only candidate;
-        // a user frame with the same name at any other position must survive.
-        callee == WRAPPER_FUNCTION
-            || callee
-                .rsplit_once('.')
-                .is_some_and(|(_, function)| function == WRAPPER_FUNCTION)
-    }) else {
+    let Some(wrapper_index) = source_lines
+        .iter()
+        .rposition(|line| line.starts_with("    at ") && line.contains("<anonymous>:"))
+    else {
         return message;
     };
-    if !source_lines[wrapper_index].ends_with(format!(":{expected_wrapper_line}:6)").as_str()) {
+    let location = format!("<anonymous>:{expected_wrapper_line}:");
+    if !source_lines[wrapper_index].contains(location.as_str()) {
         return message;
     }
 
@@ -68647,100 +69840,36 @@ fn normalize_serialized_evaluate_exception_stack(
         .join("\n")
 }
 
-fn runtime_evaluate_serialized_result_to_json(
-    result: &Value,
-    stack_line_offset: usize,
-    expected_wrapper_line: usize,
-) -> RwResult<String> {
-    if let Some(exception) = result.get("exceptionDetails") {
-        return Err(RwError::Message(
-            normalize_serialized_evaluate_exception_stack(
-                exception,
-                stack_line_offset,
-                expected_wrapper_line,
-            ),
-        ));
-    }
-    runtime_serialized_result_to_json(result)
+fn runtime_result_to_json(client: &CdpClient, session: &str, result: &Value) -> RwResult<String> {
+    check_evaluation_reply(client, session, result, ExceptionStack::Raw).map(runtime_value_to_json)
 }
 
-fn runtime_inline_evaluate_serialized_result_to_json(result: &Value) -> RwResult<String> {
-    if let Some(exception) = result.get("exceptionDetails") {
-        return Err(RwError::Message(runtime_exception_message(exception)));
+fn runtime_value_to_json(remote: &Value) -> String {
+    if remote["type"] == "undefined" {
+        return "null".into();
     }
-    runtime_serialized_result_to_json(result)
+    if let Some(value) = remote.get("value") {
+        return value.to_string();
+    }
+    if let Some(value) = remote.get("unserializableValue").and_then(Value::as_str) {
+        return json!({ "__rustwright_cdp_unserializable_value__": value }).to_string();
+    }
+    "null".into()
 }
 
-fn runtime_result_to_json(result: &Value) -> RwResult<String> {
-    if let Some(exception) = result.get("exceptionDetails") {
-        return Err(RwError::Message(runtime_exception_message(exception)));
-    }
-    let remote = result.get("result").unwrap_or(&Value::Null);
-    let value = if remote
-        .get("type")
-        .and_then(Value::as_str)
-        .map(|value| value == "undefined")
-        .unwrap_or(false)
-    {
-        Value::Null
-    } else if let Some(value) = remote.get("value") {
-        value.clone()
-    } else if let Some(value) = remote.get("unserializableValue").and_then(Value::as_str) {
-        json!({ "__rustwright_cdp_unserializable_value__": value })
-    } else {
-        Value::Null
-    };
-    Ok(value.to_string())
-}
-
-fn runtime_serialized_result_to_json(result: &Value) -> RwResult<String> {
-    if let Some(exception) = result.get("exceptionDetails") {
-        return Err(RwError::Message(runtime_exception_message(exception)));
-    }
-    if let Some(value) = result.pointer("/result/value") {
-        if value
-            .as_object()
-            .map(|object| {
-                object.len() == 1
-                    && object
-                        .get("__rustwright_cdp_undefined__")
-                        .and_then(Value::as_bool)
-                        == Some(true)
-            })
-            .unwrap_or(false)
-        {
-            return Ok(Value::Null.to_string());
+fn runtime_serialized_value_to_json(remote: &Value) -> String {
+    if let Some(value) = remote.get("value") {
+        if let Some(text) = value.as_str() {
+            return text.to_string();
+        }
+        if value.as_object().is_some_and(|object| {
+            object.len() == 1
+                && object.get("__rustwright_cdp_undefined__") == Some(&Value::Bool(true))
+        }) {
+            return "null".into();
         }
     }
-    runtime_result_to_json(result)
-}
-
-fn runtime_result_to_remote_object(result: &Value) -> RwResult<String> {
-    if let Some(exception) = result.get("exceptionDetails") {
-        return Err(RwError::Message(runtime_exception_message(exception)));
-    }
-    Ok(result
-        .get("result")
-        .cloned()
-        .unwrap_or(Value::Null)
-        .to_string())
-}
-
-fn runtime_result_to_remote_object_with_session(
-    result: &Value,
-    session_id: &str,
-) -> RwResult<String> {
-    if let Some(exception) = result.get("exceptionDetails") {
-        return Err(RwError::Message(runtime_exception_message(exception)));
-    }
-    let mut remote = result.get("result").cloned().unwrap_or(Value::Null);
-    if let Some(object) = remote.as_object_mut() {
-        object.insert(
-            "__rustwright_session_id".to_string(),
-            Value::String(session_id.to_string()),
-        );
-    }
-    Ok(remote.to_string())
+    runtime_value_to_json(remote)
 }
 
 fn simple_css_locator_spec(value: &Value) -> bool {
@@ -69853,7 +70982,9 @@ const FULL_LOCATOR_END: &str = r#"
       const symbol = String(value.symbol || '');
       const searchFrom = selector.indexOf('[level=') + '[level='.length;
       const position = selector.indexOf(symbol, searchFrom >= '[level='.length ? searchFrom : 0);
-      throw new Error(`InvalidSelectorError: Error while parsing selector \`${selector}\` - unexpected symbol "${symbol}" at position ${position} during parsing attribute value`);
+      const invalid = new Error(`Error while parsing selector \`${selector}\` - unexpected symbol "${symbol}" at position ${position} during parsing attribute value`);
+      invalid.name = 'InvalidSelectorError';
+      throw invalid;
     }
     if (typeof value === 'boolean') throw new Error('"level" attribute must be compared to a number');
     if (typeof value === 'number') {
@@ -70158,16 +71289,7 @@ struct LocatorTemplate {
     helpers: Vec<&'static str>,
 }
 
-// A callback body has a single invocation line followed by the caller's expression.
-// Compile that expression outside the selector scope without eval (including under CSP).
-fn locator_invocation(body: &str) -> (&str, &str) {
-    body.strip_prefix("// locator callback\n")
-        .and_then(|source| source.split_once('\n'))
-        .unwrap_or((body, ""))
-}
-
 fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
-    let (body, _) = locator_invocation(body);
     let spec = serde_json::from_str::<Value>(locator_json).ok();
     let Some(mut css) = spec
         .as_ref()
@@ -70271,9 +71393,6 @@ impl LocatorTemplate {
                 .map(str::trim)
                 .filter(|line| !line.starts_with("//"))
                 .collect::<String>();
-            // CDP supplies just the holder. The unused second parameter's
-            // initializer runs outside the wrapper body and cannot capture its
-            // result, selector or DOM nodes. Empty patterns add no bindings.
             let access = if kind == 0 { "" } else { LOCATOR_NODE_ACCESS };
             let text = if kind == 0 || kind == 2 {
                 ""
@@ -70282,9 +71401,9 @@ impl LocatorTemplate {
             };
             let setup = [LOCATOR_ANCESTORS, LOCATOR_DOM, access, text].concat().replace('\n', "");
             let factory = format!("(()=>{{{setup}return locatorRoot=>{{{helpers}return {{__proto__:null,{names}}};}};}})()");
-            let installer = format!("{{}},{{}}=((this.locators??={{__proto__:null}})[{kind}]??={factory})");
+            let installer = format!("(this.locators??={{__proto__:null}})[{kind}]??={factory};");
             let declarations = format!(
-                "  const {{{names}}}=__rustwright_evaluate_wrapper__.arguments[0].locators[{kind}](locatorRoot);\n"
+                "  const {{{names}}}=arguments[0].locators[{kind}](locatorRoot);\n"
             );
             LocatorRuntime {
                 bit: 1u32 << kind,
@@ -70303,10 +71422,8 @@ impl LocatorTemplate {
         locator_root: &str,
         runtime: Option<&LocatorRuntime>,
     ) -> String {
-        let (body, callback) = locator_invocation(body);
-        let parameter = if callback.is_empty() { "" } else { "callback" };
         let mut script = format!(
-            "\n(({parameter}) => {{\n  const spec = {locator_json};\n  const index = {index};\n  const locatorRoot = {locator_root};\n"
+            "\n(() => {{\n  const spec = {locator_json};\n  const index = {index};\n  const locatorRoot = {locator_root};\n"
         );
         let strict_frame = if self.kind == FULL_LOCATOR_KIND {
             "findStrictFrameViolation(spec, locatorRoot)"
@@ -70321,7 +71438,7 @@ impl LocatorTemplate {
             script.push_str(&self.runtime().inline);
         }
         script.push_str(&format!(
-            "  const strictFrameViolation = {strict_frame};\n  const matches = all(spec);\n  const el = matches[index] || null;\n  {body}\n}})({callback})\n"
+            "  const strictFrameViolation = {strict_frame};\n  const matches = all(spec);\n  const el = matches[index] || null;\n  {body}\n}})()\n"
         ));
         script
     }
@@ -70383,6 +71500,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyBackgroundPageEventWaiter>()?;
     module.add_function(wrap_pyfunction!(_decode_wire_value, module)?)?;
     module.add_function(wrap_pyfunction!(_screenshot_options, module)?)?;
+    module.add_function(wrap_pyfunction!(clean_evaluation_stack, module)?)?;
     module.add_function(wrap_pyfunction!(launch_chromium, module)?)?;
     module.add_function(wrap_pyfunction!(launch_chromium_async, module)?)?;
     module.add_function(wrap_pyfunction!(connect_over_cdp, module)?)?;
@@ -70405,6 +71523,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("_LOCATOR_ANCESTORS", LOCATOR_ANCESTORS)?;
     module.add("_LOCATOR_FILL_TEMPLATE", LOCATOR_FILL_TEMPLATE)?;
     module.add("_LOCATOR_INNER_TEXT", LOCATOR_INNER_TEXT)?;
+    module.add("_DISPATCH_EVENT", DISPATCH_EVENT)?;
     Ok(())
 }
 

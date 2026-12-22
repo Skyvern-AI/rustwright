@@ -338,7 +338,7 @@ pub(super) fn release(page: &PageInner) {
 // Like serializer releases, these commands have no caller waiting on a CDP
 // receiver. The dispatcher owns their ids even if the Python call has ended.
 fn send(client: &CdpClient, session: Option<&str>, method: &str, params: Value) -> Option<u64> {
-    let id = client.next_command_id() + 1;
+    let id = super::next_private_command_id(&client.next_id);
     let mut payload = json!({"id": id, "method": method, "params": params});
     if let Some(session) = session {
         payload["sessionId"] = json!(session);
@@ -360,6 +360,10 @@ impl HistoryReaders {
         self.pending
             .values()
             .any(|(_, command)| matches!(command, Command::Attach(_)))
+    }
+
+    pub(super) fn is_reader(&self, session: &str) -> bool {
+        self.readers.contains_key(session)
     }
 
     fn send_overrides(&self, reader: &str, media: Option<&str>, offline: Option<bool>) {
@@ -587,7 +591,7 @@ impl CdpRuntimeState {
     pub(super) fn history_reply(&mut self, id: u64, payload: &Value) -> bool {
         let Some((session, command)) = self.history_readers.pending.remove(&id) else {
             // Releases and late private replies have no pending entry.
-            return id % 2 == 0 && id < super::SERIALIZER_RELEASE_ID_START;
+            return id % 2 == 0;
         };
         let mut payload = payload;
         if matches!(command, Command::Attach(_)) {
@@ -595,7 +599,7 @@ impl CdpRuntimeState {
                 if reader.is_empty()
                     || reader == session
                     || Some(reader) == self.target_tracking_session.as_deref()
-                    || self.session_realms.contains_key(reader)
+                    || self.worlds.lock().unwrap().roots.contains_key(reader)
                     || !self.users.claim_reader(reader)
                 {
                     payload = &Value::Null;
@@ -603,7 +607,6 @@ impl CdpRuntimeState {
             }
             self.finish_attachment();
         } else if matches!(command, Command::Detach) {
-            self.session_realms.remove(&session);
             self.users.reader_detached(&session);
         }
         let private = !matches!(command, Command::Enable | Command::Disable);
@@ -626,7 +629,7 @@ impl CdpRuntimeState {
         if parent.is_some() && parent != self.target_tracking_session.as_deref() {
             return false;
         }
-        let reader = self.history_readers.readers.contains_key(child);
+        let reader = self.history_readers.is_reader(child);
         match event["method"].as_str() {
             Some("Target.detachedFromTarget") if reader => self.ingest_history_event(event),
             Some("Target.detachedFromTarget") if parent.is_some() => {
@@ -662,7 +665,6 @@ impl CdpRuntimeState {
                 if sessions.readers.contains_key(id) {
                     sessions.lost(id);
                     self.users.reader_detached(id);
-                    self.session_realms.remove(id);
                     return true;
                 }
             }
@@ -683,7 +685,13 @@ impl CdpRuntimeState {
             } else if record_event {
                 let mut state = history.state.lock().unwrap();
                 if state.enabled_read.is_none() && state.finished < state.issued {
-                    if let Some(record) = Record::from_event(event, ConsoleArgs::Values) {
+                    if let Some(mut record) = Record::from_event(event, ConsoleArgs::Values) {
+                        if matches!(record.kind, Kind::Console) {
+                            // Only values survive the private reader's Runtime.disable.
+                            record.payload["session_id"] = Value::Null;
+                            record.payload["execution_context_id"] = Value::Null;
+                            record.payload["__rustwright_history_document"] = json!(state.document);
+                        }
                         state.reader_replay.push(record);
                     }
                 }
@@ -879,6 +887,16 @@ fn has_dialog(page: &PageInner) -> bool {
     };
     let frames = page.frame_state.lock().unwrap();
     sessions.iter().any(|session| frames.owns_session(session))
+}
+
+pub(super) fn replay_world(page: &PageInner, document: u64) -> super::RwResult<super::World> {
+    // The dispatcher commits the document and retires its worlds under this lock.
+    let runtime = page.browser.client.runtime_state.lock().unwrap();
+    if page.console_capture.history.state.lock().unwrap().document != document {
+        return Err(super::RwError::ExecutionContextDestroyed);
+    }
+    let world = runtime.worlds.lock().unwrap().root(&page.session_id, None);
+    Ok(world)
 }
 
 pub(super) async fn read(page: &PageInner, kind: Kind, all: bool) -> String {
