@@ -105,6 +105,11 @@ All notable user-facing changes to Rustwright are documented in this file.
   or `select_option()`, in the first document of a page (for example after
   `set_content()`), and in a page that Rustwright attached to. A page could
   detect Rustwright by this name.
+- Starting with Python 3.13.12 and 3.14.3, an awaited call in the async API
+  could return before handlers ran for an event it had emitted. For example,
+  a `pausedstatechanged` handler could read the state after the next
+  `resume()` call. When a worker queues handlers on the caller's event loop,
+  they now run in the same order as on earlier Python versions.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 
