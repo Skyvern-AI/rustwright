@@ -168,6 +168,20 @@ All notable user-facing changes to Rustwright are documented in this file.
   lost connections before each read. Negated assertions no longer pass when
   a read fails. Once the locator finds an element, `to_be_checked()` reports
   an error if you pass both `indeterminate=True` and a `checked` value.
+- `or_()` and CSS lists follow document order across open shadow roots. `and_()`
+  follows its right operand. Custom selectors return each element once.
+- Visibility checks handle closed details, list boxes, `content-visibility` and
+  `display: contents`. `include_hidden=True` affects role matching only.
+- Text matches include body text, reset values and original textarea text.
+  They skip scripts and preserve spacing between children. Python accepts
+  quoted text selectors. Spaces after `text=` and whitespace-only filters matter.
+- Regular expressions restart for each value. Invalid patterns raise errors
+  when used. `ignore_case=False` overrides a case-insensitive pattern.
+- Roles use current labels, option text and shadow content. Labels prefer `aria-labelledby`.
+- `inner_text()` preserves empty text and requires HTML. Assertions with
+  `use_inner_text=True` read rendered text even for inputs.
+- Layout selectors use gaps between boxes. XPath starting with `/` is relative to the search element.
+- `set_test_id_attribute()` accepts comma-separated names such as `data-pw,data-ti`.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 
