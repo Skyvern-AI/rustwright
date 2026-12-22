@@ -195,6 +195,9 @@ All notable user-facing changes to Rustwright are documented in this file.
   longer close the WebSocket connection.
 - Python's `page.bring_to_front()` now activates the tab even if the page overrides `window.focus()`.
 - Blocking service workers no longer causes a page error in sandboxed frames that deny access to the service worker API.
+- Python: On slow machines and remote browsers, Rustwright no longer misses
+  popups, `context.on("page")` events, background pages or service workers
+  when setup takes longer than a single poll.
 - Locators from console handles and navigation events target the original
   frame, even when the page has several frames with matching elements.
 
