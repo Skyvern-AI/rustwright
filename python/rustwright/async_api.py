@@ -4074,6 +4074,13 @@ class AsyncLocator(_AsyncLocatorGeneratedMixin, _AsyncWrapper):
     def last(self) -> "AsyncLocator":
         return AsyncLocator(self._sync.last)
 
+    @property
+    def visible(self) -> "AsyncLocator":
+        return AsyncLocator(self._sync.visible)
+
+    def within(self, locator: "AsyncLocator") -> "AsyncLocator":
+        return AsyncLocator(self._sync.within(locator._sync))
+
     def filter(
         self,
         *,
