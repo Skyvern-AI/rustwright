@@ -4570,7 +4570,7 @@ def _websocket_route_install_script(binding_name: str, *, installed_name: str, d
 """
 
 
-def _load_har_entries(path: Any, *, method: str = "route_from_har") -> dict[tuple[str, str], dict[str, Any]]:
+def _load_har_entries(path: Any, *, method: str = "route_from_har") -> dict[tuple[str, str], list[dict[str, Any]]]:
     har_path = Path(str(path))
     if not har_path.exists():
         raise Error(f"{method}: ENOENT: no such file or directory, open '{har_path}'")
@@ -4605,7 +4605,7 @@ def _load_har_entries(path: Any, *, method: str = "route_from_har") -> dict[tupl
     entries = har.get("log", {}).get("entries", [])
     if not isinstance(entries, list):
         raise Error("HAR file does not contain log.entries")
-    by_request: dict[tuple[str, str], dict[str, Any]] = {}
+    by_request: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -4619,7 +4619,7 @@ def _load_har_entries(path: Any, *, method: str = "route_from_har") -> dict[tupl
             if attachments:
                 entry = copy.deepcopy(entry)
                 entry["_rustwright_har_attachments"] = attachments
-            by_request[(method, url)] = entry
+            by_request.setdefault((method, url), []).append(entry)
     return by_request
 
 
@@ -4655,6 +4655,66 @@ def _har_response_parts(entry: dict[str, Any]) -> tuple[int, dict[str, str], byt
     return status, headers, body, mime_type or None
 
 
+def _har_post_data_bytes(entry: dict[str, Any]) -> Optional[bytes]:
+    post_data = entry["request"].get("postData")
+    if not isinstance(post_data, dict):
+        return None
+    attachment_name = str(post_data.get("_file") or "")
+    if attachment_name:
+        return entry.get("_rustwright_har_attachments", {}).get(attachment_name, b"")
+    text = str(post_data.get("text") or "")
+    if str(post_data.get("encoding") or "").lower() == "base64":
+        return base64.b64decode(text)
+    return text.encode("utf-8")
+
+
+def _har_multipart_boundary(headers: Iterable[tuple[str, str]]) -> Optional[bytes]:
+    for name, value in headers:
+        if name.lower() == "content-type":
+            if "multipart/form-data" not in value:
+                return None
+            match = re.match(r".*boundary=(.*)", value)
+            return match.group(1).encode("utf-8") if match and match.group(1) else None
+    return None
+
+
+def _har_find_entry(candidates: list[dict[str, Any]], request: Request) -> Optional[dict[str, Any]]:
+    request_headers = [(str(name), str(value)) for name, value in (request.headers or {}).items()]
+    post_data = request.post_data_buffer if (request.method or "GET").upper() == "POST" else None
+    matches: list[dict[str, Any]] = []
+    for candidate in candidates:
+        recorded = _har_post_data_bytes(candidate) if post_data is not None else None
+        if post_data is not None and recorded is not None and recorded != post_data:
+            # Multipart boundaries change between requests, so compare without them.
+            boundary = _har_multipart_boundary(request_headers)
+            recorded_headers = [
+                (str(header.get("name") or ""), str(header.get("value") or ""))
+                for header in candidate["request"].get("headers") or []
+                if isinstance(header, dict)
+            ]
+            recorded_boundary = _har_multipart_boundary(recorded_headers)
+            if (
+                boundary is None
+                or recorded_boundary is None
+                or post_data.replace(boundary, b"") != recorded.replace(recorded_boundary, b"")
+            ):
+                continue
+        matches.append(candidate)
+    if len(matches) <= 1:
+        return matches[0] if matches else None
+    wanted = {(name.lower(), value) for name, value in request_headers}
+
+    def matching_headers(candidate: dict[str, Any]) -> int:
+        return sum(
+            1
+            for header in candidate["request"].get("headers") or []
+            if isinstance(header, dict)
+            and (str(header.get("name") or "").lower(), str(header.get("value") or "")) in wanted
+        )
+
+    return max(matches, key=matching_headers)
+
+
 def _make_har_route_handler(
     har: Any,
     *,
@@ -4671,7 +4731,8 @@ def _make_har_route_handler(
     entries = _load_har_entries(har, method=method)
 
     def handler(route: "Route", request: Request) -> None:
-        entry = entries.get(((request.method or "GET").upper(), request.url))
+        candidates = entries.get(((request.method or "GET").upper(), request.url))
+        entry = _har_find_entry(candidates, request) if candidates else None
         if entry is None:
             if not_found_mode == "fallback":
                 route.continue_()
