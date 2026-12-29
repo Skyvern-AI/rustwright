@@ -58,6 +58,11 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- Python: `route_from_har` keeps every recording of a method and URL. A POST
+  gets the recording with the same body (multipart bodies match when only the
+  boundary differs), and among the recordings that fit, the one sharing the
+  most request headers, as in Playwright. A GraphQL or JSON-RPC app no longer
+  gets the last recorded answer for every query.
 - Frame navigation, reload and history traversal return `None` for a
   `data:` URL in Python. Timeout messages identify the method that timed out.
 - `networkidle` waits for pending child frame requests until they finish or
