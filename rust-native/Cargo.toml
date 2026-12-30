@@ -10,6 +10,11 @@ readme = "README.md"
 keywords = ["browser", "automation", "cdp", "chromium", "playwright"]
 categories = ["web-programming"]
 
+[features]
+default = ["telemetry", "tls"]
+telemetry = ["rustwright_core/telemetry"]
+tls = ["rustwright_core/tls"]
+
 [dependencies]
 rustwright_core = { package = "rustwright-core", path = "..", version = "0.3.3", default-features = false }
 serde = { version = "1.0.194", features = ["derive"] }

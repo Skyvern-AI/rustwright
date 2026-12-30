@@ -57,6 +57,7 @@ mod page_history;
 mod screenshot;
 mod selector;
 mod startup_timing;
+#[cfg(feature = "telemetry")]
 mod telemetry;
 #[cfg(any(feature = "python", test))]
 mod url_glob;
@@ -8109,6 +8110,16 @@ multiline-compatible = """4.5.6"""
         );
         // No query, empty path -> bare "/".
         assert_eq!(request_target("wss://connect.example.io"), "/");
+    }
+
+    #[cfg(not(feature = "tls"))]
+    #[tokio::test]
+    async fn secure_endpoint_without_the_tls_feature_names_the_feature() {
+        let error = CdpClient::connect("wss://connect.example.io")
+            .await
+            .err()
+            .expect("a build without TLS cannot connect");
+        assert!(error.to_string().contains("`tls` feature"), "{error}");
     }
 
     #[test]
@@ -32892,6 +32903,13 @@ impl CdpClient {
             CONNECT_DNS_RESOLUTION_COUNT.fetch_add(1, Ordering::SeqCst);
         }
 
+        #[cfg(not(feature = "tls"))]
+        if request.uri().scheme_str() == Some("wss") {
+            return Err(RwError::Message(
+                "wss:// endpoints need the `tls` feature of Rustwright".to_string(),
+            ));
+        }
+
         #[cfg(feature = "test-support")]
         if request.uri().scheme_str() == Some("wss") {
             if let Some(test_ca_pem) = test_ca_pem {
@@ -52320,6 +52338,7 @@ fn launch_chromium_with_options_cancellation(
                 let _ = close_browser_blocking(Arc::clone(&browser));
                 return Err(RwError::Message("browser launch was cancelled".to_string()));
             }
+            #[cfg(feature = "telemetry")]
             telemetry::record_engine_launched(&browser.runtime);
             Ok(browser)
         },

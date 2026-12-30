@@ -406,6 +406,12 @@ To opt out:
 export DISABLE_TELEMETRY=1   # or DO_NOT_TRACK=1
 ```
 
+A Rust program can also build without the code that sends the event:
+
+```bash
+cargo add rustwright --no-default-features --features tls
+```
+
 ## License
 
 [MIT](https://github.com/Skyvern-AI/rustwright/blob/main/LICENSE) © 2026 Ikonomos Inc (dba Skyvern)
