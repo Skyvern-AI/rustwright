@@ -44037,15 +44037,23 @@ async fn resolve_locator_session_with_frame_mode(
                     || state.iframe_sessions_ready.contains(&session_id)
             };
             if session_ready_for_refresh {
+                // A selector that enters a frame needs the tree, so a busy page may take all the
+                // time that is left. For any other selector a late tree only leaves the cache old.
+                let enters_frame = !leading_frame_chain(&spec).is_empty();
+                let refresh_timeout = if enters_frame {
+                    deadline.remaining()?
+                } else {
+                    Duration::from_millis(250)
+                };
                 if let Err(error) = ensure_frame_tree_session_after_reconcile(
                     &page,
                     &session_id,
                     deadline,
-                    Duration::from_millis(250),
+                    refresh_timeout,
                 )
                 .await
                 {
-                    if !leading_frame_chain(&spec).is_empty() {
+                    if enters_frame {
                         if attempt < LOCATOR_RESOLUTION_RERESOLVE_LIMIT
                             && EvaluationKind::EngineRead.can_retry(&error)
                         {
@@ -44115,7 +44123,7 @@ async fn resolve_locator_session_with_frame_mode(
                     &page,
                     &stale_session_id,
                     deadline,
-                    Duration::from_millis(250),
+                    deadline.remaining()?,
                 )
                 .await?;
             }

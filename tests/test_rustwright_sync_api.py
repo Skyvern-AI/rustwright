@@ -21604,6 +21604,35 @@ def test_frame_locator_scopes_locators_to_iframe_content(page):
     assert '<template shadowrootmode="open"><span>shadow</span></template>' in frame.content(include_shadow=True)
 
 
+def test_frame_lookup_waits_for_a_busy_page(page):
+    inside = page.frame_locator("iframe").locator("p")
+    lookups = [
+        lambda: inside.text_content(timeout=5_000) == "second",
+        lambda: inside.wait_for(timeout=5_000) is None,
+        lambda: expect(inside).to_have_text("second", timeout=5_000) is None,
+        lambda: inside.count() == 1,
+    ]
+    for lookup in lookups:
+        page.set_content('<iframe srcdoc="<p>first</p>"></iframe>')
+        assert inside.text_content() == "first"
+        # The new frame makes the known frame tree old, and the page answers nothing for a second.
+        page.evaluate(
+            """() => {
+              const frame = document.createElement('iframe');
+              frame.srcdoc = '<p>second</p>';
+              document.querySelector('iframe').replaceWith(frame);
+              setTimeout(() => {
+                window.busy = true;
+                const end = Date.now() + 1000;
+                while (Date.now() < end);
+              }, 200);
+            }"""
+        )
+        time.sleep(0.3)
+        assert lookup()
+        assert page.evaluate("window.busy") is True
+
+
 def test_frame_locator_actions_resolve_in_the_child_frame_realm(page):
     child = """
     <select id="color">
