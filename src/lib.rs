@@ -811,6 +811,10 @@ return new Promise(resolve => {
   ownerWindow.setTimeout(finish, 20);
 });
 "#;
+// `assertionReadonlyState` and its list of roles follow `getReadonly` of Playwright, and the
+// viewport assertion follows `InjectedScript.viewportRatio`. The three texts for an element that
+// cannot have the state are Playwright's (Apache-2.0, Copyright (c) Microsoft Corporation, see
+// LICENSE.playwright).
 const LOCATOR_ASSERTION_PROBE_TEMPLATE: &str = r#"
 const matcher = __MATCHER__;
 const normalizeAssertionText = normalize;
@@ -855,6 +859,17 @@ const assertionCheckedState = current => {
   if (aria === 'true') return { valid: true, checked: true, indeterminate: false };
   if (aria === 'mixed') return { valid: true, checked: false, indeterminate: true };
   return { valid: true, checked: false, indeterminate: false };
+};
+const ariaReadonlyRoles = new Set([
+  'checkbox', 'columnheader', 'combobox', 'grid', 'gridcell', 'listbox', 'radiogroup',
+  'rowheader', 'searchbox', 'slider', 'spinbutton', 'switch', 'textbox', 'treegrid',
+]);
+// Null for an element that can never be editable.
+const assertionReadonlyState = current => {
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(current.tagName)) return current.hasAttribute('readonly');
+  if (ariaReadonlyRoles.has(locatorRoleOf(current)))
+    return String(current.getAttribute('aria-readonly') || '').toLowerCase() === 'true';
+  return current.isContentEditable ? false : null;
 };
 const assertionAccessibleText = (current, kind) => {
   if (kind === 'accessible_name') return accessibleName(current);
@@ -932,6 +947,8 @@ const assertionTargetResult = () => {
 };
 const targetResult = assertionTargetResult();
 if (targetResult) return targetResult;
+// An element that cannot have the state fails the assertion and its negation at once.
+const unsupportedTarget = log => ({ passed: false, terminal: true, actual: null, log });
 
 let condition;
 let actual;
@@ -965,16 +982,21 @@ if (matcher.kind === 'text') {
   actual = visible(el);
   condition = !actual;
 } else if (matcher.kind === 'enabled' || matcher.kind === 'disabled') {
-  const disabled = disabledState(el);
+  const disabled = disabledState(controlOf(el));
   actual = matcher.kind === 'enabled' ? !disabled : disabled;
   condition = actual === matcher.expected;
 } else if (matcher.kind === 'editable') {
-  actual = !disabledState(el) && !el.readOnly &&
-    (el.isContentEditable || /^(INPUT|TEXTAREA)$/.test(el.tagName));
+  const control = controlOf(el);
+  const readonly = assertionReadonlyState(control);
+  if (readonly === null) return unsupportedTarget(
+    'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]'
+  );
+  actual = !readonly && !disabledState(control);
   condition = actual === matcher.expected;
 } else if (matcher.kind === 'checked') {
-  actual = assertionCheckedState(el);
-  condition = actual.valid && (matcher.indeterminate ? actual.indeterminate : actual.checked === matcher.checked);
+  actual = assertionCheckedState(controlOf(el));
+  if (!actual.valid) return unsupportedTarget('Not a checkbox or radio button');
+  condition = matcher.indeterminate ? actual.indeterminate : actual.checked === matcher.checked;
 } else if (matcher.kind === 'attached') {
   actual = { attached: true, count: matches.length };
   condition = matcher.expected;
@@ -987,13 +1009,16 @@ if (matcher.kind === 'text') {
     condition = actual.text === '';
   }
 } else if (matcher.kind === 'focused') {
-  actual = (el.ownerDocument || document).activeElement === el;
+  // A shadow root has its own active element. A document keeps one when another frame has the focus.
+  actual = el.getRootNode().activeElement === el && el.ownerDocument.hasFocus();
   condition = actual;
 } else if (matcher.kind === 'count') {
   actual = matches.length;
   condition = actual === matcher.expected;
 } else if (matcher.kind === 'value') {
-  actual = 'value' in el ? el.value : null;
+  const control = controlOf(el);
+  if (!/^(INPUT|TEXTAREA|SELECT)$/.test(control.tagName)) return unsupportedTarget('Not an input element');
+  actual = control.value;
   condition = matchesAssertionValue(matcher.expected, actual, false, false);
 } else if (matcher.kind === 'values') {
   const valid = el.tagName === 'SELECT' && !!el.multiple;
@@ -1042,14 +1067,19 @@ if (matcher.kind === 'text') {
   actual = el[String(matcher.name || '')];
   condition = assertionJsPropertyEqual(matcher.expected, actual);
 } else if (matcher.kind === 'viewport') {
-  const rect = el.getBoundingClientRect();
-  const left = Math.max(0, rect.left);
-  const top = Math.max(0, rect.top);
-  const right = Math.min(innerWidth, rect.right);
-  const bottom = Math.min(innerHeight, rect.bottom);
-  const visibleArea = Math.max(0, right - left) * Math.max(0, bottom - top);
-  actual = visibleArea / Math.max(1, rect.width * rect.height);
-  condition = actual > 0 && actual >= matcher.ratio;
+  // Unlike the box of the element, the observer sees when a parent with hidden overflow clips it.
+  return new Promise(resolve => {
+    const observer = new IntersectionObserver(entries => {
+      observer.disconnect();
+      const ratio = entries[0].intersectionRatio;
+      // The ratio is a division of rounded areas, so it can be a little below an exact fraction.
+      const inViewport = ratio > 0 && ratio > (matcher.ratio ?? 0) - 1e-9;
+      resolve({ passed: matcher.negated ? !inViewport : inViewport, actual: ratio, log: '' });
+    });
+    observer.observe(el);
+    // The observer reports with the next frame. A page with nothing to draw needs a reason for one.
+    requestAnimationFrame(() => {});
+  });
 }
 return { passed: matcher.negated ? !condition : condition, actual, log: '' };
 "#;
@@ -14927,6 +14957,49 @@ return this.dataset.mainWorldOverride === "observed";
                 "Runtime.callFunctionOn",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn assertion_finishes_its_first_look_after_a_short_timeout() {
+        let mut harness = navigation_test_harness(8);
+        let event_cursor = harness.page.browser.client.event_cursor();
+        start_page_frame_cache_tracking(&harness.page, event_cursor, "page-session");
+        let page = Arc::clone(&harness.page);
+        let assertion = assert_locator_for_page(
+            page,
+            json!({"kind": "role", "role": "button"}).to_string(),
+            0,
+            json!({"kind": "count", "expected": 1, "negated": false}).to_string(),
+            Duration::from_millis(1),
+            Duration::from_millis(10),
+        );
+        let responder = async move {
+            let population = harness.next_command("Page.getFrameTree").await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            harness.reply(
+                &population,
+                json!({"frameTree": {"frame": {"id": "main-frame", "url": "https://example.test/"}}}),
+            );
+            harness
+                .reply_serializer_install("page-session", None, "main-serializer")
+                .await;
+            let look = harness.next_command("Runtime.callFunctionOn").await;
+            harness.reply(
+                &look,
+                json!({"result": {"type": "object", "value": {
+                    "__rustwright_cdp_object__": 1,
+                    "entries": {"passed": true, "actual": 1, "log": ""}
+                }}}),
+            );
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(assertion, responder)
+        })
+        .await
+        .expect("the first look must finish");
+        let result: LocatorAssertionResult =
+            serde_json::from_str(&result.expect("the first look must be compared")).unwrap();
+        assert!(result.passed);
     }
 
     #[tokio::test]
@@ -46023,6 +46096,11 @@ async fn evaluate_locator_assertion_attempt(
     locator_assertion_result_from_wire(&wire_json)
 }
 
+/// The first look at the page may outlast the timeout of the assertion. A short timeout on a busy
+/// machine would otherwise end before anything was compared. This is the limit for that look when
+/// the page does not answer.
+const FIRST_ASSERTION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn assert_locator_for_page(
     page: Arc<PageInner>,
     locator_json: String,
@@ -46033,22 +46111,25 @@ async fn assert_locator_for_page(
 ) -> RwResult<String> {
     let probe_body = locator_assertion_probe_body(&matcher_json)?;
     let deadline = OperationDeadline::new(timeout.max(Duration::from_millis(1)));
+    let mut attempt_deadline = OperationDeadline::new(timeout.max(FIRST_ASSERTION_ATTEMPT_TIMEOUT));
     let mut last_result: Option<LocatorAssertionResult> = None;
 
     let error = loop {
         let attempt_page = Arc::clone(&page);
         let attempt_locator_json = locator_json.clone();
         let attempt_probe_body = probe_body.clone();
-        let current = run_locator_wait_retry_before(Arc::clone(&page), deadline, move |deadline| {
-            evaluate_locator_assertion_attempt(
-                Arc::clone(&attempt_page),
-                attempt_locator_json.clone(),
-                index,
-                attempt_probe_body.clone(),
-                deadline,
-            )
-        })
-        .await;
+        let current =
+            run_locator_wait_retry_before(Arc::clone(&page), attempt_deadline, move |deadline| {
+                evaluate_locator_assertion_attempt(
+                    Arc::clone(&attempt_page),
+                    attempt_locator_json.clone(),
+                    index,
+                    attempt_probe_body.clone(),
+                    deadline,
+                )
+            })
+            .await;
+        attempt_deadline = deadline;
 
         match current {
             Ok(result) if result.passed || result.terminal => {
@@ -46057,6 +46138,7 @@ async fn assert_locator_for_page(
             Ok(result) => last_result = Some(result),
             // Frame setup did not observe the target. Keep the last completed comparison.
             Err(RwError::FrameNotReady(_)) => {}
+            Err(RwError::Timeout(_)) => break locator_wait_timeout(deadline.timeout),
             Err(error) => break error,
         }
 
@@ -70718,7 +70800,19 @@ const CSS_ROLE: &str = r#"
   const locatorRoleOf = el => el && typeOf(el) === 1 ? (data(el).role ??= computeLocatorRoleOf(el)) : '';
 "#;
 
+// `editsText`, `buttonAround` and `controlOf` follow `InjectedScript.retarget` of Playwright, with
+// the same selectors (Apache-2.0, Copyright (c) Microsoft Corporation, see LICENSE.playwright).
 const CSS_DISABLED: &str = r#"
+  const editsText = el => el.isContentEditable || nativeMatch.call(el, 'input, textarea, select');
+  const buttonAround = el => editsText(el) ? el :
+    el.closest('button, [role=button], [role=checkbox], [role=radio]') || el;
+  // The element whose state counts for `el`: the button around it, or the control of its label.
+  const controlOf = el => {
+    const target = buttonAround(el);
+    if (target.isContentEditable || nativeMatch.call(target,
+        'a, input, textarea, button, select, option, optgroup, [role=link], [role=button], [role=checkbox], [role=radio]')) return target;
+    return target.closest('label')?.control || target;
+  };
   const ariaDisabledRoles = new Set('application button checkbox columnheader combobox composite grid gridcell group input link listbox menu menubar menuitem menuitemcheckbox menuitemradio option radio radiogroup row rowheader scrollbar searchbox select separator slider spinbutton switch tab tablist textbox toolbar tree treegrid treeitem'.split(' '));
   const disabledState = el => {
     if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(el.tagName) &&
@@ -71656,7 +71750,10 @@ impl LocatorTemplate {
                 (CSS_ACCESSIBILITY, ",normalize,referencedText,typeOf"),
                 (CSS_ROLE_ATTRIBUTES, ",headingLevel,booleanAttribute"),
                 (CSS_ROLE, ",locatorRoleOf"),
-                (CSS_DISABLED, ",disabledState,lightParent,shadow,slotOf"),
+                (
+                    CSS_DISABLED,
+                    ",disabledState,editsText,buttonAround,controlOf,lightParent,shadow,slotOf",
+                ),
                 (CSS_VISIBLE_FOR_ROLE, ",visibleForRole"),
                 (FULL_LOCATOR_START, ",regexFor"),
                 (

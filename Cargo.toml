@@ -12,7 +12,7 @@ keywords = ["browser", "automation", "cdp", "playwright", "chromium"]
 categories = ["web-programming"]
 # The crates.io package carries only the engine sources, not the bindings,
 # tests, or workflows of the whole repository.
-include = ["/src/**/*.rs", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/README.md", "/LICENSE", "/LICENSE.playwright", "/NOTICE.playwright"]
 
 [workspace]
 members = ["node", "capi", "rust-native", "agent"]

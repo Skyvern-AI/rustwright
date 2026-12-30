@@ -13936,6 +13936,84 @@ def test_expect_locator_assertion_boolean_option_truthiness(page):
     expect_locator_assertion_boolean_option_truthiness(page)
 
 
+def test_expect_rejects_elements_without_the_state(page):
+    page.set_content("<button>Go</button><div>Text</div>")
+    button = expect(page.locator("button"), timeout=250)
+    text = expect(page.locator("div"), timeout=250)
+
+    for check, message in (
+        (button.to_be_checked, "Not a checkbox or radio button"),
+        (button.not_to_be_checked, "Not a checkbox or radio button"),
+        (text.to_be_editable, "does not have a role allowing"),
+        (text.not_to_be_editable, "does not have a role allowing"),
+        (lambda: text.to_have_value(""), "Not an input element"),
+        (lambda: text.not_to_have_value("x"), "Not an input element"),
+    ):
+        with pytest.raises(AssertionError, match=message):
+            check()
+
+
+def test_expect_state_targets_match_playwright(page):
+    page.set_content(
+        """
+        <select id="select"><option>one</option></select>
+        <div id="switch" role="switch">Wifi</div>
+        <div id="readonly" role="combobox" aria-readonly="true"></div>
+        <label id="check-label">Subscribe <input type="checkbox" checked disabled></label>
+        <label id="text-label">Name <input value="Ada"></label>
+        <button disabled><span id="inside">Save</span></button>
+        <x-host></x-host>
+        <iframe srcdoc="<input>"></iframe>
+        <script>
+          document.querySelector('x-host').attachShadow({mode: 'open'}).innerHTML = '<input>';
+        </script>
+        """
+    )
+
+    expect(page.locator("#select")).to_be_editable()
+    expect(page.locator("#switch")).to_be_editable()
+    expect(page.locator("#readonly")).to_be_editable(editable=False)
+    expect(page.locator("#check-label")).to_be_checked()
+    expect(page.locator("#check-label")).to_be_disabled()
+    expect(page.locator("#text-label")).to_be_editable()
+    expect(page.locator("#text-label")).to_have_value("Ada")
+    expect(page.locator("#inside")).to_be_disabled()
+
+    shadow_input = page.locator("x-host input")
+    shadow_input.focus()
+    expect(shadow_input).to_be_focused()
+    frame_input = page.frame_locator("iframe").locator("input")
+    frame_input.focus()
+    expect(frame_input).to_be_focused()
+    shadow_input.focus()
+    expect(frame_input).not_to_be_focused()
+
+
+def test_expect_in_viewport_sees_clipping_parents(page):
+    page.set_content(
+        """
+        <div id="box" style="overflow: hidden; height: 50px">
+          <div id="shown" style="height: 50px">Shown</div>
+          <div id="half" style="height: 100px; margin-top: -25px">Half</div>
+          <div id="clipped" style="height: 50px">Clipped</div>
+        </div>
+        """
+    )
+
+    expect(page.locator("#shown")).to_be_in_viewport(ratio=1)
+    expect(page.locator("#half")).to_be_in_viewport(ratio=0.25)
+    expect(page.locator("#half")).not_to_be_in_viewport(ratio=0.5)
+    expect(page.locator("#clipped")).not_to_be_in_viewport()
+
+
+def test_expect_compares_once_after_a_short_timeout(page):
+    page.set_content("<button>Go</button>")
+
+    expect(page.locator("button")).to_be_visible(timeout=1)
+    with pytest.raises(AssertionError, match="got 'Go'"):
+        expect(page.locator("button")).to_have_text("Stop", timeout=1)
+
+
 def test_expect_locator_state_attribute_css_and_js_property(page):
     page.set_content(
         """

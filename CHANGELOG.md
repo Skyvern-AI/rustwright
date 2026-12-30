@@ -269,6 +269,13 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Python: `dispatch_event()` accepts handles such as `DataTransfer` and
   creates touch, pointer, focus, drag, wheel and device events. Its timeout
   covers both finding the element and dispatching the event.
+- Python: `to_be_checked()`, `to_be_editable()` and `to_have_value()` now fail
+  for an element that cannot have the state, even when negated.
+- Python: State assertions on a `<label>` check its control, and those inside a
+  button check the button. `to_be_editable()` accepts `<select>` and roles that
+  allow `aria-readonly`. `to_be_focused()` works in shadow roots and frames, and
+  `to_be_in_viewport()` sees when a parent clips the element.
+- Python: An assertion with a very short timeout still compares the page once.
 
 ## [0.3.3] - 2026-12-20
 
