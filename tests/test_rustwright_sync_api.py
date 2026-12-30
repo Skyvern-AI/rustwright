@@ -20196,6 +20196,45 @@ def test_native_label_role_image_names_match_playwright(page):
     native_label_role_image_names_match_playwright(page)
 
 
+def test_accessible_name_and_description_sources_match_playwright(page):
+    page.set_content(
+        """
+        <style>#before::before { content: "Save " } #after::after { content: "file" / "document" }</style>
+        <div id="plain">Plain</div>
+        <label id="label">Label</label>
+        <button id="before">all</button>
+        <button id="after">Open </button>
+        <button id="input">Every <input value="5" aria-label="Count"> minutes</button>
+        <button id="select">Every <select><option>one</option><option selected>two</option></select> days</button>
+        <button id="slider">At <span role="slider" aria-valuenow="7" aria-valuetext="seven">x</span></button>
+        <span id="first">First part</span>
+        <button id="labelled"><span aria-labelledby="first">not this</span> end</button>
+        <button id="title"><span title="Title inside"></span></button>
+        <button id="empty-description" aria-describedby="" title="A title">Go</button>
+        <button id="described" aria-describedby="before">Go</button>
+        <img id="decorative" alt="">
+        """
+    )
+
+    for selector, name in {
+        "#plain": "",
+        "#label": "",
+        "#before": "Save all",
+        "#after": "Open document",
+        "#input": "Every 5 minutes",
+        "#select": "Every two days",
+        "#slider": "At seven",
+        "#labelled": "First part end",
+        "#title": "Title inside",
+    }.items():
+        expect(page.locator(selector)).to_have_accessible_name(name)
+    assert page.get_by_role("button", name="Every 5 minutes", exact=True).get_attribute("id") == "input"
+    expect(page.locator("#empty-description")).to_have_accessible_description("")
+    expect(page.locator("#described")).to_have_accessible_description("Save all")
+    assert page.get_by_role("presentation").get_attribute("id") == "decorative"
+    expect(page.locator("#decorative")).to_have_role("presentation")
+
+
 def test_aria_owns_snapshot_structure_match_playwright(page):
     from benchmarks.automation_cases import aria_owns_snapshot_structure_match_playwright
 
