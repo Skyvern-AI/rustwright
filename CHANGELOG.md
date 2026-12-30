@@ -269,6 +269,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Python: `dispatch_event()` accepts handles such as `DataTransfer` and
   creates touch, pointer, focus, drag, wheel and device events. Its timeout
   covers both finding the element and dispatching the event.
+- Starting to listen to the console of a page no longer times out when another
+  page of the same browser closes at that moment.
 
 ## [0.3.3] - 2026-12-20
 
