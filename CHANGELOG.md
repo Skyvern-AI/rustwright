@@ -19,6 +19,9 @@ All notable user-facing changes to Rustwright are documented in this file.
   WebSocket routes expose `protocols`, and web errors expose `location`.
   Node also supports `browser.version()`, background pages, `page.content()`,
   and WebP screenshots.
+- Rust: `LaunchOptions` has a `stealth` option, on by default. Turn it off to
+  test your own pages in the browser as it is, with its own user agent,
+  `navigator.webdriver` and `window.chrome`.
 
 ### Changed
 

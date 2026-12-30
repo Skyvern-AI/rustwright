@@ -8322,6 +8322,15 @@ multiline-compatible = """4.5.6"""
             &["--no-startup-window".to_string()]
         ));
 
+        let mut plain_launch = LaunchOptions::default();
+        plain_launch.stealth = false;
+        let mut expected_plain_launch = expected_default.clone();
+        expected_plain_launch.remove(7);
+        assert_eq!(
+            chromium_effective_launch_args(&plain_launch),
+            expected_plain_launch
+        );
+
         let mut user_features = LaunchOptions::default();
         user_features.args = vec![
             "--disable-features=UserFeature,DialMediaRouteProvider".to_string(),
@@ -30252,6 +30261,10 @@ struct LaunchOptions {
     chromium_sandbox: bool,
     #[serde(default)]
     proxy: Option<ProxyOptions>,
+    /// Normalizes what a page can read about the browser, such as `navigator.webdriver`,
+    /// `window.chrome` and the user agent. Without it, a page sees the browser as it is.
+    #[serde(default = "default_true")]
+    stealth: bool,
 }
 
 fn parse_launch_options(json: &str) -> RwResult<LaunchOptions> {
@@ -30325,6 +30338,7 @@ impl Default for LaunchOptions {
             env: HashMap::new(),
             chromium_sandbox: false,
             proxy: None,
+            stealth: true,
         }
     }
 }
@@ -31165,6 +31179,8 @@ struct CdpRuntimeState {
     /// says in each answer if the navigation became a download, so no caller has to wait for
     /// a download event to know it.
     navigate_answer_names_download: bool,
+    /// The `stealth` launch option. A browser that Rustwright attached to has it on.
+    stealth: bool,
 }
 
 impl CdpRuntimeState {
@@ -31181,6 +31197,7 @@ impl CdpRuntimeState {
             history_readers: page_history::HistoryReaders::default(),
             attached_target_tx: None,
             navigate_answer_names_download: false,
+            stealth: true,
         }
     }
 
@@ -33234,6 +33251,19 @@ impl CdpClient {
         Ok(client)
     }
 
+    fn stealth(&self) -> bool {
+        self.runtime_state.lock().unwrap().stealth
+    }
+
+    /// The init script of each document, empty when the launch turned `stealth` off.
+    fn stealth_init_script(&self) -> &'static str {
+        if self.stealth() {
+            stealth_init_script()
+        } else {
+            ""
+        }
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
     }
@@ -34367,6 +34397,7 @@ impl BrowserInner {
                         .to_owned(),
                     user_agent_override: reply["userAgent"]
                         .as_str()
+                        .filter(|_| self.client.stealth())
                         .map(stealth_identity_override)
                         .unwrap_or(Value::Null),
                 })
@@ -48600,7 +48631,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         )
                         .await?;
                     let params = json!({
-                        "expression": stealth_init_script(),
+                        "expression": client.stealth_init_script(),
                         "userGesture": true,
                         "awaitPromise": false,
                         "returnByValue": true
@@ -52283,6 +52314,7 @@ fn launch_chromium_with_options_cancellation(
             return Err(error);
         }
     };
+    client.runtime_state.lock().unwrap().stealth = options.stealth;
     if let Err(error) = start_browser_auto_attach_cancelable(
         &runtime,
         Arc::clone(&client),
@@ -57726,7 +57758,7 @@ async fn initialize_new_page_session(
                 enqueue("Emulation.setUserAgentOverride", identity),
             ]
         });
-        let script = stealth_init_script();
+        let script = client.stealth_init_script();
         let scripts = [
             enqueue(
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -61795,6 +61827,9 @@ async fn install_stealth_defaults_with_version(
         .await?;
     }
 
+    if !browser.client.stealth() {
+        return Ok(());
+    }
     let stealth_init_script = stealth_init_script();
     try_join_all([
         browser.client.send(
@@ -61819,6 +61854,9 @@ async fn install_stealth_defaults_with_version(
 }
 
 async fn install_worker_stealth_defaults(client: &CdpClient, session_id: &str) -> RwResult<()> {
+    if !client.stealth() {
+        return Ok(());
+    }
     let worker_stealth_init_script = worker_stealth_init_script();
     client
         .send(
@@ -62718,6 +62756,9 @@ fn chromium_default_launch_args(options: &LaunchOptions) -> Vec<String> {
     if options.headless {
         default_args.push("--headless=new".to_string());
         default_args.push("--hide-scrollbars".to_string());
+    }
+    if !options.stealth {
+        default_args.retain(|arg| arg != "--disable-blink-features=AutomationControlled");
     }
     if !options.chromium_sandbox {
         default_args.push("--no-sandbox".to_string());

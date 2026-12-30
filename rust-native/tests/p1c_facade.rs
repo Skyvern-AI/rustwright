@@ -323,6 +323,34 @@ fn dialog_events_can_accept_alert_and_dismiss_confirm() {
 }
 
 #[test]
+fn launch_without_stealth_leaves_the_browser_as_it_is() {
+    if chromium().executable_path().is_none() {
+        eprintln!("skipping stealth option test: Chromium executable unavailable");
+        return;
+    }
+    for stealth in [true, false] {
+        let browser = chromium()
+            .launch(LaunchOptions::default().stealth(stealth))
+            .expect("launch browser");
+        let page = browser.new_page().expect("create page");
+        goto(&page, "data:text/html,<p>plain</p>");
+        assert_eq!(
+            evaluate(&page, "navigator.webdriver === true"),
+            Value::Bool(!stealth)
+        );
+        assert_eq!(
+            evaluate(&page, "typeof window.chrome === 'undefined'"),
+            Value::Bool(!stealth)
+        );
+        assert_eq!(
+            evaluate(&page, "navigator.userAgent.includes('Headless')"),
+            Value::Bool(!stealth)
+        );
+        browser.close().expect("close browser");
+    }
+}
+
+#[test]
 fn navigated_events_arrive_for_goto_and_back() {
     let Some(browser) = launch() else {
         return;
