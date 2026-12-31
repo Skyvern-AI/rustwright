@@ -5,6 +5,7 @@ use self::network::Document;
 pub(super) use self::watch::NavigationKind;
 use self::watch::Watch;
 use super::{cdp_frame_url, page_end_for_ids, PageEnd, RwError, RwResult, TargetClosedKind};
+use crate::network::record::{Handle, Owner, SessionKey};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
@@ -27,9 +28,12 @@ use LoadState::*;
 pub(super) struct Documents {
     pages: HashMap<String, PageDocuments>,
     sessions: HashMap<String, Session>,
+    next_generation: u64,
+    services: HashMap<String, Arc<Owner>>,
 }
 
 struct Session {
+    owner: Arc<Owner>,
     page: String,
     root: String,
     worker: bool,
@@ -45,26 +49,34 @@ pub(super) struct PageDocuments {
     pub root_id: Option<Arc<std::sync::Mutex<Option<String>>>>,
     pub decisions: HashMap<String, (String, String)>,
     stale_idle: HashSet<String>,
-    early: VecDeque<(String, String, Value)>,
+    pub(crate) history: VecDeque<Handle>,
+    retired: Vec<Handle>,
     requested: bool,
     initialized: bool,
     invalid_root: bool,
     pub main_frame: String,
     pub main_non_html: bool,
     frames: HashMap<String, FrameDocument>,
-    requests: HashMap<String, Request>,
-    records: HashMap<Arc<str>, Document>,
+    requests: HashMap<u64, Request>,
+    #[cfg(test)]
+    test_network: crate::network::record::NetworkStore,
+    #[cfg(test)]
+    test_seq: u64,
     watches: HashMap<u64, Watch>,
     next_watch: u64,
     idle: BTreeSet<(Instant, String)>,
     pub changed: Arc<Notify>,
+    defer_network_wake: bool,
     crashed: bool,
 }
 
 struct Request {
+    hop: Handle,
+    navigation: Option<Arc<Document>>,
     frame: String,
     session: String,
     excluded: bool,
+    counted: bool,
 }
 
 #[derive(Default)]
@@ -81,13 +93,17 @@ struct FrameDocument {
     changed_at: u64,
     url: Arc<OnceLock<String>>,
     // A replay can give us the loader before the request arrives.
-    loader: Arc<str>,
-    pending: Option<Arc<str>>,
+    current: Arc<Document>,
+    // The tree or a lifecycle event can identify a loader before frameNavigated.
+    navigation_confirmed: bool,
+    pending: Option<Arc<Document>>,
+    committing: Option<Arc<Document>>,
+    pending_source_ended: bool,
     pending_init: Option<String>,
     has_lifecycle: bool,
     fired: [bool; 4],
     counts: [u64; 4],
-    requests: HashSet<String>,
+    requests: HashSet<u64>,
     busy: usize,
     idle_at: Option<Instant>,
     self_idle: bool,
@@ -153,16 +169,36 @@ impl Documents {
                 return false;
             }
         }
-        let root: &str = if worker && root == docs.target {
-            &docs.main_frame
+        let root = if worker && root == docs.target {
+            docs.main_frame.clone()
         } else {
-            root
+            root.to_owned()
         };
+        self.next_generation += 1;
+        let owner = Arc::new(Owner {
+            key: SessionKey {
+                id: session.into(),
+                generation: self.next_generation,
+            },
+            page: page.into(),
+            frame: root.as_str().into(),
+            worker,
+            parent: self
+                .sessions
+                .get(page)
+                .filter(|_| page != session)
+                .map(|s| s.owner.clone()),
+            service_worker: None,
+        });
+        if !worker && page != session {
+            docs.transfer(&root, &owner.key);
+        }
         self.sessions.insert(
             session.into(),
             Session {
+                owner,
                 page: page.into(),
-                root: root.into(),
+                root,
                 worker,
                 network_enabled: false,
                 browser_resume: false,
@@ -173,7 +209,91 @@ impl Documents {
         true
     }
 
+    pub fn link_parent(&mut self, session: &str, parent: &str) {
+        let Some(owner) = self.sessions.get(parent).map(|s| s.owner.clone()) else {
+            return;
+        };
+        if let Some(source) = self.sessions.get_mut(session) {
+            if let Some(child) = Arc::get_mut(&mut source.owner) {
+                child.parent = Some(owner);
+            }
+        }
+    }
+
+    pub fn service(&mut self, session: &str, target: &str, context: Option<&str>) {
+        let key = (Arc::<str>::from(target), context.map(Arc::<str>::from));
+        if self
+            .services
+            .values()
+            .any(|owner| owner.service_worker.as_ref() == Some(&key))
+        {
+            return;
+        }
+        self.next_generation += 1;
+        self.services.insert(
+            session.into(),
+            Arc::new(Owner {
+                key: SessionKey {
+                    id: session.into(),
+                    generation: self.next_generation,
+                },
+                page: session.into(),
+                service_worker: Some(key),
+                ..Default::default()
+            }),
+        );
+    }
+
+    pub fn frame_session(&self, session: &str) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|s| !s.worker && session != s.page)
+    }
+
+    pub fn public_request(&self, session: &str, event: &Value) -> bool {
+        let Some(source) = self.sessions.get(session) else {
+            return false;
+        };
+        let Some(page) = self.pages.get(&source.page) else {
+            return false;
+        };
+        source.worker
+            || event["params"]["frameId"]
+                .as_str()
+                .is_some_and(|id| page.owns(id, session))
+    }
+
+    pub fn network_owner(&self, session: &str) -> Option<&Arc<Owner>> {
+        self.sessions
+            .get(session)
+            .map(|s| &s.owner)
+            .or_else(|| self.services.get(session))
+    }
+
+    pub fn ended_sessions(&self, event: &Value) -> Vec<String> {
+        let mut ended: Vec<_> = self
+            .pages
+            .iter()
+            .filter(|(id, page)| page_end_for_ids(id, &page.target, event).is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        ended.extend(
+            self.services
+                .iter()
+                .filter(|(_, owner)| owner.ended_by(event))
+                .map(|(session, _)| session.clone()),
+        );
+        ended
+    }
+
+    pub fn retired(&mut self, session: &str) -> Vec<Handle> {
+        self.registered(session)
+            .map(|(_, page)| std::mem::take(&mut page.retired))
+            .unwrap_or_default()
+    }
+
     pub fn remove(&mut self, session: &str) {
+        self.services.remove(session);
         if let Some(page) = self.pages.remove(session) {
             page.changed.notify_waiters();
             self.sessions.retain(|_, s| s.page != session);
@@ -192,14 +312,16 @@ impl Documents {
                     page.finish(&key, Instant::now());
                 }
             } else {
-                for record in page.records.values_mut().filter(|r| r.session == session) {
-                    record.source_ended = true;
-                }
-                let Some(f) = page.frames.get(&source.root).filter(|f| f.owner == session) else {
+                let Some(f) = page
+                    .frames
+                    .get_mut(&source.root)
+                    .filter(|f| f.owner == session)
+                else {
                     return;
                 };
-
-                if let Some(parent) = f.parent.as_ref().and_then(|p| page.frames.get(p)) {
+                f.pending_source_ended = f.pending.is_some();
+                let parent = f.parent.clone();
+                if let Some(parent) = parent.as_ref().and_then(|p| page.frames.get(p)) {
                     page.decisions
                         .insert(source.root, (session.into(), parent.owner.clone()));
                 }
@@ -293,6 +415,7 @@ impl Documents {
     }
 
     pub fn end_pages(&mut self, event: &Value) {
+        self.services.retain(|_, owner| !owner.ended_by(event));
         self.pages.retain(|id, p| {
             let Some(end) = page_end_for_ids(id, &p.target, event) else {
                 return true;
@@ -338,12 +461,10 @@ impl Documents {
         for r in page.requests.values_mut().filter(|r| r.frame == old) {
             r.frame = id.into();
         }
-        for r in page.records.values_mut().filter(|r| r.frame == old) {
-            r.frame = id.into();
-        }
         for s in self.sessions.values_mut() {
             if s.page == session && s.root == old {
                 s.root = id.into();
+                Arc::make_mut(&mut s.owner).frame = id.into();
             }
         }
         if let Some(at) = frame.idle_at {
@@ -402,6 +523,28 @@ impl Documents {
         }
     }
 
+    pub fn network_event(
+        &mut self,
+        seq: u64,
+        method: &str,
+        event: &Value,
+        hop: Handle,
+    ) -> Option<Arc<Notify>> {
+        if let Some((source, page)) = self.registered(string(event, "sessionId")) {
+            if hop.kind == Some("request") {
+                if page.history.len() == 100 {
+                    page.history.pop_front();
+                }
+                page.history.push_back(hop.clone());
+            }
+            page.defer_network_wake = true;
+            page.network(seq, method, event, source, Instant::now(), hop);
+            page.defer_network_wake = false;
+            return Some(page.changed.clone());
+        }
+        None
+    }
+
     pub fn push(&mut self, seq: u64, method: &str, event: &Value) {
         let session = string(event, "sessionId");
         let p = &event["params"];
@@ -412,9 +555,7 @@ impl Documents {
             return;
         };
         let now = Instant::now();
-        if method.starts_with("Network.") {
-            page.network(seq, method, event, source, now);
-        } else if !source.worker && page.owns(&source.root, session) {
+        if !source.worker && page.owns(&source.root, session) {
             page.apply(seq, method, p, source, session, now);
         }
     }
@@ -492,6 +633,22 @@ impl PageDocuments {
             return false;
         }
         self.decisions.remove(id);
+        if self.frames[id].owner != owner {
+            let frame = &self.frames[id];
+            let stale: Vec<_> = frame
+                .requests
+                .iter()
+                .copied()
+                .filter(|key| {
+                    let request = &self.requests[key];
+                    request.navigation.is_none() && request.session == frame.owner
+                })
+                .collect();
+            for key in stale {
+                self.retired.push(self.requests[&key].hop.clone());
+                self.finish(&key, Instant::now());
+            }
+        }
         if self.frames[id].owner != owner || self.frames[id].swapping || !self.frames[id].fired[0] {
             self.remove_children(id);
             let f = self.frames.get_mut(id).unwrap();
@@ -575,7 +732,7 @@ impl PageDocuments {
         f.idle_at = Some(at);
         let earliest = self.idle.first().is_none_or(|entry| at < entry.0);
         self.idle.insert((at, id.into()));
-        if earliest {
+        if earliest && !self.defer_network_wake {
             self.changed.notify_waiters();
         }
     }
@@ -614,7 +771,9 @@ impl PageDocuments {
             }
             if idle {
                 f.fire(NetworkIdle);
-                self.changed.notify_waiters();
+                if !self.defer_network_wake {
+                    self.changed.notify_waiters();
+                }
             } else {
                 f.fired[NetworkIdle as usize] = false;
             }
@@ -657,74 +816,81 @@ impl PageDocuments {
             self.detach(&child);
         }
         for request in doc.requests {
-            self.requests.remove(&request);
+            if let Some(hop) = self.requests.remove(&request).map(|r| r.hop) {
+                self.retired.push(hop);
+            }
         }
         for w in self.watches.values_mut().filter(|w| w.frame == id) {
             w.detached.get_or_insert(doc.counts);
         }
-        for key in doc.pending.iter().chain([&doc.loader]) {
-            if let Some(record) = self.records.get_mut(key) {
-                record.frame.clear();
-            }
-        }
-        self.release(doc.pending);
-        self.release(Some(doc.loader));
         self.changed.notify_waiters();
     }
 
-    fn release(&mut self, key: Option<Arc<str>>) {
-        if let Some(key) = key {
-            // The two remaining references are this one and the map key.
-            if Arc::strong_count(&key) == 2 && self.record(&key).is_some() {
-                self.records.remove(&key);
-            }
-        }
-    }
-
-    fn record(&self, key: &Arc<str>) -> Option<&Document> {
-        // A restore can reuse a loader while a watch still holds its old response.
-        let (epoch, doc) = self.records.get_key_value(key)?;
-        Arc::ptr_eq(epoch, key).then_some(doc)
-    }
-
     fn reset(&mut self, id: &str, loader: &str, cursor: u64, opened: bool, now: Instant) {
-        if self.frames[id].fired[0] {
-            self.remove_children(id);
-        }
-        self.stop_idle(id);
-        if self.stale_idle.remove(id) {
-            self.refresh_idle(id.into());
-        }
         let f = self.frames.get_mut(id).unwrap();
-        let matched = !opened && f.pending.as_deref() == Some(loader);
-        let current = if matched {
+        f.navigation_confirmed = false;
+        // B can commit after C has already become pending. Both remain live.
+        let matches_pending = f.pending.as_ref().is_some_and(|doc| doc.loader == loader);
+        let previous = f.committing.take();
+        f.current = if !opened && matches_pending {
             f.pending.take().unwrap()
         } else {
-            loader.into()
-        };
-        let old = std::mem::replace(&mut f.loader, current);
-        f.busy = 0;
-        f.requests.retain(|key| {
-            let active = matched && key.as_str() == loader;
-            if active || f.pending.as_deref() == Some(key.as_str()) {
-                f.busy += (!self.requests[key].excluded) as usize;
-                return true;
+            // The previous transfer can finish before the commit arrives.
+            let committing = previous.filter(|doc| doc.loader == loader).or_else(|| {
+                f.requests
+                    .iter()
+                    .filter_map(|key| self.requests[key].navigation.as_ref())
+                    .find(|doc| doc.loader == loader && !Arc::ptr_eq(doc, &f.current))
+                    .cloned()
+            });
+            if opened || (f.pending_source_ended && committing.is_none()) {
+                f.pending = None;
             }
-            self.requests.remove(key);
-            false
-        });
+            committing
+                .filter(|_| !opened)
+                .unwrap_or_else(|| Document::new(loader))
+        };
         f.changed_at = cursor;
         f.placeholder = None;
         f.takeover = false;
         f.fired[..3].fill(false);
         f.has_lifecycle = f.pending_init.as_deref() == Some(loader);
-        if f.has_lifecycle || f.pending_init.as_deref() != f.pending.as_deref() {
+        if f.has_lifecycle
+            || f.pending_init.as_deref() != f.pending.as_ref().map(|doc| doc.loader.as_str())
+        {
             f.pending_init = None;
         }
         f.fire(Commit);
-        self.release(Some(old));
-        self.start_idle(id, now);
+        if !f.self_idle {
+            self.start_idle(id, now);
+        }
         self.changed.notify_waiters();
+    }
+
+    fn commit_requests(&mut self, id: &str, now: Instant) {
+        self.stop_idle(id);
+        if self.stale_idle.remove(id) {
+            self.refresh_idle(id.into());
+        }
+        let f = self.frames.get_mut(id).unwrap();
+        f.navigation_confirmed = true;
+        f.busy = 0;
+        f.requests.retain(|key| {
+            let request = self.requests.get_mut(key).unwrap();
+            if let Some(doc) = &request.navigation {
+                let current = Arc::ptr_eq(doc, &f.current);
+                if current || f.pending.as_ref().is_some_and(|p| Arc::ptr_eq(doc, p)) {
+                    request.counted = current && !request.excluded;
+                    f.busy += request.counted as usize;
+                    return true;
+                }
+            }
+            if let Some(hop) = self.requests.remove(key).map(|r| r.hop) {
+                self.retired.push(hop);
+            }
+            false
+        });
+        self.start_idle(id, now);
     }
 
     fn evidence(
@@ -761,7 +927,7 @@ impl PageDocuments {
         let new_document = !known
             || opened
             || (restore && loader.is_empty())
-            || (!loader.is_empty() && f.loader.as_ref() != loader);
+            || (!loader.is_empty() && f.current.loader != loader);
         if id == self.main_frame {
             if let Some(mime) = frame.and_then(|f| f["mimeType"].as_str()) {
                 self.main_non_html = !matches!(mime, "" | "text/html" | "application/xhtml+xml");
@@ -769,22 +935,22 @@ impl PageDocuments {
                 self.main_non_html = false;
             }
         }
+        let commit = frame.is_some() && kind != "tree" && (new_document || !f.navigation_confirmed);
         if new_document {
             if !opened && (blank || url.as_deref().is_none_or(str::is_empty)) {
                 url = Some(
-                    self.records
-                        .get(loader)
-                        .and_then(Document::url)
-                        .unwrap_or(&f.target_url)
-                        .to_owned(),
+                    f.pending
+                        .iter()
+                        .chain(&f.committing)
+                        .find(|doc| doc.loader == loader)
+                        .and_then(|doc| doc.selected())
+                        .map(|hop| hop.url())
+                        .unwrap_or_else(|| f.target_url.clone()),
                 );
             }
-            // Only a real replacement can discard an unfinished transfer.
-            let abandoned = self.frames.get_mut(id).unwrap().pending.take_if(|key| {
-                (opened || key.as_ref() != loader)
-                    && self.records.get(&*key).is_some_and(|r| r.source_ended)
-            });
-            self.release(abandoned);
+            if commit && f.fired[0] {
+                self.remove_children(id);
+            }
             self.reset(id, loader, cursor, opened, now);
             let doc = self.frames.get_mut(id).unwrap();
             if !opened {
@@ -795,6 +961,9 @@ impl PageDocuments {
                 self.requested = false;
                 self.invalid_root = false;
             }
+        }
+        if commit {
+            self.commit_requests(id, now);
         }
         let doc = self.frames.get_mut(id).unwrap();
         if std::mem::take(&mut doc.takeover) {
@@ -818,7 +987,7 @@ impl PageDocuments {
         } else if new_document && (known || self.initialized) {
             self.publish(id, NewDocument, seq);
         }
-        new_document || restored
+        new_document || restored || commit
     }
 
     fn lifecycle(&mut self, id: &str, p: &Value, cursor: u64, now: Instant) -> bool {
@@ -833,7 +1002,7 @@ impl PageDocuments {
             || (!f.fired[0] && f.placeholder.is_none()))
             && self.evidence(id, loader, None, cursor, name, now);
         let doc = self.frames.get_mut(id).unwrap();
-        if doc.loader.as_ref() != loader {
+        if doc.current.loader != loader {
             if name == "init" {
                 doc.pending_init = Some(loader.into());
             }
@@ -871,6 +1040,7 @@ impl PageDocuments {
         if method == "Page.frameAttached" {
             let parent = string(p, "parentFrameId");
             if self.owns(parent, session) && self.take_over(id, parent, session) {
+                self.transfer(id, &source.owner.key);
                 self.frames.get_mut(id).unwrap().changed_at = seq + 1;
                 if !self.frames[id].fired[0] {
                     self.reset(id, "", seq + 1, false, now);
@@ -970,7 +1140,7 @@ impl PageDocuments {
             }
             "Page.frameNavigated" | "Page.documentOpened" => {
                 let loader = if method == "Page.documentOpened" {
-                    self.frames[id].loader.to_string()
+                    self.frames[id].current.loader.clone()
                 } else {
                     string(frame, "loaderId").into()
                 };
@@ -1015,6 +1185,7 @@ mod tests {
 
     fn emit(page: &mut PageDocuments, method: &str, p: Value, now: Instant) {
         let source = Session {
+            owner: Default::default(),
             page: "s".into(),
             root: "main".into(),
             worker: false,
@@ -1024,13 +1195,14 @@ mod tests {
             before_tree: None,
         };
         if method.starts_with("Network.") {
-            page.network(
-                1,
-                method,
-                &json!({"sessionId":"s","params":p}),
-                &source,
-                now,
-            );
+            page.test_seq += 1;
+            let event = json!({"sessionId":"s","method":method,"params":p});
+            if let Some(hop) = page
+                .test_network
+                .apply(page.test_seq, &event, &source.owner, true)
+            {
+                page.network(page.test_seq, method, &event, &source, now, hop);
+            }
         } else {
             page.apply(1, method, &p, &source, "s", now);
         }
@@ -1233,14 +1405,44 @@ mod tests {
         let first = p.watch(None, false).unwrap();
         let second = p.watch(None, false).unwrap();
         let now = Instant::now();
-        for (id, frame) in [("old", "main"), ("b", "main"), ("nested", "nested")] {
+        for (id, frame) in [
+            ("old", "main"),
+            ("b", "main"),
+            ("c", "main"),
+            ("nested", "nested"),
+        ] {
             let req = json!({"requestId":id, "loaderId":id, "type":"Document", "frameId":frame});
             emit(&mut p, "Network.requestWillBeSent", req, now);
         }
         navigate(&mut p, "main", now);
         assert_eq!(p.frames.len(), 1);
-        assert_eq!(p.requests.len(), 1);
-        assert!(p.requests.contains_key("b"));
+        assert_eq!(p.requests.len(), 2);
+        let frame = &p.frames["main"];
+        assert_eq!(frame.current.loader, "b");
+        assert_eq!(frame.pending.as_ref().unwrap().loader, "c");
+        assert_eq!(frame.busy, 1);
+        assert_eq!(p.retired.len(), 2);
+        emit(
+            &mut p,
+            "Network.responseReceived",
+            json!({"requestId":"b","response":{"status":201}}),
+            now,
+        );
+        assert_eq!(
+            p.outcome(first, 1, Commit, true)
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .navigation()
+                .unwrap()["status"],
+            201
+        );
+        emit(
+            &mut p,
+            "Network.loadingFinished",
+            json!({"requestId":"c"}),
+            now,
+        );
         assert!(p.watch(Some("child"), false).is_err());
         emit(
             &mut p,
@@ -1250,16 +1452,58 @@ mod tests {
         );
         p.advance(now + QUIET);
         assert!(idle(&p, "main"));
+        let selected = Arc::downgrade(&p.frames["main"].current);
         p.reset("main", "later", 3, false, now + QUIET);
         p.unwatch(first);
-        assert!(p.records.contains_key("b"));
+        assert!(selected.upgrade().is_some());
         p.unwatch(second);
-        assert!(p.records.is_empty());
+        assert!(selected.upgrade().is_none());
+
+        let mut p = page();
+        for id in ["b", "c"] {
+            emit(
+                &mut p,
+                "Network.requestWillBeSent",
+                json!({"requestId":id,"loaderId":id,"type":"Document","frameId":"main"}),
+                now,
+            );
+        }
+        emit(
+            &mut p,
+            "Network.responseReceived",
+            json!({"requestId":"b","response":{"status":404}}),
+            now,
+        );
+        emit(
+            &mut p,
+            "Network.loadingFinished",
+            json!({"requestId":"b"}),
+            now,
+        );
+        let watch = p.watch(None, false).unwrap();
+        lifecycle(&mut p, "commit", "b");
+        assert_eq!(p.frames["main"].busy, 1);
+        navigate(&mut p, "main", now);
+        assert_eq!(p.frames["main"].busy, 0);
+        p.advance(now + QUIET);
+        assert!(idle(&p, "main"));
+        assert_eq!(p.frames["main"].pending.as_ref().unwrap().loader, "c");
+        assert!(p
+            .goto_error(watch, 0, Some("b"), "")
+            .unwrap()
+            .unwrap()
+            .same(&p.frames["main"].current.selected().unwrap()));
     }
 
     #[test]
     fn child_navigation_revokes_parent_idle_until_detach() {
-        for request_first in [false, true] {
+        for (request_first, tree, detach) in [
+            (true, false, true),
+            (false, false, true),
+            (true, false, false),
+            (false, false, false),
+            (true, true, true),
+        ] {
             let mut p = page();
             let now = Instant::now();
             emit(
@@ -1271,6 +1515,12 @@ mod tests {
             let request = json!({"requestId":"slow","loaderId":"slow","frameId":"f","type":"Document","request":{"url":"https://example.test/slow"}});
             if request_first {
                 emit(&mut p, "Network.requestWillBeSent", request.clone(), now);
+            }
+            if tree {
+                p.seed_tree(
+                    &json!({"frame":{"id":"f","parentId":"main","loaderId":"empty","url":"about:blank"}}),
+                    "s", Some("main"), 2, 2, now,
+                );
             }
             for name in ["init", "commit", "DOMContentLoaded", "load"] {
                 emit(
@@ -1286,12 +1536,24 @@ mod tests {
             p.advance(now + QUIET);
             assert_eq!(p.frames["f"].busy, 1);
             assert!(!idle(&p, "f") && !idle(&p, "main"));
-            emit(
-                &mut p,
-                "Page.frameDetached",
-                json!({"frameId":"f","reason":"remove"}),
-                now + QUIET,
-            );
+            if detach {
+                emit(
+                    &mut p,
+                    "Page.frameDetached",
+                    json!({"frameId":"f","reason":"remove"}),
+                    now + QUIET,
+                );
+            } else {
+                emit(
+                    &mut p,
+                    "Network.loadingFinished",
+                    json!({"requestId":"slow"}),
+                    now + QUIET,
+                );
+                assert!(!idle(&p, "main"));
+                p.advance(now + QUIET + QUIET);
+                assert!(idle(&p, "f"));
+            }
             assert!(p.requests.is_empty() && idle(&p, "main"));
         }
         let mut p = page();
@@ -1317,19 +1579,108 @@ mod tests {
 
     #[test]
     fn swapped_frame_finishes_a_request_from_the_parent_session() {
-        let mut docs = Documents::default();
-        docs.register("s", "main");
-        let p = docs.page("s").unwrap();
-        p.seed("child", Some("main"), "c");
-        let req = json!({"frameId":"child","requestId":"r"});
-        emit(p, "Network.requestWillBeSent", req, Instant::now());
-        let swap = json!({"frameId":"child","reason":"swap"});
-        emit(p, "Page.frameDetached", swap, Instant::now());
-        assert_eq!(p.frames["child"].busy, 1);
-        docs.attach("s", "remote", "child", false, Some("main"));
-        let end = json!({"sessionId":"remote","params":{"requestId":"r"}});
-        docs.push(2, "Network.loadingFinished", &end);
-        assert_eq!(docs.pages["s"].frames["child"].busy, 0);
+        let mut log = crate::CdpEventLog::new();
+        log.documents.register("s", "main");
+        let page = log.documents.page("s").unwrap();
+        page.seed("main", None, "m");
+        page.seed("child", Some("main"), "c");
+        let mut request = json!({"frameId":"child","requestId":"r","loaderId":"r",
+            "type":"Document","request":{"url":"https://example.test/a"}});
+        log.push(json!({"sessionId":"s","method":"Network.requestWillBeSent","params":request}));
+        for (fetch, previous) in [("first", None), ("next", Some("first"))] {
+            log.push(json!({"sessionId":"s","method":"Fetch.requestPaused","params":{
+                "networkId":"r","requestId":fetch,"redirectedRequestId":previous,"request":{"postData":fetch}}}));
+        }
+        log.push(json!({"sessionId":"s","method":"Page.frameDetached","params":{"frameId":"child","reason":"swap"}}));
+        assert!(log
+            .documents
+            .attach("s", "remote", "child", false, Some("main")));
+        request["redirectResponse"] = json!({"status":302});
+        request["request"]["url"] = json!("https://example.test/b");
+        let seq = log.cursor();
+        log.push(
+            json!({"sessionId":"remote","method":"Network.requestWillBeSent","params":request}),
+        );
+        let selected = log.network_at(seq).unwrap();
+        assert_eq!(selected.native(0, 0).request_body.as_deref(), Some("next"));
+        assert!(log.documents.pages["s"].frames["child"]
+            .pending
+            .as_ref()
+            .unwrap()
+            .selected()
+            .unwrap()
+            .same(&selected));
+        assert_eq!(log.documents.pages["s"].frames["child"].busy, 1);
+        log.push(json!({"method":"Target.detachedFromTarget","params":{"sessionId":"remote"}}));
+        log.push(json!({"sessionId":"s","method":"Page.frameAttached","params":{"frameId":"child","parentFrameId":"main"}}));
+        assert_eq!(log.documents.pages["s"].frames["child"].busy, 1);
+        log.push(json!({"sessionId":"s","method":"Page.frameNavigated","params":{"frame":{"id":"child","parentId":"main","loaderId":"error","url":"about:blank"}}}));
+        let child = &log.documents.pages["s"].frames["child"];
+        assert_eq!(child.busy, 0);
+        assert!(child
+            .pending
+            .as_ref()
+            .unwrap()
+            .selected()
+            .unwrap()
+            .same(&selected));
+        log.push(json!({"sessionId":"s","method":"Network.responseReceived","params":{"requestId":"r","response":{"status":200}}}));
+        log.push(
+            json!({"sessionId":"s","method":"Network.loadingFinished","params":{"requestId":"r"}}),
+        );
+        assert_eq!(log.documents.pages["s"].frames["child"].busy, 0);
+        assert_eq!(selected.navigation().unwrap()["status"], 200);
+
+        request["requestId"] = json!("old-owner");
+        request["loaderId"] = json!("old-owner");
+        request["redirectResponse"] = Value::Null;
+        log.push(json!({"sessionId":"s","method":"Network.requestWillBeSent","params":request}));
+        assert!(log
+            .documents
+            .attach("s", "other", "child", false, Some("main")));
+        log.push(json!({"sessionId":"s","method":"Network.responseReceived","params":{"requestId":"old-owner","response":{"status":200}}}));
+        let seq = log.cursor();
+        for session in ["s", "other"] {
+            log.push(json!({"sessionId":session,"method":"Network.loadingFailed","params":{"requestId":"old-owner","errorText":"failed"}}));
+        }
+        assert_eq!(log.network_at(seq).unwrap().kind, Some("requestfailed"));
+        assert!(log.network_at(seq + 1).is_none());
+        assert_eq!(log.documents.pages["s"].frames["child"].busy, 0);
+        for (session, frame) in [("other", "child"), ("s", "main")] {
+            log.push(json!({"sessionId":session,"method":"Network.requestWillBeSent",
+                "params":{"frameId":frame,"requestId":"equal","loaderId":"equal","type":"Document","request":{"url":frame}}}));
+        }
+        let seq = log.cursor();
+        log.push(json!({"sessionId":"other","method":"Network.requestWillBeSent",
+            "params":{"frameId":"child","requestId":"image","loaderId":"error","type":"Image","request":{"url":"image"}}}));
+        let image = log.network_at(seq).unwrap();
+        log.push(json!({"method":"Target.detachedFromTarget","params":{"sessionId":"other"}}));
+        log.push(json!({"sessionId":"s","method":"Page.frameAttached","params":{"frameId":"child","parentFrameId":"main"}}));
+        assert_eq!(image.failure(u64::MAX).as_deref(), Some("net::ERR_ABORTED"));
+        for (session, frame, status) in [("s", "main", 201), ("s", "child", 202)] {
+            log.push(
+                json!({"sessionId":session,"method":"Network.responseReceived",
+                "params":{"requestId":"equal","loaderId":"equal","frameId":frame,"response":{"status":status}}}),
+            );
+            let doc = log.documents.pages["s"].frames[frame]
+                .pending
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                doc.selected().unwrap().navigation().unwrap()["status"],
+                status
+            );
+        }
+        assert_eq!(log.documents.pages["s"].requests.len(), 2);
+        log.push(json!({"sessionId":"s","method":"Network.loadingFinished","params":{"requestId":"equal"}}));
+        assert_eq!(log.documents.pages["s"].frames["child"].busy, 1);
+        let seq = log.cursor();
+        log.push(json!({"sessionId":"s","method":"Page.frameNavigated","params":{"frame":{"id":"main","loaderId":"next","url":"about:blank"}}}));
+        assert_eq!(log.network_at(seq).unwrap().kind, Some("requestfailed"));
+        let seq = log.cursor();
+        log.push(json!({"sessionId":"other","method":"Network.loadingFailed","params":{"requestId":"equal"}}));
+        assert!(log.network_at(seq).is_none());
+        assert!(log.documents.pages["s"].requests.is_empty());
     }
 
     #[test]
@@ -1403,9 +1754,10 @@ mod tests {
         let mut req = json!({"frameId":"main","requestId":"b","loaderId":"b","type":"Document","request":{"url":"data:,text"}});
         emit(&mut p, "Network.requestWillBeSent", req.clone(), now);
         navigate(&mut p, "main", now);
-        assert!(p.requests.is_empty() && p.records.is_empty());
+        assert!(p.requests.is_empty() && p.frames["main"].current.selected().is_none());
         assert!(p.frames["main"].pending.is_none());
         req["type"] = json!("Image");
+        req["requestId"] = json!("image");
         req["request"]["url"] = json!("https://example.test/image");
         emit(&mut p, "Network.requestWillBeSent", req.clone(), now);
         assert_eq!(p.frames["main"].busy, 1);

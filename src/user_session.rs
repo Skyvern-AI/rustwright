@@ -38,7 +38,7 @@ impl Command {
     // Called under the transport gate. Only the ambiguous protocol error needs
     // more work before the public operation can be published.
     fn record(&self, mut result: RwResult<Value>) {
-        let mut outcome = self.outcome.lock().unwrap();
+        let mut outcome = lock_unpoisoned(&self.outcome);
         if outcome.is_some() {
             return;
         }
@@ -504,7 +504,7 @@ impl UserSession {
     }
 
     fn end(&self, reason: End) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         if state.end.is_some() {
             return;
         }
@@ -525,10 +525,7 @@ impl UserSession {
         // Serialize local shutdown with transport dispatch, including reply delivery.
         let gate = client.retention_gate();
         let _guard = gate.lock_for_release();
-        client
-            .runtime_state
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&client.runtime_state)
             .users
             .remove(self, End::OwnerClosed);
     }

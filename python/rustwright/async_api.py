@@ -93,6 +93,10 @@ from .sync_api import (
     _EVENT_DISPATCH_OWNER,
     _EVENT_DISPATCH_REGISTRATION,
     _EVENT_DISPATCH_SEQUENCE,
+    _NETWORK_EVENTS,
+    _PAGE_OBSERVATION_EVENTS,
+    _NETWORK_DEADLINE,
+    _network_predicate,
     _is_ignorable_close_error,
     _validate_timeout_value,
     _sync_close_wait_deadline,
@@ -111,6 +115,7 @@ from .sync_api import (
     _normalize_wait_for_selector_state,
     _options_from_explicit_kwargs,
     _pause_call_location,
+    _network_payload,
     _response_from_payload,
     _translate_error,
     _write_har,
@@ -1551,7 +1556,30 @@ def _wrap_async_event_predicate(event: str, predicate: Any = None, owner: Any = 
 
     def wrapper(value: Any) -> bool:
         def call_predicate() -> Any:
-            return predicate(_wrap_async_event_value(event, value))
+            result = predicate(_wrap_async_event_value(event, value))
+            scope = _NETWORK_DEADLINE.get()
+            if not scope or not _should_await_callback_result(result):
+                return result
+
+            deadline = scope[0]
+
+            async def evaluate() -> Any:
+                with _network_predicate(deadline):
+                    return await result
+
+            async def bounded() -> Any:
+                task = asyncio.create_task(evaluate())
+                try:
+                    done, _ = await asyncio.wait([task], timeout=max(0, deadline - time.monotonic()))
+                    if not done:
+                        raise TimeoutError("Timeout exceeded while waiting for network event")
+                    return task.result()
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+
+            return evaluate() if deadline is None else bounded()
 
         return bool(_run_callback_on_owner_loop(owner_loop, call_predicate))
 
@@ -1573,6 +1601,10 @@ def _wrap_async_event_handler(owner: Any, event: str, handler: Any) -> Any:
 
     def wrapper(*args: Any) -> None:
         sync_owner = getattr(owner, "_sync", None)
+        dispatch = _EVENT_DISPATCH_SEQUENCE.get()
+        if event in _NETWORK_EVENTS and dispatch is not None:
+            # Context listeners share the page's registration and callback lifetime.
+            sync_owner = dispatch[0]
         dialog_claim = _EVENT_DIALOG_CLAIM.get() if event == "dialog" else None
         claim_released = False
 
@@ -1710,8 +1742,24 @@ def _wrap_async_event_handler(owner: Any, event: str, handler: Any) -> Any:
             state = defer() if callable(defer) else None
             callback_context = contextvars.copy_context()
 
+            # The stream may skip network events as soon as this envelope is acknowledged.
+            boundary = event in {"page", "framenavigated"} or (
+                event in _PAGE_OBSERVATION_EVENTS
+                and dispatch is not None
+                and (
+                    getattr(dispatch[0], "_event_pump_thread", None) is threading.current_thread()
+                    or getattr(dispatch[0], "_rustwright_async_event_pump_task", None) is not None
+                )
+            )
+            started = threading.Event() if boundary else None
+
             def run_on_loop() -> None:
-                callback_context.run(invoke_on_loop, object(), state)
+                try:
+                    callback_context.run(invoke_on_loop, object(), state)
+                finally:
+                    if started is not None:
+                        # Newly scheduled coroutine handlers get their first turn.
+                        loop.call_soon(started.set)
 
             try:
                 loop.call_soon_threadsafe(run_on_loop)
@@ -1722,6 +1770,9 @@ def _wrap_async_event_handler(owner: Any, event: str, handler: Any) -> Any:
                         release(state)
                 release_dialog_claim()
                 raise
+            if started is not None:
+                while loop.is_running() and not started.wait(0.05):
+                    pass
             return
 
         try:
@@ -3192,7 +3243,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
             else None
         )
         try:
-            payload = json.loads(
+            payload = _network_payload(
                 await _await_native_method(
                     "Page.goto",
                     self._sync._core.goto_async(

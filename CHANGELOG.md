@@ -22,6 +22,11 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Changed
 
+- Python response events now arrive as soon as Chrome reports the response.
+  Header methods wait for full headers, including cookies, while `headers`
+  stays available immediately.
+- Python request timing now includes the end of the transfer, and
+  `request.sizes()` reports transferred bytes even after you read a compressed body.
 - Role selectors and ARIA snapshots now agree on mixed-case roles, labels,
   table headers, and control states. Python's `get_by_role()` also accepts
   `description=` to filter by accessible description. When password masking is
@@ -65,6 +70,13 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- In Python, a routed request exposes its headers immediately and reports the
+  browser's final headers once they arrive. Repeated `Cookie` fields now use
+  a semicolon and a space between cookie pairs.
+- In Python, `headers_array()` preserves the order, spelling and repeated
+  values the browser reports for requests and responses. `response.http_version()`
+  returns `HTTP/1.1` for a missing version or `http/1.1`, `HTTP/2.0` for `h2`,
+  and the browser's value for other protocols, including `h3`.
 - In Python, closing a persistent context no longer clears the cookies, storage
   or permissions saved in your user data folder. Closing the default context
   of a browser connected over CDP disconnects Rustwright and leaves the
