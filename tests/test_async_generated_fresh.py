@@ -80,7 +80,7 @@ def test_only_restartable_waits_use_sliced_runner() -> None:
         assert set(methods).isdisjoint(wait_names)
         assert set(methods) <= set(GENERATED_METHODS[class_name])
 
-    # Include handwritten fallbacks, such as Page.click and Locator.drag_to.
+    # Include handwritten methods such as Locator.drag_to.
     for source in (ASYNC_API, GENERATED_API):
         tree = ast.parse(source.read_text(encoding="utf-8"))
         for class_node in tree.body:
@@ -166,7 +166,8 @@ def test_async_mutation_yields_and_cancellation_does_not_retry(cancel_at, monkey
                 sync_api._call(events.append, "cleanup")
 
         class SyncLocator:
-            def click(self, **kwargs):
+            def press(self, key, **kwargs):
+                assert key == "Enter"
                 calls.append((threading.get_ident(), kwargs["timeout"]))
                 loop.call_soon_threadsafe(entered.set)
                 try:
@@ -183,7 +184,7 @@ def test_async_mutation_yields_and_cancellation_does_not_retry(cancel_at, monkey
                 finally:
                     finished.set()
 
-        task = asyncio.create_task(async_api.AsyncLocator(SyncLocator()).click(timeout=30000))
+        task = asyncio.create_task(async_api.AsyncLocator(SyncLocator()).press("Enter", timeout=30000))
         try:
             await asyncio.wait_for(entered.wait(), timeout=1)
             assert not task.done()
