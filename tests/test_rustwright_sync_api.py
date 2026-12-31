@@ -3480,7 +3480,7 @@ def test_chromium_connect_over_cdp_wss_rejects_incomplete_upgrade_response(
         launched.close()
 
 
-def test_chromium_connect_over_cdp_adopts_default_context_pages_and_disconnects_only(playwright):
+def test_chromium_connect_over_cdp_adopts_default_context_pages_and_disconnects_only(playwright, http_server):
     source = playwright.chromium.launch_persistent_context("", headless=True)
     launched = source.browser
     connected = None
@@ -3498,7 +3498,38 @@ def test_chromium_connect_over_cdp_adopts_default_context_pages_and_disconnects_
         adopted = next(page for page in context.pages if page.url == launched_page.url)
         assert adopted.title() == "Origin CDP Page"
 
+        default_page = next(page for page in context.pages if page.url == "about:blank")
+        default_page.goto(f"{http_server}/page")
+        default_page.evaluate("""() => {
+            document.cookie = 'saved=login; path=/';
+            localStorage.setItem('saved', 'value');
+        }""")
+        with playwright.chromium.connect_over_cdp(launched._ws_endpoint) as second:
+            second_context = second.contexts[0]
+            second_page = next(page for page in second_context.pages if page.url == default_page.url)
+            events = []
+            second_page.route("**/never", lambda route: route.abort())
+            second_page.on("crash", lambda: events.append("crash"))
+            second_page.on("close", lambda: events.append("page"))
+            second_context.on("close", lambda: events.append("close"))
+            second.on("disconnected", lambda: events.append("disconnected"))
+            second_context.close(reason="done")
+            assert second_context.is_closed()
+            assert second_page.is_closed()
+            assert not second.is_connected()
+            second_context.close()
+        assert events == ["page", "close", "disconnected"]
+        assert not default_page.is_closed()
+        assert default_page.evaluate("document.cookie") == "saved=login"
+        assert default_page.evaluate("localStorage.getItem('saved')") == "value"
+        response = default_page.goto(f"{http_server}/json")
+        assert response is not None and response.status == 201
+        assert default_page.url == f"{http_server}/json"
+
         connected.close()
+        context.close()
+        assert context.is_closed()
+        assert adopted.is_closed()
         connected = None
         assert launched.is_connected()
         assert launched_page.title() == "Origin CDP Page"
@@ -26026,6 +26057,7 @@ def test_owned_page_purges_storage_and_service_workers_before_native_close(monke
         class Context:
             _core = None
             _browser = object()
+            _clear_default_context_on_close = True
             _storage_state_origins = set()
             _rustwright_sync_close_state = "open"
 
@@ -35386,13 +35418,13 @@ def test_async_persistent_context_and_browser_concurrent_close_share_one_path(tm
             )
             browser = context.browser
             assert browser is not None
-            original_cleanup = context._sync._cleanup_default_context_state
+            original_dispose = context._sync.request.dispose
 
-            def slow_default_context_cleanup() -> None:
+            def slow_dispose() -> None:
                 time.sleep(0.2)
-                original_cleanup()
+                original_dispose()
 
-            context._sync._cleanup_default_context_state = slow_default_context_cleanup
+            context._sync.request.dispose = slow_dispose
 
             await asyncio.wait_for(
                 asyncio.gather(context.close(), browser.close()),
@@ -35406,13 +35438,13 @@ def test_async_persistent_context_and_browser_concurrent_close_share_one_path(tm
     asyncio.run(run())
 
 
-def test_async_persistent_context_har_close_writes_har_and_cleans_profile_state(
+def test_async_persistent_context_har_close_writes_har_and_preserves_profile_state(
     http_server, tmp_path: Path
 ):
     async def run() -> None:
         from playwright.async_api import async_playwright
 
-        profile = tmp_path / "persistent-har-cleanup-profile"
+        profile = tmp_path / "persistent-har-profile"
         har_path = tmp_path / "persistent-close.har"
         origin = str(http_server)
 
@@ -35425,10 +35457,13 @@ def test_async_persistent_context_har_close_writes_har_and_cleans_profile_state(
             page = context.pages[0]
             await page.goto(f"{origin}/page")
             await context.add_cookies(
-                [{"name": "persistent", "value": "remove-me", "url": origin}]
+                [
+                    {"name": "persistent", "value": "saved", "url": origin, "expires": int(time.time()) + 86400},
+                    {"name": "session", "value": "temporary", "url": origin},
+                ]
             )
             await context.grant_permissions(["geolocation"], origin=origin)
-            await page.evaluate("localStorage.setItem('persistent', 'remove-me')")
+            await page.evaluate("localStorage.setItem('persistent', 'saved')")
             await context.close()
 
             assert har_path.is_file()
@@ -35439,8 +35474,10 @@ def test_async_persistent_context_har_close_writes_har_and_cleans_profile_state(
             try:
                 reopened_page = reopened.pages[0]
                 await reopened_page.goto(f"{origin}/page")
-                assert await reopened.cookies(origin) == []
-                assert await reopened_page.evaluate("localStorage.getItem('persistent')") is None
+                cookies = {cookie["name"]: cookie["value"] for cookie in await reopened.cookies(origin)}
+                assert cookies["persistent"] == "saved"
+                assert "session" not in cookies
+                assert await reopened_page.evaluate("localStorage.getItem('persistent')") == "saved"
                 assert (
                     await reopened_page.evaluate(
                         "navigator.permissions.query({name: 'geolocation'}).then(result => result.state)"
