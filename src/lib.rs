@@ -46,7 +46,13 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream};
 
+#[cfg(any(feature = "python", test))]
+mod api_request;
 mod aria;
+mod cookies;
+use cookies::{
+    cdp_cookie_params, cookie_for_clear, cookie_matches_urls, playwright_cookie_from_cdp,
+};
 mod delivery;
 mod document;
 mod document_state;
@@ -636,13 +642,13 @@ const ACTION_DISPATCH_TOKEN_BYTES: usize = 32;
 const ACTION_DISPATCH_OPTION_LIST_CHANGED_MARKER: &str =
     "__rustwright_action_dispatch_not_started__: option list changed";
 #[cfg(unix)]
-fn fill_action_dispatch_random(bytes: &mut [u8]) -> RwResult<()> {
+fn fill_random(bytes: &mut [u8]) -> RwResult<()> {
     fs::File::open("/dev/urandom")?.read_exact(bytes)?;
     Ok(())
 }
 
 #[cfg(windows)]
-fn fill_action_dispatch_random(bytes: &mut [u8]) -> RwResult<()> {
+fn fill_random(bytes: &mut [u8]) -> RwResult<()> {
     #[link(name = "bcrypt")]
     extern "system" {
         #[link_name = "BCryptGenRandom"]
@@ -656,7 +662,7 @@ fn fill_action_dispatch_random(bytes: &mut [u8]) -> RwResult<()> {
 
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     let buffer_len = u32::try_from(bytes.len())
-        .map_err(|_| RwError::Message("action dispatch token buffer is too large".to_string()))?;
+        .map_err(|_| RwError::Message("random byte buffer is too large".to_string()))?;
     let status = unsafe {
         bcrypt_gen_random(
             std::ptr::null_mut(),
@@ -669,21 +675,21 @@ fn fill_action_dispatch_random(bytes: &mut [u8]) -> RwResult<()> {
         Ok(())
     } else {
         Err(RwError::Message(format!(
-            "secure action dispatch token generation failed with NTSTATUS {status:#x}"
+            "secure random byte generation failed with NTSTATUS {status:#x}"
         )))
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn fill_action_dispatch_random(_bytes: &mut [u8]) -> RwResult<()> {
+fn fill_random(_bytes: &mut [u8]) -> RwResult<()> {
     Err(RwError::Message(
-        "secure action dispatch token generation is unavailable on this platform".to_string(),
+        "secure random byte generation is unavailable on this platform".to_string(),
     ))
 }
 
 fn new_action_dispatch_token() -> RwResult<String> {
     let mut bytes = [0_u8; ACTION_DISPATCH_TOKEN_BYTES];
-    fill_action_dispatch_random(&mut bytes)?;
+    fill_random(&mut bytes)?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 // Closed set of structured errors carried across the Python FFI boundary. Each
@@ -13617,183 +13623,6 @@ multiline-compatible = """4.5.6"""
         assert!(frames.upgrade().is_none());
         assert!(state.pages[0].page.upgrade().is_none());
         assert!(!state.pages[0].is_closed());
-    }
-
-    #[test]
-    fn cookie_projection_returns_only_playwright_fields() {
-        let mut raw = json!({
-            "name": "sid", "value": "one", "domain": "example.test", "path": "/",
-            "expires": -1, "httpOnly": true, "secure": true, "size": 6, "session": true
-        });
-        let mut expected = json!({
-            "name": "sid", "value": "one", "domain": "example.test", "path": "/",
-            "expires": -1, "httpOnly": true, "secure": true, "sameSite": "Lax"
-        });
-        assert_eq!(playwright_cookie_from_cdp(&raw), expected);
-        raw["sameSite"] = json!("None");
-        raw["partitionKey"] = json!({
-            "topLevelSite": "https://example.test", "hasCrossSiteAncestor": false
-        });
-        expected["sameSite"] = json!("None");
-        expected["partitionKey"] = json!("https://example.test");
-        expected["_crHasCrossSiteAncestor"] = json!(false);
-        assert_eq!(playwright_cookie_from_cdp(&raw), expected);
-        let restored = cdp_cookie_param(0, &playwright_cookie_from_cdp(&raw)).unwrap();
-        assert_eq!(restored["partitionKey"], raw["partitionKey"]);
-        let expired = cdp_cookie_param(0, &cookie_for_clear(&raw)).unwrap();
-        assert_eq!(expired["partitionKey"], raw["partitionKey"]);
-    }
-
-    /// The URL filter of `cookies(urls)` has the rules of `filterCookies` of Playwright 1.65.
-    #[test]
-    fn cookie_url_filter_has_the_rules_of_playwright() {
-        let cookie = |domain: &str, path: &str, secure: bool| json!({ "domain": domain, "path": path, "secure": secure });
-        // With no URL, each cookie matches.
-        assert!(cookie_matches_urls(
-            &cookie("example.test", "/app", true),
-            &[]
-        ));
-        for (domain, path, secure, url, expected) in [
-            // A domain with no leading dot is a host-only cookie.
-            ("example.test", "/", false, "http://example.test/", true),
-            (
-                "example.test",
-                "/",
-                false,
-                "http://sub.example.test/",
-                false,
-            ),
-            (
-                ".example.test",
-                "/",
-                false,
-                "http://sub.example.test/",
-                true,
-            ),
-            (".example.test", "/", false, "http://example.test/", true),
-            (
-                ".example.test",
-                "/",
-                false,
-                "http://badexample.test/",
-                false,
-            ),
-            // A cookie path matches whole path segments.
-            (
-                "example.test",
-                "/app",
-                false,
-                "http://example.test/app",
-                true,
-            ),
-            (
-                "example.test",
-                "/app",
-                false,
-                "http://example.test/app/page",
-                true,
-            ),
-            (
-                "example.test",
-                "/app",
-                false,
-                "http://example.test/apple",
-                false,
-            ),
-            (
-                "example.test",
-                "/app/",
-                false,
-                "http://example.test/app/page",
-                true,
-            ),
-            (
-                "example.test",
-                "/app/",
-                false,
-                "http://example.test/app",
-                false,
-            ),
-            // A secure cookie needs HTTPS, except on a local host.
-            ("example.test", "/", true, "http://example.test/", false),
-            ("example.test", "/", true, "https://example.test/", true),
-            ("localhost", "/", true, "http://localhost:8080/", true),
-            ("127.0.0.1", "/", true, "http://127.0.0.1:8080/", true),
-            ("[::1]", "/", true, "http://[::1]:8080/", true),
-        ] {
-            let urls = [reqwest::Url::parse(url).unwrap()];
-            assert_eq!(
-                cookie_matches_urls(&cookie(domain, path, secure), &urls),
-                expected,
-                "cookie {domain} {path} secure={secure} for {url}"
-            );
-        }
-        // One matching URL of the list is enough.
-        let urls = ["http://other.test/", "http://example.test/"]
-            .map(|url| reqwest::Url::parse(url).unwrap());
-        assert!(cookie_matches_urls(
-            &cookie("example.test", "/", false),
-            &urls
-        ));
-    }
-
-    /// `add_cookies` converts a cookie as `rewriteCookies` of Playwright 1.66 does, with the
-    /// same messages.
-    #[test]
-    fn add_cookies_converts_a_cookie_as_playwright_does() {
-        let from_url = cdp_cookie_param(
-            0,
-            &json!({ "name": "session", "value": "one", "url": "https://example.test/app/index.html" }),
-        )
-        .unwrap();
-        assert_eq!(from_url["domain"], "example.test");
-        assert_eq!(from_url["path"], "/app");
-        assert_eq!(from_url["secure"], true);
-        let top = cdp_cookie_param(
-            0,
-            &json!({ "name": "a", "value": "b", "url": "http://example.test" }),
-        )
-        .unwrap();
-        assert_eq!(top["path"], "/");
-        assert_eq!(top["secure"], false);
-        let pair = cdp_cookie_param(
-            0,
-            &json!({ "name": "a", "value": "b", "domain": ".example.test", "path": "/app", "expires": -1 }),
-        )
-        .unwrap();
-        assert_eq!(pair["domain"], ".example.test");
-        assert_eq!(pair["path"], "/app");
-        assert!(pair.get("secure").is_none() && pair.get("url").is_none());
-
-        for (cookie, message) in [
-            (
-                json!({ "name": "a", "value": "b" }),
-                "Cookie should have a url or a domain/path pair",
-            ),
-            (
-                json!({ "name": "a", "value": "b", "url": "http://example.test", "domain": "example.test" }),
-                "Cookie should have either url or domain",
-            ),
-            (
-                json!({ "name": "a", "value": "b", "url": "http://example.test", "path": "/" }),
-                "Cookie should have either url or path",
-            ),
-            (
-                json!({ "name": "a", "value": "b", "domain": "example.test", "path": "/", "expires": -2 }),
-                "Cookie should have a valid expires",
-            ),
-            (
-                json!({ "name": "a", "value": "b", "url": "about:blank" }),
-                "Blank page can not have cookie \"a\"",
-            ),
-            (
-                json!({ "name": "a", "value": 1, "url": "http://example.test" }),
-                "cookies[0].value: expected string, got number",
-            ),
-        ] {
-            let error = cdp_cookie_param(0, &cookie).unwrap_err();
-            assert!(error.to_string().contains(message), "{cookie}: {error}");
-        }
     }
 
     fn navigation_test_harness(event_capacity: usize) -> NavigationTestHarness {
@@ -29822,28 +29651,46 @@ const CDP_WRITE_SETTLE_TIMEOUT: Duration = Duration::from_millis(250);
 /// deadline expires, the writer claims it just before touching the socket.
 /// Exactly one of them wins, which is what lets a timed-out command be reported
 /// as definitely-not-written instead of maybe-not-written.
-struct CdpWriteState(AtomicU8);
+struct CdpWriteState {
+    phase: AtomicU8,
+    cancelled: Option<Arc<AtomicBool>>,
+}
 
 impl CdpWriteState {
     fn new() -> Self {
-        Self(AtomicU8::new(CDP_WRITE_QUEUED))
+        Self {
+            phase: AtomicU8::new(CDP_WRITE_QUEUED),
+            cancelled: None,
+        }
     }
 
     /// Claims the command for writing. `false` means the sender abandoned it
     /// first and the writer must skip it.
     fn begin_write(&self) -> bool {
-        self.0
+        let claimed = self
+            .phase
             .compare_exchange(
                 CDP_WRITE_QUEUED,
                 CDP_WRITE_WRITING,
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             )
-            .is_ok()
+            .is_ok();
+        // Cancellation can precede the next poll of the task waiting for the reply.
+        if claimed
+            && self
+                .cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            self.phase.store(CDP_WRITE_ABANDONED, Ordering::SeqCst);
+            return false;
+        }
+        claimed
     }
 
     fn finish(&self, written: bool) {
-        self.0.store(
+        self.phase.store(
             if written {
                 CDP_WRITE_WRITTEN
             } else {
@@ -29856,7 +29703,7 @@ impl CdpWriteState {
     /// Cancels a command the writer has not started. `false` means it is too
     /// late — the writer already owns it.
     fn abandon(&self) -> bool {
-        self.0
+        self.phase
             .compare_exchange(
                 CDP_WRITE_QUEUED,
                 CDP_WRITE_ABANDONED,
@@ -29867,7 +29714,7 @@ impl CdpWriteState {
     }
 
     fn load(&self) -> u8 {
-        self.0.load(Ordering::SeqCst)
+        self.phase.load(Ordering::SeqCst)
     }
 }
 
@@ -38018,6 +37865,26 @@ struct PyBackgroundPageEventWaiter {
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyBrowser {
+    fn on_disconnect(&self, callback: Py<PyAny>) {
+        let mut alive = self.inner.client.alive_tx.subscribe();
+        self.inner.runtime.spawn(async move {
+            let connected = *alive.borrow_and_update();
+            if connected && alive.changed().await.is_err() {
+                return;
+            }
+            tokio::task::spawn_blocking(move || {
+                let Some(_activity) = PythonSettlementActivity::begin() else {
+                    return;
+                };
+                let _ = Python::try_attach(|py| {
+                    if let Err(err) = callback.call0(py) {
+                        err.write_unraisable(py, Some(callback.bind(py)));
+                    }
+                });
+            });
+        });
+    }
+
     fn default_context(&self) -> PyBrowserContext {
         PyBrowserContext {
             inner: ContextInner::default_for_browser(&self.inner),
@@ -38327,6 +38194,31 @@ impl PyBrowserContext {
                 timeout_ms,
                 playwright_cookie_from_cdp,
             )
+            .map_err(py_err)
+    }
+
+    fn cookie_header(
+        &self,
+        py: Python<'_>,
+        url: &str,
+        timeout_ms: f64,
+        cancel: PyRef<'_, PyRustCancelToken>,
+    ) -> PyResult<Option<String>> {
+        let token = cancel.token.clone();
+        py.detach(|| self.inner.cookie_header(url, timeout_ms, &token))
+            .map_err(py_err)
+    }
+
+    fn store_cookies(
+        &self,
+        py: Python<'_>,
+        url: &str,
+        headers: Vec<String>,
+        timeout_ms: f64,
+        cancel: PyRef<'_, PyRustCancelToken>,
+    ) -> PyResult<()> {
+        let token = cancel.token.clone();
+        py.detach(|| self.inner.store_cookies(url, &headers, timeout_ms, &token))
             .map_err(py_err)
     }
 
@@ -53238,15 +53130,34 @@ impl ContextInner {
         &self,
         method: &'static str,
         mut params: Value,
-        timeout_ms: Option<f64>,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
     ) -> RwResult<Value> {
-        let client = Arc::clone(&self.browser.client);
         if let Some(context_id) = &self.context_id {
             params["browserContextId"] = Value::String(context_id.clone());
         }
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        self.browser
-            .block_on(async move { client.send(method, params, None, timeout).await })
+        let client = &self.browser.client;
+        if let Some(token) = cancel.filter(|_| method == "Storage.setCookies") {
+            let state = Arc::new(CdpWriteState {
+                cancelled: Some(token.atomic_flag()),
+                ..CdpWriteState::new()
+            });
+            return self.browser.block_on(async {
+                let send = async {
+                    client
+                        .enqueue_with_state(method, params, None, timeout, Some(&state), None)?
+                        .wait()
+                        .await
+                };
+                let result = cancelable(Some(token.clone()), send).await;
+                state.abandon();
+                result
+            });
+        }
+        self.browser.block_on(cancelable(
+            cancel.cloned(),
+            client.send(method, params, None, timeout),
+        ))
     }
 
     fn cookies(
@@ -53255,14 +53166,9 @@ impl ContextInner {
         timeout_ms: Option<f64>,
         project: fn(&Value) -> Value,
     ) -> RwResult<String> {
-        let urls = urls
-            .iter()
-            .map(|url| {
-                reqwest::Url::parse(url)
-                    .map_err(|_| RwError::InvalidInput(format!("urls: invalid URL \"{url}\"")))
-            })
-            .collect::<RwResult<Vec<_>>>()?;
-        let result = self.send_storage_command("Storage.getCookies", json!({}), timeout_ms)?;
+        let urls = cookies::parse_urls(urls)?;
+        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let result = self.send_storage_command("Storage.getCookies", json!({}), timeout, None)?;
         let cookies = result
             .get("cookies")
             .and_then(Value::as_array)
@@ -53274,19 +53180,73 @@ impl ContextInner {
         Ok(Value::Array(cookies).to_string())
     }
 
+    #[cfg(feature = "python")]
+    fn cookie_header(
+        &self,
+        url: &str,
+        timeout_ms: f64,
+        cancel: &CancelToken,
+    ) -> RwResult<Option<String>> {
+        let timeout = if timeout_ms == 0.0 {
+            Duration::MAX
+        } else {
+            BrowserInner::command_timeout(Some(timeout_ms))
+        };
+        let result =
+            self.send_storage_command("Storage.getCookies", json!({}), timeout, Some(cancel))?;
+        let cookies = result["cookies"].as_array().into_iter().flatten();
+        cookies::request::header(cookies, url)
+    }
+
+    #[cfg(feature = "python")]
+    fn store_cookies(
+        &self,
+        url: &str,
+        headers: &[String],
+        timeout_ms: f64,
+        cancel: &CancelToken,
+    ) -> RwResult<()> {
+        let deadline = (timeout_ms != 0.0)
+            .then(|| OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms))));
+        let cookies = cookies::request::response_cookies(url, headers)?;
+        let store = |batch: &[Value]| -> RwResult<bool> {
+            match self.send_storage_command(
+                "Storage.setCookies",
+                json!({ "cookies": batch }),
+                deadline
+                    .map(OperationDeadline::remaining)
+                    .transpose()?
+                    .unwrap_or(Duration::MAX),
+                Some(cancel),
+            ) {
+                // Chromium may reject a whole batch because of one invalid cookie.
+                Err(RwError::Cdp { .. }) => Ok(false),
+                result => result.map(|_| true),
+            }
+        };
+        if !cookies.is_empty() && !store(&cookies)? {
+            for cookie in &cookies {
+                store(std::slice::from_ref(cookie))?;
+            }
+        }
+        Ok(())
+    }
+
     fn add_cookies(&self, cookies_json: &str, timeout_ms: Option<f64>) -> RwResult<()> {
         let cookies: Value = serde_json::from_str(cookies_json)?;
         let cookies = cdp_cookie_params(&cookies)?;
         self.send_storage_command(
             "Storage.setCookies",
             json!({ "cookies": cookies }),
-            timeout_ms,
+            BrowserInner::command_timeout(timeout_ms),
+            None,
         )?;
         Ok(())
     }
 
     fn clear_cookies(&self, timeout_ms: Option<f64>) -> RwResult<()> {
-        self.send_storage_command("Storage.clearCookies", json!({}), timeout_ms)?;
+        let timeout = BrowserInner::command_timeout(timeout_ms);
+        self.send_storage_command("Storage.clearCookies", json!({}), timeout, None)?;
         Ok(())
     }
 }
@@ -53296,235 +53256,6 @@ fn set_page_offline(page: &Arc<PageInner>, offline: bool) -> RwResult<()> {
         PageCommand::offline(offline),
         BrowserInner::command_timeout(None),
     ))
-}
-
-/// The largest `expires` value that Playwright accepts: the last second of the year 9999.
-const MAX_COOKIE_EXPIRES_SECONDS: f64 = 253_402_300_799.0;
-
-/// The local hosts of Playwright 1.65 (`isLocalHostname`): `localhost`, a name below it, an
-/// address in 127.0.0.0/8, and `[::1]`. A secure cookie also goes to them over plain HTTP.
-/// Playwright 1.59 knew only `localhost` and the names below it.
-fn is_local_hostname(hostname: &str) -> bool {
-    hostname == "localhost"
-        || hostname.ends_with(".localhost")
-        || hostname == "[::1]"
-        || hostname
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|address| address.is_loopback())
-}
-
-/// The domain match of RFC 6265, which is `domainMatches` of Playwright 1.65. A cookie domain
-/// with no leading dot is a host-only cookie. Playwright 1.59 also matched such a cookie for
-/// the hosts below its domain.
-fn cookie_domain_matches(hostname: &str, cookie_domain: &str) -> bool {
-    hostname == cookie_domain
-        || cookie_domain.strip_prefix('.').is_some_and(|domain| {
-            hostname
-                .strip_suffix(domain)
-                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-        })
-}
-
-/// The path match of RFC 6265, which is `pathMatches` of Playwright 1.65: the cookie path is
-/// the request path or a directory above it. Playwright 1.59 matched each path that starts
-/// with the cookie path.
-fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
-    request_path
-        .strip_prefix(cookie_path)
-        .is_some_and(|rest| rest.is_empty() || cookie_path.ends_with('/') || rest.starts_with('/'))
-}
-
-/// Converts one cookie of `Storage.getCookies` to the cookie shape of the Playwright API.
-fn playwright_cookie_from_cdp(cookie: &Value) -> Value {
-    let mut copy = json!({
-        "name": cookie["name"],
-        "value": cookie["value"],
-        "domain": cookie["domain"],
-        "path": cookie["path"],
-        "expires": cookie["expires"],
-        "httpOnly": cookie["httpOnly"],
-        "secure": cookie["secure"],
-        // Chromium leaves `sameSite` out for a cookie that has no such attribute.
-        "sameSite": cookie["sameSite"].as_str().unwrap_or("Lax"),
-    });
-    if let Some(site) = cookie["partitionKey"]["topLevelSite"].as_str() {
-        copy["partitionKey"] = json!(site);
-        if let Some(cross_site) = cookie["partitionKey"]["hasCrossSiteAncestor"].as_bool() {
-            copy["_crHasCrossSiteAncestor"] = json!(cross_site);
-        }
-    }
-    copy
-}
-
-fn cookie_for_clear(cookie: &Value) -> Value {
-    let mut expired = playwright_cookie_from_cdp(cookie);
-    expired["expires"] = json!(0);
-    expired
-}
-
-/// Reports if a request to one of `urls` sends the cookie. With no URL, each cookie matches.
-/// The rule is `filterCookies` of Playwright 1.65.
-fn cookie_matches_urls(cookie: &Value, urls: &[reqwest::Url]) -> bool {
-    if urls.is_empty() {
-        return true;
-    }
-    let domain = cookie["domain"].as_str().unwrap_or_default();
-    let path = cookie["path"].as_str().unwrap_or_default();
-    let secure = cookie["secure"].as_bool().unwrap_or(false);
-    urls.iter().any(|url| {
-        let hostname = url.host_str().unwrap_or_default();
-        cookie_domain_matches(hostname, domain)
-            && cookie_path_matches(url.path(), path)
-            && !(secure && url.scheme() != "https" && !is_local_hostname(hostname))
-    })
-}
-
-/// The name that the JavaScript `typeof` operator gives a JSON value. The messages of the
-/// Playwright option checks use it.
-fn json_typeof(value: Option<&Value>) -> &'static str {
-    match value {
-        None => "undefined",
-        Some(Value::Bool(_)) => "boolean",
-        Some(Value::Number(_)) => "number",
-        Some(Value::String(_)) => "string",
-        Some(Value::Null | Value::Array(_) | Value::Object(_)) => "object",
-    }
-}
-
-/// Checks the cookies of `add_cookies` and converts them to the parameters of
-/// `Storage.setCookies`.
-fn cdp_cookie_params(cookies: &Value) -> RwResult<Vec<Value>> {
-    let cookies = cookies.as_array().ok_or_else(|| {
-        RwError::InvalidInput(format!(
-            "cookies: expected array, got {}",
-            json_typeof(Some(cookies))
-        ))
-    })?;
-    cookies
-        .iter()
-        .enumerate()
-        .map(|(index, cookie)| cdp_cookie_param(index, cookie))
-        .collect()
-}
-
-fn cdp_cookie_param(index: usize, cookie: &Value) -> RwResult<Value> {
-    let invalid = |message: &str| RwError::InvalidInput(message.to_string());
-    let wrong_type = |name: &str, expected: &str, got: Option<&Value>| {
-        RwError::InvalidInput(format!(
-            "cookies[{index}].{name}: expected {expected}, got {}",
-            json_typeof(got)
-        ))
-    };
-    let Some(object) = cookie.as_object() else {
-        return Err(RwError::InvalidInput(format!(
-            "cookies[{index}]: expected object, got {}",
-            json_typeof(Some(cookie))
-        )));
-    };
-    // An absent field and a `null` field are the same, as `undefined` and `null` in JavaScript.
-    let field = |name: &str| object.get(name).filter(|value| !value.is_null());
-    let string_field = |name: &str| match field(name) {
-        Some(Value::String(value)) => Ok(Some(value.as_str())),
-        None => Ok(None),
-        other => Err(wrong_type(name, "string", other)),
-    };
-    let bool_field = |name: &str| match field(name) {
-        Some(Value::Bool(value)) => Ok(Some(*value)),
-        None => Ok(None),
-        other => Err(wrong_type(name, "boolean", other)),
-    };
-
-    let name = string_field("name")?.ok_or_else(|| wrong_type("name", "string", None))?;
-    let value = string_field("value")?.ok_or_else(|| wrong_type("value", "string", None))?;
-    let url = string_field("url")?.filter(|url| !url.is_empty());
-    let domain = string_field("domain")?.filter(|domain| !domain.is_empty());
-    let path = string_field("path")?.filter(|path| !path.is_empty());
-    let expires = match field("expires") {
-        Some(Value::Number(number)) => number.as_f64(),
-        None => None,
-        other => return Err(wrong_type("expires", "number", other)),
-    };
-    let http_only = bool_field("httpOnly")?;
-    let secure = bool_field("secure")?;
-    let same_site = match string_field("sameSite")? {
-        Some(same_site @ ("Strict" | "Lax" | "None")) => Some(same_site),
-        None => None,
-        Some(_) => {
-            return Err(RwError::InvalidInput(format!(
-                "cookies[{index}].sameSite: expected one of (Strict|Lax|None)"
-            )))
-        }
-    };
-    let partition_key = string_field("partitionKey")?.filter(|key| !key.is_empty());
-
-    // The rules of `rewriteCookies` of Playwright 1.66, in its order.
-    if url.is_none() && !(domain.is_some() && path.is_some()) {
-        return Err(invalid("Cookie should have a url or a domain/path pair"));
-    }
-    if url.is_some() && domain.is_some() {
-        return Err(invalid("Cookie should have either url or domain"));
-    }
-    if url.is_some() && path.is_some() {
-        return Err(invalid("Cookie should have either url or path"));
-    }
-    if expires.is_some_and(|expires| {
-        (expires < 0.0 && expires != -1.0) || expires > MAX_COOKIE_EXPIRES_SECONDS
-    }) {
-        return Err(invalid(
-            "Cookie should have a valid expires, only -1 or a positive number for the unix timestamp in seconds is allowed",
-        ));
-    }
-
-    let mut param = json!({ "name": name, "value": value });
-    if let Some(url) = url {
-        if url == "about:blank" {
-            return Err(RwError::InvalidInput(format!(
-                "Blank page can not have cookie \"{name}\""
-            )));
-        }
-        if url.starts_with("data:") {
-            return Err(RwError::InvalidInput(format!(
-                "Data URL page can not have cookie \"{name}\""
-            )));
-        }
-        let parsed = reqwest::Url::parse(url).map_err(|_| {
-            RwError::InvalidInput(format!("cookies[{index}].url: invalid URL \"{url}\""))
-        })?;
-        let directory = match parsed.path().rsplit_once('/') {
-            Some((dir, _)) if !dir.is_empty() => dir,
-            _ => "/",
-        };
-        param["url"] = json!(url);
-        param["domain"] = json!(parsed.host_str().unwrap_or_default());
-        param["path"] = json!(directory);
-        param["secure"] = json!(parsed.scheme() == "https");
-    } else {
-        param["domain"] = json!(domain);
-        param["path"] = json!(path);
-        if let Some(secure) = secure {
-            param["secure"] = json!(secure);
-        }
-    }
-    if let Some(expires) = expires {
-        param["expires"] = json!(expires);
-    }
-    if let Some(http_only) = http_only {
-        param["httpOnly"] = json!(http_only);
-    }
-    if let Some(same_site) = same_site {
-        param["sameSite"] = json!(same_site);
-    }
-    if let Some(partition_key) = partition_key {
-        let has_cross_site_ancestor = match field("_crHasCrossSiteAncestor") {
-            Some(Value::Bool(value)) => *value,
-            _ => true,
-        };
-        param["partitionKey"] = json!({
-            "topLevelSite": partition_key,
-            "hasCrossSiteAncestor": has_cross_site_ancestor,
-        });
-    }
-    Ok(param)
 }
 
 impl RustwrightPage {
@@ -68962,9 +68693,180 @@ fn locator_script(locator_json: &str, index: usize, body: &str) -> String {
 }
 
 #[cfg(feature = "python")]
+#[pyclass(name = "_CookieJar")]
+struct PyCookieJar {
+    jar: Mutex<cookies::request::CookieJar>,
+    origins: Vec<Value>,
+}
+
+#[cfg(feature = "python")]
+impl PyCookieJar {
+    fn lock(&self) -> MutexGuard<'_, cookies::request::CookieJar> {
+        self.jar.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl PyCookieJar {
+    #[new]
+    #[pyo3(signature = (state=None))]
+    fn new(state: Option<&str>) -> PyResult<Self> {
+        let mut jar = cookies::request::CookieJar::default();
+        let mut origins = Vec::new();
+        if let Some(state) = state {
+            let mut state: Value = serde_json::from_str(state)
+                .map_err(RwError::from)
+                .map_err(py_err)?;
+            if let Some(cookies) = state["cookies"].as_array() {
+                jar.import(cookies).map_err(py_err)?;
+            }
+            if let Some(items) = state["origins"].as_array_mut() {
+                origins = std::mem::take(items);
+            }
+        }
+        Ok(Self {
+            jar: Mutex::new(jar),
+            origins,
+        })
+    }
+
+    fn add_cookies(&self, cookies: &str) -> PyResult<()> {
+        let cookies = serde_json::from_str(cookies)
+            .map_err(RwError::from)
+            .map_err(py_err)?;
+        self.lock().add_cookies(&cookies).map_err(py_err)
+    }
+
+    fn cookies(&self, urls: Vec<String>) -> PyResult<String> {
+        let urls = cookies::parse_urls(&urls).map_err(py_err)?;
+        let cookies = self
+            .lock()
+            .iter()
+            .filter(|c| cookie_matches_urls(c, &urls))
+            .cloned()
+            .collect();
+        Ok(Value::Array(cookies).to_string())
+    }
+
+    #[pyo3(signature = (keys=None))]
+    fn remove(&self, keys: Option<HashSet<(String, String, String)>>) {
+        self.lock().retain(|c| {
+            keys.as_ref().is_some_and(|keys| {
+                let [name, domain, path] = ["name", "domain", "path"]
+                    .map(|k| c[k].as_str().unwrap_or_default().to_owned());
+                !keys.contains(&(name, domain, path))
+            })
+        });
+    }
+
+    fn cookie_header(&self, url: &str) -> PyResult<Option<String>> {
+        cookies::request::header(self.lock().iter(), url).map_err(py_err)
+    }
+
+    fn store_cookies(&self, url: &str, headers: Vec<String>) -> PyResult<()> {
+        let cookies = cookies::request::response_cookies(url, &headers).map_err(py_err)?;
+        let mut jar = self.lock();
+        for cookie in cookies {
+            jar.insert(cookie);
+        }
+        Ok(())
+    }
+
+    fn storage_state(&self, indexed_db: bool, opfs: bool) -> String {
+        let cookies = Value::Array(self.lock().iter().cloned().collect());
+        let origins = api_request::storage_origins(&self.origins, indexed_db, opfs);
+        json!({ "cookies": cookies, "origins": origins }).to_string()
+    }
+}
+
+#[cfg(feature = "python")]
 #[pyfunction]
 fn _fold_headers(pairs: Vec<(String, String)>, response: bool) -> BTreeMap<String, String> {
     HeaderList::fold(&pairs, response)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (server, target=None, bypass=""))]
+fn _proxy_parts(
+    server: &str,
+    target: Option<&str>,
+    bypass: &str,
+) -> PyResult<Option<api_request::ProxyParts>> {
+    api_request::proxy_parts(server, target, bypass).map_err(py_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _api_redirect_url(base: &str, location: &str) -> PyResult<String> {
+    api_request::redirect_url(base, location).map_err(py_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _api_same_origin(a: &str, b: &str) -> bool {
+    api_request::same_origin(a, b)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _api_network_error(kind: &str, address: &str) -> String {
+    api_request::network_error(kind, address)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _multipart_parts<'py>(
+    py: Python<'py>,
+    fields: Vec<api_request::multipart::Field>,
+) -> PyResult<(String, Vec<Bound<'py, PyBytes>>)> {
+    let (mime, chunks) = api_request::multipart::encode(fields).map_err(py_err)?;
+    Ok((
+        mime,
+        chunks
+            .iter()
+            .map(|s| PyBytes::new(py, s.as_bytes()))
+            .collect(),
+    ))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (base_url, url, query, headers, body, authorization))]
+fn _prepare_api_request(
+    py: Python<'_>,
+    base_url: Option<&str>,
+    url: &str,
+    query: Option<&Bound<'_, PyAny>>,
+    headers: Vec<(String, String)>,
+    body: Option<&Bound<'_, PyAny>>,
+    authorization: Option<(Option<String>, String)>,
+) -> PyResult<Py<PyAny>> {
+    use api_request::{RequestBody, RequestQuery};
+    use pyo3::types::{PyInt, PyString};
+
+    let query = match query {
+        None => RequestQuery::None,
+        Some(q) if q.is_instance_of::<PyString>() => RequestQuery::Encoded(q.extract()?),
+        Some(q) => RequestQuery::Pairs(q.extract()?),
+    };
+    let body = match body {
+        None => RequestBody::None,
+        Some(b) if b.is_instance_of::<PyInt>() => RequestBody::ExternalBytes(b.extract()?),
+        Some(b) if b.is_instance_of::<PyString>() => RequestBody::Json(b.extract()?),
+        Some(b) if b.is_instance_of::<PyBytes>() => {
+            RequestBody::Bytes(b.extract::<&[u8]>()?.to_vec())
+        }
+        Some(b) => RequestBody::Form(b.extract()?),
+    };
+    let request = py
+        .detach(move || {
+            api_request::prepare_request(base_url, url, query, headers, body, authorization)
+        })
+        .map_err(py_err)?;
+    let bytes = request.body.as_deref().map(|data| PyBytes::new(py, data));
+    (request.url, request.headers, bytes).into_py_any(py)
 }
 
 #[cfg(feature = "python")]
@@ -68980,6 +68882,12 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyRustShutdownGate>()?;
     module.add_class::<PyUrlGlob>()?;
     module.add_class::<PyBrowser>()?;
+    module.add_class::<PyCookieJar>()?;
+    module.add_function(wrap_pyfunction!(_proxy_parts, module)?)?;
+    module.add_function(wrap_pyfunction!(_api_redirect_url, module)?)?;
+    module.add_function(wrap_pyfunction!(_api_same_origin, module)?)?;
+    module.add_function(wrap_pyfunction!(_api_network_error, module)?)?;
+    module.add_function(wrap_pyfunction!(_multipart_parts, module)?)?;
     module.add_class::<PyBrowserContext>()?;
     module.add_class::<PyPage>()?;
     module.add_class::<PyCdpSession>()?;
@@ -69014,6 +68922,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_decode_wire_value, module)?)?;
     module.add_function(wrap_pyfunction!(_screenshot_options, module)?)?;
     module.add_function(wrap_pyfunction!(clean_evaluation_stack, module)?)?;
+    module.add_function(wrap_pyfunction!(_prepare_api_request, module)?)?;
     module.add_function(wrap_pyfunction!(launch_chromium, module)?)?;
     module.add_function(wrap_pyfunction!(launch_chromium_async, module)?)?;
     module.add_function(wrap_pyfunction!(connect_over_cdp, module)?)?;
