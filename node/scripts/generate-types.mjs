@@ -74,6 +74,11 @@ export interface ScreenshotOptions {
   path?: string;
   fullPage?: boolean;
   scale?: 'css' | 'device';
+  animations?: 'disabled' | 'allow';
+  caret?: 'hide' | 'initial';
+  style?: string;
+  mask?: Array<string | { selector: string; frame?: string[] }>;
+  maskColor?: string;
   clip?: { x: number; y: number; width: number; height: number; scale?: number };
   timeout?: number;
   type?: 'png' | 'jpeg' | 'webp';

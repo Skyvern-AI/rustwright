@@ -52,7 +52,7 @@ export declare class Page {
   goForward(waitUntil?: string | undefined | null, timeout?: number | undefined | null): Promise<string>
   waitForLoadState(state?: string | undefined | null, timeout?: number | undefined | null): Promise<void>
   /** Starts to record the navigations of the main frame. `waitForURL()` reads them. */
-  watchNavigations(timeout?: number | undefined | null): NavigationWatcher
+  watchNavigations(timeout?: number | undefined | null, state?: string | undefined | null, pattern?: string | undefined | null): NavigationWatcher
   click(selector: string, timeout?: number | undefined | null): Promise<void>
   fill(selector: string, value: string, timeout?: number | undefined | null): Promise<void>
   content(includeShadow?: boolean | undefined | null): Promise<string>

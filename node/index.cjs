@@ -101,6 +101,8 @@ function fromAddon(error, apiName) {
   if (split === -1) return error;
   const kind = tagged.slice(0, split);
   const message = tagged.slice(split + 1);
+  if (kind === 'navigation_timeout') return new TimeoutError(`${apiName}: ${message}`);
+  if (kind === 'navigation') return new Error(`${apiName}: ${message}`);
   const timeout = /^timeout:(\d+)$/.exec(kind);
   if (timeout) return timeoutError(apiName, timeout[1], message);
   // Another text in front of U+0001 is not a kind of the addon.
@@ -254,7 +256,13 @@ function normalizeScreenshotOptions(options = {}) {
   if (hasOwn(options, 'path')) out.path = String(options.path);
   if (hasOwn(options, 'fullPage')) out.fullPage = Boolean(options.fullPage);
   if (hasOwn(options, 'clip')) out.clip = options.clip;
-  if (hasOwn(options, 'scale')) out.scale = options.scale;
+  for (const name of ['scale', 'style', 'animations', 'caret', 'maskColor']) {
+    if (hasOwn(options, name)) out[name] = options[name];
+  }
+  if (options.mask !== undefined) {
+    if (!Array.isArray(options.mask)) throw new TypeError('mask must be an array of selectors');
+    out.mask = options.mask.map(item => typeof item === 'string' ? { selector: item } : item);
+  }
   if (hasOwn(options, 'timeout')) out.timeout = Number(options.timeout);
   if (hasOwn(options, 'type')) out.type = String(options.type);
   if (options.quality !== undefined) {
@@ -618,15 +626,14 @@ class Page {
     const limit = this._inner.navigationTimeout(timeoutOption(options));
     let watcher;
     try {
-      watcher = this._inner.watchNavigations(limit);
+      watcher = this._inner.watchNavigations(limit, waitUntil, typeof url === 'string' ? url : undefined);
       let current = watcher.current();
       while (!matches(current)) {
         current = await watcher.next();
       }
       await watcher.waitForState(waitUntil);
     } catch (error) {
-      const failure = fromAddon(error, apiName);
-      throw failure instanceof TimeoutError ? timeoutError(apiName, limit) : failure;
+      throw fromAddon(error, apiName);
     } finally {
       if (watcher) watcher.close();
     }

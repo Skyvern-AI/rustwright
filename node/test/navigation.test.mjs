@@ -27,7 +27,7 @@ class FakeWatcher {
     calls.push(['watcher.next']);
     const step = this.page.navigations.shift();
     if (step instanceof Error) throw step;
-    if (step === undefined) throw addonError('timeout:12', '');
+    if (step === undefined) throw addonError('navigation_timeout', this.page.waitFailure);
     return step;
   }
 
@@ -58,8 +58,9 @@ class FakePage {
     return timeout == null ? 30_000 : timeout;
   }
 
-  watchNavigations(timeout) {
+  watchNavigations(timeout, state = 'load', pattern) {
     assert.ok(timeout > 0);
+    this.waitFailure = `Timeout ${timeout}ms exceeded.\nCall log:\n  - waiting for navigation to "${pattern}" until "${state}"`;
     calls.push(['page.watchNavigations']);
     return new FakeWatcher(this);
   }
@@ -225,7 +226,7 @@ test('waitForURL reports a timeout with the whole limit', async () => {
   const page = await newPage();
   await assert.rejects(page.waitForURL('**/done', { timeout: 250 }), (error) => {
     assert.ok(error instanceof errors.TimeoutError);
-    assert.equal(error.message, 'page.waitForURL: Timeout 250ms exceeded.');
+    assert.equal(error.message, 'page.waitForURL: Timeout 250ms exceeded.\nCall log:\n  - waiting for navigation to "**/done" until "load"');
     return true;
   });
   assert.deepEqual(names(), ['page.watchNavigations', 'watcher.next', 'watcher.close']);
@@ -233,7 +234,7 @@ test('waitForURL reports a timeout with the whole limit', async () => {
   // A timeout in the state wait uses the same limit as the URL wait.
   calls.length = 0;
   page._inner.urls = ['https://example.test/done'];
-  page._inner.loadStateFailure = addonError('timeout:12', '');
+  page._inner.loadStateFailure = addonError('navigation_timeout', 'Timeout 250ms exceeded.');
   await assert.rejects(page.waitForURL('**/done', { timeout: 250 }), (error) => {
     assert.ok(error instanceof errors.TimeoutError);
     assert.equal(error.message, 'page.waitForURL: Timeout 250ms exceeded.');
@@ -243,10 +244,11 @@ test('waitForURL reports a timeout with the whole limit', async () => {
 
 test('waitForURL ends its watcher when no further navigation can come', async () => {
   const page = await newPage();
-  page._inner.navigations = [addonError('error', 'Target page, context or browser has been closed')];
+  const message = 'Target page, context or browser has been closed\nCall log:\n  - waiting for navigation to "**/done" until "load"';
+  page._inner.navigations = [addonError('navigation', message)];
   await assert.rejects(page.waitForURL('**/done'), (error) => {
     assert.ok(!(error instanceof errors.TimeoutError));
-    assert.equal(error.message, 'Target page, context or browser has been closed');
+    assert.equal(error.message, `page.waitForURL: ${message}`);
     return true;
   });
   assert.deepEqual(names(), ['page.watchNavigations', 'watcher.next', 'watcher.close']);

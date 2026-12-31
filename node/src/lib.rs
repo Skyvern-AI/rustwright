@@ -29,10 +29,18 @@ fn napi_error(error: impl ToString) -> Error {
 
 /// An error of the engine. A timeout has the kind `timeout:<milliseconds>`, and the message
 /// after that kind is the detail of the timeout. A timeout without a detail has an empty
-/// message. Each other error has the kind `error`.
+/// message. Navigation errors already contain their call log and need only the JS method name.
 fn engine_error(error: rw::RwError) -> Error {
     match error {
         rw::RwError::Timeout(milliseconds) => tagged_error(&format!("timeout:{milliseconds}"), ""),
+        rw::RwError::Navigation { message, cause, .. } => {
+            let kind = if matches!(*cause, rw::RwError::Timeout(_)) {
+                "navigation_timeout"
+            } else {
+                "navigation"
+            };
+            tagged_error(kind, message)
+        }
         other => tagged_error("error", other),
     }
 }
@@ -500,9 +508,17 @@ impl Page {
 
     /// Starts to record the navigations of the main frame. `waitForURL()` reads them.
     #[napi(js_name = "watchNavigations")]
-    pub fn watch_navigations(&self, timeout: Option<f64>) -> Result<NavigationWatcher> {
+    pub fn watch_navigations(
+        &self,
+        timeout: Option<f64>,
+        state: Option<String>,
+        pattern: Option<String>,
+    ) -> Result<NavigationWatcher> {
         let limit = self.inner.navigation_timeout(timeout);
-        let watch = self.inner.watch_document(limit).map_err(engine_error)?;
+        let watch = self
+            .inner
+            .watch_url(limit, state.as_deref().unwrap_or("load"), pattern)
+            .map_err(engine_error)?;
         Ok(NavigationWatcher {
             inner: Mutex::new(Some(Arc::new(watch))),
         })
@@ -569,13 +585,14 @@ impl Page {
             _ => ScreenshotOptions::default(),
         };
         let page = self.inner.clone();
+        let limit = page.action_timeout(options.options.timeout);
         let bytes = run_blocking(move || {
             page.screenshot_with_quality(options.options, options.quality.as_deref(), None)
         })
         .await?
         .map_err(|err| match err {
             rw::RwError::InvalidInput(message) => napi_error(message),
-            other => engine_error(other),
+            other => limited_call_error(other, limit),
         })?;
         Ok(bytes.into())
     }
