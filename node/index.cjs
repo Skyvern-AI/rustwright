@@ -396,6 +396,30 @@ function cookieFieldMatches(value, filter) {
   return value === filter;
 }
 
+class Clock {
+  constructor(inner) {
+    this._inner = inner;
+  }
+
+  async _apply(method, value) {
+    if (value instanceof Date) {
+      if (!Number.isFinite(value.getTime())) throw new Error('Invalid date: ' + value);
+      value = value.getTime();
+    }
+    const number = typeof value === 'number' ? String(value) : undefined;
+    const text = typeof value === 'string' ? value : undefined;
+    await addonCall('clock.' + method, this._inner.clockApply(method, number, text));
+  }
+
+  install({ time } = {}) { return this._apply('install', time); }
+  setFixedTime(time) { return this._apply('setFixedTime', time); }
+  setSystemTime(time) { return this._apply('setSystemTime', time); }
+  pauseAt(time) { return this._apply('pauseAt', time); }
+  resume() { return this._apply('resume'); }
+  fastForward(ticks) { return this._apply('fastForward', ticks); }
+  runFor(ticks) { return this._apply('runFor', ticks); }
+}
+
 class BrowserContext {
   constructor(browser, inner, options = {}, isDefault = false) {
     this._browser = browser;
@@ -407,6 +431,10 @@ class BrowserContext {
     this._pages = [];
     this._defaultTimeout = options.timeout;
     this._defaultNavigationTimeout = options.navigationTimeout;
+  }
+
+  get clock() {
+    return (this._clock ??= new Clock(this._inner));
   }
 
   browser() {
@@ -578,6 +606,10 @@ class Page {
     this._closed = false;
     // One function for each `waitForTimeout()` in progress. The function ends that wait.
     this._timeoutWaits = new Set();
+  }
+
+  get clock() {
+    return this._context.clock;
   }
 
   mainFrame() {

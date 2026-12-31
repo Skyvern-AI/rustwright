@@ -147,7 +147,18 @@ export class Browser {
   wsEndpoint(): string;
 }
 
+export interface Clock {
+  install(options?: { time?: number | string | Date }): Promise<void>;
+  setFixedTime(time: number | string | Date): Promise<void>;
+  setSystemTime(time: number | string | Date): Promise<void>;
+  pauseAt(time: number | string | Date): Promise<void>;
+  resume(): Promise<void>;
+  fastForward(ticks: number | string): Promise<void>;
+  runFor(ticks: number | string): Promise<void>;
+}
+
 export class BrowserContext {
+  readonly clock: Clock;
   browser(): Browser;
   pages(): Page[];
   newPage(options?: { background?: boolean }): Promise<Page>;
@@ -186,6 +197,7 @@ export class Frame {
 }
 
 export class Page {
+  readonly clock: Clock;
   readonly webmcp: WebMCP;
   mainFrame(): Frame;
   frames(): Frame[];
