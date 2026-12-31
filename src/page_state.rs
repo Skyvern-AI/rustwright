@@ -67,7 +67,7 @@ impl SessionEntry {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct InitialPage {
     pub kind: SessionKind,
     settings: Vec<PageCommand>,
@@ -88,10 +88,19 @@ impl InitialPage {
             page.settings
                 .push(PageCommand::metrics(1280, 720, 1.0, false, None));
         }
-        if let Some(headers) = headers.filter(|map| !map.is_empty()) {
-            page.settings.push(PageCommand::headers(headers));
+        if let Some(headers) = headers {
+            page.set_headers(headers);
         }
         page
+    }
+
+    #[cfg(any(feature = "python", test))]
+    pub(super) fn set_headers(&mut self, headers: HashMap<String, String>) {
+        self.settings
+            .retain(|c| c.method != "Network.setExtraHTTPHeaders");
+        if !headers.is_empty() {
+            self.settings.push(PageCommand::headers(headers));
+        }
     }
 }
 
@@ -111,6 +120,24 @@ impl PageState {
         entry.pending = None;
         page.sessions.insert(main.into(), entry);
         page
+    }
+
+    #[cfg(feature = "python")]
+    pub(super) fn initial_settings(&self, id: &str) -> Option<(bool, HashMap<String, String>)> {
+        if self.sessions.get(id)?.kind != SessionKind::Popup {
+            return None;
+        }
+        let viewport = self
+            .settings
+            .iter()
+            .any(|c| c.method == "Emulation.setDeviceMetricsOverride");
+        let headers = self
+            .settings
+            .iter()
+            .find(|c| c.method == "Network.setExtraHTTPHeaders")
+            .and_then(|c| serde_json::from_value(c.params["headers"].clone()).ok())
+            .unwrap_or_default();
+        Some((viewport, headers))
     }
 
     pub(super) fn attach(
@@ -617,13 +644,14 @@ impl Step {
     }
 }
 
-// Each slice is one burst. Only a new target has a guard that closes it if setup fails.
-// A failed binding or chooser must stop later mutations of a running tab or popup.
+// Running tabs stop at the first rejected group. A held popup must release its opener.
 fn plan(kind: SessionKind) -> &'static [&'static [Step]] {
     use Step::*;
     match kind {
-        SessionKind::Page => &[&[Domains, Binding, Controls, Settings, Scripts, Children]],
-        SessionKind::Existing | SessionKind::Popup => &[
+        SessionKind::Page | SessionKind::Popup => {
+            &[&[Domains, Binding, Controls, Settings, Scripts, Children]]
+        }
+        SessionKind::Existing => &[
             &[Domains],
             &[Binding],
             &[Controls],
@@ -725,6 +753,7 @@ fn submit(
     session: &SessionEntry,
     steps: &[Step],
     timeout: Duration,
+    hold: Option<&mut DebuggerHold<'_>>,
 ) -> RwResult<Vec<(Phase, Vec<Receipt>)>> {
     // Only submitters take this lock. Release frame state before enqueue takes the
     // transport gate. A setter either enters this snapshot or queues behind it.
@@ -768,10 +797,18 @@ fn submit(
                         command: queued?,
                     });
                 }
-            } else if command.rule != Rule::Optional {
+            } else if hold.is_some() || command.rule != Rule::Optional {
                 pending.last_mut().unwrap().1.push((command, queued));
             }
         }
+    }
+    if let Some(hold) = hold {
+        let resume = PageCommand::new("Runtime.runIfWaitingForDebugger", json!({}), Rule::Required);
+        pending
+            .last_mut()
+            .unwrap()
+            .1
+            .push((resume, hold.resume(timeout)));
     }
     if let Some(receipt) = focus {
         page.frame_state
@@ -824,6 +861,7 @@ pub(super) async fn initialize(
     owner: &Weak<PageInner>,
     session: &SessionEntry,
     deadline: OperationDeadline,
+    mut hold: Option<&mut DebuggerHold<'_>>,
 ) -> RwResult<Option<QueuedCdpCommand>> {
     let mut tree = None;
     for &steps in plan(session.kind) {
@@ -840,7 +878,7 @@ pub(super) async fn initialize(
             } else {
                 deadline
             };
-            let pending = submit(&page, session, steps, limit.remaining()?)?;
+            let pending = submit(&page, session, steps, limit.remaining()?, hold.take())?;
             drop(page);
             let mut waits = vec![];
             for (phase, receipts) in pending {
@@ -1160,8 +1198,8 @@ fn session_plans_preserve_scope_order_and_barriers() {
         assert!(commands.iter().all(|(_, c)| c.method != "Runtime.evaluate"));
         assert_eq!(groups(Rule::AutoAttach).len(), 1);
         match kind {
-            Page => assert_eq!(plan(kind).len(), 1),
-            Existing | Popup => {
+            Page | Popup => assert_eq!(plan(kind).len(), 1),
+            Existing => {
                 assert!(groups(Rule::Binding)[0] < groups(Rule::Focus)[0]);
                 assert!(groups(Rule::Focus)[0] < groups(Rule::Identity)[0]);
                 assert!(groups(Rule::Identity)[0] < groups(Rule::Script)[0]);

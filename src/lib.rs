@@ -10811,8 +10811,9 @@ multiline-compatible = """4.5.6"""
             ));
         }
         finish_popup(&mut h, &attach, false).await;
-        let page = targets.wait(limit).await.unwrap();
-        let observed = listener.wait(limit).await.unwrap();
+        let (page, report) = targets.wait(limit).await.unwrap();
+        assert!(report);
+        let (observed, _) = listener.wait(limit).await.unwrap();
         assert!(Arc::ptr_eq(&page, &observed));
         page.detach_session_on_drop.store(false, Ordering::SeqCst);
         listener.close().await;
@@ -10829,7 +10830,8 @@ multiline-compatible = """4.5.6"""
         let next = h.next_command("Target.attachToTarget").await;
         assert_eq!(next["params"]["targetId"], "next");
         finish_popup(&mut h, &next, false).await;
-        let page = targets.wait(limit).await.unwrap();
+        let (page, report) = targets.wait(limit).await.unwrap();
+        assert!(report);
         assert_eq!(page.target_id, "next");
         page.detach_session_on_drop.store(false, Ordering::SeqCst);
         targets.close().await;
@@ -10847,7 +10849,7 @@ multiline-compatible = """4.5.6"""
             commands.push(h.next_command("Target.attachToTarget").await);
         }
         finish_popup(&mut h, &commands[1], false).await;
-        let ready = targets.wait(limit).await.unwrap();
+        let (ready, _) = targets.wait(limit).await.unwrap();
         assert_eq!(ready.target_id, "ready");
         finish_popup(&mut h, &commands[0], true).await;
         let detach = h.next_command("Target.detachFromTarget").await;
@@ -10857,7 +10859,7 @@ multiline-compatible = """4.5.6"""
         h.emit(json!({"method": "Target.targetCreated", "params": {"targetInfo": info}}));
         let next = h.next_command("Target.attachToTarget").await;
         finish_popup(&mut h, &next, false).await;
-        assert_eq!(targets.wait(limit).await.unwrap().target_id, "next");
+        assert_eq!(targets.wait(limit).await.unwrap().0.target_id, "next");
     }
 
     #[tokio::test]
@@ -10941,34 +10943,18 @@ multiline-compatible = """4.5.6"""
     #[tokio::test]
     async fn unrelated_page_attachment_reservations_do_not_head_of_line_block() {
         let registry = AttachedPageRegistry::default();
-        let slow_lock = match registry.reserve("slow-target") {
-            AttachedPageReservation::Attach { attach_lock, .. } => attach_lock,
-            AttachedPageReservation::Existing(_) => panic!("unexpected attached page"),
-        };
-        let _slow_attach = slow_lock.lock().await;
-
-        let fast_lock = match registry.reserve("fast-target") {
-            AttachedPageReservation::Attach { attach_lock, .. } => attach_lock,
-            AttachedPageReservation::Existing(_) => panic!("unexpected attached page"),
-        };
-        let _fast_attach = tokio::time::timeout(Duration::from_millis(50), fast_lock.lock())
-            .await
-            .expect("an unrelated target must use a different attachment lock");
+        let _slow = registry.reserve("slow-target");
+        assert!(matches!(
+            registry.reserve("fast-target"),
+            AttachedPageReservation::Attach(_)
+        ));
     }
 
     #[test]
     fn failed_attachment_reservations_do_not_accumulate_target_ids() {
         let registry = AttachedPageRegistry::default();
         for index in 0..100 {
-            let target_id = format!("historical-target-{index}");
-            let (generation, attach_lock) = match registry.reserve(&target_id) {
-                AttachedPageReservation::Attach {
-                    generation,
-                    attach_lock,
-                } => (generation, attach_lock),
-                AttachedPageReservation::Existing(_) => panic!("unexpected attached page"),
-            };
-            registry.remove_reservation(&target_id, generation, &attach_lock);
+            drop(registry.reserve(&format!("historical-target-{index}")));
         }
         assert_eq!(registry.len(), 0);
     }
@@ -10976,38 +10962,14 @@ multiline-compatible = """4.5.6"""
     #[test]
     fn stale_page_removal_does_not_erase_a_new_attachment_reservation() {
         let registry = AttachedPageRegistry::default();
-        let old_lock = Arc::new(tokio::sync::Mutex::new(()));
-        registry.entries.lock().unwrap().insert(
-            "same-target".to_string(),
-            AttachedPageEntry {
-                generation: 1,
-                page: Weak::new(),
-                attach_lock: Arc::downgrade(&old_lock),
-                registered: false,
-            },
-        );
-
-        let new_lock = Arc::new(tokio::sync::Mutex::new(()));
-        registry.entries.lock().unwrap().insert(
-            "same-target".to_string(),
-            AttachedPageEntry {
-                generation: 2,
-                page: Weak::new(),
-                attach_lock: Arc::downgrade(&new_lock),
-                registered: false,
-            },
-        );
-
-        let new_page_pointer = registry.entries.lock().unwrap()["same-target"]
-            .page
-            .as_ptr();
-        registry.remove_page("same-target", 1, new_page_pointer);
-
-        let reserved = match registry.reserve("same-target") {
-            AttachedPageReservation::Attach { attach_lock, .. } => attach_lock,
-            AttachedPageReservation::Existing(_) => panic!("unexpected attached page"),
-        };
-        assert!(Arc::ptr_eq(&reserved, &new_lock));
+        let old = registry.reserve("same-target");
+        registry.clear();
+        let _new = registry.reserve("same-target");
+        drop(old);
+        assert!(matches!(
+            registry.reserve("same-target"),
+            AttachedPageReservation::Wait(_)
+        ));
     }
 
     #[tokio::test]
@@ -11079,75 +11041,27 @@ multiline-compatible = """4.5.6"""
                 detach_session_on_drop: AtomicBool::new(false),
             })
         };
-        let (generation, winner_lock) = match browser.attached_pages.reserve("same-target") {
-            AttachedPageReservation::Attach {
-                generation,
-                attach_lock,
-            } => (generation, attach_lock),
-            AttachedPageReservation::Existing(_) => panic!("unexpected attached page"),
+        let reserve = || browser.attached_pages.reserve("same-target");
+        let AttachedPageReservation::Attach(winner) = reserve() else {
+            panic!()
         };
-        let (waiter_generation, waiter_lock) = match browser.attached_pages.reserve("same-target") {
-            AttachedPageReservation::Attach {
-                generation,
-                attach_lock,
-            } => (generation, attach_lock),
-            AttachedPageReservation::Existing(_) => panic!("unexpected attached page"),
+        let generation = winner.generation;
+        let AttachedPageReservation::Wait(mut waiter) = reserve() else {
+            panic!()
         };
-        assert_eq!(waiter_generation, generation);
-        assert!(Arc::ptr_eq(&waiter_lock, &winner_lock));
-
-        let winner_guard = winner_lock.lock().await;
-        let winner_page = make_page(generation);
-        assert!(matches!(
-            browser
-                .attached_pages
-                .register("same-target", &winner_page, generation, &winner_lock),
-            AttachedPageRegistration::Registered
-        ));
-
-        let waiter_browser = Arc::clone(&browser);
-        let waiter_lock_for_task = Arc::clone(&waiter_lock);
-        let (acquired_tx, acquired_rx) = oneshot::channel();
-        let proceed = Arc::new(tokio::sync::Notify::new());
-        let waiter_proceed = Arc::clone(&proceed);
-        let waiter = tokio::spawn(async move {
-            let _waiter_guard = waiter_lock_for_task.lock().await;
-            acquired_tx.send(()).unwrap();
-            waiter_proceed.notified().await;
-            waiter_browser.attached_pages.claim_after_lock(
-                "same-target",
-                waiter_generation,
-                &waiter_lock_for_task,
-            )
-        });
-
-        drop(winner_guard);
-        acquired_rx.await.unwrap();
-        drop(winner_page);
-        proceed.notify_one();
-
-        let replacement_generation = match waiter.await.unwrap() {
-            AttachedPageClaim::Attach { generation } => generation,
-            AttachedPageClaim::Existing(_) => panic!("dropped winner must not remain live"),
-            AttachedPageClaim::Retry => panic!("waiter should claim the missing reservation"),
+        let page = make_page(generation);
+        winner.register(&page).unwrap();
+        drop(page);
+        assert!(waiter.changed().await.is_err());
+        let AttachedPageReservation::Attach(next) = reserve() else {
+            panic!()
         };
-        assert_ne!(replacement_generation, generation);
-        let replacement_page = make_page(replacement_generation);
-        assert!(matches!(
-            browser.attached_pages.register(
-                "same-target",
-                &replacement_page,
-                replacement_generation,
-                &waiter_lock,
-            ),
-            AttachedPageRegistration::Registered
-        ));
-        match browser.attached_pages.reserve("same-target") {
-            AttachedPageReservation::Existing(page) => {
-                assert!(Arc::ptr_eq(&page, &replacement_page));
-            }
-            AttachedPageReservation::Attach { .. } => panic!("queued observer lost its page"),
-        }
+        assert_ne!(next.generation, generation);
+        let page = make_page(next.generation);
+        next.register(&page).unwrap();
+        assert!(
+            matches!(reserve(), AttachedPageReservation::Existing(p) if Arc::ptr_eq(&page, &p))
+        );
     }
 
     #[cfg(feature = "python")]
@@ -23110,68 +23024,205 @@ return this.dataset.mainWorldOverride === "observed";
         assert!(events.try_recv().is_err());
     }
 
+    fn held_browser() -> NavigationTestHarness {
+        let h = navigation_test_harness(32);
+        let browser = &h.page.browser;
+        process_attachments(browser, browser.client.attached_targets());
+        h
+    }
+
+    fn held_page(id: &str, opener: Option<&str>) -> Value {
+        json!({"method":"Target.attachedToTarget","params":{
+            "sessionId":format!("held-{id}"),"waitingForDebugger":true,
+            "targetInfo":{"type":"page","targetId":id,"openerId":opener,
+                "url":if opener.is_some() { "" } else { "about:blank" }}
+        }})
+    }
+
+    async fn held_burst(h: &mut NavigationTestHarness, id: &str, reject: bool) {
+        let mut commands = Vec::new();
+        loop {
+            let cmd = h.next_command_any().await;
+            assert_eq!(cmd["sessionId"], format!("held-{id}"));
+            let resume = cmd["method"] == "Runtime.runIfWaitingForDebugger";
+            commands.push(cmd);
+            if resume {
+                break;
+            }
+        }
+        assert_eq!(commands[0]["method"], "Page.enable");
+        if id == "seeded" {
+            assert!(commands
+                .iter()
+                .any(|c| c["params"]["headers"]["x-test"] == "one"));
+            assert!(commands.iter().any(|c| c["params"]["width"] == 1280));
+        }
+        for cmd in commands {
+            if reject && cmd["method"] == "DOM.enable" {
+                h.reply_error(&cmd, "denied");
+            } else {
+                h.reply(&cmd, json!({"frameTree":{"frame":{"id":id,"url":":"}}}));
+            }
+        }
+        if !reject {
+            let reader = h.next_command("Target.attachToTarget").await;
+            assert_eq!(reader["id"].as_u64().unwrap() % 2, 0);
+            h.reply_error(&reader, "History unavailable");
+        }
+    }
+
     #[tokio::test]
-    async fn the_engine_resumes_each_new_page_and_closes_its_extra_session() {
-        let mut harness = navigation_test_harness(8);
-        let client = Arc::clone(&harness.page.browser.client);
-        let mut attached_targets = client.attached_targets();
-        let attached = |session_id: &str, target_type: &str, waiting_for_debugger: bool| {
-            json!({
-                "method": "Target.attachedToTarget",
-                "params": {
-                    "sessionId": session_id,
-                    "waitingForDebugger": waiting_for_debugger,
-                    "targetInfo": {
-                        "targetId": format!("{session_id}-target"),
-                        "type": target_type,
-                        "url": "",
-                    },
-                },
-            })
-        };
-        let mut settle_queued_target = || {
-            let target = attached_targets
-                .try_recv()
-                .expect("the reader queues the target while it reads the event");
-            tokio::spawn(settle_attached_target(Arc::clone(&client), target, false))
-        };
-
-        // Browser-level auto-attach opens a session for a new page and holds
-        // the page. A popup is held in the renderer of the page that opened
-        // it, and that page cannot run script until the popup resumes. The
-        // engine resumes the page and closes the extra session.
-        harness.emit(attached("held-session", "page", true));
-        let settled = settle_queued_target();
-        let resume = harness
-            .next_command("Runtime.runIfWaitingForDebugger")
-            .await;
-        assert_eq!(resume["sessionId"], "held-session");
-        harness.reply(&resume, json!({}));
-        let detach = harness.next_command("Target.detachFromTarget").await;
-        assert_eq!(detach["params"]["sessionId"], "held-session");
-        harness.reply(&detach, json!({}));
-        settled.await.unwrap();
-
-        // A session that the engine opened itself is resumed and stays open.
-        harness.emit(attached("explicit-session", "page", false));
-        let settled = settle_queued_target();
-        let resume = harness
-            .next_command("Runtime.runIfWaitingForDebugger")
-            .await;
-        assert_eq!(resume["sessionId"], "explicit-session");
-        harness.reply(&resume, json!({}));
-        settled.await.unwrap();
-        assert!(harness.try_next_command_any().is_none());
-
-        // A browser session has nothing to resume.
-        harness.emit(attached("tracking-session", "browser", false));
-        settle_queued_target().await.unwrap();
-        assert!(harness.try_next_command_any().is_none());
-        client.mark_closed();
+    async fn the_engine_drives_the_session_that_holds_the_popup() {
+        let mut h = held_browser();
+        let browser = h.page.browser.clone();
+        let targets = popup_targets(&browser, "opener".into());
+        browser.state().contexts.get_mut(&None).unwrap().seed =
+            InitialPage::python(true, Some(HashMap::from([("x-test".into(), "one".into())])));
+        let birth = held_page("seeded", Some("opener"));
+        h.emit(json!({"method":"Target.targetCreated","params":{"targetInfo":birth["params"]["targetInfo"]}}));
+        h.emit(birth);
+        held_burst(&mut h, "seeded", false).await;
+        h.emit(
+            json!({"method":"Network.requestWillBeSent","sessionId":"held-seeded","params":{
+            "requestId":"first","frameId":"seeded","type":"Document","loaderId":"real",
+            "request":{"url":"https://example.test/","method":"GET","headers":{}}}}),
+        );
+        assert_eq!(
+            h.event_log
+                .lock()
+                .unwrap()
+                .documents
+                .page("held-seeded")
+                .unwrap()
+                .history
+                .len(),
+            1
+        );
+        let (prepared, report) = targets.wait(Duration::from_secs(2)).await.unwrap();
+        assert!(!report);
         assert!(matches!(
-            attached_targets.try_recv(),
-            Err(mpsc::error::TryRecvError::Disconnected)
+            targets.wait(Duration::ZERO).await,
+            Err(RwError::Timeout(_))
         ));
+        h.emit(
+            json!({"sessionId":"held-seeded","method":"Page.frameNavigated",
+            "params":{"frame":{"id":"seeded","url":"about:blank","loaderId":"real"}}}),
+        );
+        let (page, report) = targets.wait(Duration::from_secs(2)).await.unwrap();
+        assert!(report && Arc::ptr_eq(&page, &prepared));
+        assert_eq!(page.session_id, "held-seeded");
+        let mut explicit = held_page("explicit", None);
+        explicit["params"]["waitingForDebugger"] = json!(false);
+        h.emit(explicit);
+        let resume = h.next_command("Runtime.runIfWaitingForDebugger").await;
+        assert_eq!(resume["sessionId"], "held-explicit");
+        h.reply(&resume, json!({}));
+        let mut tracking = held_page("tracking", None);
+        tracking["params"]["targetInfo"]["type"] = json!("browser");
+        tracking["params"]["waitingForDebugger"] = json!(false);
+        let mut queue = browser.client.attached_targets();
+        h.emit(tracking);
+        settle_attached_target(browser.client.clone(), queue.try_recv().unwrap(), false).await;
+        assert!(h.try_next_command_any().is_none());
+        targets.close().await;
+        browser.client.mark_closed();
+    }
+
+    #[tokio::test]
+    async fn rejected_setup_resumes_once() {
+        let mut h = held_browser();
+        h.emit(held_page("failed", None));
+        let ready = h.page.browser.state().held["failed"].ready.clone();
+        held_burst(&mut h, "failed", true).await;
+        let detach = h.next_command("Target.detachFromTarget").await;
+        h.emit(json!({"method":"Target.detachedFromTarget","params":detach["params"]}));
+        h.reply(&detach, json!({}));
+        assert!(!h.page.browser.state().held.contains_key("failed"));
+        let result = take_held_page(&h.page.browser, "failed", ready, Duration::from_secs(1)).await;
+        assert!(result.err().unwrap().to_string().contains("denied"));
+        assert!(h.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
+    async fn simultaneous_creations_use_their_own_target_ids() {
+        let mut h = held_browser();
+        let browser = h.page.browser.clone();
+        let create = |background| {
+            tokio::spawn(create_page_async(
+                browser.clone(),
+                None,
+                background,
+                InitialPage::default(),
+            ))
+        };
+        let first = create(false);
+        let a = h.next_command("Target.createTarget").await;
+        let second = create(true);
+        let b = h.next_command("Target.createTarget").await;
+        h.emit(held_page("a", None));
+        h.emit(held_page("b", None));
+        let mut commands = vec![];
+        let mut resumed = HashSet::new();
+        while resumed.len() < 2 {
+            let command = h.next_command_any().await;
+            let id = command["sessionId"].as_str().unwrap();
+            assert!(matches!(id, "held-a" | "held-b") && !resumed.contains(id));
+            if command["method"] == "Runtime.runIfWaitingForDebugger" {
+                resumed.insert(id.to_string());
+            }
+            commands.push(command);
+        }
+        for command in commands.into_iter().rev() {
+            h.reply(&command, json!({}));
+        }
+        for _ in 0..2 {
+            let reader = h.next_command("Target.attachToTarget").await;
+            assert_eq!(reader["id"].as_u64().unwrap() % 2, 0);
+            h.reply_error(&reader, "History unavailable");
+        }
+        h.reply(&b, json!({"targetId":"b"}));
+        h.reply(&a, json!({"targetId":"a"}));
+        for (task, id) in [(first, "a"), (second, "b")] {
+            let page = task.await.unwrap().unwrap();
+            page.mark_delivered();
+            assert_eq!(page.session_id, format!("held-{id}"));
+        }
+        assert!(h.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
+    async fn unclaimed_popup_answers_its_dialog() {
+        let mut h = held_browser();
+        h.emit(held_page("popup", Some("opener")));
+        held_burst(&mut h, "popup", false).await;
+        for kind in ["alert", "beforeunload"] {
+            h.emit(json!({"method":"Page.javascriptDialogOpening","sessionId":"held-popup","params":{"type":kind}}));
+            let answer = h.next_command("Page.handleJavaScriptDialog").await;
+            assert_eq!(answer["sessionId"], "held-popup");
+            assert_eq!(answer["params"]["accept"], kind == "beforeunload");
+            h.reply(&answer, json!({}));
+        }
+        h.emit(json!({"method":"Target.detachedFromTarget","params":{"sessionId":"held-popup"}}));
+    }
+
+    #[tokio::test]
+    async fn foreign_page_only_resumes_and_detaches() {
+        let mut h = held_browser();
+        h.page
+            .browser
+            .state()
+            .foreign_contexts
+            .insert("other".into());
+        let mut event = held_page("foreign", None);
+        event["params"]["targetInfo"]["browserContextId"] = json!("other");
+        h.emit(event);
+        let resume = h.next_command("Runtime.runIfWaitingForDebugger").await;
+        assert_eq!(resume["sessionId"], "held-foreign");
+        h.reply(&resume, json!({}));
+        let detach = h.next_command("Target.detachFromTarget").await;
+        assert_eq!(detach["params"]["sessionId"], "held-foreign");
+        h.reply(&detach, json!({}));
+        assert!(h.try_next_command_any().is_none());
     }
 
     #[test]
@@ -26345,6 +26396,7 @@ return this.dataset.mainWorldOverride === "observed";
             "tab".into(),
             None,
             Duration::from_secs(30),
+            "",
         ));
         lost.reply_next("Target.attachToTarget", json!({"sessionId":"tab-session"}))
             .await;
@@ -30060,45 +30112,48 @@ struct SerializerRelease {
     slot: Option<u64>,
 }
 
-/// A target that the browser attached to this client, through auto-attach or
-/// through `Target.attachToTarget`.
-#[derive(Debug, PartialEq, Eq)]
+type PageSetup = Option<RwResult<Weak<PageInner>>>;
+
 struct AttachedTarget {
     session_id: String,
     target_type: String,
-    /// The browser target reported the attachment, not a page session.
     browser_level: bool,
-    /// The browser holds the target until a debugger resumes it.
     waiting_for_debugger: bool,
+    info: Value,
+    setup: Option<watch::Sender<PageSetup>>,
 }
 
-impl AttachedTarget {
-    fn from_event(event: &Value) -> Option<Self> {
-        let params = event.get("params")?;
-        Some(Self {
-            session_id: params.get("sessionId")?.as_str()?.to_string(),
-            target_type: params
-                .pointer("/targetInfo/type")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            browser_level: event.get("sessionId").is_none(),
-            waiting_for_debugger: params
-                .get("waitingForDebugger")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        })
-    }
+struct HeldPage {
+    session: String,
+    info: Value,
+    ready: watch::Receiver<PageSetup>,
+}
 
-    /// The session exists only because browser-level auto-attach covers pages:
-    /// the browser opened it and holds the page for it.
-    ///
-    /// `waitingForDebugger` describes the attach, not the page. Chromium
-    /// reports `false` for every explicit `Target.attachToTarget`, also while
-    /// it still holds the page for an auto-attached session. A session that
-    /// the engine opened itself is therefore never taken for this one.
-    fn is_page_held_for_auto_attach(&self) -> bool {
-        self.browser_level && self.target_type == "page" && self.waiting_for_debugger
+struct DebuggerHold<'a> {
+    client: &'a CdpClient,
+    session: Option<&'a str>,
+}
+
+impl DebuggerHold<'_> {
+    fn resume(&mut self, timeout: Duration) -> RwResult<QueuedCdpCommand> {
+        self.client.enqueue(
+            "Runtime.runIfWaitingForDebugger",
+            json!({}),
+            Some(
+                self.session
+                    .take()
+                    .expect("a hold can only be resumed once"),
+            ),
+            timeout,
+        )
+    }
+}
+
+impl Drop for DebuggerHold<'_> {
+    fn drop(&mut self) {
+        if self.session.is_some() {
+            let _ = self.resume(Duration::from_secs(1));
+        }
     }
 }
 
@@ -30162,6 +30217,19 @@ impl PendingPopupOpeners {
     }
 }
 
+#[derive(Default)]
+struct ContextState {
+    seed: InitialPage,
+    pages: HashMap<String, Weak<PageInner>>,
+    dialogs: Arc<AtomicUsize>,
+}
+
+struct DialogInterest {
+    client: Weak<CdpClient>,
+    context: Arc<AtomicUsize>,
+    page: Arc<AtomicUsize>,
+}
+
 struct CdpRuntimeState {
     users: UserSessions,
     worlds: Arc<Mutex<WorldRegistry>>,
@@ -30176,6 +30244,13 @@ struct CdpRuntimeState {
     /// Receives every attached target. The reader fills it while it reads the
     /// event, so a slow consumer cannot miss a target that waits for a resume.
     attached_target_tx: Option<mpsc::UnboundedSender<AttachedTarget>>,
+    browser: Weak<BrowserInner>,
+    default_context: Option<String>,
+    contexts: HashMap<Option<String>, ContextState>,
+    foreign_contexts: HashSet<String>,
+    held: HashMap<String, HeldPage>,
+    owner: Option<watch::Sender<()>>,
+    owner_gone: watch::Receiver<()>,
     /// True after a failed `Page.navigate` answer had the `isDownload` field. Such a browser
     /// says in each answer if the navigation became a download, so no caller has to wait for
     /// a download event to know it.
@@ -30183,9 +30258,38 @@ struct CdpRuntimeState {
 }
 
 impl CdpRuntimeState {
+    fn context_key(&self, id: &Option<String>) -> Option<String> {
+        id.clone().filter(|s| {
+            self.contexts.contains_key(id)
+                || self.foreign_contexts.contains(s)
+                || self
+                    .default_context
+                    .as_ref()
+                    .is_some_and(|default| default != s)
+        })
+    }
+
+    fn holds(&self, id: &str, session: &str) -> bool {
+        self.held.get(id).is_some_and(|p| p.session == session)
+    }
+
+    fn retire_hold(&mut self, id: &str, session: &str) {
+        if self.holds(id, session) {
+            self.held.remove(id);
+        }
+    }
+
     fn new(release_tx: Option<mpsc::UnboundedSender<SerializerRelease>>) -> Self {
+        let (owner, owner_gone) = watch::channel(());
         Self {
             users: UserSessions::default(),
+            browser: Weak::new(),
+            contexts: HashMap::from([(None, ContextState::default())]),
+            foreign_contexts: HashSet::new(),
+            default_context: None,
+            held: HashMap::new(),
+            owner: Some(owner),
+            owner_gone,
             worlds: Arc::new(Mutex::new(WorldRegistry {
                 release_tx,
                 ..Default::default()
@@ -30274,6 +30378,7 @@ impl CdpRuntimeState {
             Some("Target.targetDestroyed") => {
                 if let Some(target_id) = params.get("targetId").and_then(Value::as_str) {
                     self.pending_popup_openers.target_destroyed(target_id);
+                    self.held.remove(target_id);
                 }
             }
             _ => {}
@@ -30304,6 +30409,11 @@ impl CdpRuntimeState {
 
     fn observe_event(&mut self, event: &Value) {
         let method = event.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == "Target.targetDestroyed" {
+            if let Some(id) = event["params"]["targetId"].as_str() {
+                self.held.remove(id);
+            }
+        }
         if method == "Target.attachedToTarget" {
             let child_session_id = event.pointer("/params/sessionId").and_then(Value::as_str);
             let target_info = event.pointer("/params/targetInfo");
@@ -30322,14 +30432,34 @@ impl CdpRuntimeState {
                     }
                 }
             }
-            if let Some(attached) = AttachedTarget::from_event(event) {
-                let delivered = self
-                    .attached_target_tx
-                    .as_ref()
-                    .is_some_and(|sender| sender.send(attached).is_ok());
-                if !delivered {
-                    self.attached_target_tx = None;
+            if let (Some(sender), Some(session)) = (&self.attached_target_tx, child_session_id) {
+                let info = event["params"]["targetInfo"].clone();
+                let mut target = AttachedTarget {
+                    session_id: session.into(),
+                    target_type: info["type"].as_str().unwrap_or_default().into(),
+                    browser_level: event.get("sessionId").is_none(),
+                    waiting_for_debugger: event["params"]["waitingForDebugger"] == true,
+                    info,
+                    setup: None,
+                };
+                if target.browser_level
+                    && target.waiting_for_debugger
+                    && target.target_type == "page"
+                {
+                    if let Some(id) = target.info["targetId"].as_str() {
+                        let (tx, ready) = watch::channel(None);
+                        self.held.insert(
+                            id.into(),
+                            HeldPage {
+                                session: session.into(),
+                                info: target.info.clone(),
+                                ready,
+                            },
+                        );
+                        target.setup = Some(tx);
+                    }
                 }
+                let _ = sender.send(target);
             }
             return;
         }
@@ -30338,6 +30468,7 @@ impl CdpRuntimeState {
             if let Some(detached_session_id) =
                 event.pointer("/params/sessionId").and_then(Value::as_str)
             {
+                self.held.retain(|_, p| p.session != detached_session_id);
                 self.evict_session(detached_session_id, true);
             }
             return;
@@ -30473,6 +30604,9 @@ impl CdpRuntimeState {
         worlds.roots.clear();
         worlds.iframe_sessions.clear();
         drop(worlds);
+        self.held.clear();
+        self.contexts.clear();
+        self.foreign_contexts.clear();
         self.pending_popup_openers = PendingPopupOpeners::default();
         self.users.disconnect();
         self.target_tracking_session = None;
@@ -31435,6 +31569,35 @@ impl CdpEventLog {
     }
 
     fn push(&mut self, mut event: Value) -> Value {
+        if event["method"] == "Page.javascriptDialogOpening" {
+            let id = event["sessionId"].as_str().unwrap_or_default();
+            if let Ok(docs) = self.documents.page(id) {
+                if let Some(interest) = &docs.dialogs {
+                    if interest.context.load(Ordering::Acquire)
+                        + interest.page.load(Ordering::Acquire)
+                        == 0
+                    {
+                        let session = id.to_owned();
+                        let accept = event["params"]["type"] == "beforeunload";
+                        if let Some(client) = interest.client.upgrade() {
+                            tokio::spawn(async move {
+                                let _ = client
+                                    .send(
+                                        "Page.handleJavaScriptDialog",
+                                        json!({"accept":accept}),
+                                        Some(&session),
+                                        Duration::from_secs(5),
+                                    )
+                                    .await;
+                            });
+                        }
+                        event["__rustwright_auto_dialog"] = json!(true);
+                    } else if docs.popup && !docs.first_document {
+                        event["__rustwright_before_commit"] = json!(true);
+                    }
+                }
+            }
+        }
         let method = event["method"].as_str().unwrap_or_default();
         let accepted = self.update_documents(self.next_seq, method, &event);
         if method.starts_with("Page.") || method == "Target.attachedToTarget" {
@@ -32534,6 +32697,7 @@ impl CdpClient {
         {
             let mut state = lock_unpoisoned(&self.runtime_state);
             state.attached_target_tx = None;
+            state.held.clear();
             state.users.disconnect();
         }
         let pending_commands = {
@@ -33258,8 +33422,7 @@ struct AttachedPageRegistry {
 struct AttachedPageEntry {
     generation: u64,
     page: Weak<PageInner>,
-    attach_lock: Weak<tokio::sync::Mutex<()>>,
-    registered: bool,
+    pending: watch::Receiver<()>,
 }
 
 #[derive(Clone)]
@@ -33271,146 +33434,46 @@ struct AttachedPageDiagnostic {
     crashed: bool,
 }
 
-enum AttachedPageReservation {
+enum AttachedPageReservation<'a> {
     Existing(Arc<PageInner>),
-    Attach {
-        generation: u64,
-        attach_lock: Arc<tokio::sync::Mutex<()>>,
-    },
-}
-
-enum AttachedPageRegistration {
-    Registered,
-    Existing(Arc<PageInner>),
-    ReservationLost,
-}
-
-enum AttachedPageClaim {
-    Existing(Arc<PageInner>),
-    Attach { generation: u64 },
-    Retry,
+    Wait(watch::Receiver<()>),
+    Attach(PageReservationGuard<'a>),
 }
 
 impl AttachedPageRegistry {
-    fn reserve(&self, target_id: &str) -> AttachedPageReservation {
+    fn reserve<'a>(&'a self, target_id: &'a str) -> AttachedPageReservation<'a> {
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries.get(target_id) {
             if let Some(page) = entry.page.upgrade() {
                 return AttachedPageReservation::Existing(page);
             }
-            if let Some(attach_lock) = entry.attach_lock.upgrade() {
-                return AttachedPageReservation::Attach {
-                    generation: entry.generation,
-                    attach_lock,
-                };
+            if entry.pending.has_changed().is_ok() {
+                return AttachedPageReservation::Wait(entry.pending.clone());
             }
         }
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let attach_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (owner, pending) = watch::channel(());
         entries.insert(
-            target_id.to_string(),
+            target_id.into(),
             AttachedPageEntry {
                 generation,
                 page: Weak::new(),
-                attach_lock: Arc::downgrade(&attach_lock),
-                registered: false,
+                pending,
             },
         );
-        AttachedPageReservation::Attach {
+        AttachedPageReservation::Attach(PageReservationGuard {
+            registry: self,
+            target_id,
             generation,
-            attach_lock,
-        }
+            owner: Some(owner),
+        })
     }
 
-    fn claim_after_lock(
-        &self,
-        target_id: &str,
-        generation: u64,
-        attach_lock: &Arc<tokio::sync::Mutex<()>>,
-    ) -> AttachedPageClaim {
-        let mut entries = self.entries.lock().unwrap();
-        if let Some(entry) = entries.get(target_id) {
-            if let Some(page) = entry.page.upgrade() {
-                return AttachedPageClaim::Existing(page);
-            }
-            let same_reservation = entry.generation == generation
-                && Weak::ptr_eq(&entry.attach_lock, &Arc::downgrade(attach_lock));
-            if same_reservation && !entry.registered {
-                return AttachedPageClaim::Attach { generation };
-            }
-            if !same_reservation && entry.attach_lock.upgrade().is_some() {
-                return AttachedPageClaim::Retry;
-            }
-        }
-
-        // The page registered by the task that previously owned this lock was
-        // dropped before this waiter could inspect it. Claim a fresh generation
-        // while retaining the already-acquired target lock so no third observer
-        // can start a duplicate attachment.
-        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        entries.insert(
-            target_id.to_string(),
-            AttachedPageEntry {
-                generation,
-                page: Weak::new(),
-                attach_lock: Arc::downgrade(attach_lock),
-                registered: false,
-            },
-        );
-        AttachedPageClaim::Attach { generation }
-    }
-
-    fn register(
-        &self,
-        target_id: &str,
-        page: &Arc<PageInner>,
-        generation: u64,
-        attach_lock: &Arc<tokio::sync::Mutex<()>>,
-    ) -> AttachedPageRegistration {
-        let mut entries = self.entries.lock().unwrap();
-        let Some(entry) = entries.get_mut(target_id) else {
-            return AttachedPageRegistration::ReservationLost;
-        };
-        if let Some(existing) = entry.page.upgrade() {
-            return if Arc::ptr_eq(&existing, page) {
-                AttachedPageRegistration::Registered
-            } else {
-                AttachedPageRegistration::Existing(existing)
-            };
-        }
-        if entry.generation != generation
-            || !Weak::ptr_eq(&entry.attach_lock, &Arc::downgrade(attach_lock))
-        {
-            return AttachedPageRegistration::ReservationLost;
-        }
-        entry.page = Arc::downgrade(page);
-        entry.registered = true;
-        AttachedPageRegistration::Registered
-    }
-
-    fn remove_reservation(
-        &self,
-        target_id: &str,
-        generation: u64,
-        attach_lock: &Arc<tokio::sync::Mutex<()>>,
-    ) {
-        let mut entries = self.entries.lock().unwrap();
-        let should_remove = entries.get(target_id).is_some_and(|entry| {
-            entry.generation == generation
-                && Arc::strong_count(attach_lock) == 1
-                && entry.page.strong_count() == 0
-                && Weak::ptr_eq(&entry.attach_lock, &Arc::downgrade(attach_lock))
-        });
-        if should_remove {
-            entries.remove(target_id);
-        }
-    }
-
-    fn remove_page(&self, target_id: &str, generation: u64, page: *const PageInner) {
+    fn remove_page(&self, target_id: &str, generation: u64) {
         let mut entries = lock_unpoisoned(&self.entries);
         if entries
             .get(target_id)
-            .is_some_and(|entry| entry.generation == generation && entry.page.as_ptr() == page)
+            .is_some_and(|entry| entry.generation == generation)
         {
             entries.remove(target_id);
         }
@@ -33541,6 +33604,15 @@ where
 }
 
 impl BrowserInner {
+    // A parked page must not keep its own owner signal alive.
+    fn take_owner(&self) -> watch::Sender<()> {
+        self.state().owner.take().unwrap()
+    }
+
+    fn state(&self) -> MutexGuard<'_, CdpRuntimeState> {
+        self.client.runtime_state.lock().unwrap()
+    }
+
     fn version(&self) -> RwResult<String> {
         Ok(self.identity.version.clone())
     }
@@ -34017,6 +34089,11 @@ async fn create_browser_context_inner(
                     RwError::Message("CDP did not return a browserContextId".to_string())
                 })?
                 .to_string();
+            browser
+                .state()
+                .contexts
+                .entry(Some(context_id.clone()))
+                .or_default();
             Ok(Arc::new(ContextInner {
                 browser,
                 context_id: Some(context_id),
@@ -34031,26 +34108,54 @@ async fn create_browser_context_inner(
 /// The time limit of a context disposal when the caller gives none.
 const CONTEXT_DISPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn close_context_cleanup(context: Arc<ContextInner>, timeout: Duration) -> RwResult<()> {
-    if let Some(context_id) = context.context_id.clone() {
-        context
-            .browser
-            .client
-            .send(
-                "Target.disposeBrowserContext",
-                json!({ "browserContextId": context_id }),
-                None,
-                timeout,
-            )
-            .await?;
+async fn dispose_context(
+    browser: &BrowserInner,
+    id: &Option<String>,
+    timeout: Duration,
+) -> RwResult<()> {
+    let Some(context) = id else { return Ok(()) };
+    let removed = {
+        let mut state = browser.state();
+        if state.default_context.is_none() {
+            state.foreign_contexts.insert(context.clone());
+        }
+        state.contexts.remove(id)
+    };
+    let result = browser
+        .client
+        .send(
+            "Target.disposeBrowserContext",
+            json!({ "browserContextId": context }),
+            None,
+            timeout,
+        )
+        .await;
+    let mut state = browser.state();
+    if result.is_ok() {
+        let mut ended = Vec::new();
+        state.held.retain(|_, page| {
+            if page.info["browserContextId"].as_str() != id.as_deref() {
+                return true;
+            }
+            ended.push(page.session.clone());
+            false
+        });
+        drop(state);
+        let mut log = browser.client.event_log.lock().unwrap();
+        for session in ended {
+            log.documents.remove(&session);
+        }
+    } else if let Some(previous) = removed {
+        state.foreign_contexts.remove(context);
+        state.contexts.insert(id.clone(), previous);
     }
-    Ok(())
+    result.map(|_| ())
 }
 
 async fn close_context_async(context: Arc<ContextInner>, timeout: Duration) -> RwResult<()> {
     let lifecycle = Arc::clone(&context.lifecycle);
-    single_flight_close(lifecycle, false, move || {
-        close_context_cleanup(context, timeout)
+    single_flight_close(lifecycle, false, move || async move {
+        dispose_context(&context.browser, &context.context_id, timeout).await
     })
     .await
 }
@@ -34073,24 +34178,12 @@ impl ContextInner {
         if !self.dispose_on_drop.load(Ordering::SeqCst) || self.lifecycle.is_closing_or_closed() {
             return;
         }
-        let Some(context_id) = self.context_id.clone() else {
-            return;
-        };
+        let id = self.context_id.clone();
         let browser = Arc::clone(&self.browser);
         let lifecycle = Arc::clone(&self.lifecycle);
-        let runtime = browser.runtime.handle().clone();
-        runtime.spawn(async move {
+        self.browser.runtime.spawn(async move {
             let _ = single_flight_close(lifecycle, false, move || async move {
-                browser
-                    .client
-                    .send(
-                        "Target.disposeBrowserContext",
-                        json!({ "browserContextId": context_id }),
-                        None,
-                        CONTEXT_DISPOSAL_TIMEOUT,
-                    )
-                    .await
-                    .map(|_| ())
+                dispose_context(&browser, &id, CONTEXT_DISPOSAL_TIMEOUT).await
             })
             .await;
         });
@@ -34314,19 +34407,14 @@ struct AttachedSessionCleanup {
     browser: Arc<BrowserInner>,
     remove_documents: bool,
     session_id: Mutex<Option<String>>,
-    started: AtomicBool,
-    done: watch::Sender<bool>,
 }
 
 impl AttachedSessionCleanup {
     fn new(browser: Arc<BrowserInner>) -> Self {
-        let (done, _) = watch::channel(false);
         Self {
             browser,
             remove_documents: true,
             session_id: Mutex::new(None),
-            started: AtomicBool::new(false),
-            done,
         }
     }
 
@@ -34345,27 +34433,18 @@ impl AttachedSessionCleanup {
         lock_unpoisoned(&self.session_id).take();
     }
 
-    fn start(self: &Arc<Self>) -> bool {
-        if self.session_id.lock().unwrap().is_none() {
-            return self.started.load(Ordering::SeqCst);
-        }
-        if self
-            .started
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return true;
-        }
+    fn start(&self) {
         let Some(session_id) = lock_unpoisoned(&self.session_id).take() else {
-            self.done.send_replace(true);
-            return false;
+            return;
         };
         if self.remove_documents {
             lock_unpoisoned(&self.browser.client.event_log)
                 .documents
                 .remove(&session_id);
         }
-        let cleanup = Arc::clone(self);
+        if !self.browser.client.is_connected() {
+            return;
+        }
         let browser = Arc::clone(&self.browser);
         let runtime = browser.runtime.handle().clone();
         runtime.spawn(async move {
@@ -34378,21 +34457,7 @@ impl AttachedSessionCleanup {
                     Duration::from_secs(1),
                 )
                 .await;
-            cleanup.done.send_replace(true);
         });
-        true
-    }
-
-    async fn detach(self: &Arc<Self>) {
-        let mut done = self.done.subscribe();
-        if !self.start() {
-            return;
-        }
-        while !*done.borrow() {
-            if done.changed().await.is_err() {
-                break;
-            }
-        }
     }
 }
 
@@ -34441,10 +34506,6 @@ impl AttachedSessionGuard {
 
     fn disarm(self) {
         self.cleanup.disarm();
-    }
-
-    async fn detach(self) {
-        self.cleanup.detach().await;
     }
 }
 
@@ -34572,7 +34633,9 @@ impl PageInner {
         self.target_closed.store(true, Ordering::SeqCst);
         self.abort_iframe_setup_tasks();
         #[cfg(any(feature = "python", test))]
-        page_history::release(self);
+        if self.browser.client.is_connected() {
+            page_history::release(self);
+        }
         self.lifecycle.changed.send_replace(());
         let retention_gate = self.browser.client.retention_gate();
         let _retention_guard = retention_gate.lock_for_release();
@@ -34635,6 +34698,7 @@ impl PageInner {
         self.clear_worker_resume_handoffs();
         self.abort_iframe_setup_tasks();
         if !self.close_target_on_drop.swap(false, Ordering::SeqCst)
+            || !self.browser.client.is_connected()
             || self.lifecycle.is_closing_or_closed()
         {
             return;
@@ -34664,13 +34728,19 @@ impl PageInner {
 impl Drop for PageInner {
     fn drop(&mut self) {
         #[cfg(any(feature = "python", test))]
-        page_history::release(self);
+        if self.browser.client.is_connected() {
+            page_history::release(self);
+        }
         self.abort_iframe_setup_tasks();
-        self.browser.attached_pages.remove_page(
-            &self.target_id,
-            self.registry_generation,
-            self as *const PageInner,
-        );
+        if let Some(context) = lock_unpoisoned(&self.browser.client.runtime_state)
+            .contexts
+            .get_mut(&self.context_id)
+        {
+            context.pages.remove(&self.session_id);
+        }
+        self.browser
+            .attached_pages
+            .remove_page(&self.target_id, self.registry_generation);
         if *self.detach_session_on_drop.get_mut() {
             let cleanup = Arc::new(AttachedSessionCleanup::new(Arc::clone(&self.browser)));
             cleanup.set_session(self.session_id.clone());
@@ -36887,6 +36957,17 @@ impl PyUrlGlob {
 #[pyclass(name = "Browser")]
 struct PyBrowser {
     inner: Arc<BrowserInner>,
+    _owner: watch::Sender<()>,
+}
+
+#[cfg(feature = "python")]
+impl PyBrowser {
+    fn from_inner(inner: Arc<BrowserInner>) -> Self {
+        Self {
+            _owner: inner.take_owner(),
+            inner,
+        }
+    }
 }
 
 #[cfg(feature = "python")]
@@ -37475,7 +37556,7 @@ struct PyFileChooserEventWaiter {
 #[pyclass(name = "_PopupEventWaiter")]
 struct PyPopupEventWaiter {
     browser: Arc<BrowserInner>,
-    targets: new_targets::NewTargets<Arc<PageInner>>,
+    targets: new_targets::NewTargets<(Arc<PageInner>, bool)>,
 }
 
 #[cfg(feature = "python")]
@@ -37516,6 +37597,11 @@ struct PyBackgroundPageEventWaiter {
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyBrowser {
+    #[getter]
+    fn default_context_id(&self) -> Option<String> {
+        self.inner.state().default_context.clone()
+    }
+
     fn on_disconnect(&self, callback: Py<PyAny>) {
         let mut alive = self.inner.client.alive_tx.subscribe();
         self.inner.runtime.spawn(async move {
@@ -37766,6 +37852,58 @@ impl PyBrowser {
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyBrowserContext {
+    fn set_dialog_interest(&self, count: usize) {
+        let state = self.inner.browser.state();
+        if let Some(context) = state.contexts.get(&self.inner.context_id) {
+            context.dialogs.store(count, Ordering::Release);
+        }
+    }
+
+    fn set_initial_headers(
+        &self,
+        headers: HashMap<String, String>,
+        overrides: HashMap<String, HashMap<String, String>>,
+        timeout_ms: f64,
+    ) -> PyResult<()> {
+        let browser = &self.inner.browser;
+        if browser.single_process_fallback {
+            return Ok(());
+        }
+        let pages = {
+            let mut state = browser.state();
+            let Some(context) = state.contexts.get_mut(&self.inner.context_id) else {
+                return Ok(());
+            };
+            context.seed.set_headers(headers.clone());
+            context
+                .pages
+                .values()
+                .filter_map(Weak::upgrade)
+                .collect::<Vec<_>>()
+        };
+        let timeout = BrowserInner::command_timeout(Some(timeout_ms));
+        browser
+            .block_on(async {
+                futures_util::future::join_all(pages.iter().map(|page| {
+                    let mut effective = headers.clone();
+                    if let Some(extra) = overrides.get(&page.target_id) {
+                        effective.retain(|name, _| {
+                            !extra.keys().any(|key| name.eq_ignore_ascii_case(key))
+                        });
+                        effective.extend(extra.clone());
+                    }
+                    page.apply_setting(PageCommand::headers(effective), timeout)
+                }))
+                .await
+                .into_iter()
+                .try_for_each(|result| match result {
+                    Err(error) if page_state::ended(&error) => Ok(()),
+                    other => other,
+                })
+            })
+            .map_err(py_err)
+    }
+
     #[getter]
     fn context_id(&self) -> Option<String> {
         self.inner.context_id.clone()
@@ -46138,11 +46276,9 @@ async fn page_close_cleanup(
             Err(error) => return Err(error),
         }
     }
-    page.browser.attached_pages.remove_page(
-        &page.target_id,
-        page.registry_generation,
-        Arc::as_ptr(&page),
-    );
+    page.browser
+        .attached_pages
+        .remove_page(&page.target_id, page.registry_generation);
     page.close_target_on_drop.store(false, Ordering::SeqCst);
     if target_gone || !run_before_unload {
         page.release_memory_buffers();
@@ -46746,35 +46882,26 @@ impl PyPage {
     }
 
     #[getter]
+    fn initial_page_settings(&self) -> Option<(bool, HashMap<String, String>)> {
+        self.inner
+            .frame_state
+            .lock()
+            .unwrap()
+            .page
+            .initial_settings(&self.inner.session_id)
+    }
+
+    #[getter]
     fn target_id(&self) -> String {
         self.inner.target_id.clone()
     }
 
     #[getter]
-    fn context_id(&self) -> PyResult<Option<String>> {
-        if let Some(context_id) = &self.inner.context_id {
-            return Ok(Some(context_id.clone()));
-        }
-        let page = Arc::clone(&self.inner);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let target_id = page.target_id.clone();
-        let result = browser
-            .block_on(async move {
-                client
-                    .send(
-                        "Target.getTargetInfo",
-                        json!({ "targetId": target_id }),
-                        None,
-                        Duration::from_secs(5),
-                    )
-                    .await
-            })
-            .map_err(py_err)?;
-        Ok(result
-            .pointer("/targetInfo/browserContextId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string))
+    fn context_id(&self) -> Option<String> {
+        self.inner
+            .context_id
+            .clone()
+            .or_else(|| self.inner.browser.state().default_context.clone())
     }
 
     fn cdp_session(&self) -> PyCdpSession {
@@ -46804,6 +46931,15 @@ impl PyPage {
             .network
             .handle(id)
             .map(PyNetworkHandle)
+    }
+
+    fn set_dialog_interest(&self, count: usize) {
+        let mut log = self.inner.browser.client.event_log.lock().unwrap();
+        if let Ok(page) = log.documents.page(&self.inner.session_id) {
+            if let Some(interest) = &page.dialogs {
+                interest.page.store(count, Ordering::Release);
+            }
+        }
     }
 
     fn set_network_interest(&self, enabled: bool) {
@@ -49280,11 +49416,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
     #[pyo3(signature = (timeout_ms=None))]
     fn popup_event_waiter(&self, timeout_ms: Option<f64>) -> PyResult<PyPopupEventWaiter> {
         let browser = Arc::clone(&self.inner.browser);
+        let targets = popup_targets(&browser, self.inner.target_id.clone());
         discover_targets(&browser, timeout_ms)?;
-        Ok(PyPopupEventWaiter {
-            targets: popup_targets(&browser, self.inner.target_id.clone()),
-            browser,
-        })
+        Ok(PyPopupEventWaiter { targets, browser })
     }
 
     #[pyo3(signature = (interested, timeout_ms=None))]
@@ -50656,13 +50790,13 @@ impl PyPopupEventWaiter {
     }
 
     #[pyo3(signature = (timeout_ms=None))]
-    fn wait(&self, py: Python<'_>, timeout_ms: Option<f64>) -> PyResult<PyPage> {
+    fn wait(&self, py: Python<'_>, timeout_ms: Option<f64>) -> PyResult<(PyPage, bool)> {
         let timeout = BrowserInner::command_timeout(timeout_ms);
-        let result = py
+        let (result, report) = py
             .detach(|| self.browser.block_on_raw(self.targets.wait(timeout)))
             .map_err(py_err)?;
         result.detach_session_on_drop.store(false, Ordering::SeqCst);
-        Ok(PyPage { inner: result })
+        Ok((PyPage { inner: result }, report))
     }
 }
 
@@ -51063,7 +51197,7 @@ fn launch_chromium_with_options_cancellation(
             return Err(error);
         }
     };
-    let (identity, keyboard_platform) = match start_browser_auto_attach_cancelable(
+    let (identity, keyboard_platform, targets) = match start_browser_auto_attach_cancelable(
         &runtime,
         Arc::clone(&client),
         Duration::from_secs(5),
@@ -51099,6 +51233,7 @@ fn launch_chromium_with_options_cancellation(
                 attached_pages: AttachedPageRegistry::default(),
                 next_native_network_index: AtomicU64::new(1),
             });
+            process_attachments(&browser, targets);
             if launch_was_cancelled(cancelled.as_ref()) {
                 let _ = close_browser_blocking(Arc::clone(&browser));
                 return Err(RwError::Message("browser launch was cancelled".to_string()));
@@ -51135,7 +51270,7 @@ fn launch_chromium(options_json: &str) -> PyResult<PyBrowser> {
         )
     })
     .map_err(py_err)?;
-    Ok(PyBrowser { inner })
+    Ok(PyBrowser::from_inner(inner))
 }
 
 #[cfg(feature = "python")]
@@ -51145,14 +51280,14 @@ fn launch_chromium_async(py: Python<'_>, options_json: &str) -> PyResult<Py<PyAn
     python_future_on_thread(
         py,
         move |cancelled| {
-            Ok(PyBrowser {
-                inner: launch_chromium_with_options_cancellation(
+            Ok(PyBrowser::from_inner(
+                launch_chromium_with_options_cancellation(
                     options,
                     Some(cancelled),
                     None,
                     Some(startup_timing::EntryPoint::PythonAsync),
                 )?,
-            })
+            ))
         },
         |py, browser| Ok(Py::new(py, browser)?.into_any()),
     )
@@ -51227,7 +51362,7 @@ fn connect_over_cdp(
         connect_browser_over_cdp_sanitized(endpoint, headers, timeout, None)
     })
     .map_err(py_err)?;
-    Ok(PyBrowser { inner })
+    Ok(PyBrowser::from_inner(inner))
 }
 
 #[cfg(feature = "test-support")]
@@ -51264,7 +51399,7 @@ fn test_connect_over_cdp(
             connect_browser_over_cdp_sanitized(endpoint, headers, timeout, None)
         })
         .map_err(py_err)?;
-    Ok(PyBrowser { inner })
+    Ok(PyBrowser::from_inner(inner))
 }
 
 #[cfg(feature = "test-support")]
@@ -51345,7 +51480,7 @@ fn connect_browser_over_cdp_cancelable(
     if let Some(options) = test_options {
         options.observe("Target.setAutoAttach", remaining);
     }
-    let (identity, keyboard_platform) = start_browser_auto_attach_cancelable(
+    let (identity, keyboard_platform, targets) = start_browser_auto_attach_cancelable(
         &runtime,
         Arc::clone(&client),
         remaining,
@@ -51353,7 +51488,7 @@ fn connect_browser_over_cdp_cancelable(
         None,
     )
     .inspect_err(|_| client.close())?;
-    Ok(Arc::new(BrowserInner {
+    let browser = Arc::new(BrowserInner {
         runtime: OwnedRuntime::new(runtime),
         client,
         startup_probe: None,
@@ -51367,7 +51502,9 @@ fn connect_browser_over_cdp_cancelable(
         lifecycle: Arc::new(CloseLifecycle::new()),
         attached_pages: AttachedPageRegistry::default(),
         next_native_network_index: AtomicU64::new(1),
-    }))
+    });
+    process_attachments(&browser, targets);
+    Ok(browser)
 }
 
 fn duration_millis_u64(duration: Duration) -> u64 {
@@ -51383,6 +51520,7 @@ fn chromium_executable_path() -> PyResult<Option<String>> {
 #[derive(Clone)]
 pub struct RustwrightBrowser {
     inner: Arc<BrowserInner>,
+    _owner: watch::Sender<()>,
     /// The offline mode and the pages of the default context, for each handle of this browser.
     default_context: Arc<Mutex<NativeContextState>>,
 }
@@ -51874,6 +52012,7 @@ impl NativePageEventQueue {
 
 /// Pull-based receiver for a page's bounded native event queue.
 pub struct RustwrightPageEventReceiver {
+    dialogs: Option<Arc<AtomicUsize>>,
     queue: Arc<NativePageEventQueue>,
     close_tx: watch::Sender<bool>,
 }
@@ -52033,6 +52172,9 @@ impl RustwrightPageEventReceiver {
 
 impl Drop for RustwrightPageEventReceiver {
     fn drop(&mut self) {
+        if let Some(count) = &self.dialogs {
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
         self.close_tx.send_replace(true);
     }
 }
@@ -52188,6 +52330,8 @@ impl RustwrightBrowser {
     }
 
     pub fn target_lifecycle(&self) -> RustwrightTargetLifecycleReceiver {
+        let state = self.inner.client.runtime_state.clone();
+        let mut sessions = HashMap::<String, String>::new();
         let mut events = self.inner.client.subscribe();
         let (sender, receiver) = std::sync::mpsc::sync_channel(NATIVE_PAGE_EVENT_QUEUE_CAPACITY);
         let (close_tx, mut close_rx) = watch::channel(false);
@@ -52215,13 +52359,6 @@ impl RustwrightBrowser {
                     Some("Target.targetCreated")
                     | Some("Target.targetInfoChanged")
                     | Some("Target.attachedToTarget") => {
-                        // The engine resumes this page and closes the session
-                        // at once. It is not a page that the engine drives.
-                        if AttachedTarget::from_event(&event)
-                            .is_some_and(|target| target.is_page_held_for_auto_attach())
-                        {
-                            continue;
-                        }
                         let Some(info) = event.pointer("/params/targetInfo") else {
                             continue;
                         };
@@ -52231,6 +52368,21 @@ impl RustwrightBrowser {
                         let Some(target_id) = info.get("targetId").and_then(Value::as_str) else {
                             continue;
                         };
+                        let context = info["browserContextId"].as_str().map(str::to_owned);
+                        let state = state.lock().unwrap();
+                        if !state.contexts.contains_key(&state.context_key(&context)) {
+                            continue;
+                        }
+                        if method == Some("Target.attachedToTarget") {
+                            if event["params"]["waitingForDebugger"] != true
+                                || event.get("sessionId").is_some()
+                            {
+                                continue;
+                            }
+                            if let Some(session) = event["params"]["sessionId"].as_str() {
+                                sessions.insert(target_id.to_owned(), session.into());
+                            }
+                        }
                         RustwrightTargetLifecycleEvent::Upsert {
                             target_id: target_id.to_owned(),
                             url: info
@@ -52240,12 +52392,24 @@ impl RustwrightBrowser {
                                 .to_owned(),
                         }
                     }
+                    Some("Target.detachedFromTarget") => {
+                        let session = &event["params"]["sessionId"];
+                        let Some(id) = sessions
+                            .iter()
+                            .find_map(|(id, s)| (session == s.as_str()).then(|| id.clone()))
+                        else {
+                            continue;
+                        };
+                        sessions.remove(&id);
+                        RustwrightTargetLifecycleEvent::Destroyed { target_id: id }
+                    }
                     Some("Target.targetDestroyed") => {
                         let Some(target_id) =
                             event.pointer("/params/targetId").and_then(Value::as_str)
                         else {
                             continue;
                         };
+                        sessions.remove(target_id);
                         RustwrightTargetLifecycleEvent::Destroyed {
                             target_id: target_id.to_owned(),
                         }
@@ -52290,6 +52454,7 @@ impl RustwrightBrowser {
 /// browser closes.
 #[derive(Clone)]
 pub struct RustwrightBrowserContext {
+    _owner: watch::Sender<()>,
     inner: Arc<ContextInner>,
     state: Arc<Mutex<NativeContextState>>,
 }
@@ -52365,6 +52530,7 @@ fn deliver_context_page(
 impl RustwrightBrowser {
     fn from_inner(inner: Arc<BrowserInner>) -> Self {
         Self {
+            _owner: inner.take_owner(),
             inner,
             default_context: Arc::default(),
         }
@@ -52397,6 +52563,7 @@ impl RustwrightBrowser {
             .block_on(create_browser_context_inner(browser, params))?;
         inner.mark_delivered();
         Ok(RustwrightBrowserContext {
+            _owner: self._owner.clone(),
             inner,
             state: Arc::new(Mutex::new(NativeContextState {
                 offline: options.offline,
@@ -52411,6 +52578,7 @@ impl RustwrightBrowser {
     /// `close()` closes the browser, as in Playwright.
     pub fn default_context(&self) -> RustwrightBrowserContext {
         RustwrightBrowserContext {
+            _owner: self._owner.clone(),
             inner: ContextInner::default_for_browser(&self.inner),
             state: Arc::clone(&self.default_context),
         }
@@ -52829,7 +52997,20 @@ impl RustwrightPage {
     pub fn events(&self) -> RustwrightPageEventReceiver {
         let queue = Arc::new(NativePageEventQueue::new());
         let page = Arc::downgrade(&self.inner);
-        let mut events = self.inner.browser.client.subscribe();
+        let client = &self.inner.browser.client;
+        let (mut events, dialogs) = {
+            let mut log = client.event_log.lock().unwrap();
+            let count = log
+                .documents
+                .page(&self.inner.session_id)
+                .ok()
+                .and_then(|p| p.dialogs.as_ref())
+                .map(|i| i.page.clone());
+            if let Some(count) = &count {
+                count.fetch_add(1, Ordering::AcqRel);
+            }
+            (client.subscribe(), count)
+        };
         let task_queue = Arc::clone(&queue);
         let (close_tx, mut close_rx) = watch::channel(false);
         self.inner.browser.runtime.handle().spawn(async move {
@@ -52867,7 +53048,11 @@ impl RustwrightPage {
                 }
             }
         });
-        RustwrightPageEventReceiver { queue, close_tx }
+        RustwrightPageEventReceiver {
+            queue,
+            close_tx,
+            dialogs,
+        }
     }
 
     /// Subscribe to additive main-frame navigation details.
@@ -54176,7 +54361,10 @@ fn native_page_event_from_cdp(
     let method = event.get("method").and_then(Value::as_str)?;
     let event_session_id = event.get("sessionId").and_then(Value::as_str);
     match method {
-        "Page.javascriptDialogOpening" if event_session_id == Some(page.session_id.as_str()) => {
+        "Page.javascriptDialogOpening"
+            if event_session_id == Some(page.session_id.as_str())
+                && event["__rustwright_auto_dialog"] != true =>
+        {
             let kind = match event.pointer("/params/type").and_then(Value::as_str) {
                 Some("alert") => RustwrightDialogKind::Alert,
                 Some("confirm") => RustwrightDialogKind::Confirm,
@@ -55673,6 +55861,16 @@ async fn create_page_async(
             Some(startup_timing::ParentPhase::PageCreate),
         );
     }
+    {
+        let mut state = browser.state();
+        let context = state
+            .contexts
+            .get_mut(&context_id)
+            .ok_or(RwError::TargetClosed(TargetClosedKind::Context))?;
+        if !browser.single_process_fallback {
+            context.seed = initial.clone();
+        }
+    }
     let target_guard = startup_timing::measure_phase_async(
         browser.startup_probe.as_deref(),
         startup_timing::Phase::TargetCreate,
@@ -55691,6 +55889,8 @@ async fn create_page_async(
         context_id,
         Duration::from_secs(10),
         initial,
+        "about:blank",
+        None,
     )
     .await?;
     page.close_target_on_drop.store(true, Ordering::SeqCst);
@@ -55703,6 +55903,7 @@ async fn attach_existing_page(
     target_id: String,
     context_id: Option<String>,
     timeout: Duration,
+    address: &str,
 ) -> RwResult<Arc<PageInner>> {
     attach_page(
         browser,
@@ -55710,6 +55911,8 @@ async fn attach_existing_page(
         context_id,
         timeout,
         InitialPage::adopt(SessionKind::Existing),
+        address,
+        None,
     )
     .await
 }
@@ -55718,14 +55921,71 @@ struct PageReservationGuard<'a> {
     registry: &'a AttachedPageRegistry,
     target_id: &'a str,
     generation: u64,
-    lock: &'a Arc<tokio::sync::Mutex<()>>,
+    owner: Option<watch::Sender<()>>,
+}
+
+impl PageReservationGuard<'_> {
+    fn register(mut self, page: &Arc<PageInner>) -> RwResult<()> {
+        let mut entries = self.registry.entries.lock().unwrap();
+        let entry = entries
+            .get_mut(self.target_id)
+            .filter(|entry| entry.generation == self.generation)
+            .ok_or(RwError::Disconnected)?;
+        entry.page = Arc::downgrade(page);
+        self.owner.take();
+        Ok(())
+    }
 }
 
 impl Drop for PageReservationGuard<'_> {
     fn drop(&mut self) {
-        self.registry
-            .remove_reservation(self.target_id, self.generation, self.lock);
+        if self.owner.is_some() {
+            self.registry.remove_page(self.target_id, self.generation);
+        }
     }
+}
+
+async fn keep_unclaimed(page: &PageInner, setup: &watch::Sender<PageSetup>) -> RwResult<()> {
+    let mut owner = page.browser.state().owner_gone.clone();
+    tokio::select! {
+        _ = owner.changed() => page.detach_session_on_drop.store(true, Ordering::SeqCst),
+        _ = setup.closed() => (),
+    }
+    Ok(())
+}
+
+async fn take_held_page(
+    browser: &BrowserInner,
+    id: &str,
+    mut ready: watch::Receiver<PageSetup>,
+    timeout: Duration,
+) -> RwResult<Arc<PageInner>> {
+    let closed = || RwError::TargetClosed(TargetClosedKind::Page);
+    let page = {
+        let result = tokio::time::timeout(timeout, ready.wait_for(Option::is_some))
+            .await
+            .map_err(|_| RwError::Timeout(duration_millis_u64(timeout)))?
+            .map_err(|_| closed())?;
+        match result.as_ref().unwrap() {
+            Ok(page) => page.upgrade().ok_or_else(closed)?,
+            Err(RwError::Timeout(ms)) => return Err(RwError::Timeout(*ms)),
+            Err(RwError::Disconnected) => return Err(RwError::Disconnected),
+            Err(RwError::Cdp { method, message }) => {
+                return Err(RwError::Cdp {
+                    method: method.clone(),
+                    message: message.clone(),
+                })
+            }
+            Err(error) if page_state::ended(error) => return Err(closed()),
+            Err(error) => return Err(RwError::Message(error.to_string())),
+        }
+    };
+    let mut state = browser.state();
+    if !state.contexts.contains_key(&page.context_id) {
+        return Err(RwError::TargetClosed(TargetClosedKind::Context));
+    }
+    state.retire_hold(id, &page.session_id);
+    Ok(page)
 }
 
 async fn attach_page(
@@ -55734,96 +55994,68 @@ async fn attach_page(
     context_id: Option<String>,
     timeout: Duration,
     initial: InitialPage,
+    address: &str,
+    held: Option<DebuggerHold<'_>>,
 ) -> RwResult<Arc<PageInner>> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let (reserved_generation, attach_lock) = match browser.attached_pages.reserve(&target_id) {
-            AttachedPageReservation::Existing(page) => return Ok(page),
-            AttachedPageReservation::Attach {
-                generation,
-                attach_lock,
-            } => (generation, attach_lock),
-        };
-        let mut reservation = PageReservationGuard {
-            registry: &browser.attached_pages,
-            target_id: &target_id,
-            generation: reserved_generation,
-            lock: &attach_lock,
-        };
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(RwError::Timeout(timeout.as_millis() as u64));
-        }
-        let target_guard = tokio::time::timeout(remaining, attach_lock.lock())
-            .await
-            .map_err(|_| RwError::Timeout(timeout.as_millis() as u64))?;
-        let generation = match browser.attached_pages.claim_after_lock(
-            &target_id,
-            reserved_generation,
-            &attach_lock,
-        ) {
-            AttachedPageClaim::Existing(page) => return Ok(page),
-            AttachedPageClaim::Attach { generation } => generation,
-            AttachedPageClaim::Retry => {
-                drop(target_guard);
-                continue;
-            }
-        };
-
-        reservation.generation = generation;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(RwError::Timeout(timeout.as_millis() as u64));
-        }
-        let session_cleanup = Arc::new(AttachedSessionCleanup::new(Arc::clone(&browser)));
-        let attach = attach_existing_page_unregistered(
-            Arc::clone(&browser),
-            target_id.clone(),
-            context_id.clone(),
-            generation,
-            remaining,
-            Arc::clone(&session_cleanup),
-            &initial,
-        );
-        let attached_page = match tokio::time::timeout(remaining, attach).await {
-            Ok(Ok(page)) => page,
-            Ok(Err(error)) => {
-                session_cleanup.detach().await;
-                return Err(error);
-            }
-            Err(_) => {
-                session_cleanup.detach().await;
-                return Err(RwError::Timeout(timeout.as_millis() as u64));
-            }
-        };
-        let UnregisteredPage {
-            page,
-            session_guard,
-        } = attached_page;
-        #[cfg(any(feature = "python", test))]
-        page_history::register(&page);
-        match browser
-            .attached_pages
-            .register(&target_id, &page, generation, &attach_lock)
-        {
-            AttachedPageRegistration::Registered => {
-                #[cfg(any(feature = "python", test))]
-                page_history::attach(&page);
-                session_guard.disarm();
-                return Ok(page);
-            }
-            AttachedPageRegistration::Existing(existing) => {
-                session_guard.detach().await;
-                drop(page);
-                return Ok(existing);
-            }
-            AttachedPageRegistration::ReservationLost => {
-                session_guard.detach().await;
-                drop(page);
-                drop(target_guard);
-            }
+    if held.is_none() {
+        let ready = browser
+            .state()
+            .held
+            .get(&target_id)
+            .map(|p| p.ready.clone());
+        if let Some(ready) = ready {
+            return take_held_page(&browser, &target_id, ready, timeout).await;
         }
     }
+    let deadline = OperationDeadline::new(timeout);
+    let reservation = loop {
+        if let Some(hold) = &held {
+            if !browser.state().holds(&target_id, hold.session.unwrap()) {
+                return Err(RwError::TargetClosed(TargetClosedKind::Page));
+            }
+        }
+        match browser.attached_pages.reserve(&target_id) {
+            AttachedPageReservation::Existing(page)
+                if held
+                    .as_ref()
+                    .is_some_and(|h| h.session != Some(page.session_id.as_str())) =>
+            {
+                browser
+                    .attached_pages
+                    .remove_page(&target_id, page.registry_generation);
+            }
+            AttachedPageReservation::Existing(page) => return Ok(page),
+            AttachedPageReservation::Attach(owner) => break owner,
+            AttachedPageReservation::Wait(mut pending) => {
+                let _ = tokio::time::timeout_at(deadline.at, pending.changed())
+                    .await
+                    .map_err(|_| RwError::Timeout(duration_millis_u64(timeout)))?;
+            }
+        }
+    };
+    let attach = attach_existing_page_unregistered(
+        browser.clone(),
+        target_id.clone(),
+        context_id,
+        reservation.generation,
+        deadline.remaining()?,
+        &initial,
+        address,
+        held,
+    );
+    let UnregisteredPage {
+        page,
+        session_guard,
+    } = tokio::time::timeout_at(deadline.at, attach)
+        .await
+        .map_err(|_| RwError::Timeout(duration_millis_u64(timeout)))??;
+    #[cfg(any(feature = "python", test))]
+    page_history::register(&page);
+    reservation.register(&page)?;
+    #[cfg(any(feature = "python", test))]
+    page_history::attach(&page);
+    session_guard.disarm();
+    Ok(page)
 }
 
 async fn attach_existing_page_unregistered(
@@ -55832,57 +56064,58 @@ async fn attach_existing_page_unregistered(
     context_id: Option<String>,
     registry_generation: u64,
     timeout: Duration,
-    session_cleanup: Arc<AttachedSessionCleanup>,
     initial: &InitialPage,
+    address: &str,
+    held: Option<DebuggerHold<'_>>,
 ) -> RwResult<UnregisteredPage> {
     let deadline = OperationDeadline::new(timeout);
-    let new_target = initial.kind == SessionKind::Page;
-    let (session_id, session_guard) = startup_timing::measure_phase_async(
-        browser.startup_probe.as_deref(),
-        startup_timing::Phase::TargetAttach,
-        Some(startup_timing::ParentPhase::PageCreate),
-        AttachedSessionGuard::attach(
-            session_cleanup,
-            &target_id,
-            timeout,
-            "CDP did not return a sessionId",
-        ),
-    )
-    .await?;
+    let context_id = {
+        let mut state = browser.state();
+        let key = state.context_key(&context_id);
+        if key.is_none() && state.default_context.is_none() {
+            state.default_context = context_id;
+        }
+        key
+    };
+    let session_cleanup = Arc::new(AttachedSessionCleanup::new(browser.clone()));
+    let new_target = initial.kind == SessionKind::Page && address == "about:blank";
+    let (session_id, session_guard) = if let Some(hold) = &held {
+        let id = hold.session.unwrap().to_owned();
+        session_cleanup.set_session(id.clone());
+        (id, AttachedSessionGuard::new(session_cleanup))
+    } else {
+        startup_timing::measure_phase_async(
+            browser.startup_probe.as_deref(),
+            startup_timing::Phase::TargetAttach,
+            Some(startup_timing::ParentPhase::PageCreate),
+            AttachedSessionGuard::attach(
+                session_cleanup,
+                &target_id,
+                timeout,
+                "CDP did not return a sessionId",
+            ),
+        )
+        .await?
+    };
+    // Drop the hold before session cleanup, including on cancellation before submission.
+    let mut hold = held;
     let main_frame_id = Arc::new(Mutex::new(None));
     let (page_events, event_stream_start_cursor) = {
+        let gate = browser.client.retention_gate();
+        let _guard = gate.lock_for_write().ok_or(RwError::Disconnected)?;
+        if hold.is_some() && !browser.state().holds(&target_id, &session_id) {
+            return Err(RwError::TargetClosed(TargetClosedKind::Page));
+        }
         let mut log = browser.client.event_log.lock().unwrap();
-        let address = if new_target {
-            "about:blank".to_owned()
-        } else {
-            log.events
-                .iter()
-                .rev()
-                .find_map(|entry| {
-                    let event = &entry.event;
-                    (event["method"] == "Target.attachedToTarget"
-                        && event["params"]["sessionId"] == session_id)
-                        .then(|| event["params"]["targetInfo"]["url"].as_str())
-                        .flatten()
-                })
-                .unwrap_or_default()
-                .to_owned()
-        };
         log.documents.register(&session_id, &target_id);
         let cursor = log.cursor();
-        log.documents.attached(&session_id, cursor, &address);
-        log.documents.page(&session_id)?.root_id = Some(main_frame_id.clone());
+        log.documents.attached(&session_id, cursor, address);
+        let docs = log.documents.page(&session_id)?;
+        docs.root_id = Some(main_frame_id.clone());
+        docs.popup = initial.kind == SessionKind::Popup;
         (browser.client.subscribe(), log.cursor())
     };
-    let mut frames = PageFrameState::for_client(session_id.clone(), &browser.client);
-    let session = frames.page.attach(
-        &session_id,
-        &target_id,
-        registry_generation,
-        initial,
-        &browser.identity,
-        !browser.owned,
-    );
+    let frames = PageFrameState::for_client(session_id.clone(), &browser.client);
     let page_inner = Arc::new(PageInner {
         browser: Arc::clone(&browser),
         target_id,
@@ -55915,8 +56148,47 @@ async fn attach_existing_page_unregistered(
         detach_session_on_drop: AtomicBool::new(false),
     });
     let owner = Arc::downgrade(&page_inner);
+    let held = hold.is_some();
+    let (session, dialogs) = {
+        let mut state = browser.state();
+        let context = state
+            .contexts
+            .get_mut(&page_inner.context_id)
+            .ok_or(RwError::TargetClosed(TargetClosedKind::Context))?;
+        context.pages.insert(session_id.clone(), owner.clone());
+        let mut snapshot = if held {
+            context.seed.clone()
+        } else {
+            initial.clone()
+        };
+        snapshot.kind = initial.kind;
+        let mut frames = page_inner.frame_state.lock().unwrap();
+        let entry = frames.page.attach(
+            &session_id,
+            &page_inner.target_id,
+            registry_generation,
+            &snapshot,
+            &browser.identity,
+            !browser.owned,
+        );
+        (entry, context.dialogs.clone())
+    };
+    {
+        let mut log = browser.client.event_log.lock().unwrap();
+        let docs = log.documents.page(&session_id)?;
+        docs.dialogs = Some(DialogInterest {
+            client: Arc::downgrade(&browser.client),
+            context: dialogs,
+            page: Arc::default(),
+        });
+    }
     let initial_tree = page_inner
-        .until_closed(page_state::initialize(&owner, &session, deadline))
+        .until_closed(page_state::initialize(
+            &owner,
+            &session,
+            deadline,
+            hold.as_mut(),
+        ))
         .await?
         .ok_or(RwError::TargetClosed(TargetClosedKind::Page))?;
     startup_timing::measure_phase_async(
@@ -55935,7 +56207,8 @@ async fn attach_existing_page_unregistered(
                 Err(error) if page_state::ended(&error) => {
                     return Err(RwError::TargetClosed(TargetClosedKind::Page))
                 }
-                Ok(()) | Err(RwError::Cdp { .. }) => {}
+                Ok(()) => {}
+                Err(RwError::Cdp { .. }) if !held => {}
                 Err(error) => return Err(error),
             }
             // Serialize the readiness decision with mark_closed and terminal events.
@@ -56759,7 +57032,7 @@ async fn setup_frame(
         return Ok(());
     };
     let setup = async {
-        let Some(tree) = page_state::initialize(owner, &session, deadline).await? else {
+        let Some(tree) = page_state::initialize(owner, &session, deadline, None).await? else {
             return Ok(());
         };
         let Some(page) = live() else { return Ok(()) };
@@ -57824,18 +58097,6 @@ async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
             return;
         }
         if target_type != "iframe" {
-            let client = Arc::clone(&page.browser.client);
-            let child_session_id = child_session_id.to_string();
-            tokio::spawn(async move {
-                let _ = client
-                    .send(
-                        "Runtime.runIfWaitingForDebugger",
-                        json!({}),
-                        Some(&child_session_id),
-                        Duration::from_secs(1),
-                    )
-                    .await;
-            });
             return;
         }
         let Some(frame_id) = target_info.get("targetId").and_then(Value::as_str) else {
@@ -57870,20 +58131,6 @@ async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
                 {
                     state.seed_attached_frame_metadata(frame_id, &pin, target_name, target_url);
                 }
-            });
-        }
-        if page.frame_state.lock().unwrap().page.workers() {
-            let client = Arc::clone(&page.browser.client);
-            let child_session_id = child_session_id.to_string();
-            tokio::spawn(async move {
-                let _ = client
-                    .send(
-                        "Runtime.runIfWaitingForDebugger",
-                        json!({}),
-                        Some(&child_session_id),
-                        Duration::from_secs(1),
-                    )
-                    .await;
             });
         }
         return;
@@ -59680,32 +59927,22 @@ async fn install_worker_stealth_defaults(client: &CdpClient, session_id: &str) -
     Ok(())
 }
 
-/// Asks the browser to attach the engine to every page and service worker,
-/// and resumes each target that the browser holds for a debugger.
-///
-/// Service workers are held so that the engine can install their identity
-/// before their script runs.
-///
-/// Pages are in the filter because of `window.open()`. While a browser-level
-/// auto-attach is active, Chromium holds every popup until a debugger resumes
-/// it, and the page that opened the popup cannot run script during that time.
-/// Chromium applies the hold even when the filter excludes pages, and then no
-/// session exists that can resume the popup. With pages in the filter, the
-/// browser attaches the engine to each new page and the engine resumes it.
-///
-/// The same step starts the target tracking of the engine (see
-/// `track_page_targets`).
+// Chromium can block window.open even if the auto-attach filter omits pages.
 fn start_browser_auto_attach_cancelable(
     runtime: &tokio::runtime::Runtime,
     client: Arc<CdpClient>,
     timeout: Duration,
     cancel: Option<CancelToken>,
     startup_probe: Option<&startup_timing::StartupProbe>,
-) -> RwResult<(BrowserIdentity, BrowserKeyboardPlatformState)> {
+) -> RwResult<(
+    BrowserIdentity,
+    BrowserKeyboardPlatformState,
+    mpsc::UnboundedReceiver<AttachedTarget>,
+)> {
     let phase_started = startup_probe.map(|_| Instant::now());
     // The queue must exist before the command. The browser reports the targets
     // that exist already before it answers.
-    let mut attached_targets = client.attached_targets();
+    let attached_targets = client.attached_targets();
     let result = runtime.block_on(cancelable(cancel, async {
         let auto_attach = client.enqueue(
             "Target.setAutoAttach",
@@ -59727,11 +59964,23 @@ fn start_browser_auto_attach_cancelable(
         // Target tracking starts in the same round trip, after the command
         // above. It is complete before the engine resumes a page and before a
         // caller gets the browser, so no popup can start a download unseen.
-        let (attached, tracking, version) = tokio::join!(
+        let (attached, tracking, version, contexts) = tokio::join!(
             auto_attach.wait(),
             track_page_targets(&client, timeout),
             client.send("Browser.getVersion", json!({}), None, timeout),
+            client.send("Target.getBrowserContexts", json!({}), None, timeout),
         );
+        if let Ok(reply) = contexts {
+            let mut state = client.runtime_state.lock().unwrap();
+            state.default_context = reply["defaultBrowserContextId"].as_str().map(str::to_owned);
+            state.foreign_contexts = reply["browserContextIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
         tracking?;
         attached?;
         let reply = version?;
@@ -59763,22 +60012,6 @@ fn start_browser_auto_attach_cancelable(
         }
     })?;
 
-    // The engine has attached to nothing itself yet, so each page in the queue
-    // now is one that existed before the command.
-    let mut existing_targets = Vec::new();
-    while let Ok(target) = attached_targets.try_recv() {
-        existing_targets.push(target);
-    }
-    runtime.spawn(async move {
-        // One task for each target: a slow service worker must not delay the
-        // resume of a popup.
-        for target in existing_targets {
-            tokio::spawn(settle_attached_target(Arc::clone(&client), target, true));
-        }
-        while let Some(target) = attached_targets.recv().await {
-            tokio::spawn(settle_attached_target(Arc::clone(&client), target, false));
-        }
-    });
     if let (Some(probe), Some((started, duration))) = (startup_probe, phase_timing) {
         probe.record(
             startup_timing::Phase::ServiceWorkerAutoAttach,
@@ -59788,25 +60021,90 @@ fn start_browser_auto_attach_cancelable(
             startup_timing::Status::Ok,
         );
     }
-    Ok(identity)
+    Ok((identity.0, identity.1, attached_targets))
 }
 
-/// Prepares one attached target and lets it run.
-///
-/// The engine attaches to the pages it drives with `Target.attachToTarget`.
-/// The page session that browser-level auto-attach opens is an extra one. Its
-/// only use is the resume of the page, so the engine closes it after that.
-///
-/// `existed_before_auto_attach` is true for a target that the browser reported
-/// in answer to `Target.setAutoAttach`.
+fn process_attachments(
+    browser: &Arc<BrowserInner>,
+    mut targets: mpsc::UnboundedReceiver<AttachedTarget>,
+) {
+    let client = browser.client.clone();
+    client.runtime_state.lock().unwrap().browser = Arc::downgrade(browser);
+    while let Ok(target) = targets.try_recv() {
+        browser
+            .runtime
+            .spawn(settle_attached_target(client.clone(), target, true));
+    }
+    browser.runtime.spawn(async move {
+        while let Some(target) = targets.recv().await {
+            tokio::spawn(settle_attached_target(client.clone(), target, false));
+        }
+    });
+}
+
 async fn settle_attached_target(
     client: Arc<CdpClient>,
-    target: AttachedTarget,
+    mut target: AttachedTarget,
     existed_before_auto_attach: bool,
 ) {
     // A browser session has nothing to resume (see `track_page_targets`).
-    if target.target_type == "browser" {
+    if !client.is_connected() || (target.target_type == "browser" && !target.waiting_for_debugger) {
         return;
+    }
+    if let Some(setup) = target.setup.take() {
+        let id = target.info["targetId"].as_str().unwrap();
+        let context = target.info["browserContextId"].as_str().map(str::to_owned);
+        let owned = {
+            let mut state = client.runtime_state.lock().unwrap();
+            let key = state.context_key(&context);
+            let owned = state
+                .contexts
+                .contains_key(&key)
+                .then(|| state.browser.upgrade())
+                .flatten();
+            if owned.is_none() {
+                state.retire_hold(id, &target.session_id);
+            }
+            owned
+        };
+        if let Some(browser) = owned {
+            let mut seed = InitialPage::default();
+            let timeout = if target.info["openerId"].is_string() {
+                seed.kind = SessionKind::Popup;
+                BrowserInner::command_timeout(None)
+            } else {
+                Duration::from_secs(10)
+            };
+            let hold = DebuggerHold {
+                client: &client,
+                session: Some(&target.session_id),
+            };
+            let result = attach_page(
+                browser,
+                id.into(),
+                context,
+                timeout,
+                seed,
+                target.info["url"].as_str().unwrap_or_default(),
+                Some(hold),
+            )
+            .await;
+            match result {
+                Ok(page) => {
+                    setup.send_replace(Some(Ok(Arc::downgrade(&page))));
+                    let _ = page.until_closed(keep_unclaimed(&page, &setup)).await;
+                    client
+                        .runtime_state
+                        .lock()
+                        .unwrap()
+                        .retire_hold(id, &target.session_id);
+                }
+                Err(error) => {
+                    setup.send_replace(Some(Err(error)));
+                }
+            }
+            return;
+        }
     }
     let timeout = Duration::from_secs(5);
     if target.target_type == "worker"
@@ -59817,14 +60115,13 @@ async fn settle_attached_target(
     if target.target_type == "service_worker" {
         let _ = install_worker_stealth_defaults(&client, &target.session_id).await;
     }
-    let _ = client
-        .send(
-            "Runtime.runIfWaitingForDebugger",
-            json!({}),
-            Some(target.session_id.as_str()),
-            timeout,
-        )
-        .await;
+    let mut hold = DebuggerHold {
+        client: &client,
+        session: Some(&target.session_id),
+    };
+    if let Ok(command) = hold.resume(timeout) {
+        let _ = command.wait().await;
+    }
     let extra_page_session = target.browser_level
         && target.target_type == "page"
         && (target.waiting_for_debugger || existed_before_auto_attach);
@@ -59840,21 +60137,7 @@ async fn settle_attached_target(
     }
 }
 
-/// Opens a browser session for the engine alone, and asks the browser to
-/// report every page target on it.
-///
-/// The reader applies those reports to the record of the popups that have not
-/// committed a navigation (see `PendingPopupOpeners`), and passes them to no
-/// consumer. Target discovery on the session that consumers use stays off
-/// until a consumer turns it on.
-///
-/// The engine watches no page session for this. A session with the `Page`
-/// domain enabled would change how the browser handles a dialog of that page.
-///
-/// The function returns when the browser has answered, or after `timeout`.
-/// If the browser refuses the session or does not answer, the engine works
-/// without it, and a download that starts in a popup reaches no page. The
-/// only error is an endpoint that speaks another protocol.
+// Private discovery stamps popup downloads before a detach can erase their opener.
 async fn track_page_targets(client: &CdpClient, timeout: Duration) -> RwResult<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     let attached = match client
@@ -63117,7 +63400,7 @@ fn list_pages_raw(
     context_id: Option<String>,
     timeout: Duration,
 ) -> RwResult<Vec<Arc<PageInner>>> {
-    browser.block_on_raw(list_targets(&browser, context_id, "page", timeout, true))
+    browser.block_on_raw(list_targets(&browser, context_id, "page", timeout))
 }
 
 #[cfg(feature = "python")]
@@ -63138,7 +63421,7 @@ fn list_document_targets(
 ) -> PyResult<Vec<PyPage>> {
     let timeout = BrowserInner::command_timeout(timeout_ms);
     browser
-        .block_on(list_targets(&browser, context_id, kind, timeout, false))
+        .block_on(list_targets(&browser, context_id, kind, timeout))
         .map(|pages| pages.into_iter().map(|inner| PyPage { inner }).collect())
         .map_err(py_err)
 }
@@ -63148,58 +63431,55 @@ async fn list_targets(
     context_id: Option<String>,
     kind: &str,
     timeout: Duration,
-    native: bool,
 ) -> RwResult<Vec<Arc<PageInner>>> {
-    // Native callers give the whole inventory one budget. Python limits each attachment.
     let deadline = OperationDeadline::new(timeout);
-    let remaining = || {
-        if native {
-            deadline.remaining()
-        } else {
-            Ok(timeout)
-        }
-    };
+    let remaining = || deadline.remaining();
     let client = &browser.client;
-    let excluded = if native && context_id.is_none() {
-        client
-            .send("Target.getBrowserContexts", json!({}), None, remaining()?)
-            .await?["browserContextIds"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect::<HashSet<_>>()
-    } else {
-        HashSet::new()
+    let visible = |session: &str| {
+        let mut log = client.event_log.lock().unwrap();
+        log.documents
+            .page(session)
+            .is_ok_and(|docs| !docs.popup || docs.first_document)
     };
     let result = client
         .send("Target.getTargets", json!({}), None, remaining()?)
         .await?;
     let mut pages = Vec::new();
     for info in result["targetInfos"].as_array().into_iter().flatten() {
-        let context = info["browserContextId"].as_str();
-        if info["type"] != kind
-            || context.is_some_and(|id| excluded.contains(id))
-            || ((kind == "background_page" || context_id.is_some())
-                && context != context_id.as_deref())
-        {
+        if info["type"] != kind {
+            continue;
+        }
+        let context = info["browserContextId"].as_str().map(str::to_owned);
+        let matches = if kind == "page" {
+            let state = browser.state();
+            state.context_key(&context) == state.context_key(&context_id)
+        } else {
+            context == context_id
+        };
+        if !matches {
             continue;
         }
         let Some(id) = info["targetId"].as_str() else {
             continue;
         };
+        let held = browser.state().held.get(id).map(|p| p.session.clone());
+        if held.is_some_and(|session| !visible(&session)) {
+            continue;
+        }
         match attach_existing_page(
             Arc::clone(browser),
             id.into(),
-            context.map(str::to_owned),
+            context,
             remaining()?,
+            info["url"].as_str().unwrap_or_default(),
         )
         .await
         {
-            Ok(page) => pages.push(page),
-            Err(error @ (RwError::Closed | RwError::Disconnected)) => return Err(error),
-            Err(error @ RwError::Timeout(_)) if native => return Err(error),
+            Ok(page) if visible(&page.session_id) => pages.push(page),
+            Ok(_) => {}
+            Err(error @ (RwError::Closed | RwError::Disconnected | RwError::Timeout(_))) => {
+                return Err(error)
+            }
             // A restricted or crashed tab must not hide other tabs on this connection.
             Err(_) => {}
         }
@@ -63268,12 +63548,38 @@ fn list_service_workers_for_context(
 fn popup_targets(
     browser: &Arc<BrowserInner>,
     opener: String,
-) -> new_targets::NewTargets<Arc<PageInner>> {
+) -> new_targets::NewTargets<(Arc<PageInner>, bool)> {
     new_targets::NewTargets::start(
         browser,
         "popup",
         move |info| info["type"] == "page" && info["openerId"].as_str() == Some(opener.as_str()),
-        setup_discovered_page,
+        |browser, id, info, limit, tx| async move {
+            let parked = info["__parked"] == true;
+            let page = setup_discovered_page(browser, id, info, limit).await?;
+            if parked {
+                return Ok((page, false));
+            }
+            let mut prepared = false;
+            page.until_closed(async {
+                loop {
+                    let changed = page.document_change()?;
+                    {
+                        let mut log = page.browser.client.event_log.lock().unwrap();
+                        let docs = log.documents.page(&page.session_id)?;
+                        if !docs.popup || docs.first_document {
+                            return Ok(());
+                        }
+                    }
+                    if !prepared {
+                        let _ = tx.send(Ok((page.clone(), false)));
+                        prepared = true;
+                    }
+                    changed.await;
+                }
+            })
+            .await?;
+            Ok((page, true))
+        },
     )
 }
 
@@ -63285,12 +63591,8 @@ async fn setup_discovered_page(
     limit: Duration,
 ) -> RwResult<Arc<PageInner>> {
     let context = info["browserContextId"].as_str().map(str::to_owned);
-    let kind = if info["type"] == "page" && info["openerId"].is_string() {
-        SessionKind::Popup
-    } else {
-        SessionKind::Existing
-    };
-    let page = attach_page(browser, id, context, limit, InitialPage::adopt(kind)).await?;
+    let url = info["url"].as_str().unwrap_or_default();
+    let page = attach_existing_page(browser, id, context, limit, url).await?;
     // An undelivered page can still have another owner. Only the last one detaches it.
     page.detach_session_on_drop.store(true, Ordering::SeqCst);
     Ok(page)
@@ -63354,7 +63656,7 @@ fn service_worker_event_waiter_for_context(
                 info["type"] == "service_worker"
                     && target_context_matches(info, context_id.as_deref())
             },
-            |browser, id, info, limit| {
+            |browser, id, info, limit, _| {
                 let url = info["url"].as_str().unwrap_or_default().to_owned();
                 attach_worker_guarded(browser, None, id, url, limit)
             },
@@ -63387,7 +63689,7 @@ fn background_page_event_waiter_for_context(
                 info["type"] == "background_page"
                     && target_context_matches(info, context_id.as_deref())
             },
-            setup_discovered_page,
+            |browser, id, info, limit, _| setup_discovered_page(browser, id, info, limit),
         ),
         browser,
     })
@@ -63677,8 +63979,12 @@ async fn wait_for_worker_close(
 }
 
 fn dialog_from_event(event: &Value) -> Option<Value> {
+    if event["__rustwright_auto_dialog"] == true {
+        return None;
+    }
     let params = event.get("params")?;
     Some(json!({
+        "before_commit": event["__rustwright_before_commit"] == true,
         "url": params.get("url").cloned().unwrap_or(Value::Null),
         "type": params.get("type").cloned().unwrap_or(Value::Null),
         "message": params.get("message").cloned().unwrap_or(Value::Null),

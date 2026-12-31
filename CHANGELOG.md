@@ -28,6 +28,10 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Changed
 
+- Popups send the context's extra headers on their first request and use its
+  default viewport from the start. `new_page()` and popups need fewer round trips.
+- Cross-site frames now receive the page's user agent, extra headers, offline
+  mode and media settings.
 - Python response events now arrive as soon as Chrome reports the response.
   Header methods wait for full headers, including cookies, while `headers`
   stays available immediately.
@@ -37,9 +41,6 @@ All notable user-facing changes to Rustwright are documented in this file.
   table headers, and control states. Python's `get_by_role()` also accepts
   `description=` to filter by accessible description. When password masking is
   on, agent snapshots also hide passwords in names and stored references.
-- Opening pages and popups takes fewer round trips over slow connections.
-  Cross-site frames now receive the page's user agent, extra headers, offline
-  mode and media settings.
 - Python: `page.console_messages()` returns up to the last 200 messages and
   `page.page_errors()` returns up to the last 200 errors. Without a listener,
   Chrome keeps at most 1,000 messages and errors combined per document.

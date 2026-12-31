@@ -53,6 +53,9 @@ pub(super) struct PageDocuments {
     retired: Vec<Handle>,
     requested: bool,
     initialized: bool,
+    pub first_document: bool,
+    pub popup: bool,
+    pub dialogs: Option<super::DialogInterest>,
     invalid_root: bool,
     pub main_frame: String,
     pub main_non_html: bool,
@@ -570,6 +573,7 @@ impl PageDocuments {
         self.initialized = true;
         // Target.createTarget supplied the address even if the first tree was empty.
         if created {
+            self.first_document = true;
             let root = self.main_frame.clone();
             if !self.frames[&root].fired[0] {
                 self.reset(&root, "", 0, false, Instant::now());
@@ -915,7 +919,9 @@ impl PageDocuments {
         let f = &self.frames[id];
         let blank = !opened && matches!(url.as_deref(), Some("" | ":"));
         if blank
-            && (f.takeover || !f.fired[0])
+            && (f.takeover
+                || !f.fired[0]
+                || (id == self.main_frame && !self.first_document && f.current.loader.is_empty()))
             && !(id == self.main_frame && f.target_url == "about:blank")
         {
             let changed = f.placeholder.as_deref() != Some(loader);
@@ -936,6 +942,10 @@ impl PageDocuments {
             || (restore && loader.is_empty())
             || (!loader.is_empty() && f.current.loader != loader);
         if id == self.main_frame {
+            if !self.first_document && url.as_deref().is_some_and(|url| !matches!(url, "" | ":")) {
+                self.first_document = true;
+                self.changed.notify_waiters();
+            }
             if let Some(mime) = frame.and_then(|f| f["mimeType"].as_str()) {
                 self.main_non_html = !matches!(mime, "" | "text/html" | "application/xhtml+xml");
             } else if new_document && !opened {
@@ -1119,7 +1129,8 @@ impl PageDocuments {
                 }
                 let first = !f.fired[0];
                 if first {
-                    self.reset(id, "", seq + 1, false, now);
+                    // This event names no document. A pending tree can still supply its identity.
+                    self.reset(id, "", f.changed_at, false, now);
                 }
                 let doc = self.frames.get_mut(id).unwrap();
                 let changed = match method {
@@ -1243,6 +1254,31 @@ mod tests {
 
     #[test]
     fn replay_seeds_without_navigation_or_duplicate_events() {
+        let mut docs = Documents::default();
+        docs.register("s", "main");
+        docs.attached("s", 1, "");
+        let blank = docs.page("s").unwrap();
+        let now = Instant::now();
+        emit(
+            blank,
+            "Page.frameStoppedLoading",
+            json!({"frameId":"main"}),
+            now,
+        );
+        blank.seed_tree(
+            &json!({"frame":{"id":"main","url":"about:blank","loaderId":"L"}}),
+            "s",
+            None,
+            1,
+            3,
+            now,
+        );
+        for name in ["commit", "DOMContentLoaded", "load"] {
+            lifecycle(blank, name, "L");
+        }
+        assert!(blank.first_document && blank.frames["main"].fired[Load as usize]);
+        assert_eq!(blank.frame_url("main").unwrap(), "about:blank");
+
         let mut p = page();
         let key = p.watch(None, false).unwrap();
         for _ in 0..2 {

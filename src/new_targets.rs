@@ -12,11 +12,14 @@ impl<T: Send + 'static> NewTargets<T> {
         browser: &Arc<BrowserInner>,
         name: &'static str,
         matches: impl Fn(&Value) -> bool + Send + 'static,
-        setup: impl Fn(Arc<BrowserInner>, String, Value, Duration) -> F + Send + 'static,
+        setup: impl Fn(Arc<BrowserInner>, String, Value, Duration, mpsc::UnboundedSender<RwResult<T>>) -> F
+            + Send
+            + 'static,
     ) -> Self
     where
         F: Future<Output = RwResult<T>> + Send + 'static,
     {
+        let popup = name == "popup";
         let (mut events, mut cursor) = browser.client.subscribe_with_cursor();
         let mut alive = browser.client.alive_tx.subscribe();
         let (tx, results) = mpsc::unbounded_channel();
@@ -82,6 +85,7 @@ impl<T: Send + 'static> NewTargets<T> {
                         let Ok((id, result, deadline)): Result<(String, RwResult<T>, _), _> = done
                         else { continue };
                         match result {
+                            Err(RwError::TargetClosed(_)) if popup => continue,
                             Err(error) if !matches!(error, RwError::Timeout(_)) => {
                                 failures.insert(id.clone(), error);
                                 checks.push(target_exists(Arc::clone(&browser.client), id, deadline));
@@ -112,33 +116,56 @@ impl<T: Send + 'static> NewTargets<T> {
                     }
                     continue;
                 }
-                if !matches!(method, "Target.targetCreated" | "Target.targetInfoChanged") {
+                let created = method == "Target.targetCreated";
+                let attached = popup && method == "Target.attachedToTarget" && event.get("sessionId").is_none();
+                let parked = popup && method == "Page.javascriptDialogOpening"
+                    && event["__rustwright_auto_dialog"] != true;
+                let birth = parked || (attached && event["params"]["waitingForDebugger"] == true);
+                let info = if parked {
+                    // A dialog listener can start after a popup was parked. Replay its
+                    // events without announcing the old popup as a new page.
+                    let state = browser.state();
+                    let Some(page) = state.held.values().find(|p| event["sessionId"] == p.session.as_str()) else {
+                        continue;
+                    };
+                    let mut info = page.info.clone();
+                    info["__parked"] = json!(true);
+                    info
+                } else if attached || created || method == "Target.targetInfoChanged" {
+                    event["params"]["targetInfo"].take()
+                } else {
                     continue;
-                }
-                let info = &event["params"]["targetInfo"];
+                };
                 let Some(id) = info["targetId"].as_str() else {
-                    if matches(info) {
+                    if matches(&info) {
                         let message = format!("{name} target did not include targetId");
                         let _ = tx.send(Err(RwError::Message(message)));
                     }
                     continue;
                 };
-                if method == "Target.targetCreated" {
+                if birth || created {
                     targets.entry(id.to_owned()).or_default();
                 }
                 let Some(slot @ None) = targets.get_mut(id) else { continue };
-                if !matches(info) {
+                if !matches(&info) {
+                    continue;
+                }
+                // Discovery can precede auto-attachment, even with a nonempty URL.
+                if popup && !attached && !parked && browser.state().attached_target_tx.is_some() {
                     continue;
                 }
                 let id = id.to_owned();
                 let limit = BrowserInner::command_timeout(None);
-                let info = event["params"]["targetInfo"].take();
-                let attach = setup(Arc::clone(&browser), id.clone(), info, limit);
+                let attach = setup(Arc::clone(&browser), id.clone(), info, limit, tx.clone());
                 let (future, handle) = abortable(async move {
                     let deadline = tokio::time::Instant::now() + limit;
-                    let result = tokio::time::timeout_at(deadline, attach)
-                        .await
-                        .unwrap_or_else(|_| Err(RwError::Timeout(limit.as_millis() as u64)));
+                    let result = if popup {
+                        // attach_page limits setup. A route can delay the first commit indefinitely.
+                        attach.await
+                    } else {
+                        tokio::time::timeout_at(deadline, attach).await
+                            .unwrap_or_else(|_| Err(RwError::Timeout(limit.as_millis() as u64)))
+                    };
                     (id, result, deadline)
                 });
                 *slot = Some(handle);
