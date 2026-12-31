@@ -94,28 +94,6 @@ _HISTORY_EVENT_DRAIN_TIMEOUT_SECONDS = 0.02
 _NAVIGATION_RESPONSE_RETENTION_COUNT = 20
 _NAVIGATION_RESPONSE_RETENTION_BYTES = 8 * 1024 * 1024
 _MULTIPART_BOUNDARY_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789AB"
-_CHECKED_STATE_JS = """(el) => {
-const tagName = String(el && el.tagName || '').toUpperCase();
-const inputType = tagName === 'INPUT' ? String(el.type || 'text').toLowerCase() : '';
-const checkedRoles = new Set(['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio', 'option', 'treeitem']);
-const role = el && typeof locatorRoleOf === 'function' ? locatorRoleOf(el) : '';
-const aria = String(el && el.getAttribute ? el.getAttribute('aria-checked') || '' : '').toLowerCase();
-if (tagName === 'INPUT' && (inputType === 'checkbox' || inputType === 'radio')) {
-  const checked = !!(el && el.checked);
-  return {
-    valid: true,
-    checked,
-    indeterminate: !!(el && el.indeterminate && !checked),
-    native_input: true,
-    native_radio: inputType === 'radio',
-  };
-}
-if (!checkedRoles.has(role)) return { valid: false, checked: false, indeterminate: false, native_input: false, native_radio: false };
-if (aria === 'true') return { valid: true, checked: true, indeterminate: false, native_input: false, native_radio: false };
-if (aria === 'false') return { valid: true, checked: false, indeterminate: false, native_input: false, native_radio: false };
-if (aria === 'mixed') return { valid: true, checked: false, indeterminate: true, native_input: false, native_radio: false };
-return { valid: true, checked: false, indeterminate: false, native_input: false, native_radio: false };
-}"""
 _PICK_LOCATOR_INSTALL_SCRIPT = r"""(key) => {
   __ANCESTORS__
   const existing = window[key];
@@ -1682,55 +1660,15 @@ def _role_selector_parse_error(role: Any) -> Optional[str]:
     return None
 
 
-_ROLE_CHECKED_SUPPORTED = {"checkbox", "menuitemcheckbox", "menuitemradio", "option", "radio", "switch", "treeitem"}
-_ROLE_LEVEL_SUPPORTED = {"heading", "listitem", "row", "treeitem"}
-_ROLE_SELECTED_SUPPORTED = {"columnheader", "gridcell", "option", "row", "rowheader", "tab", "treeitem"}
-_ROLE_PRESSED_SUPPORTED = {"button"}
-_ROLE_EXPANDED_SUPPORTED = {
-    "application",
-    "button",
-    "checkbox",
-    "columnheader",
-    "combobox",
-    "gridcell",
-    "link",
-    "listbox",
-    "menuitem",
-    "menuitemcheckbox",
-    "menuitemradio",
-    "row",
-    "rowheader",
-    "switch",
-    "tab",
-    "treeitem",
-}
-_ROLE_CHECKED_SUPPORTED_TEXT = '"checkbox", "menuitemcheckbox", "menuitemradio", "option", "radio", "switch", "treeitem"'
-_ROLE_LEVEL_SUPPORTED_TEXT = '"heading", "listitem", "row", "treeitem"'
-_ROLE_SELECTED_SUPPORTED_TEXT = '"columnheader", "gridcell", "option", "row", "rowheader", "tab", "treeitem"'
-_ROLE_PRESSED_SUPPORTED_TEXT = '"button"'
-_ROLE_EXPANDED_SUPPORTED_TEXT = (
-    '"application", "button", "checkbox", "columnheader", "combobox", "gridcell", "link", '
-    '"listbox", "menuitem", "menuitemcheckbox", "menuitemradio", "row", "rowheader", '
-    '"rowheader", "switch", "tab", "treeitem"'
-)
-
-
 def _invalid_role_message(message: str) -> Dict[str, Any]:
     return {"kind": "invalid_selector", "message": f"Error: {message}"}
 
 
 def _role_attribute_unsupported(role: Any, attr: str) -> Optional[str]:
-    role_text = str(role)
-    if attr == "checked" and role_text not in _ROLE_CHECKED_SUPPORTED:
-        return f'"checked" attribute is only supported for roles: {_ROLE_CHECKED_SUPPORTED_TEXT}'
-    if attr == "level" and role_text not in _ROLE_LEVEL_SUPPORTED:
-        return f'"level" attribute is only supported for roles: {_ROLE_LEVEL_SUPPORTED_TEXT}'
-    if attr == "selected" and role_text not in _ROLE_SELECTED_SUPPORTED:
-        return f'"selected" attribute is only supported for roles: {_ROLE_SELECTED_SUPPORTED_TEXT}'
-    if attr == "pressed" and role_text not in _ROLE_PRESSED_SUPPORTED:
-        return f'"pressed" attribute is only supported for roles: {_ROLE_PRESSED_SUPPORTED_TEXT}'
-    if attr == "expanded" and role_text not in _ROLE_EXPANDED_SUPPORTED:
-        return f'"expanded" attribute is only supported for roles: {_ROLE_EXPANDED_SUPPORTED_TEXT}'
+    roles = _rustwright._ROLE_FILTERS.get(attr)
+    if roles and str(role).lower() not in roles.split():
+        supported = ", ".join(f'"{name}"' for name in roles.split())
+        return f'"{attr}" attribute is only supported for roles: {supported}'
     return None
 
 
@@ -2785,16 +2723,19 @@ def _role_spec(
         return {"kind": "invalid_selector", "message": role_error}
     spec: Dict[str, Any] = {
         "kind": "role",
-        "role": str(role),
+        "role": str(role).lower(),
         "name": name_matcher,
         "exact": exact,
     }
+    if options.get("description") is not None:
+        spec["description"] = _attribute_text_matcher(options["description"])
     for option_name in ("checked", "disabled", "selected", "expanded", "pressed"):
         if option_name in options and options[option_name] is not None:
             unsupported = _role_attribute_unsupported(role, option_name)
             if unsupported is not None:
                 return _invalid_role_message(unsupported)
-            spec[option_name] = bool(options[option_name])
+            value = options[option_name]
+            spec[option_name] = "mixed" if option_name in ("checked", "pressed") and value == "mixed" else bool(value)
     include_hidden = _option_value(options, "include_hidden", "includeHidden")
     if include_hidden is not None:
         spec["include_hidden"] = bool(include_hidden)
@@ -13999,6 +13940,7 @@ class Frame(_EventEmitter):
         role: str,
         *,
         checked: Optional[bool] = None,
+        description: Any = None,
         disabled: Optional[bool] = None,
         expanded: Optional[bool] = None,
         include_hidden: Optional[bool] = None,
@@ -14016,6 +13958,7 @@ class Frame(_EventEmitter):
                     name=name,
                     exact=bool(exact) if exact is not None else False,
                     checked=checked,
+                    description=description,
                     disabled=disabled,
                     expanded=expanded,
                     include_hidden=include_hidden,
@@ -14953,6 +14896,7 @@ class FrameLocator(_EventEmitter):
         role: str,
         *,
         checked: Optional[bool] = None,
+        description: Any = None,
         disabled: Optional[bool] = None,
         expanded: Optional[bool] = None,
         include_hidden: Optional[bool] = None,
@@ -14971,6 +14915,7 @@ class FrameLocator(_EventEmitter):
                     name=name,
                     exact=bool(exact) if exact is not None else False,
                     checked=checked,
+                    description=description,
                     disabled=disabled,
                     expanded=expanded,
                     include_hidden=include_hidden,
@@ -19708,6 +19653,7 @@ class Page(_CDPSessionOwner):
         role: str,
         *,
         checked: Optional[bool] = None,
+        description: Any = None,
         disabled: Optional[bool] = None,
         expanded: Optional[bool] = None,
         include_hidden: Optional[bool] = None,
@@ -19724,6 +19670,7 @@ class Page(_CDPSessionOwner):
                 name=name,
                 exact=bool(exact) if exact is not None else False,
                 checked=checked,
+                description=description,
                 disabled=disabled,
                 expanded=expanded,
                 include_hidden=include_hidden,
@@ -20959,6 +20906,7 @@ class Locator(_EventEmitter):
         role: str,
         *,
         checked: Optional[bool] = None,
+        description: Any = None,
         disabled: Optional[bool] = None,
         expanded: Optional[bool] = None,
         include_hidden: Optional[bool] = None,
@@ -20977,6 +20925,7 @@ class Locator(_EventEmitter):
                     name=name,
                     exact=bool(exact),
                     checked=checked,
+                    description=description,
                     disabled=disabled,
                     expanded=expanded,
                     include_hidden=include_hidden,
@@ -22742,12 +22691,6 @@ return true;
     ) -> None:
         self._fill("", action="clear", timeout=timeout, force=force)
 
-    def _checked_state(self, method: str, *, timeout: Optional[float]) -> dict[str, Any]:
-        state = self.evaluate(_CHECKED_STATE_JS, timeout=timeout)
-        if not isinstance(state, dict) or state.get("valid") is False:
-            raise Error(f"{method}: Error: Not a checkbox or radio button")
-        return state
-
     def _checked_state_now(self, method: str, *, timeout: Optional[float]) -> dict[str, Any]:
         state = _decode_json_result_json(
             _call_with_method_prefix(
@@ -23253,7 +23196,7 @@ return el.getAttribute({json.dumps(str(name))});
             return bool(fast_value)
         self._ensure_single("check enabled state")
         self._wait_for_attached_with_method(method, timeout_ms)
-        return bool(self._eval("return !!el && !disabledState(el);", timeout_ms, method=method))
+        return bool(self._eval("return !!el && !disabledState(stateTarget(el));", timeout_ms, method=method))
 
     def is_enabled(self, *, timeout: Optional[float] = None) -> bool:
         return self._is_enabled_with_method("Locator.is_enabled", timeout=timeout)
@@ -23276,29 +23219,12 @@ return el.getAttribute({json.dumps(str(name))});
         self._ensure_single("check editable state")
         self._wait_for_attached_with_method(method, timeout_ms)
         result = self._eval(
-            """
-if (!el) throw new Error('No element matches locator');
-const tagName = String(el.tagName || '').toUpperCase();
-if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT' || el.isContentEditable) {
-  return { ok: true, editable: !disabledState(el) && !el.readOnly };
-}
-const ariaReadonlyRoles = new Set([
-  'checkbox', 'combobox', 'grid', 'gridcell', 'listbox', 'radiogroup',
-  'rowheader', 'searchbox', 'slider', 'spinbutton', 'switch', 'textbox',
-  'treegrid', 'columnheader'
-]);
-const role = locatorRoleOf(el);
-if (ariaReadonlyRoles.has(role)) {
-  const readonly = String(el.getAttribute('aria-readonly') || '').toLowerCase() === 'true';
-  return { ok: true, editable: !disabledState(el) && !readonly };
-}
-return { ok: false };
-""",
+            "if (!el) throw new Error('No element matches locator'); return editableState(el);",
             timeout_ms,
             method=method,
         )
-        if isinstance(result, dict) and result.get("ok"):
-            return bool(result.get("editable"))
+        if isinstance(result, bool):
+            return result
         raise Error(
             f"{method}: Error: Element is not an <input>, <textarea>, <select> or [contenteditable] "
             "and does not have a role allowing [aria-readonly]"

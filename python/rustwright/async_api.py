@@ -3101,6 +3101,7 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         role: str,
         *,
         checked: Optional[bool] = None,
+        description: Any = None,
         disabled: Optional[bool] = None,
         expanded: Optional[bool] = None,
         include_hidden: Optional[bool] = None,
@@ -3114,6 +3115,7 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
             self._sync.get_by_role(
                 role,
                 checked=checked,
+                description=description,
                 disabled=disabled,
                 expanded=expanded,
                 include_hidden=include_hidden,
@@ -3909,6 +3911,7 @@ class AsyncFrame(_AsyncFrameGeneratedMixin, _AsyncWrapper):
         role: str,
         *,
         checked: Optional[bool] = None,
+        description: Any = None,
         disabled: Optional[bool] = None,
         expanded: Optional[bool] = None,
         include_hidden: Optional[bool] = None,
@@ -3922,6 +3925,7 @@ class AsyncFrame(_AsyncFrameGeneratedMixin, _AsyncWrapper):
             self._sync.get_by_role(
                 role,
                 checked=checked,
+                description=description,
                 disabled=disabled,
                 expanded=expanded,
                 include_hidden=include_hidden,
@@ -4017,6 +4021,7 @@ class AsyncFrameLocator(_AsyncWrapper):
         role: str,
         *,
         checked: Optional[bool] = None,
+        description: Any = None,
         disabled: Optional[bool] = None,
         expanded: Optional[bool] = None,
         include_hidden: Optional[bool] = None,
@@ -4030,6 +4035,7 @@ class AsyncFrameLocator(_AsyncWrapper):
             self._sync.get_by_role(
                 role,
                 checked=checked,
+                description=description,
                 disabled=disabled,
                 expanded=expanded,
                 include_hidden=include_hidden,
@@ -4149,6 +4155,7 @@ class AsyncLocator(_AsyncLocatorGeneratedMixin, _AsyncWrapper):
         role: str,
         *,
         checked: Optional[bool] = None,
+        description: Any = None,
         disabled: Optional[bool] = None,
         expanded: Optional[bool] = None,
         include_hidden: Optional[bool] = None,
@@ -4162,6 +4169,7 @@ class AsyncLocator(_AsyncLocatorGeneratedMixin, _AsyncWrapper):
             self._sync.get_by_role(
                 role,
                 checked=checked,
+                description=description,
                 disabled=disabled,
                 expanded=expanded,
                 include_hidden=include_hidden,

@@ -24,12 +24,14 @@ class RefState:
         url: str,
         target_id: Optional[str],
         active: Dict[str, Dict[str, str]],
+        mask_password_values: bool = True,
     ) -> None:
         self.generation = generation
         self.epoch = epoch
         self.url = url
         self.target_id = target_id
         self.active = active
+        self.mask_password_values = mask_password_values
 
 
 class RefAllocator:
@@ -204,7 +206,7 @@ class RefRegistry:
 
         url = _page_url(page)
         target_id = _page_target_id(page)
-        self.state = RefState(generation, epoch, url, target_id, active)
+        self.state = RefState(generation, epoch, url, target_id, active, mask_password_values)
         return {
             "text": text,
             "refs": clean_refs,
@@ -264,7 +266,7 @@ def resolve(page: Any, registry: RefRegistry, ref: str) -> Locator:
     # fingerprint comparison only catches ordinary replacement and drift.
     current = None
     try:
-        value = locator.evaluate(build_fingerprint_expression())
+        value = locator.evaluate(build_fingerprint_expression(registry.state.mask_password_values))
         if isinstance(value, dict) and isinstance(value.get("role"), str) and isinstance(value.get("name"), str):
             current = {"role": value["role"], "name": value["name"]}
     except Exception:
