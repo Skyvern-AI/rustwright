@@ -634,7 +634,7 @@ async def _finish_native_page(context: SyncBrowserContext, core: Any) -> SyncPag
             page.set_default_navigation_timeout(context._default_navigation_timeout)
         context._register_page(page, method="BrowserContext.new_page")
         registered = True
-        if context._event_handlers.get("page"):
+        if context._needs_popup_events():
             await _await_cleanup_completion(_run_sync_call(context._ensure_page_popup_bridge, page))
         core.mark_delivered()
         _emit_event(context._event_handlers, "page", page)
@@ -1652,7 +1652,7 @@ def _wrap_async_event_handler(owner: Any, event: str, handler: Any) -> Any:
     def wrapper(*args: Any) -> None:
         sync_owner = getattr(owner, "_sync", None)
         dispatch = _EVENT_DISPATCH_SEQUENCE.get()
-        if event in _NETWORK_EVENTS and dispatch is not None:
+        if (event in _NETWORK_EVENTS or event == "dialog") and dispatch is not None:
             # Context listeners share the page's registration and callback lifetime.
             sync_owner = dispatch[0]
         dialog_claim = _EVENT_DIALOG_CLAIM.get() if event == "dialog" else None
@@ -2026,7 +2026,7 @@ class AsyncDialog(_AsyncDialogGeneratedMixin, _AsyncWrapper):
         return self._sync.default_value
 
     @property
-    def page(self) -> "AsyncPage":
+    def page(self) -> Optional["AsyncPage"]:
         return _wrap_async_page(self._sync.page)
 
 
@@ -3058,6 +3058,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         )
         if getattr(sync_obj, "_event_pump_thread", None) is None and self._loop is not None:
             if self._event_pump_task is None or self._event_pump_task.done():
+                sync_obj._update_network_interest()
                 self._event_pump_task = self._loop.create_task(self._event_pump())
                 sync_obj._rustwright_async_event_pump_task = self._event_pump_task
 

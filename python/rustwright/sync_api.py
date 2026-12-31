@@ -7700,6 +7700,15 @@ def _wait_for_descriptor_event_impl(
             if kind in {"popup", "backgroundpage", "serviceworker"} and exc.kind == "disconnected":
                 raise _copy_wire_error_metadata(exc, Error("CDP event stream closed")) from None
             raise
+        if kind == "popup" and isinstance(raw_payload, tuple):
+            raw_payload, report = raw_payload
+            if not report:
+                if target._context is not None:
+                    try:
+                        target._context._adopt_popup(raw_payload, opener=target, report=False)
+                    except _PopupClosedDuringSetup:
+                        pass
+                continue
         payload = descriptor.decode_payload(raw_payload)
         if descriptor.payload_filter is not None and not descriptor.payload_filter(target, payload):
             continue
@@ -8327,79 +8336,6 @@ class _ContextConsoleEventContextManager:
         return self._value
 
 
-class _ContextDialogEventContextManager:
-    def __init__(self, context: "BrowserContext", predicate: Any, timeout: Optional[float]):
-        self._context = context
-        self._predicate = predicate
-        self._timeout = timeout
-        self._ready = threading.Event()
-        self._value: Optional[Dialog] = None
-        self._context_handler: Optional[Callable[..., Any]] = None
-        self._page_handlers: dict[Page, Callable[..., Any]] = {}
-        self._page_owner_releases: dict[Page, Callable[[], None]] = {}
-
-    def __enter__(self) -> "_ContextDialogEventContextManager":
-        def page_handler(page: "Page") -> None:
-            if page in self._page_handlers or page.is_closed():
-                return
-            owner_release = page._acquire_dialog_waiter()
-            self._page_owner_releases[page] = owner_release
-
-            def dialog_handler(dialog: Dialog) -> None:
-                if self._value is None and _dialog_event_matches(self._predicate, dialog):
-                    owner_release = self._page_owner_releases.pop(page, None)
-                    page._capture_dialog(dialog, owner_release)
-                    self._value = dialog
-                    self._ready.set()
-
-            self._page_handlers[page] = dialog_handler
-            try:
-                page.on("dialog", dialog_handler)
-            except BaseException:
-                self._page_handlers.pop(page, None)
-                self._page_owner_releases.pop(page, None)
-                owner_release()
-                raise
-
-        for page in self._context.pages:
-            page_handler(page)
-        self._context_handler = page_handler
-        self._context.on("page", page_handler)
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        try:
-            if exc_type is None:
-                timeout_ms, timeout_display = _event_timeout_for_target(
-                    self._context,
-                    self._timeout,
-                    method="BrowserContext.wait_for_event",
-                )
-                _wait_for_ready_event_or_owner_close(
-                    self._ready,
-                    self._context,
-                    "dialog",
-                    timeout_ms,
-                    timeout_display,
-                )
-        finally:
-            if self._context_handler is not None:
-                self._context.remove_listener("page", self._context_handler)
-                self._context_handler = None
-            for page, handler in list(self._page_handlers.items()):
-                page.remove_listener("dialog", handler)
-            self._page_handlers.clear()
-            releases = list(self._page_owner_releases.values())
-            self._page_owner_releases.clear()
-            for release in releases:
-                release()
-
-    @property
-    def value(self) -> Dialog:
-        if self._value is None:
-            raise Error("event value is not available until the context manager exits")
-        return self._value
-
 class _LocalEventContextManager:
     def __init__(self, target: Any, event: str, predicate: Any, timeout: Optional[float]):
         self._target = target
@@ -8419,6 +8355,8 @@ class _LocalEventContextManager:
         self._settle_lock = threading.Lock()
 
     def _predicate_accepts(self, value: Any, *, source: str) -> bool:
+        if self._event == "dialog":
+            return _dialog_event_matches(self._predicate, value)
         if self._event not in {"request", "response"}:
             if self._event in _NETWORK_EVENTS:
                 with _network_predicate(self._deadline):
@@ -8474,6 +8412,8 @@ class _LocalEventContextManager:
     def _settle(self, value: Any = None, *, error: Optional[BaseException] = None) -> None:
         with self._settle_lock:
             if not self._ready.is_set():
+                if self._event == "dialog" and isinstance(value, Dialog):
+                    value._capture()
                 self._value = value
                 self._error = error
                 self._ready.set()
@@ -8495,6 +8435,8 @@ class _LocalEventContextManager:
             if not self._ready.is_set() and self._predicate_accepts(value, source="handler"):
                 self._settle(value)
 
+        if self._event == "dialog":
+            setattr(handler, "_rustwright_dialog_predicate_waiter", True)
         self._handler = handler
         if self._event == "page":
             def reject_popup(error: BaseException) -> None:
@@ -8938,6 +8880,7 @@ class _RouteRegistration:
 class Dialog(_EventEmitter):
     def __init__(self, page: "Page", payload: dict[str, Any]):
         self._page = page
+        self._before_commit = bool(payload.get("before_commit"))
         self.type = str(payload.get("type") or "")
         self.message = str(payload.get("message") or "")
         default_value = payload.get("default_value")
@@ -8951,8 +8894,8 @@ class Dialog(_EventEmitter):
         self._owner_releases: list[Callable[[], None]] = []
 
     @property
-    def page(self) -> "Page":
-        return self._page
+    def page(self) -> Optional["Page"]:
+        return None if self._before_commit else self._page
 
     def _attach_dispatch(self, dispatch: _DialogDispatch) -> None:
         self._dispatch = dispatch
@@ -9932,6 +9875,7 @@ class BrowserType(_EventEmitter):
         context = BrowserContext(None, browser=browser, owns_browser=True, options=context_options)
         browser._contexts.append(context)
         try:
+            context._sync_context_headers()
             context._adopt_persistent_initial_pages()
         except Exception:
             context.close()
@@ -9968,12 +9912,15 @@ class BrowserType(_EventEmitter):
         headers_json = None
         if headers is not None:
             headers_json = json_module_dumps(_normalize_connect_headers(headers, method=method))
+        budget = 30_000.0 if normalized_timeout is None else normalized_timeout
+        deadline = time.monotonic() + budget / 1000 if budget > 0 else None
         return Browser(
             _call_with_method_prefix(method, _rustwright.connect_over_cdp, endpoint, normalized_timeout, headers_json),
             launch_options={
                 "slow_mo": normalized_slow_mo,
                 "_connected_over_cdp": True,
                 "_adopt_cdp_default_context": True,
+                "_inventory_budget": (deadline, budget),
             },
         )
 
@@ -10399,7 +10346,14 @@ class Browser(_CDPSessionOwner):
         self._closed_reason: Optional[str] = None
         self._disconnected_emitted = False
         if launch_options.get("_adopt_cdp_default_context"):
-            self._adopt_cdp_default_context()
+            try:
+                self._adopt_cdp_default_context(launch_options.get("_inventory_budget"))
+            except BaseException:
+                try:
+                    _call(self._core.close)
+                except Error:
+                    pass
+                raise
         if hasattr(core, "on_disconnect"):
             owner = weakref.ref(self)
 
@@ -10801,18 +10755,17 @@ class Browser(_CDPSessionOwner):
         self._disconnected_emitted = True
         _emit_event(self._event_handlers, "disconnected")
 
-    def _adopt_cdp_default_context(self) -> None:
+    def _adopt_cdp_default_context(self, budget: Optional[tuple[Optional[float], float]]) -> None:
         context = BrowserContext(None, browser=self, owns_browser=True, options={})
-        try:
-            default_context_id = self._browser_command("Target.getBrowserContexts").get(
-                "defaultBrowserContextId"
-            )
-        except Error:
-            default_context_id = None
+        default_context_id = getattr(self._core, "default_context_id", None)
         if default_context_id:
             context._persistent_browser_context_id = str(default_context_id)
         self._contexts.append(context)
-        context._adopt_existing_pages()
+        context._inventory_budget = budget
+        try:
+            context._adopt_existing_pages()
+        finally:
+            context._inventory_budget = None
 
     def _transport_lost(self) -> None:
         with self._rustwright_sync_close_condition:
@@ -11522,6 +11475,7 @@ class Tracing(_EventEmitter):
         self._recording = True
         for page in list(self._context.pages):
             self._attach_page(page)
+            self._context._ensure_page_popup_bridge(page)
 
     def stop(self, *, path: Optional[str | Path] = None) -> None:
         if not self._started:
@@ -11896,6 +11850,8 @@ class BrowserContext:
         self._pages: list[Page] = []
         self._owned_by_page = False
         self._popup_adoptions: dict[str, _api._Future] = {}
+        self._preparing_popups: dict[str, Page] = {}
+        self._inventory_budget: Optional[tuple[Optional[float], float]] = None
         self._init_scripts: list[str] = []
         self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
         self._routes: list[_RouteRegistration] = []
@@ -12029,6 +11985,12 @@ class BrowserContext:
         if context_id:
             self._persistent_browser_context_id = context_id
 
+    def _inventory_timeout(self) -> float:
+        if self._inventory_budget is None:
+            return self._default_timeout
+        deadline, timeout = self._inventory_budget
+        return 0 if deadline is None else _remaining_navigation_ms(deadline, timeout, "BrowserType.connect_over_cdp")
+
     def _adopt_existing_pages(self) -> None:
         if self._core is not None or self._browser is None:
             return
@@ -12036,12 +11998,13 @@ class BrowserContext:
             cores = _call(
                 self._browser._core.list_pages_for_context_id,
                 self._persistent_browser_context_id,
-                self._default_timeout,
+                self._inventory_timeout(),
             )
         else:
-            cores = _call(self._browser._core.list_pages, self._default_timeout)
+            cores = _call(self._browser._core.list_pages, self._inventory_timeout())
         known_target_ids = {page._target_id for page in self._pages if page._target_id}
         for core in cores:
+            self._inventory_timeout()
             target_id = str(getattr(core, "target_id", "") or "")
             if target_id and target_id in known_target_ids:
                 continue
@@ -12055,6 +12018,7 @@ class BrowserContext:
                 continue
             if target_id:
                 known_target_ids.add(target_id)
+        self._inventory_timeout()
 
     def _adopt_persistent_initial_pages(self) -> None:
         self._adopt_existing_pages()
@@ -12240,6 +12204,10 @@ class BrowserContext:
                 page = Page(core, context=self)
             else:
                 page = Page(_call(self._core.new_page, **options), context=self)
+            if self._core is None and page._uses_single_process_fallback():
+                page._set_context_extra_http_headers(headers)
+                if default_viewport:
+                    page._set_viewport_size({"width": 1280, "height": 720}, method=method)
             page._context_extra_http_headers = headers
             page._apply_options(self._options, method=method, default_viewport=default_viewport, fresh_page=True)
             if self._core is None and self._browser is not None:
@@ -12263,7 +12231,7 @@ class BrowserContext:
                     needs_source=needs_source,
                     wants_handle=wants_handle,
                 )
-            for event in ("request", "response", "requestfinished", "requestfailed", "console", "dialog"):
+            for event in ("request", "response", "requestfinished", "requestfailed", "console"):
                 for handler in self._event_handlers.get(event, []):
                     page.on(event, handler)
             if self._event_handlers.get("weberror"):
@@ -12282,7 +12250,7 @@ class BrowserContext:
             registered = True
             if self._clock._installed:
                 self._clock._ensure_page(page)
-            if self._event_handlers.get("page"):
+            if self._needs_popup_events():
                 self._ensure_page_popup_bridge(page)
             _emit_event(self._event_handlers, "page", page)
             page._core.mark_delivered()
@@ -12352,67 +12320,88 @@ class BrowserContext:
         )
         page._add_route_registration(registration)
 
-    def _adopt_popup(self, core: Any, *, opener: Optional["Page"] = None) -> "Page":
+    def _adopt_popup(self, core: Any, *, opener: Optional["Page"] = None, report: bool = True) -> "Page":
         target_id = str(getattr(core, "target_id", "") or "")
-        reservation = None
-        page = None
-        try:
-            if target_id:
-                with self._rustwright_sync_close_condition:
-                    pending = self._popup_adoptions.get(target_id)
-                    if pending is None:
-                        for existing in self._pages:
-                            if existing._target_id == target_id:
-                                if opener is not None:
-                                    existing._opener = opener
-                                return existing
-                        reservation = _api._Future()
-                        self._popup_adoptions[target_id] = reservation
-                if pending is not None:
-                    if not pending.done():
-                        hand_over()
-                    adopted = pending.result()
-                    if opener is not None:
-                        adopted._opener = opener
-                    return adopted
+        while True:
+            with self._rustwright_sync_close_condition:
+                if self._closed or self._browser_is_closing():
+                    raise _PopupClosedDuringSetup(_TARGET_CLOSED_MESSAGE)
+                pending = self._popup_adoptions.get(target_id)
+                if pending is None:
+                    for existing in self._pages:
+                        if target_id and existing._target_id == target_id:
+                            if opener is not None:
+                                existing._opener = opener
+                            return existing
+                    page = self._preparing_popups.get(target_id)
+                    reservation = self._popup_adoptions[target_id] = _api._Future()
+                    break
+            if self._inventory_budget is not None and opener is None:
+                raise _PopupClosedDuringSetup(_TARGET_CLOSED_MESSAGE)
+            hand_over()
+            pending.result()
 
-            try:
+        try:
+            if page is None:
                 page = Page(core, context=self, _start_event_pump=False)
+                self._preparing_popups[target_id] = page
                 page._opener = opener
                 self._prepare_popup(page)
-                pump = page._prepare_page_event_pump()
+            if report:
                 self._register_page(page, method="BrowserContext._adopt_popup")
-            except TargetClosedError as exc:
-                raise _PopupClosedDuringSetup(str(exc)) from exc
-            if reservation is not None:
-                reservation.set_result(page)
+                self._preparing_popups.pop(target_id, None)
         except BaseException as exc:
-            if reservation is not None and not reservation.done() and isinstance(exc, Exception):
-                reservation.set_exception(exc)
+            self._preparing_popups.pop(target_id, None)
             if page is not None:
-                with self._rustwright_sync_close_condition:
-                    if page in self._pages:
-                        self._pages.remove(page)
                 page._stop_event_pump()
-            raise
+            if isinstance(exc, TargetClosedError):
+                exc = _PopupClosedDuringSetup(str(exc))
+            reservation.set_exception(exc)
+            raise exc
+        else:
+            if report:
+                _emit_event(self._event_handlers, "page", page)
         finally:
-            if reservation is not None:
+            with self._rustwright_sync_close_condition:
+                del self._popup_adoptions[target_id]
                 if not reservation.done():
-                    reservation.set_exception(Error("the setup of the popup was interrupted"))
-                with self._rustwright_sync_close_condition:
-                    if self._popup_adoptions.get(target_id) is reservation:
-                        del self._popup_adoptions[target_id]
-        try:
-            _emit_event(self._event_handlers, "page", page)
-        finally:
-            pump.start()
+                    reservation.set_result(page)
         return page
 
     def _prepare_popup(self, page: "Page") -> None:
-        page._apply_options(self._options)
         page.set_default_timeout(self._default_timeout)
         if self._default_navigation_timeout is not None:
             page.set_default_navigation_timeout(self._default_navigation_timeout)
+        page._installing_popup_listeners = True
+        for event in ("request", "response", "requestfinished", "requestfailed", "console"):
+            for handler in self._event_handlers.get(event, []):
+                page.on(event, handler)
+        if self._event_handlers.get("weberror"):
+            self._ensure_page_web_error_bridge(page)
+        if self._event_handlers.get("pageload"):
+            self._ensure_page_load_bridge(page)
+        if self._event_handlers.get("pageclose"):
+            self._ensure_page_close_bridge(page)
+        if self._record_har_path:
+            self._enable_har_recording_for_page(page)
+        if self._tracing._started:
+            self._tracing._attach_page(page)
+        page._installing_popup_listeners = False
+        page._start_page_event_pump()
+        if page._event_handlers.get("console"):
+            page._ensure_console_thread()
+            page._set_worker_forwarding_interest(True)
+            page._set_worker_event_interest(True)
+            page._ensure_worker_thread()
+            page._attach_existing_worker_console_propagation()
+        elif page._event_handlers.get("pageerror"):
+            page._ensure_page_error_thread()
+        seed = getattr(page._core, "initial_page_settings", None)
+        if seed is None:
+            page._apply_options(self._options)
+        else:
+            viewport, page._context_extra_http_headers = seed
+            page._apply_options(self._options, default_viewport=viewport, fresh_page=True)
         self._install_client_certificate_route(page)
         for source in self._init_scripts:
             page._add_init_script_source(source, run_immediately=True)
@@ -12429,24 +12418,26 @@ class BrowserContext:
                 needs_source=needs_source,
                 wants_handle=wants_handle,
             )
-        for event in ("request", "response", "requestfinished", "requestfailed", "console", "dialog"):
-            for handler in self._event_handlers.get(event, []):
-                page.on(event, handler)
-        if self._event_handlers.get("weberror"):
-            self._ensure_page_web_error_bridge(page)
-        if self._event_handlers.get("pageload"):
-            self._ensure_page_load_bridge(page)
-        if self._event_handlers.get("pageclose"):
-            self._ensure_page_close_bridge(page)
-        if self._record_har_path:
-            self._enable_har_recording_for_page(page)
         if self._record_video_dir:
             page._start_video_recording(self._record_video_dir, size=self._record_video_size)
-        if self._tracing._started:
-            self._tracing._attach_page(page)
         if self._clock._installed:
             self._clock._ensure_page(page)
         self._ensure_page_popup_bridge(page)
+
+    def _needs_popup_events(self) -> bool:
+        return bool(
+            self._record_har_path or self._tracing._started or self._init_scripts or self._bindings
+            or self._routes or self._har_routes or self._websocket_routes
+            or any(self._event_handlers.get(event) for event in ("page", "dialog", "console", "weberror", *_NETWORK_EVENTS))
+        )
+
+    def _dialog_handlers(self) -> list[Callable[..., Any]]:
+        with self._rustwright_sync_close_condition:
+            handlers = list(self._event_handlers.get("dialog", ()))
+            for handler in handlers:
+                if getattr(handler, "_rustwright_once", False):
+                    self.remove_listener("dialog", handler)
+            return handlers
 
     def _ensure_page_popup_bridge(self, page: "Page") -> None:
         # The popup descriptor adopts the page before dispatching the event.
@@ -12499,6 +12490,7 @@ class BrowserContext:
 
     def _release_memory_buffers(self) -> None:
         self._pages.clear()
+        self._preparing_popups.clear()
         self._background_pages.clear()
         self._service_workers.clear()
         self._emitted_service_worker_ids.clear()
@@ -12764,6 +12756,7 @@ class BrowserContext:
         self._init_scripts.append(source)
         for page in self._pages:
             page.add_init_script(source)
+            self._ensure_page_popup_bridge(page)
 
     def expose_function(self, name: str, callback: Callable[..., Any]) -> None:
         binding_name = _normalize_string_option(name, method="BrowserContext.expose_function", name="name")
@@ -12779,6 +12772,7 @@ class BrowserContext:
                 needs_source=False,
                 wants_handle=False,
             )
+            self._ensure_page_popup_bridge(page)
 
     def expose_binding(self, name: str, callback: Callable[..., Any], *, handle: Optional[bool] = None) -> None:
         binding_name = _normalize_string_option(name, method="BrowserContext.expose_binding", name="name")
@@ -12799,6 +12793,7 @@ class BrowserContext:
                 needs_source=True,
                 wants_handle=wants_handle,
             )
+            self._ensure_page_popup_bridge(page)
 
     def set_extra_http_headers(self, headers: Dict[str, str]) -> None:
         normalized = _normalize_set_extra_http_headers(
@@ -12807,8 +12802,19 @@ class BrowserContext:
         )
         self._options["extra_http_headers"] = dict(normalized)
         self.request._extra_http_headers = dict(normalized)
-        for page in self._pages:
-            page._set_context_extra_http_headers(normalized)
+        self._sync_context_headers()
+
+    def _sync_context_headers(self) -> None:
+        headers = dict(_option_value(self._options, "extra_http_headers", "extraHTTPHeaders") or {})
+        pages = [*self._pages, *self._preparing_popups.values()]
+        if self._core is None and getattr(self._browser._core, "single_process_fallback", lambda: False)():
+            for page in pages:
+                page._set_context_extra_http_headers(headers)
+            return
+        overrides = {p._target_id: p._page_extra_http_headers for p in pages if p._page_extra_http_headers}
+        for page in pages:
+            page._context_extra_http_headers = dict(headers)
+        _call(self._cookie_context().set_initial_headers, headers, overrides, self._default_timeout)
 
     def grant_permissions(self, permissions: list[str], *, origin: Optional[str] = None) -> None:
         normalized_permissions = _normalize_permissions_option(
@@ -12892,6 +12898,7 @@ class BrowserContext:
         self._routes.append(registration)
         for page in self._pages:
             page._add_route_registration(registration)
+            self._ensure_page_popup_bridge(page)
 
     def route_from_har(
         self,
@@ -12934,6 +12941,7 @@ class BrowserContext:
                 self._rustwright_async_close_har_written = False
             for page in self._pages:
                 self._enable_har_recording_for_page(page)
+                self._ensure_page_popup_bridge(page)
             return
         handler = _make_har_route_handler(
             har,
@@ -12947,6 +12955,7 @@ class BrowserContext:
         self._har_routes.append(registration)
         for page in self._pages:
             page._add_route_registration(registration)
+            self._ensure_page_popup_bridge(page)
 
     def unroute(self, url: Any, handler: Optional[Callable[..., Any]] = None) -> None:
         removed: list[_RouteRegistration] = []
@@ -13245,8 +13254,6 @@ class BrowserContext:
             "pageload",
             "pageclose",
         }:
-            if event == "dialog":
-                return _ContextDialogEventContextManager(self, predicate, timeout)
             return _LocalEventContextManager(self, event, predicate, timeout)
         if event == "backgroundpage":
             return _event_context_manager(self, "backgroundpage", predicate, timeout)
@@ -13283,24 +13290,27 @@ class BrowserContext:
         self._websocket_routes.append((url, handler))
         for page in self._pages:
             page._add_websocket_route(url, handler)
+            self._ensure_page_popup_bridge(page)
 
     def on(self, event: str, f: Callable[..., Any]) -> None:
         self.remove_listener(event, f)
         self._event_handlers.setdefault(event, []).append(f)
-        if event in {"request", "response", "requestfinished", "requestfailed", "console", "dialog"}:
-            for page in self._pages:
+        if event in {*_NETWORK_EVENTS, "console"}:
+            for page in [*self._pages, *self._preparing_popups.values()]:
                 page.on(event, f)
         if event == "pageload":
-            for page in self._pages:
+            for page in [*self._pages, *self._preparing_popups.values()]:
                 self._ensure_page_load_bridge(page)
         if event == "pageclose":
-            for page in self._pages:
+            for page in [*self._pages, *self._preparing_popups.values()]:
                 self._ensure_page_close_bridge(page)
-        if event == "page":
-            for page in self._pages:
+        if event in {"page", "dialog", "console", "weberror", *_NETWORK_EVENTS}:
+            for page in [*self._pages, *self._preparing_popups.values()]:
                 self._ensure_page_popup_bridge(page)
+        if event == "dialog":
+            self._cookie_context().set_dialog_interest(len(self._event_handlers["dialog"]))
         if event == "weberror":
-            for page in self._pages:
+            for page in [*self._pages, *self._preparing_popups.values()]:
                 self._ensure_page_web_error_bridge(page)
         if event == "backgroundpage":
             self._ensure_background_page_thread()
@@ -13311,9 +13321,12 @@ class BrowserContext:
         _register_once_listener(self, event, f)
 
     def remove_listener(self, event: str, f: Callable[..., Any]) -> None:
+        before = len(self._event_handlers.get(event, ()))
         removed = _remove_listener_from_handlers(self, event, f, self._event_handlers)
-        if event in {"request", "response", "requestfinished", "requestfailed", "console", "dialog"}:
-            for page in self._pages:
+        if event == "dialog" and before != len(self._event_handlers[event]):
+            self._cookie_context().set_dialog_interest(len(self._event_handlers[event]))
+        if event in {*_NETWORK_EVENTS, "console"}:
+            for page in [*self._pages, *self._preparing_popups.values()]:
                 page.remove_listener(event, removed)
                 if removed is not f:
                     page.remove_listener(event, f)
@@ -14736,20 +14749,21 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._event_dispatch_lock = threading.RLock()
         self._event_dispatch_condition = threading.Condition(self._event_dispatch_lock)
         self._event_handler_registrations: dict[tuple[str, int], _EventHandlerRegistration] = {}
+        self._installing_popup_listeners = False
         self._event_stream = self._core.combined_event_stream()
-        self._update_network_interest()
         self._event_pump_terminal_consumed = False
         self._event_pump_thread: Optional[threading.Thread] = None
         if _start_event_pump:
-            self._prepare_page_event_pump().start()
+            self._start_page_event_pump()
 
-    def _prepare_page_event_pump(self) -> threading.Thread:
+    def _start_page_event_pump(self) -> None:
+        self._update_network_interest()
         self._event_pump_thread = threading.Thread(
             target=self._event_pump,
             daemon=True,
             name="rustwright-page-events",
         )
-        return self._event_pump_thread
+        self._event_pump_thread.start()
 
     def __enter__(self) -> "Page":
         return self
@@ -15852,8 +15866,13 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     ) -> _FileChooserEventContextManager:
         return _event_context_manager(self, "filechooser", predicate, timeout)
 
+    def _setup_timeout(self) -> float:
+        if getattr(self._context, "_inventory_budget", None) is not None:
+            return self._context._inventory_timeout()
+        return self._default_timeout
+
     def _popup_event_waiter(self) -> Any:
-        return self._core.popup_event_waiter(self._default_timeout)
+        return self._core.popup_event_waiter(self._setup_timeout())
 
     def _maybe_start_transient_popup_adoption(self, expression: str) -> None:
         if "window.open" not in expression:
@@ -17060,7 +17079,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         _call(
             self._core.set_extra_http_headers,
             json.dumps(headers),
-            self._default_timeout,
+            self._setup_timeout(),
         )
 
     def _set_context_extra_http_headers(self, headers: dict[str, str]) -> None:
@@ -17111,7 +17130,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     self._is_mobile,
                     self._screen_size["width"],
                     self._screen_size["height"],
-                    self._default_timeout,
+                    self._setup_timeout(),
                 )
             else:
                 _call_with_method_prefix(
@@ -17121,7 +17140,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     normalized["height"],
                     self._device_scale_factor,
                     self._is_mobile,
-                    self._default_timeout,
+                    self._setup_timeout(),
                 )
         except Error as exc:
             message = str(exc)
@@ -18939,6 +18958,11 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._rustwright_sync_close_owner = None
             self._rustwright_sync_close_condition.notify_all()
     def _note_event_batch_consumed(self, terminal: bool) -> None:
+        if terminal and self._context is not None:
+            preparing = getattr(self._context, "_preparing_popups", {})
+            if preparing.get(self._target_id) is self:
+                preparing.pop(self._target_id)
+                self._stop_event_pump()
         with self._event_dispatch_condition:
             # Native cursors track reads; several drained batches can share one.
             # Only consumption of the terminal envelope completes this barrier.
@@ -19401,6 +19425,13 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         _dialog_dispatch: Optional[_DialogDispatch] = None,
     ) -> bool:
         registrations = self._snapshot_event_handlers(event, event_sequence=event_sequence)
+        if event == "dialog" and self._context is not None:
+            context_handlers = []
+            for handler in self._context._dialog_handlers():
+                state = _EventHandlerRegistration(event, handler)
+                state.pending = 1
+                context_handlers.append(state)
+            registrations = context_handlers + registrations
         dialog_dispatch = _dialog_dispatch
         if dialog_dispatch is None and event == "dialog" and args:
             dialog_dispatch = _DialogDispatch(self, args[0], len(registrations))
@@ -19479,6 +19510,11 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 self._beforeunload_dispatch_count += 1
             self._event_dispatch_condition.notify_all()
 
+    def _update_dialog_interest(self) -> None:
+        setter = getattr(self._core, "set_dialog_interest", None)
+        if setter is not None:
+            setter(len(self._event_handlers.get("dialog", ())))
+
     def _update_network_interest(self) -> None:
         setter = getattr(getattr(self, "_core", None), "set_network_interest", None)
         if setter is not None:
@@ -19522,6 +19558,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                         for handler in self._event_handlers.get(event, [])
                         if id(handler) not in claimed_ids
                     ]
+                    if event == "dialog":
+                        self._update_dialog_interest()
                     if event in _NETWORK_EVENTS:
                         self._update_network_interest()
                     detach_worker_forwards = (
@@ -19549,26 +19587,31 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._on(event, f)
 
     def _on(self, event: str, f: Callable[..., Any], *, original: Any = None) -> None:
-        if event == "console":
+        local = getattr(self, "_installing_popup_listeners", False)
+        if not local and event == "console":
             self._ensure_console_thread()
-        elif event == "pageerror":
+        elif not local and event == "pageerror":
             self._ensure_page_error_thread()
         with self._event_dispatch_condition:
-            if event == "console":
+            if not local and event == "console":
                 start_forwarding = not self._event_handlers.get("console")
                 self._set_worker_forwarding_interest(True)
-            if event in {"console", "worker"}:
+            if not local and event in {"console", "worker"}:
                 self._set_worker_event_interest(True)
             removed = _remove_listener_from_handlers(self, event, f, self._event_handlers)
             self._cancel_event_handler_locked(event, removed)
             self._event_handlers.setdefault(event, []).append(f)
+            if event == "dialog":
+                self._update_dialog_interest()
             if event in _NETWORK_EVENTS:
                 self._update_network_interest()
             if original is not None:
                 self.__dict__.setdefault("_once_event_wrappers", []).append((event, original, f))
             if event in {"console", "pageerror"}:
-                self._event_handler_cursors[(event, id(f))] = self._listener_registration_cursor(event)
+                self._event_handler_cursors[(event, id(f))] = 0 if local else self._listener_registration_cursor(event)
             self._event_handler_registrations[(event, id(f))] = _EventHandlerRegistration(event, f)
+        if local:
+            return
         if event == "console":
             self._ensure_worker_thread()
             if start_forwarding:
@@ -19593,6 +19636,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         with self._event_dispatch_condition:
             removed = _remove_listener_from_handlers(self, event, f, self._event_handlers)
             self._cancel_event_handler_locked(event, removed)
+            if event == "dialog":
+                self._update_dialog_interest()
             if event in _NETWORK_EVENTS:
                 self._update_network_interest()
             if event in {"console", "pageerror"}:
