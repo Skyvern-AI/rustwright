@@ -164,7 +164,7 @@ pub(crate) const TABLES: &str = r#"
 "#;
 
 pub(crate) const ROLES: &str = r#"
-  // Only the standalone snapshot wrapper supplies masking and a work limit.
+  // Only agent snapshots supply masking and a work limit.
   let snapshotOptions;
   const spend = () => {
     if (snapshotOptions?.remaining == null || snapshotOptions.remaining-- > 0) return true;
@@ -369,10 +369,15 @@ pub(crate) const NAMES: &str = r#"
   };
   const embeddedText = el => {
     if (!snapshotOptions) return textOf(el);
-    let text = '';
-    for (let child = first(el); child && spend(); child = next(child)) {
+    let text = '', child = first(el);
+    while (child && spend()) {
       if (typeOf(child) === 3) text += child.nodeValue;
-      else if (typeOf(child) === 1) text += embeddedText(child);
+      if (first(child)) child = first(child);
+      else {
+        while (child !== el && !next(child)) child = parentNode(child);
+        if (child === el) break;
+        child = next(child);
+      }
     }
     return text;
   };
@@ -382,7 +387,7 @@ pub(crate) const NAMES: &str = r#"
     return !el || !((shadow(el) && !text.assignedSlot) || (roleTag(el) === 'DETAILS' && !el.open) ||
       (roleTag(el) === 'OPTION' && optionLabel(el)));
   };
-  const composedChildren = function* (el, forName = false) {
+  const composedChildren = function* (el, forName = false, snapshotDocument) {
     const assigned = nameOf(el) === 'SLOT' ? el.assignedNodes() : null;
     if (assigned?.length) {
       for (const child of assigned) {
@@ -397,6 +402,16 @@ pub(crate) const NAMES: &str = r#"
           if (!(typeOf(child) === 1 ? slotOf(child) : child.assignedSlot)) yield child;
         }
       }
+    }
+    // Snapshot placement resolves ownership in the document. Names use the local root.
+    if (snapshotDocument) {
+      const ids = attrOf(el, 'aria-owns');
+      if (ids) for (const id of ids.split(/\s+/)) {
+        if (!spend()) return;
+        const child = id && Document.prototype.getElementById.call(snapshotDocument, id);
+        if (child) yield child;
+      }
+      return;
     }
     for (const child of idRefs(el, 'aria-owns')) {
       if (!spend()) return;
@@ -442,7 +457,7 @@ pub(crate) const NAMES: &str = r#"
     for (const node of idRefs(el, 'aria-owns')) {
       if (!spend()) break;
       if (nativeMatch.call(node, css)) result.push(node);
-      result.push(...limited(query(node, css)));
+      for (const match of limited(query(node, css))) result.push(match);
     }
     return result;
   };
@@ -458,23 +473,24 @@ pub(crate) const NAMES: &str = r#"
   const reference = el => isHiddenForAria(el) ? 'hidden' : 'visible';
   const hiddenReference = ctx => ctx.by === 'hidden' || ctx.native === 'hidden' ||
     ctx.label === 'hidden' || ctx.description === 'hidden';
-  const contentAlternative = (el, ctx, walk) => {
-    let text = cssContent(el, '::before') || '';
-    const replacement = cssContent(el);
-    const append = node => {
-      if (typeOf(node) === 3) {
-        if (walk.includeHidden || hiddenReference(ctx) || renderedText(node)) text += node.nodeValue;
-      } else if (typeOf(node) === 1) {
-        const part = alternative(node, ctx, walk);
-        text += (ariaStyle(node).display || 'inline') === 'inline' && nameOf(node) !== 'BR' ? part : ' ' + part + ' ';
-      }
-    };
-    if (replacement !== undefined) text += replacement;
-    else for (const child of composedChildren(el, true)) append(child);
-    return text + (cssContent(el, '::after') || '');
-  };
-  // A reference starts a new context but shares the traversal's cycle guard.
+  // Suspend each parent while computing a child's name. A long label or ownership
+  // chain must not use one JavaScript call frame per descendant.
   const alternative = (el, ctx, walk) => {
+    const stack = [nameSteps(el, ctx, walk)];
+    let result;
+    while (stack.length) {
+      const step = stack[stack.length - 1].next(result);
+      if (step.done) {
+        result = step.value;
+        stack.pop();
+      } else {
+        stack.push(step.value);
+        result = undefined;
+      }
+    }
+    return result;
+  };
+  const nameSteps = function* (el, ctx, walk) {
     if (walk.seen.has(el) || !spend()) return '';
     if (!walk.includeHidden && (hiddenReference(ctx) ? ignored(el) : isHiddenForAria(el))) {
       walk.seen.add(el);
@@ -482,27 +498,26 @@ pub(crate) const NAMES: &str = r#"
     }
     const refs = labelledBy(el);
     if (!ctx.by && refs.length) {
-      const text = refs.map(ref => alternative(ref, { by: reference(ref) }, walk)).join(' ');
+      const parts = [];
+      for (const ref of refs) parts.push(yield nameSteps(ref, { by: reference(ref) }, walk));
+      const text = parts.join(' ');
       if (text) {
-        if (ctx.self) walk.source = 'labelledby';
-        if ((ctx.self || ctx.descendant) && refs.some(ref => contains(el, ref))) walk.derivedFromContent = true;
         return text;
       }
     }
     walk.seen.add(el);
     const role = locatorRoleOf(el), tag = roleTag(el), type = tag === 'INPUT' ? el.type : '';
     const child = ctx.self ? { descendant: true } : ctx;
-    const own = text => {
-      if (text) walk.elements?.push(el);
-      return text || '';
-    };
+    const own = text => text || '';
     if ((ctx.label || ctx.by || ctx.descendant) && !refs.includes(el)) {
       if (role === 'textbox' || role === 'searchbox')
         return own(tag === 'INPUT' || tag === 'TEXTAREA' ? controlValue(el) : embeddedText(el));
       if (role === 'combobox' || role === 'listbox') {
         const options = selectedOptions(el, role);
         if (!options.length && tag === 'INPUT') return own(controlValue(el));
-        return options.map(node => alternative(node, child, walk)).join(' ');
+        const parts = [];
+        for (const node of options) parts.push(yield nameSteps(node, child, walk));
+        return parts.join(' ');
       }
       if (['meter','progressbar','scrollbar','slider','spinbutton'].includes(role))
         return own(attrOf(el, 'aria-valuetext') ?? attrOf(el, 'aria-valuenow') ?? controlValue(el, true));
@@ -510,7 +525,6 @@ pub(crate) const NAMES: &str = r#"
     }
     const label = attrOf(el, 'aria-label');
     if (label?.trim()) {
-      if (ctx.self) walk.source = 'label';
       return own(label);
     }
     const title = attrOf(el, 'title') || '';
@@ -524,8 +538,9 @@ pub(crate) const NAMES: &str = r#"
       if (image ? !ctx.by : !refs.length) {
         const labels = labelsOf(el);
         if (labels.length) {
-          if (ctx.self) walk.source = 'label';
-          return [...labels].map(n => alternative(n, { label: reference(n) }, walk)).filter(Boolean).join(' ');
+          const parts = [];
+          for (const n of labels) parts.push(yield nameSteps(n, { label: reference(n) }, walk));
+          return parts.filter(Boolean).join(' ');
         }
       }
       if (type === 'file') return own('Choose File');
@@ -542,35 +557,54 @@ pub(crate) const NAMES: &str = r#"
         (tag === 'FIELDSET' ? 'LEGEND' : tag === 'FIGURE' ? 'FIGCAPTION' : '');
       if (caption) {
         for (let n = firstElement(el); n && spend(); n = following(n)) if (roleTag(n) === caption)
-          return alternative(n, { ...child, native: reference(n) }, walk);
+          return yield nameSteps(n, { ...child, native: reference(n) }, walk);
         if (tag !== 'TABLE') return own(title);
         if (attrOf(el, 'summary')) return own(attrOf(el, 'summary'));
       }
       if (tag === 'SVG' || el.ownerSVGElement) {
         for (let n = firstElement(el); n && spend(); n = following(n)) if (roleTag(n) === 'TITLE' && n.ownerSVGElement)
-          return alternative(n, { ...child, by: reference(n) }, walk);
+          return yield nameSteps(n, { ...child, by: reference(n) }, walk);
         if (tag === 'A' && attrOf(el, 'xlink:title')?.trim()) return own(attrOf(el, 'xlink:title'));
       }
     }
     if (ctx.by || ctx.label || ctx.native || ctx.description || fromContent.includes(role) ||
         (ctx.descendant && (!role || inContent.includes(role))) || (tag === 'SUMMARY' && !presentation(role))) {
-      const start = walk.elements?.length;
-      const text = contentAlternative(el, child, walk);
+      // Only cache as a future top-level name. Reference and embedded-control
+      // contexts must still traverse descendants with their own visited set.
+      let plain = ctx.descendant && !ctx.native && !ctx.by && !ctx.label && !ctx.description &&
+        !snapshotOptions && !walk.includeHidden && tag === 'DIV' &&
+        role === 'button' && !refs.length && !hasAttr(el, 'aria-owns') && !shadow(el);
+      let text = cssContent(el, '::before') || '';
+      const replacement = cssContent(el);
+      if (replacement !== undefined) text += replacement;
+      else for (const node of composedChildren(el, true)) {
+        if (typeOf(node) === 3) {
+          if (walk.includeHidden || hiddenReference(child) || renderedText(node)) text += node.nodeValue;
+        } else if (typeOf(node) === 1) {
+          if (plain && walk.seen.has(node)) plain = false;
+          const part = yield nameSteps(node, child, walk);
+          if (plain && !walk.plain?.has(node)) plain = false;
+          text += (ariaStyle(node).display || 'inline') === 'inline' && nameOf(node) !== 'BR' ? part : ' ' + part + ' ';
+        }
+      }
+      text += cssContent(el, '::after') || '';
       if (text.trim()) {
-        if (ctx.self || ctx.descendant) walk.derivedFromContent = true;
+        if (plain) {
+          (walk.plain ??= new WeakSet()).add(el);
+          data(el)[walk.snapshot ? 'snapshotName' : 'name'] = {text:walk.snapshot ? normalize(text) : flat(text)};
+        }
         return own(text);
       }
       if (text && !ctx.self) return text;
-      if (walk.elements) walk.elements.length = start;
     }
     return (!presentation(role) || tag === 'IFRAME' || tag === 'FRAME') && title.trim() ? own(title) : '';
   };
-  const nameInfo = (el, includeHidden = false, collect = false) => {
-    const entry = data(el), key = includeHidden ? 'hiddenName' : 'name';
-    if (entry[key] && (!collect || entry[key].elements)) return entry[key];
-    const walk = { includeHidden, seen: new WeakSet(), elements: collect ? [] : undefined, derivedFromContent: false };
-    const text = tables().prohibited.includes(locatorRoleOf(el)) ? '' : flat(alternative(el, { self: true }, walk));
-    return entry[key] = { text, source: walk.source, elements: collect ? nodeSet(walk.elements) : undefined, derivedFromContent: walk.derivedFromContent };
+  const nameInfo = (el, includeHidden = false, snapshot = false) => {
+    const entry = data(el), key = snapshot ? 'snapshotName' : includeHidden ? 'hiddenName' : 'name';
+    if (entry[key]) return entry[key];
+    const walk = { includeHidden, snapshot, seen: new WeakSet() };
+    const raw = tables().prohibited.includes(locatorRoleOf(el)) ? '' : alternative(el, { self: true }, walk);
+    return entry[key] = {text:snapshot ? normalize(raw) : flat(raw)};
   };
   const accessibleName = (el, includeHidden) => nameInfo(el, includeHidden).text;
   const referencedText = (el, attr, includeHidden) => {
