@@ -76,13 +76,15 @@ def main() -> int:
             (_rustwright.Browser.on_disconnect, "self callback"),
             (_rustwright.Browser.start_har, "self options context page regex"),
             (_rustwright._HarReplay.lookup, "self url method headers post read"),
-            (_rustwright._proxy_parts, "server target bypass"),
+            (_rustwright._proxy_parts, "server"),
+            (_rustwright._RequestContext.validate_client_certificate, "cert key"),
+            (_rustwright._RequestContext.fetch,
+             "self method url query headers body timeout_ms fail insecure redirects retries asynchronous page"),
             (_rustwright._CookieJar.storage_state, "self indexed_db opfs"),
         ):
             signature = inspect.signature(call)
             if list(signature.parameters) != expected.split():
                 raise ValueError(f"{call.__qualname__} has signature {signature}, expected {expected}")
-        inspect.signature(_rustwright._proxy_parts).bind("server")
         inspect.signature(page.locator_fill_actionable).bind(None, "*", True, "", False, "fill", 0, None, frame=None)
         inspect.signature(page.wait_for_selector).bind(
             None, "*", True, "visible", 0, frame=None, cancel=None, return_handle=True

@@ -89,10 +89,10 @@ GENERATED_METHODS = {
     "AsyncKeyboard": ("type", "insert_text", "press", "down", "up"),
     "AsyncMouse": ("move", "click", "dblclick", "down", "up", "wheel"),
     "AsyncTouchscreen": ("tap",),
-    "AsyncAPIResponse": ("body", "text", "json", "dispose"),
+    "AsyncAPIResponse": ("body", "text", "json", "dispose", "server_addr", "security_details"),
     "AsyncRoute": ("continue_", "fallback", "fetch", "abort", "fulfill"),
     "AsyncAPIRequest": ("new_context",),
-    "AsyncAPIRequestContext": ("cookies", "add_cookies", "clear_cookies", "storage_state"),
+    "AsyncAPIRequestContext": ("cookies", "add_cookies", "clear_cookies", "storage_state", "fetch", "get", "post", "put", "patch", "delete", "head"),
     "AsyncWebSocketRoute": ("close",),
     "AsyncWebStorage": ("items", "get_item", "set_item", "remove_item", "clear"),
     "AsyncWorker": ("evaluate", "evaluate_handle"),
@@ -114,13 +114,14 @@ HAND_METHODS = {
     "AsyncPage": ("__aenter__", "__aexit__", "_event_pump", "_consume_event_batch", "pause", "goto", "wait_for_load_state", "wait_for_url", "evaluate", "add_script_tag", "add_style_tag", "expose_function", "expose_binding", "wait_for_selector", "fill", "inner_text", "wait_for_event", "route", "unroute", "unroute_all", "route_web_socket", "screenshot", "add_locator_handler", "remove_locator_handler", "close", "_close_native"),
     "AsyncFrame": ("wait_for_load_state", "wait_for_url"),
     "AsyncLocator": ("drag_to",),
-    "AsyncAPIRequestContext": ("dispose", "_run_request", "fetch", "get", "post", "put", "patch", "delete", "head"),
+    "AsyncAPIRequestContext": ("dispose",),
     "AsyncWebSocket": ("wait_for_event",),
 }
 
 
 # Non-class async defs are all hand-maintained infrastructure or factories.
 HAND_ASYNC_HELPERS = (
+    "_api_fetch",
     "_run_sync_call",
     "_run_cancellable_call",
     "_run_sync_action",
@@ -148,6 +149,7 @@ HAND_ASYNC_HELPERS = (
 # Parameters that cross from the async wrapper back into the sync API need to
 # be unwrapped. This remains data, not hand-written method bodies.
 UNWRAP_ARGUMENTS = {
+    "AsyncAPIRequestContext.fetch": ("url_or_request",),
     "AsyncAccessibility.snapshot": ("root",),
     "AsyncBrowser.start_tracing": ("page",),
     "AsyncPage.evaluate_handle": ("arg",),
@@ -266,7 +268,7 @@ SIGNATURE_OVERRIDES = {
     "AsyncRoute.fetch": "async def fetch(self, *, url: Optional[str] = None, method: Optional[str] = None, headers: Optional[dict[str, str]] = None, post_data: Any = None, max_redirects: Optional[int] = None, max_retries: Optional[int] = None, timeout: Optional[_Milliseconds] = None) -> 'AsyncAPIResponse': ...",
     "AsyncRoute.abort": "async def abort(self, error_code: Optional[str] = None) -> None: ...",
     "AsyncRoute.fulfill": "async def fulfill(self, *, status: Optional[int] = None, headers: Optional[dict[str, str]] = None, body: Any = None, json: Any = None, path: Any = None, content_type: Optional[str] = None, response: Optional[Any] = None) -> None: ...",
-    "AsyncAPIRequest.new_context": "async def new_context(self, *, base_url: Optional[str] = None, extra_http_headers: Optional[dict[str, str]] = None, http_credentials: Optional[dict[str, Any]] = None, ignore_https_errors: Optional[bool] = None, proxy: Optional[dict[str, Any]] = None, user_agent: Optional[str] = None, timeout: Optional[_Milliseconds] = None, storage_state: Any = None, client_certificates: Optional[list[Any]] = None, fail_on_status_code: Optional[bool] = None, max_redirects: Optional[int] = None) -> 'AsyncAPIRequestContext': ...",
+    "AsyncAPIRequest.new_context": "async def new_context(self, *, base_url: Optional[str] = None, extra_http_headers: Optional[dict[str, str]] = None, http_credentials: Optional[Union[dict[str, Any], list[dict[str, Any]]]] = None, ignore_https_errors: Optional[bool] = None, proxy: Optional[dict[str, Any]] = None, user_agent: Optional[str] = None, timeout: Optional[_Milliseconds] = None, storage_state: Any = None, client_certificates: Optional[list[Any]] = None, fail_on_status_code: Optional[bool] = None, max_redirects: Optional[int] = None) -> 'AsyncAPIRequestContext': ...",
     "AsyncAPIRequestContext.storage_state": "async def storage_state(self, *, path: Any = None, indexed_db: Optional[bool] = None, opfs: Optional[bool] = None) -> dict[str, Any]: ...",
     "AsyncPage.wait_for_function": "async def wait_for_function(self, expression: str, *, arg: Any = None, timeout: Optional[_Milliseconds] = None, polling: Any = None) -> 'AsyncJSHandle': ...",
     "AsyncPage.drag_and_drop": "async def drag_and_drop(self, source: str, target: str, *, source_position: Any = None, target_position: Any = None, force: Optional[bool] = None, no_wait_after: Optional[bool] = None, timeout: Optional[_Milliseconds] = None, strict: Optional[bool] = None, trial: Optional[bool] = None, steps: Optional[int] = None) -> None: ...",
@@ -429,9 +431,11 @@ def _delegating_call(
         attr=method.name,
         ctx=ast.Load(),
     )
-    if key == "AsyncRoute.fetch":
-        keywords.append(ast.keyword(arg="_api_request", value=ast.Constant(value=True)))
     runner = "_generated_run_sync_call"
+    if key == "AsyncRoute.fetch" or (async_class == "AsyncAPIRequestContext" and method.name in {
+        "fetch", "get", "post", "put", "patch", "delete", "head",
+    }):
+        runner = "_generated_api_fetch"
     runner_args: list[ast.expr] = [sync_method, *positional]
     if method.name in SINGLE_DISPATCH_METHODS.get(async_class, ()):
         runner = "_generated_run_sync_action"
@@ -678,7 +682,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Pattern, Union
 
-from .sync_api import DebuggerLocation, WebStorageItem, _Milliseconds
+from .sync_api import DebuggerLocation, FormData, WebStorageItem, _Milliseconds
 
 
 async def _generated_pointer(owner: Any, method: str, args: dict[str, Any]) -> None:
@@ -691,6 +695,12 @@ async def _generated_run_sync_call(func: Any, /, *args: Any, **kwargs: Any) -> A
     from .async_api import _run_sync_call
 
     return await _run_sync_call(func, *args, **kwargs)
+
+
+async def _generated_api_fetch(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+    from .async_api import _api_fetch
+
+    return await _api_fetch(func, *args, **kwargs)
 
 
 async def _generated_network_call(func: Any, /, *args: Any) -> Any:
