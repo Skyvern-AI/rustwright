@@ -2110,6 +2110,24 @@ def _sync_assertion_target(actual: Any) -> Any:
     return actual._sync if isinstance(actual, _AsyncWrapper) else actual
 
 
+class _AsyncAssertionAdapter(SyncExpectation):
+    async def _dispatch(self, api, matcher, want, ms, scope):
+        steps = self._checks(api, matcher, want, ms, scope, asynchronous=True)
+        try:
+            future = next(steps)
+            while True:
+                try:
+                    result = await _await_native_method(api, future)
+                except Error as exc:
+                    future = steps.throw(exc)
+                else:
+                    future = steps.send(result)
+        except StopIteration:
+            return
+        finally:
+            steps.close()
+
+
 class AsyncExpectation:
     def __init__(
         self,
@@ -2122,7 +2140,7 @@ class AsyncExpectation:
         self._negate = negate
         self._timeout = timeout
         self._custom_message = message
-        self._sync = SyncExpectation(_sync_assertion_target(actual), negate=negate, timeout=timeout, message=message)
+        self._sync = _AsyncAssertionAdapter(_sync_assertion_target(actual), negate=negate, timeout=timeout, message=message)
 
     @property
     def not_to(self) -> "AsyncExpectation":
@@ -2141,8 +2159,11 @@ class AsyncExpectation:
     def remove_listener(self, event: Any, f: Any) -> None:
         self._sync.remove_listener(event, f)
 
-    async def _run_sync_assertion(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
-        return await _run_sync_call(getattr(self._sync, method_name), *args, **kwargs)
+    def _run_assertion(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        method = getattr(self._sync, method_name)
+        if method_name in ("to_match_aria_snapshot", "to_be_ok") or not isinstance(self._sync, _AsyncAssertionAdapter):
+            return _run_cancellable_call(method, *args, **kwargs)
+        return method(*args, **kwargs)
 
     async def to_have_text(
         self,
@@ -2152,7 +2173,7 @@ class AsyncExpectation:
         ignore_case: Optional[bool] = None,
         use_inner_text: Optional[bool] = None,
     ) -> None:
-        await self._run_sync_assertion(
+        await self._run_assertion(
             "to_have_text", expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
         )
 
@@ -2164,24 +2185,24 @@ class AsyncExpectation:
         ignore_case: Optional[bool] = None,
         use_inner_text: Optional[bool] = None,
     ) -> None:
-        await self._run_sync_assertion(
+        await self._run_assertion(
             "to_contain_text", expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
         )
 
     async def to_be_visible(self, *, visible: Optional[bool] = None, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_be_visible", visible=visible, timeout=timeout)
+        await self._run_assertion("to_be_visible", visible=visible, timeout=timeout)
 
     async def to_be_hidden(self, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_be_hidden", timeout=timeout)
+        await self._run_assertion("to_be_hidden", timeout=timeout)
 
     async def to_be_enabled(self, *, enabled: Optional[bool] = None, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_be_enabled", enabled=enabled, timeout=timeout)
+        await self._run_assertion("to_be_enabled", enabled=enabled, timeout=timeout)
 
     async def to_be_disabled(self, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_be_disabled", timeout=timeout)
+        await self._run_assertion("to_be_disabled", timeout=timeout)
 
     async def to_be_editable(self, *, editable: Optional[bool] = None, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_be_editable", editable=editable, timeout=timeout)
+        await self._run_assertion("to_be_editable", editable=editable, timeout=timeout)
 
     async def to_be_checked(
         self,
@@ -2190,25 +2211,25 @@ class AsyncExpectation:
         indeterminate: Optional[bool] = None,
         timeout: Optional[float] = None,
     ) -> None:
-        await self._run_sync_assertion("to_be_checked", checked=checked, indeterminate=indeterminate, timeout=timeout)
+        await self._run_assertion("to_be_checked", checked=checked, indeterminate=indeterminate, timeout=timeout)
 
     async def to_be_attached(self, *, attached: Optional[bool] = None, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_be_attached", attached=attached, timeout=timeout)
+        await self._run_assertion("to_be_attached", attached=attached, timeout=timeout)
 
     async def to_be_empty(self, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_be_empty", timeout=timeout)
+        await self._run_assertion("to_be_empty", timeout=timeout)
 
     async def to_be_focused(self, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_be_focused", timeout=timeout)
+        await self._run_assertion("to_be_focused", timeout=timeout)
 
     async def to_have_count(self, count: Any, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_have_count", count, timeout=timeout)
+        await self._run_assertion("to_have_count", count, timeout=timeout)
 
     async def to_have_value(self, value: Any, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_have_value", value, timeout=timeout)
+        await self._run_assertion("to_have_value", value, timeout=timeout)
 
     async def to_have_values(self, values: Any, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_have_values", values, timeout=timeout)
+        await self._run_assertion("to_have_values", values, timeout=timeout)
 
     async def to_have_attribute(
         self,
@@ -2218,19 +2239,19 @@ class AsyncExpectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[float] = None,
     ) -> None:
-        await self._run_sync_assertion("to_have_attribute", name, value, ignore_case=ignore_case, timeout=timeout)
+        await self._run_assertion("to_have_attribute", name, value, ignore_case=ignore_case, timeout=timeout)
 
     async def to_have_id(self, id: Any, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_have_id", id, timeout=timeout)
+        await self._run_assertion("to_have_id", id, timeout=timeout)
 
     async def to_have_class(self, expected: Any, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_have_class", expected, timeout=timeout)
+        await self._run_assertion("to_have_class", expected, timeout=timeout)
 
     async def to_contain_class(self, expected: Any, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_contain_class", expected, timeout=timeout)
+        await self._run_assertion("to_contain_class", expected, timeout=timeout)
 
     async def to_have_role(self, role: Any, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_have_role", role, timeout=timeout)
+        await self._run_assertion("to_have_role", role, timeout=timeout)
 
     async def to_have_accessible_name(
         self,
@@ -2239,7 +2260,7 @@ class AsyncExpectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[float] = None,
     ) -> None:
-        await self._run_sync_assertion("to_have_accessible_name", name, ignore_case=ignore_case, timeout=timeout)
+        await self._run_assertion("to_have_accessible_name", name, ignore_case=ignore_case, timeout=timeout)
 
     async def to_have_accessible_description(
         self,
@@ -2248,7 +2269,7 @@ class AsyncExpectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[float] = None,
     ) -> None:
-        await self._run_sync_assertion(
+        await self._run_assertion(
             "to_have_accessible_description", description, ignore_case=ignore_case, timeout=timeout
         )
 
@@ -2259,27 +2280,27 @@ class AsyncExpectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[float] = None,
     ) -> None:
-        await self._run_sync_assertion(
+        await self._run_assertion(
             "to_have_accessible_error_message", error_message, ignore_case=ignore_case, timeout=timeout
         )
 
     async def to_match_aria_snapshot(self, expected: str, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_match_aria_snapshot", expected, timeout=timeout)
+        await self._run_assertion("to_match_aria_snapshot", expected, timeout=timeout)
 
     async def to_have_css(self, name: str, value: Any, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_have_css", name, value, timeout=timeout)
+        await self._run_assertion("to_have_css", name, value, timeout=timeout)
 
     async def to_have_js_property(self, name: str, value: Any, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_have_js_property", name, value, timeout=timeout)
+        await self._run_assertion("to_have_js_property", name, value, timeout=timeout)
 
     async def to_be_in_viewport(self, *, ratio: Optional[float] = None, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_be_in_viewport", ratio=ratio, timeout=timeout)
+        await self._run_assertion("to_be_in_viewport", ratio=ratio, timeout=timeout)
 
     async def to_be_ok(self) -> None:
-        await self._run_sync_assertion("to_be_ok")
+        await self._run_assertion("to_be_ok")
 
     async def to_have_title(self, title_or_reg_exp: Any, *, timeout: Optional[float] = None) -> None:
-        await self._run_sync_assertion("to_have_title", title_or_reg_exp, timeout=timeout)
+        await self._run_assertion("to_have_title", title_or_reg_exp, timeout=timeout)
 
     async def to_have_url(
         self,
@@ -2288,7 +2309,7 @@ class AsyncExpectation:
         timeout: Optional[float] = None,
         ignore_case: Optional[bool] = None,
     ) -> None:
-        await self._run_sync_assertion("to_have_url", url_or_reg_exp, timeout=timeout, ignore_case=ignore_case)
+        await self._run_assertion("to_have_url", url_or_reg_exp, timeout=timeout, ignore_case=ignore_case)
 
 
 def _install_async_expectation_negated_aliases() -> None:
