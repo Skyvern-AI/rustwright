@@ -6,6 +6,10 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Added
 
+- `chromium.connect_over_cdp()` can attach to a running browser by channel
+  name, including `chrome`, `msedge`, `chromium` and the Beta, Dev and Canary
+  channels of Chrome and Edge. You can also specify a user data directory with
+  `remote-debugging://chromium?userDataDir=...`.
 - AI accessibility snapshots now show focused elements, clickable targets and
   child frames. Use `page.get_by_ref()` to locate an element from its snapshot reference.
 - Failed Python assertions now show the actual value, a call log and an ARIA
@@ -40,6 +44,12 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Changed
 
+- Navigation and load wait errors now show a call log.
+- CDP connections use the proxy settings from the environment when Playwright
+  starts. Connection errors now show the HTTP status, network failure or
+  browser close reason when available. Discovery requests use `/json/version/`.
+- API requests and CDP connections now send the same default User-Agent.
+  You can override it with a `User-Agent` header.
 - Clicks, double-clicks, hovers, taps and checkbox actions use the visible
   part of the target and account for borders and frame offsets. They check
   which element receives input, and checkbox actions verify the change even
@@ -110,6 +120,13 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- Screenshots hide blinking carets by default and wait for web fonts to load.
+  Screenshot styles and animation settings also apply inside frames and open
+  shadow roots. Infinite animations resume after capture.
+- Concurrent screenshots of the same page keep their masks separate. A frame
+  that starts navigating during capture no longer causes a protocol error.
+- With `screenshots=True`, `browser.stop_tracing()` now returns a trace with
+  screenshots even when you omit the output path.
 - Frame locators no longer time out when a frame returns to the page's site
   after visiting another site.
 - Engines registered with `selectors.register()` can now read page variables

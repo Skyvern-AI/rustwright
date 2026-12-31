@@ -971,7 +971,10 @@ def _common_profile(payload: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
 
 
 def _decode_wire_error(message: str) -> Optional[Error]:
-    if message.startswith(_JAVASCRIPT_WIRE_MARKER):
+    if message.startswith("__rustwright_navigation__:"):
+        marker = "__rustwright_navigation__:"
+        marker_kind = "navigation"
+    elif message.startswith(_JAVASCRIPT_WIRE_MARKER):
         marker = _JAVASCRIPT_WIRE_MARKER
         marker_kind = "javascript"
     elif message.startswith("__rustwright_selector__:"):
@@ -1008,6 +1011,21 @@ def _decode_wire_error(message: str) -> Optional[Error]:
     if not isinstance(payload, dict):
         return None
 
+    if marker_kind == "navigation":
+        kind = payload.get("kind")
+        keys = _COMMON_FAILURE_KEYS | ({"kind", "message", "ms"} if kind == "timeout" else {"kind", "message"})
+        if kind == "timeout" and (type(payload.get("ms")) is not int or payload["ms"] < 0):
+            return None
+        if set(payload) != keys or not _valid_common_failure_fields(payload) or type(payload["message"]) is not str:
+            return None
+        if kind == "target_closed":
+            if payload["target_kind"] not in _TARGET_CLOSED_KINDS or _common_profile(payload) != (None, payload["target_kind"], None, False):
+                return None
+            return _annotate_wire_error(TargetClosedError(payload["message"]), kind, payload)
+        if kind not in (None, "timeout") or _common_profile(payload) != (None, None, None, None):
+            return None
+        cls = TimeoutError if kind == "timeout" else Error
+        return _annotate_wire_error(cls(payload["message"]), kind or "failure", payload)
     if marker_kind in {"javascript", "selector", "strict"}:
         if set(payload) != {"message"} or type(payload["message"]) is not str:
             return None
@@ -1087,7 +1105,7 @@ def _decode_wire_error(message: str) -> Optional[Error]:
             if not isinstance(info, dict) or info_key not in info:
                 return None
             info = info[info_key]
-        if payload["state"] == "pointer":
+        if payload["state"] in {"pointer", "screenshot"}:
             if not isinstance(info, dict) or set(info) != {"message"} or not isinstance(info["message"], str):
                 return None
             return _annotate_wire_error(TimeoutError(info["message"]), marker_kind, payload)
@@ -1242,22 +1260,16 @@ def _call_with_method_prefix(method: Optional[str], fn, *args, **kwargs):
         raise _copy_wire_error_metadata(exc, error_type(f"{method}: {message}")) from None
 
 
-def _call_wait_with_playwright_timeout(method: str, fn, *args, display_timeout_ms=None, **kwargs):
+def _call_wait_with_playwright_timeout(method: str, fn, *args, **kwargs):
     try:
         return _call(fn, *args, **kwargs)
     except TimeoutError as exc:
-        if display_timeout_ms is not None:
-            raise _copy_wire_error_metadata(exc, _method_timeout_error(method, display_timeout_ms)) from None
         message = str(exc)
         kind = getattr(exc, _WIRE_ERROR_KIND_ATTRIBUTE, None)
         payload = getattr(exc, _WIRE_ERROR_PAYLOAD_ATTRIBUTE, None)
         if kind == "timeout" and isinstance(payload, dict) and type(payload.get("ms")) is int:
             error = TimeoutError(f"{method}: Timeout {payload['ms']}ms exceeded.")
             raise _copy_wire_error_metadata(exc, error) from None
-        # Legacy prose fallback for timeout errors from unconverted paths.
-        match = re.fullmatch(r"timed out after ([0-9]+(?:\.[0-9]+)?) ms", message)
-        if match:
-            raise TimeoutError(f"{method}: Timeout {match.group(1)}ms exceeded.") from None
         if message.startswith(f"{method}:"):
             raise
         raise TimeoutError(f"{method}: {message}") from None
@@ -1923,7 +1935,6 @@ _LOCATOR_ACTION_METHODS = {
     "check checked state": "Locator.is_checked",
     "check editable state": "Locator.is_editable",
     "resolve element handle": "Locator.element_handle",
-    "screenshot": "Locator.screenshot",
     "scroll into view": "Locator.scroll_into_view_if_needed",
     "select option": "Locator.select_option",
     "select text": "Locator.select_text",
@@ -1980,73 +1991,6 @@ def _normalize_screenshot_options(
         mime = _api.mimetypes.guess_type(str(path))[0]
         raise Error(f'path: unsupported mime type "{mime or "null"}"')
     return result
-
-
-def _normalize_screenshot_scale(method: str, value: Any) -> str:
-    normalized = "device" if value is None else str(value)
-    if normalized not in {"css", "device"}:
-        raise Error(f"{method}: scale: expected one of (css|device)")
-    return normalized
-
-
-_SCREENSHOT_MASK = """(elements, { marker, color }) => {
-  const boxes = elements.map(el => el.getBoundingClientRect()).filter(r => r.width > 0 && r.height > 0);
-  if (!boxes.length) return false;
-  const doc = elements[0].ownerDocument;
-  const root = doc.createElement('div');
-  root.setAttribute(marker, '');
-  root.setAttribute('aria-hidden', 'true');
-  const reset = `all:initial!important; position:absolute!important; display:block!important;
-    visibility:visible!important; opacity:1!important; transform:none!important;
-    clip-path:none!important; filter:none!important; pointer-events:none!important;
-    margin:0!important; padding:0!important; border:0!important; forced-color-adjust:none!important;`;
-  root.style.cssText = reset + `inset:0 auto auto 0!important; width:0!important; height:0!important;
-    overflow:visible!important; background:transparent!important; z-index:2147483647!important;`;
-  if (root.showPopover) root.setAttribute('popover', 'manual');
-  doc.documentElement.appendChild(root);
-  try {
-    if (root.showPopover) root.showPopover();
-    const origin = root.getBoundingClientRect();
-    for (const box of boxes) {
-      const overlay = doc.createElement('div');
-      overlay.style.cssText = reset + `left:${box.x - origin.x}px!important; top:${box.y - origin.y}px!important;
-        width:${box.width}px!important; height:${box.height}px!important;`;
-      overlay.style.setProperty('background-color', color, 'important');
-      root.appendChild(overlay);
-    }
-    return true;
-  } catch (error) {
-    root.remove();
-    throw error;
-  }
-}"""
-
-
-_SCREENSHOT_ANIMATIONS = """() => {
-  for (const animation of document.getAnimations({ subtree: true })) {
-    try {
-      const iterations = animation.effect?.getTiming()?.iterations ?? 1;
-      if (Number.isFinite(iterations)) animation.finish();
-      else animation.cancel();
-    } catch (_) {
-      try { animation.cancel(); } catch (_) {}
-    }
-  }
-}"""
-
-
-_SCREENSHOT_STYLE = """(_, { marker, source }) => {
-  const style = document.createElement('style');
-  style.setAttribute(marker, '');
-  style.textContent = source;
-  (document.head || document.documentElement).appendChild(style);
-  return true;
-}"""
-
-
-_SCREENSHOT_CLEANUP = """marker => {
-  for (const node of document.querySelectorAll(`[${marker}]`)) node.remove();
-}"""
 
 
 _PDF_PAPER_FORMATS = {
@@ -5920,8 +5864,7 @@ class APIRequestContext(_EventEmitter):
             user_agent = self._user_agent
             if not user_agent and api_method == "Route.fetch":
                 user_agent = self._browser_user_agent
-            if user_agent:
-                request_headers["user-agent"] = user_agent
+            request_headers["user-agent"] = user_agent or _rustwright._DEFAULT_USER_AGENT
         with self._operation(api_method, timeout) as progress:
             response = self._send(
                 progress, method.upper(), target_url, request_headers, body,
@@ -7817,17 +7760,20 @@ class _DocumentWait:
             self.state, self.expected = "commit", url
             return
         name = {"url": "wait_for_url", "state": "wait_for_load_state", "navigation": "expect_navigation"}[mode]
-        self.method = ("Page." if owner is self.page else "Frame.") + name
+        method = ("Page." if owner is self.page else "Frame.") + name
         if mode == "url":
             _validate_wait_for_url_matcher(url, allow_none=owner is not self.page)
         self.state = _normalize_lifecycle_state(state, label="state", empty_means_load=True)
-        self.timeout = self.page._navigation_timeout(timeout)
+        timeout = self.page._navigation_timeout(timeout)
         if mode == "url":
             _validate_url_glob(self.page._base_url, url)
         self.expected = url
         try:
-            frame_id = None if owner is self.page else owner._document_frame_id()
-            self.watch = _call(self.page._core.navigation_waiter, frame_id, self.timeout)
+            frame_id = None if owner is self.page else owner._navigation_frame_id()
+            self.watch = _call(
+                self.page._core.navigation_waiter, frame_id, timeout, False, method, self.state,
+                url if isinstance(url, str) else None,
+            )
         except Error as exc:
             self.raise_error(exc)
 
@@ -7835,17 +7781,10 @@ class _DocumentWait:
         if self.page._disconnecting_over_cdp and (isinstance(exc, TargetClosedError) or exc.kind == "disconnected"):
             if self.page._closed_reason:
                 raise Error(self.page._closed_reason) from None
-            raise TargetClosedError(_TARGET_CLOSED_MESSAGE) from None
-        if isinstance(exc, TimeoutError):
-            if self.mode == "event":
-                raise TimeoutError(_event_timeout_message("framenavigated", self.display)) from None
-            raise _method_timeout_error(self.method, self.timeout) from None
-        if self.mode == "navigation" and isinstance(exc, TargetClosedError):
-            raise TargetClosedError(f"{self.method}: {_TARGET_CLOSED_MESSAGE}") from None
-        if self.mode == "navigation" and str(exc) == "Frame was detached":
-            raise Error(f"{self.method}: Navigating frame was detached!") from None
-        if self.mode == "navigation" and type(exc) is Error and not str(exc).startswith(self.method + ":"):
-            raise Error(f"{self.method}: {exc}") from None
+            if not isinstance(exc, TargetClosedError):
+                raise TargetClosedError(_TARGET_CLOSED_MESSAGE) from None
+        if self.mode == "event" and isinstance(exc, TimeoutError):
+            raise TimeoutError(_event_timeout_message("framenavigated", self.display)) from None
         raise exc
 
     def steps(self):
@@ -9477,6 +9416,8 @@ class BrowserType(_EventEmitter):
 
     def __init__(self, name: str):
         self.name = name
+        if name == "chromium":
+            self._cdp_environment = _rustwright._CdpEnvironment()
 
     @property
     def executable_path(self) -> str:
@@ -9894,16 +9835,25 @@ class BrowserType(_EventEmitter):
             headers_json = json_module_dumps(_normalize_connect_headers(headers, method=method))
         budget = 30_000.0 if normalized_timeout is None else normalized_timeout
         deadline = time.monotonic() + budget / 1000 if budget > 0 else None
-        return Browser(
-            _call_with_method_prefix(method, _rustwright.connect_over_cdp, endpoint, normalized_timeout, headers_json),
-            browser_type=self,
-            launch_options={
-                "slow_mo": normalized_slow_mo,
-                "_connected_over_cdp": True,
-                "_adopt_cdp_default_context": True,
-                "_inventory_budget": (deadline, budget),
-            },
-        )
+        try:
+            core = _call_with_method_prefix(
+                method, _rustwright.connect_over_cdp, endpoint, normalized_timeout, headers_json,
+                self._cdp_environment, **_action_cancel_kwargs(),
+            )
+            return Browser(
+                core,
+                browser_type=self,
+                launch_options={
+                    "slow_mo": normalized_slow_mo,
+                    "_connected_over_cdp": True,
+                    "_adopt_cdp_default_context": True,
+                    "_inventory_budget": (deadline, budget),
+                },
+            )
+        except TimeoutError as exc:
+            if getattr(exc, _WIRE_ERROR_KIND_ATTRIBUTE, None) != "timeout":
+                raise
+            raise _copy_wire_error_metadata(exc, _method_timeout_error(method, budget)) from None
 
     def connect(
         self,
@@ -10308,8 +10258,6 @@ class Browser(_CDPSessionOwner):
             self._slow_mo_ms = 0.0
         self._contexts: list[BrowserContext] = []
         self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
-        self._tracing_session: Optional[CDPSession] = None
-        self._tracing_path: Optional[str | Path] = None
         self._bound_endpoint: Optional[str] = None
         self._connected_over_cdp = bool(launch_options.get("_connected_over_cdp"))
         self._temporary_profile = not self._connected_over_cdp and not launch_options.get("persistent")
@@ -10337,8 +10285,8 @@ class Browser(_CDPSessionOwner):
                 self._adopt_cdp_default_context(launch_options.get("_inventory_budget"))
             except BaseException:
                 try:
-                    _call(self._core.close)
-                except Error:
+                    self._core.close()
+                except (RuntimeError, ValueError):
                     pass
                 raise
         if hasattr(core, "on_disconnect"):
@@ -10828,57 +10776,16 @@ class Browser(_CDPSessionOwner):
         screenshots: Optional[bool] = None,
         categories: Optional[Iterable[str]] = None,
     ) -> None:
-        if self._tracing_session is not None:
-            raise Error("browser tracing has already started")
-        trace_categories = list(categories or [
-            "devtools.timeline",
-            "disabled-by-default-devtools.timeline",
-            "v8.execute",
-            "blink.user_timing",
-            "loading",
-        ])
-        if screenshots:
-            trace_categories.append("disabled-by-default-devtools.screenshot")
-        self._tracing_session = self._root_session()
-        self._tracing_path = path
-        self._tracing_session.send(
-            "Tracing.start",
-            {
-                "transferMode": "ReturnAsStream",
-                "categories": ",".join(str(category) for category in trace_categories),
-                "options": "sampling-frequency=10000",
-            },
+        _call(
+            self._core.start_tracing,
+            page._core if page is not None else None,
+            path,
+            bool(screenshots),
+            [str(category) for category in categories] if categories is not None else None,
         )
 
     def stop_tracing(self) -> bytes:
-        if self._tracing_session is None:
-            raise Error("browser tracing has not been started")
-        session = self._tracing_session
-        waiter = session._event_waiter("Tracing.tracingComplete")
-        session.send("Tracing.end")
-        complete = session._wait_for_event("Tracing.tracingComplete", waiter=waiter)
-        stream = complete.get("stream")
-        chunks: list[bytes] = []
-        if stream:
-            while True:
-                payload = session.send("IO.read", {"handle": stream})
-                data = str(payload.get("data") or "")
-                if payload.get("base64Encoded"):
-                    chunks.append(base64.b64decode(data))
-                else:
-                    chunks.append(data.encode("utf-8"))
-                if payload.get("eof"):
-                    break
-            session.send("IO.close", {"handle": stream})
-        session.detach()
-        self._tracing_session = None
-        data = b"".join(chunks)
-        if self._tracing_path is not None:
-            output = Path(self._tracing_path)
-            _ensure_parent_directory(output)
-            output.write_bytes(data)
-            self._tracing_path = None
-        return data
+        return _call(self._core.stop_tracing)
 
     def bind(
         self,
@@ -11379,7 +11286,6 @@ def _walk_source_stack(
 class Tracing(_EventEmitter):
     def __init__(self, context: "BrowserContext"):
         self._context = context
-        self._session: Optional[CDPSession] = None
         self._started = False
         self._recording = False
         self._title: Optional[str] = None
@@ -11422,7 +11328,11 @@ class Tracing(_EventEmitter):
         self._screenshots = bool(screenshots)
         self._sources = bool(sources)
         self._started = True
-        self._start_chunk_recording(title=title, name=name)
+        try:
+            self._start_chunk_recording(title=title, name=name)
+        except BaseException:
+            self._started = False
+            raise
 
     def _start_chunk_recording(self, *, title: Optional[str] = None, name: Optional[str] = None) -> None:
         if not self._started:
@@ -11448,38 +11358,36 @@ class Tracing(_EventEmitter):
         self._source_file_indexes.clear()
         self._source_files.clear()
         self._source_stacks.clear()
-        self._session = self._context._browser._root_session()
-        categories = [
-            "devtools.timeline",
-            "disabled-by-default-devtools.timeline",
-            "v8.execute",
-            "blink.user_timing",
-            "loading",
-        ]
-        if self._screenshots:
-            categories.append("disabled-by-default-devtools.screenshot")
-        self._session.send(
-            "Tracing.start",
-            {
-                "transferMode": "ReturnAsStream",
-                "categories": ",".join(categories),
-                "options": "sampling-frequency=10000",
-            },
+        _call(
+            self._context._browser._core.start_tracing,
+            screenshots=self._screenshots,
+            context=self._context_id,
         )
         self._recording = True
-        for page in _context_pages(self._context):
-            self._attach_page(page)
-            self._context._ensure_page_popup_bridge(page)
+        try:
+            for page in _context_pages(self._context):
+                self._attach_page(page)
+                self._context._ensure_page_popup_bridge(page)
+        except BaseException:
+            try:
+                self._stop_collect()
+            except Error:
+                pass
+            raise
 
     def stop(self, *, path: Optional[str | Path] = None) -> None:
         if not self._started:
             raise Error("tracing has not been started")
         if self._recording:
             self._close_groups()
-            data = self._stop_collect()
+            try:
+                data = self._stop_collect()
+            finally:
+                self._started = False
             if path is not None:
                 self._write_trace_zip(path, data)
-        elif path is not None:
+            return
+        if path is not None:
             raise Error("tracing chunk has not been started")
         self._started = False
 
@@ -11705,7 +11613,7 @@ class Tracing(_EventEmitter):
 
     def _capture_screencast_frame(self, page: "Page", call_id: str) -> bool:
         try:
-            data = _call(page._core.screenshot, None, False, None, page._default_timeout, "png", None, None)
+            data = _call(page._core.screenshot, _json({"timeout": page._default_timeout}))
         except Exception:
             return False
         if not isinstance(data, bytes):
@@ -11730,32 +11638,15 @@ class Tracing(_EventEmitter):
         return True
 
     def _stop_collect(self) -> bytes:
-        if not self._recording or self._session is None:
+        if not self._recording or self._context._browser is None:
             raise Error("tracing chunk has not been started")
-        session = self._session
-        waiter = session._event_waiter("Tracing.tracingComplete")
-        session.send("Tracing.end")
-        complete = session._wait_for_event("Tracing.tracingComplete", waiter=waiter)
-        stream = complete.get("stream")
-        chunks: list[bytes] = []
-        if stream:
-            while True:
-                payload = session.send("IO.read", {"handle": stream})
-                data = str(payload.get("data") or "")
-                if payload.get("base64Encoded"):
-                    chunks.append(base64.b64decode(data))
-                else:
-                    chunks.append(data.encode("utf-8"))
-                if payload.get("eof"):
-                    break
-            session.send("IO.close", {"handle": stream})
-        session.detach()
-        self._session = None
-        self._recording = False
-        self._detach_pages()
-        self._action_pages.clear()
-        self._group_stack.clear()
-        return b"".join(chunks)
+        try:
+            return _call(self._context._browser._core.stop_tracing, context=self._context_id)
+        finally:
+            self._recording = False
+            self._detach_pages()
+            self._action_pages.clear()
+            self._group_stack.clear()
 
     def _write_trace_zip(self, path: str | Path, data: bytes) -> None:
         output = Path(path)
@@ -13783,33 +13674,27 @@ class Frame(_LocatorGetters, _EventEmitter):
         timeout_ms = _navigation_timeout_for_method(self._page, timeout, method="Frame.set_content")
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Frame.set_content")
         if self._is_main:
-            try:
-                self._page.set_content(html, timeout=timeout_ms, wait_until=normalized_state)
-            except TimeoutError as exc:
-                message = str(exc)
-                if message.startswith("Page.set_content:"):
-                    raise TimeoutError(f"Frame.set_content:{message[len('Page.set_content:'):]}") from None
-                raise
-            return
+            return self._page._set_content(html, normalized_state, timeout_ms, "Frame.set_content")
         deadline = time.monotonic() + (timeout_ms or 86_400_000) / 1000
-        frame_id = self._document_frame_id()
-        try:
-            _call(
-                self._page._core.set_content, html, normalized_state,
-                _remaining_navigation_ms(deadline, timeout_ms, "Frame.set_content"),
-                frame_id, **_action_cancel_kwargs(),
-            )
-        except TimeoutError:
-            raise _method_timeout_error("Frame.set_content", timeout_ms) from None
+        frame_id = self._navigation_frame_id()
+        _call(
+            self._page._core.set_content, html, normalized_state, (deadline - time.monotonic()) * 1000,
+            frame_id, "Frame.set_content", timeout_ms, **_action_cancel_kwargs(),
+        )
 
-    def _document_frame_id(self) -> Optional[str]:
+    def _navigation_frame_id(self) -> Optional[str]:
         if self._is_main:
             return None
         if self._frame_id is None:
             _ = self._page.frames
-        if self._detached or self._frame_id is None:
+        # Only None selects the main frame. Let the native wait report detachment.
+        return "" if self._detached else self._frame_id or ""
+
+    def _document_frame_id(self) -> Optional[str]:
+        frame_id = self._navigation_frame_id()
+        if frame_id == "":
             raise Error("Frame was detached")
-        return self._frame_id
+        return frame_id
 
     def goto(
         self,
@@ -13823,63 +13708,31 @@ class Frame(_LocatorGetters, _EventEmitter):
         timeout_ms = _navigation_timeout_for_method(self._page, timeout, method="Frame.goto")
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Frame.goto")
         if self._is_main:
-            try:
-                return self._page.goto(url, timeout=timeout_ms, wait_until=normalized_state, referer=referer)
-            except Error as exc:
-                message = str(exc)
-                if message.startswith("Page.goto:"):
-                    error_type = TimeoutError if isinstance(exc, TimeoutError) else type(exc)
-                    raise error_type(f"Frame.goto:{message[len('Page.goto:'):]}") from None
-                raise
+            return self._page._goto(url, normalized_state, timeout_ms, referer, "Frame.goto")
         target_url = self._page._resolve_url(url)
-        normalized_referer = self._page._navigation_referer(target_url, referer, "Frame.goto")
-        if timeout_ms <= 0:
-            timeout_ms = 24 * 60 * 60 * 1000
-        deadline = time.monotonic() + (timeout_ms / 1000)
-        self._page._retain_navigation_response_bodies(deadline, timeout_ms)
-        if self._frame_id is None:
-            _ = self._page.frames
-        if self._frame_id is None:
-            raise Error("Frame.goto: frame is detached")
-
+        normalized_referer = self._page._navigation_referer(target_url, referer, "Frame.goto", normalized_state)
+        deadline = time.monotonic() + (timeout_ms or 86_400_000) / 1000
+        self._page._retain_navigation_response_bodies(deadline)
+        frame_id = self._navigation_frame_id()
         try:
             target_scheme = url_parse.urlparse(target_url).scheme.lower()
         except ValueError:
             target_scheme = ""
-        if target_scheme == "javascript":
+        if target_scheme == "javascript" and frame_id:
             script = url_parse.unquote(target_url[len("javascript:") :])
-            completion = None
-            if script:
-                completion = self._evaluate(
-                    script, None, "Frame.goto", True, _remaining_navigation_ms(deadline, timeout_ms, "Frame.goto"),
-                )
-            if isinstance(completion, str):
-                self.set_content(
-                    completion,
-                    timeout=_remaining_navigation_ms(deadline, timeout_ms, "Frame.goto"),
-                    wait_until="commit",
-                )
-            raise Error(f"Frame.goto: net::ERR_ABORTED at {target_url}")
-        try:
-            payload = _network_payload(
-                _call_wait_with_playwright_timeout(
-                    "Frame.goto",
-                    self._page._core.goto_frame,
-                    self._frame_id,
-                    target_url,
-                    normalized_state,
-                    _remaining_navigation_ms(deadline, timeout_ms, "Frame.goto"),
-                    normalized_referer,
-                    **_action_cancel_kwargs(),
-                )
-            )
-        except Error as exc:
-            message = str(exc).splitlines()[0]
-            if isinstance(exc, TimeoutError):
-                raise _method_timeout_error("Frame.goto", timeout_ms) from None
-            if message.startswith("Protocol error (Page.navigate):"):
-                raise Error(f"Frame.goto: {message}") from None
-            raise
+            reason = "aborted"
+            try:
+                remaining = _remaining_navigation_ms(deadline, timeout_ms, "Frame.goto")
+                completion = self._evaluate(script, None, "Frame.goto", True, remaining) if script else None
+                if isinstance(completion, str):
+                    self.set_content(completion, timeout=_remaining_navigation_ms(deadline, timeout_ms, "Frame.goto"), wait_until="commit")
+            except TimeoutError:
+                reason = "timeout"
+            _call(self._page._core.goto_error, "Frame.goto", target_url, normalized_state, timeout_ms, reason)
+        payload = _network_payload(_call(
+            self._page._core.goto_frame, frame_id, target_url, normalized_state,
+            (deadline - time.monotonic()) * 1000, normalized_referer, timeout_ms, **_action_cancel_kwargs(),
+        ))
         if payload is None or target_scheme in {"about", "data"}:
             return None
         response = _response_from_payload(self._page, payload, fallback_url=target_url)
@@ -15308,14 +15161,16 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 self._retain_response_body(response)
             return response
 
-    def _retain_navigation_response_bodies(self, deadline, timeout_ms) -> None:
+    def _retain_navigation_response_bodies(self, deadline) -> None:
         with self._network_history_lock_for():
             responses = self._live_navigations()
         for response in responses:
             with self._network_history_lock_for():
                 if response._body_cache is not None:
                     continue
-            remaining = _remaining_navigation_ms(deadline, timeout_ms, "Frame.goto")
+            remaining = (deadline - time.monotonic()) * 1000
+            if remaining <= 0:
+                break
             try:
                 response._cache_body(timeout_ms=min(remaining, 250.0))
             except Exception:
@@ -15430,10 +15285,13 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             missing_type_error="Frame.goto() missing 1 required positional argument: 'url'",
         )
         navigation_timeout = _navigation_timeout_for_method(self, timeout, method="Page.goto")
-        deadline = time.monotonic() + (navigation_timeout or 86_400_000) / 1000
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Page.goto")
+        return self._goto(url, normalized_state, navigation_timeout, referer, "Page.goto")
+
+    def _goto(self, url, normalized_state, navigation_timeout, referer, method):
+        deadline = time.monotonic() + (navigation_timeout or 86_400_000) / 1000
         target_url = self._resolve_url(url)
-        normalized_referer = self._navigation_referer(target_url, referer, "Page.goto")
+        normalized_referer = self._navigation_referer(target_url, referer, method, normalized_state)
         self._mark_context_pageload_pending()
         call_id = self._trace_begin_action(
             "goto",
@@ -15464,43 +15322,33 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 if lifecycle_event is not None
                 else None
             )
-            self._prepare_navigation(_remaining_navigation_ms(deadline, navigation_timeout, "Page.goto"))
+            remaining = (deadline - time.monotonic()) * 1000
+            if remaining > 0:
+                self._prepare_navigation(remaining)
             try:
-                payload = _network_payload(
-                    _call_wait_with_playwright_timeout(
-                        "Page.goto",
-                        self._core.goto,
-                        target_url,
-                        normalized_state,
-                        _remaining_navigation_ms(deadline, navigation_timeout, "Page.goto"),
-                        normalized_referer,
-                        display_timeout_ms=navigation_timeout,
-                        **_action_cancel_kwargs(),
-                    )
-                )
+                payload = _network_payload(_call(
+                    self._core.goto, target_url, normalized_state, (deadline - time.monotonic()) * 1000,
+                    normalized_referer, navigation_timeout, method, **_action_cancel_kwargs(),
+                ))
             except Error as exc:
-                if isinstance(exc, TimeoutError):
-                    raise
                 message = str(exc).splitlines()[0]
                 # A browser that names downloads in its navigate answer already made the
                 # core raise "Download is starting". Only for an older browser, the
                 # download event tells a download from a response with no content.
                 if (
                     download_waiter is not None
-                    and message.startswith("Page.goto: net::ERR_ABORTED")
+                    and message.startswith(f"{method}: net::ERR_ABORTED")
                     and not self._core.navigate_answer_names_download()
                     and time.monotonic() < deadline
                     and self._download_started_for_url(download_waiter, target_url, timeout=min(1_000.0, (deadline - time.monotonic()) * 1000))
                 ):
-                    raise Error("Page.goto: Download is starting") from None
+                    _call(self._core.goto_error, method, target_url, normalized_state, navigation_timeout, "download")
                 if self._crashed or (
                     target_url.lower().startswith("chrome://crash")
-                    and message.startswith("Page.goto: net::ERR_ABORTED")
+                    and message.startswith(f"{method}: net::ERR_ABORTED")
                 ):
                     crash_error = Error("Page crashed")
                     raise crash_error from None
-                if message.startswith("Protocol error (Page.navigate):"):
-                    raise Error(f"Page.goto: {message}") from None
                 raise
             if lifecycle_event is not None and lifecycle_generation is not None:
                 self._wait_for_page_cdp_event_dispatch(
@@ -15572,13 +15420,12 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         deadline = time.monotonic() + (limit or 86_400_000) / 1000
         self._mark_context_pageload_pending()
         try:
-            self._prepare_navigation(_remaining_navigation_ms(deadline, limit, method))
-            remaining = _remaining_navigation_ms(deadline, limit, method)
-            payload = _network_payload(_call(command, state, remaining, **_action_cancel_kwargs()))
-        except BaseException as exc:
+            remaining = (deadline - time.monotonic()) * 1000
+            if remaining > 0:
+                self._prepare_navigation(remaining)
+            payload = _network_payload(_call(command, state, (deadline - time.monotonic()) * 1000, limit, **_action_cancel_kwargs()))
+        except BaseException:
             self._clear_context_pageload_pending()
-            if isinstance(exc, TimeoutError):
-                raise _copy_wire_error_metadata(exc, _method_timeout_error(method, limit)) from None
             raise
         if payload is None and method != "Page.reload":
             self._clear_context_pageload_pending()
@@ -16774,22 +16621,18 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         )
         timeout_ms = _navigation_timeout_for_method(self, timeout, method="Page.set_content")
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Page.set_content")
-        if timeout_ms <= 0:
-            timeout_ms = 24 * 60 * 60 * 1000
+        self._set_content(html, normalized_state, timeout_ms, "Page.set_content")
+
+    def _set_content(self, html, normalized_state, timeout_ms, method):
         trace_params = None
         if self._context is not None and self._context.tracing._recording:
             trace_params = {"html": html, "timeout": timeout_ms, "waitUntil": normalized_state}
         call_id = self._trace_begin_action("setContent", trace_params)
         try:
-            _call_with_method_prefix(
-                "Page.set_content", self._core.set_content, html, normalized_state, timeout_ms,
-                **_action_cancel_kwargs(),
-            )
+            _call(self._core.set_content, html, normalized_state, timeout_ms, None, method, **_action_cancel_kwargs())
             self._slow_mo()
         except Exception as exc:
             self._trace_end_action(call_id, error=exc)
-            if isinstance(exc, TimeoutError):
-                raise _method_timeout_error("Page.set_content", timeout_ms) from None
             raise
         self._trace_end_action(call_id)
 
@@ -17002,14 +16845,14 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             [self._binding_handles_name, str(handle_id)],
         )
 
-    def _navigation_referer(self, url: str, referer: Optional[str], method: str) -> Optional[str]:
+    def _navigation_referer(self, url: str, referer: Optional[str], method: str, state: str) -> Optional[str]:
         if referer is not None:
             referer = _normalize_string_option(referer, method=method, name="referer")
             header = _request_header_value(self._page_extra_http_headers, "referer")
             if header is None:
                 header = _request_header_value(self._context_extra_http_headers, "referer")
             if header is not None and header != referer:
-                raise Error(f'{method}: "referer" is already specified as extra HTTP header\n  - navigating to "{url}"')
+                _call(self._core.goto_error, method, url, state, 0, '"referer" is already specified as extra HTTP header')
         return referer
 
     def _apply_effective_extra_http_headers(self) -> None:
@@ -18016,17 +17859,27 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             scale=scale,
         )
 
-    def _screenshot_document_cursor(self) -> Optional[int]:
-        """The position of the event log before a screenshot is prepared.
-
-        The engine sends a capture again when the browser had no frame to copy, but only
-        while the main frame has not navigated after this position. So read it before the
-        first step that depends on the document: an element clip, a mask or a style.
-        """
-        try:
-            return int(self._core.event_cursor())
-        except (Error, TypeError, ValueError):
-            return None
+    def _screenshot_options(
+        self, method: str, *, path: Any, full_page: Any, clip: Any, image_type: Any, quality: Any,
+        omit_background: Any, style: Any, mask_color: Any, animations: Any, caret: Any, scale: Any,
+    ) -> dict[str, Any]:
+        if self._closed:
+            raise TargetClosedError(f"{method}: {_TARGET_CLOSED_MESSAGE}")
+        path = _normalize_path_arg(path)
+        image_type, quality = _normalize_screenshot_options(method=method, path=path, image_type=image_type, quality=quality)
+        options = {
+            "path": path,
+            "type": image_type,
+            "quality": quality,
+            "fullPage": False if full_page is None else _normalize_boolean_option(full_page, method=method, name="full_page"),
+            "clip": self._normalize_screenshot_clip(clip, method=method),
+        }
+        if omit_background is not None:
+            options["omitBackground"] = _normalize_boolean_option(omit_background, method=method, name="omit_background")
+        for name, value in (("animations", animations), ("caret", caret), ("scale", scale), ("style", style), ("mask_color", mask_color)):
+            if value is not None:
+                options["maskColor" if name == "mask_color" else name] = _normalize_string_option(value, method=method, name=name)
+        return options
 
     def _screenshot(
         self,
@@ -18053,78 +17906,38 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         timeout_ms = _default_timeout_for_method(self, timeout, method=method)
         deadline = started + timeout_ms / 1000 if timeout_ms > 0 else None
 
-        def remaining(*, cleanup: bool = False) -> float:
+        def remaining() -> float:
             if deadline is None:
-                return 5_000 if cleanup else timeout_ms
+                return timeout_ms
             ms = (deadline - time.monotonic()) * 1000
-            if ms <= 0 and not cleanup:
+            if ms <= 0:
                 raise _method_timeout_error(method, timeout_ms)
-            return max(0.0, ms)
+            return ms
 
-        if self._closed:
-            raise TargetClosedError(f"{method}: {_TARGET_CLOSED_MESSAGE}")
-        document_cursor = self._screenshot_document_cursor()
-        path = _normalize_path_arg(path)
-        full_page = False if full_page is None else _normalize_boolean_option(full_page, method=method, name="full_page")
-        if omit_background is not None:
-            omit_background = _normalize_boolean_option(omit_background, method=method, name="omit_background")
-        if style is not None:
-            style = _normalize_string_option(style, method=method, name="style")
-        if mask_color is not None:
-            mask_color = _normalize_string_option(mask_color, method=method, name="mask_color")
-        if animations is not None and animations not in {"disabled", "allow"}:
-            raise Error(f"{method}: animations: expected one of (disabled|allow)")
-        if caret is not None and caret not in {"hide", "initial"}:
-            raise Error(f"{method}: caret: expected one of (hide|initial)")
-        image_type, quality = _normalize_screenshot_options(method=method, path=path, image_type=type, quality=quality)
-        scale = _normalize_screenshot_scale(method, scale)
-        clip = self._normalize_screenshot_clip(clip, method=method)
-        element_scroll = None
-        cleanup_worlds: set[tuple[str, int]] = set()
-        marker = None
-        data = None
+        options = self._screenshot_options(
+            method, path=path, full_page=full_page, clip=clip, image_type=type, quality=quality,
+            omit_background=omit_background, style=style, mask_color=mask_color,
+            animations=animations, caret=caret, scale=scale,
+        )
 
-        def prepare(locator: Locator, script: str, **payload: Any) -> None:
-            nonlocal marker
-            if marker is None:
-                marker = "data-" + os.urandom(16).hex()
-            locator._prepare_screenshot(
-                script,
-                {"marker": marker, **payload},
-                method=method,
-                timeout=remaining(),
-                remember_frame=cleanup_worlds.add,
-            )
+        def locator_spec(locator: Locator) -> dict[str, Any]:
+            locator._check_selector_input(method)
+            return {"selector": locator._selector, **locator._frame_args()}
 
         try:
             if target is not None:
                 if isinstance(target, ElementHandle):
                     target = target._live_locator("screenshot", timeout=remaining())
                     assert target is not None
-                state = target._wait_for_single(
-                    "screenshot",
-                    state="visible",
-                    timeout=remaining(),
-                    scroll=True,
-                    require_stable=True,
-                    stable_position_required=False,
-                )
-                box = state.get("rect")
-                if not isinstance(box, dict):
-                    raise Error("No bounding box for locator screenshot")
-                clip = {key: box[key] for key in ("x", "y", "width", "height")}
-                element_scroll = (box["scrollX"], box["scrollY"])
-            if animations == "disabled":
-                prepare(self.locator(":root"), _SCREENSHOT_ANIMATIONS)
-            if caret == "hide":
-                style = (style or "") + "\n* { caret-color: transparent !important; }"
-            if style is not None:
-                prepare(self.locator(":root"), _SCREENSHOT_STYLE, source=style)
+                options["target"] = locator_spec(target)
+                if self._locator_handlers:
+                    self._run_locator_handlers_for_remaining(remaining())
             if mask is not None:
                 if isinstance(mask, (Locator, ElementHandle)):
                     mask = [mask]
                 if not isinstance(mask, Iterable) or isinstance(mask, (str, bytes, bytearray)):
                     raise Error("mask must be a sequence of Locator")
+                masks = []
                 for item in mask:
                     if isinstance(item, ElementHandle):
                         item = item._live_locator("screenshot", require_attached=False, timeout=remaining())
@@ -18135,22 +17948,12 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     if item._page is not self:
                         raise Error("mask locator must belong to the same page")
                     if not item._frame._detached:
-                        prepare(item, _SCREENSHOT_MASK, color=mask_color or "#ff00ff")
-            data = _call_with_method_prefix(
-                method,
-                self._core.screenshot,
-                path,
-                full_page,
-                None if clip is None else _json(clip),
-                remaining(),
-                image_type,
-                quality,
-                omit_background,
-                document_cursor,
-                scale,
-                self._screenshot_viewport(),
-                self._has_touch,
-                element_scroll,
+                        masks.append(locator_spec(item))
+                options["mask"] = masks
+            options["timeout"] = remaining()
+            return _call_with_method_prefix(
+                method, self._core.screenshot, _json(options), self._screenshot_viewport(), self._has_touch,
+                **_action_cancel_kwargs(),
             )
         except TimeoutError as exc:
             _, separator, log = str(exc).partition("\n")
@@ -18163,12 +17966,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             if message == str(exc):
                 raise
             raise _copy_wire_error_metadata(exc, exc.__class__(message)) from None
-        finally:
-            if cleanup_worlds:
-                wait_ms = 0 if data is None else remaining(cleanup=True)
-                cleanup = f"({_SCREENSHOT_CLEANUP})({json.dumps(marker)})"
-                self._core.clear_screenshot(list(cleanup_worlds), cleanup, wait_ms)
-        return data if isinstance(data, bytes) else base64.b64decode(data)
 
     def pdf(
         self,
@@ -20535,7 +20332,6 @@ class Locator(_LocatorGetters, _EventEmitter):
         stable: bool = False,
         receives_events: bool = False,
         project_rect: bool = False,
-        stable_position_required: bool = True,
         action_position: Optional[dict[str, Any]] = None,
         lookup: _Lookup = _LOCATOR_CALL,
         pointer: Optional[_PointerCall] = None,
@@ -20553,7 +20349,7 @@ class Locator(_LocatorGetters, _EventEmitter):
             "scroll": bool(scroll),
             "stable": bool(stable),
             "receives_events": bool(receives_events),
-            "stable_position_required": bool(stable_position_required),
+            "stable_position_required": True,
             "action_position": None
             if action_position is None
             else {
@@ -20598,13 +20394,6 @@ class Locator(_LocatorGetters, _EventEmitter):
         return _decode_json_result_json(result)
 
     @staticmethod
-    def _screenshot_box(info: dict[str, Any]) -> Optional[dict[str, Any]]:
-        box = info.get("rect")
-        if info.get("has_layout") and isinstance(box, dict) and box["width"] > 0 and box["height"] > 0:
-            return box
-        return None
-
-    @staticmethod
     def _state_matches(info: dict[str, Any], state: str) -> bool:
         if state == "attached":
             return bool(info.get("attached"))
@@ -20635,8 +20424,6 @@ class Locator(_LocatorGetters, _EventEmitter):
         timeout: Optional[float] = None,
         check_stable: bool = True,
         scroll: bool = False,
-        require_stable: bool = False,
-        stable_position_required: bool = True,
         action_position: Optional[dict[str, Any]] = None,
         lookup: _Lookup = _LOCATOR_CALL,
     ) -> dict[str, Any]:
@@ -20649,7 +20436,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         timeout_disabled = timeout_ms <= 0
         deadline = time.monotonic() + (24 * 60 * 60 if timeout_disabled else max(timeout_ms, 0.0) / 1000)
         last_info: dict[str, Any] = {}
-        requires_stable = require_stable or (check_stable and state in {"actionable", "stable"})
+        requires_stable = check_stable and state in {"actionable", "stable"}
 
         while True:
             _check_action_cancelled()
@@ -20662,10 +20449,9 @@ class Locator(_LocatorGetters, _EventEmitter):
                     command_timeout,
                     method=method,
                     scroll=scroll or state == "actionable",
-                    project_rect=action in {"screenshot", "read bounding box"},
+                    project_rect=action == "read bounding box",
                     stable=requires_stable,
                     receives_events=state == "actionable",
-                    stable_position_required=stable_position_required,
                     action_position=action_position,
                     lookup=lookup,
                 )
@@ -20690,18 +20476,12 @@ class Locator(_LocatorGetters, _EventEmitter):
                     f"{method}: strict mode violation: {self._render()} resolved to {count} elements while trying to {action}"
                 )
             if self._state_matches(last_info, state) and (not requires_stable or bool(last_info.get("stable"))):
-                if action != "screenshot" or self._screenshot_box(last_info):
-                    return last_info
+                return last_info
             if time.monotonic() >= deadline:
                 break
             _sleep_until_next_poll(deadline)
 
         count = int(last_info.get("count") or 0)
-        if action == "screenshot":
-            reason = "no element matched" if not count else "element is not visible"
-            if last_info.get("visible") and self._screenshot_box(last_info):
-                reason = "element is not stable"
-            raise TimeoutError(f"{_method_timeout_error(method, timeout_ms)}\nCall log:\n  - {reason}")
         detail = "no element matched" if count == 0 else f"last state was {dict(sorted(last_info.items()))}"
         raise TimeoutError(
             f"timed out waiting for locator to be {state} while trying to {action}; {detail}{self._waiting_log()}"
@@ -20799,14 +20579,6 @@ class Locator(_LocatorGetters, _EventEmitter):
             self._page, self._owner_frame(), expression, arg, method, locator=self, all_matches=True, kind=kind,
             timeout=self._page._default_timeout if kind == "engine_read" else None,
         )
-
-    def _prepare_screenshot(
-        self, expression: str, arg: Any, *, method: str, timeout: float,
-        remember_frame: Callable[[tuple[str, int]], None],
-    ) -> None:
-        self._check_selector_input(method)
-        body = f"return ({expression}\n)(matches, {json.dumps(arg)});"
-        _call_with_method_prefix(method, self._page._core.prepare_screenshot, self._selector, False, body, timeout, remember_frame, **self._frame_args())
 
     def evaluate_all(self, expression: str, arg: Any = None) -> Any:
         return self._evaluate_all_with_method(

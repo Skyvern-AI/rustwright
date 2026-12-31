@@ -69,12 +69,7 @@ SUSPECTED_PLAYWRIGHT_REPLY = (
     "Chromium CDP endpoint. See "
     "https://github.com/Skyvern-AI/rustwright/blob/main/docs/REMOTE_BROWSERS.md"
 )
-REMOTE_DISCOVERY_FAILED = (
-    "BrowserType.connect_over_cdp: Remote browser discovery failed. The endpoint "
-    "exposed neither raw CDP at /json/version nor Playwright discovery at /json. See "
-    "https://github.com/Skyvern-AI/rustwright/blob/main/docs/REMOTE_BROWSERS.md"
-)
-SAFE_CONNECT_FAILED = "BrowserType.connect_over_cdp: CDP connection failed"
+CDP_ERROR = "BrowserType.connect_over_cdp: "
 
 
 @pytest.fixture(scope="session")
@@ -3020,12 +3015,21 @@ def test_structured_timeout_payload_survives_playwright_method_formatting():
         )
 
     with pytest.raises(TimeoutError) as exc_info:
-        sync_api._call_wait_with_playwright_timeout("Page.goto", native_timeout)
+        sync_api._call_wait_with_playwright_timeout("Page.wait_for_selector", native_timeout)
 
-    assert str(exc_info.value) == "Page.goto: Timeout 75ms exceeded."
+    assert str(exc_info.value) == "Page.wait_for_selector: Timeout 75ms exceeded."
     assert exc_info.value._rustwright_error_kind == "timeout"
     assert exc_info.value._rustwright_error_payload["ms"] == 75
     assert exc_info.value.kind == "timeout"
+
+    message = 'Page.goto: Timeout 75ms exceeded.\nCall log:\n  - navigating to "/timed out", waiting until "load"'
+    error = sync_api._translate_error(RuntimeError(_structured_error_wire(
+        "__rustwright_navigation__:", kind="timeout", message=message, ms=75,
+        phase=None, target_kind=None, command_written=None, retryable=None,
+    )))
+    assert isinstance(error, TimeoutError)
+    assert str(error) == message
+    assert error.kind == "timeout"
 
 
 def test_async_action_wrapper_rejects_malformed_structured_error_payload():
@@ -3387,7 +3391,7 @@ def test_chromium_connect_over_cdp_wss_rejects_untrusted_private_ca(
         )
         with pytest.raises(Error) as exc:
             playwright.chromium.connect_over_cdp(endpoint, timeout=2_000)
-        assert str(exc.value) == SAFE_CONNECT_FAILED
+        assert "WebSocket error: TLS handshake failed" in str(exc.value)
         thread.join(timeout=2)
         assert not thread.is_alive()
         assert requests == []
@@ -3416,12 +3420,12 @@ def test_connect_test_options_are_consumed_by_preflight_rejection(
             playwright.chromium.connect_over_cdp("ftp://127.0.0.1:1", timeout=2_000)
         assert (
             str(invalid_exc.value)
-            == "BrowserType.connect_over_cdp: CDP endpoint must use ws, wss, http, or https"
+            == "BrowserType.connect_over_cdp: CDP endpoint must use ws, wss, http, https, remote-debugging, or a Chromium channel"
         )
 
         with pytest.raises(Error) as exc:
             playwright.chromium.connect_over_cdp(endpoint, timeout=2_000)
-        assert str(exc.value) == SAFE_CONNECT_FAILED
+        assert "WebSocket error: TLS handshake failed" in str(exc.value)
         thread.join(timeout=2)
         assert not thread.is_alive()
         assert requests == []
@@ -3495,7 +3499,7 @@ def test_chromium_connect_over_cdp_wss_rejects_incomplete_upgrade_response(
         _rustwright._test_set_connect_options(None, cert_pem)
         with pytest.raises(Error) as exc:
             playwright.chromium.connect_over_cdp(endpoint, timeout=2_000)
-        assert str(exc.value) == SAFE_CONNECT_FAILED
+        assert "WebSocket Upgrade" in str(exc.value)
         thread.join(timeout=2)
         assert not thread.is_alive()
         assert len(requests) == 1
@@ -3589,7 +3593,14 @@ def test_connect_over_cdp_context_request_syncs_remote_cookies_for_download(play
         source.close()
 
 
-def test_chromium_connect_over_cdp_forwards_headers(playwright):
+@pytest.mark.parametrize("custom_agent", [True, False])
+def test_chromium_connect_over_cdp_forwards_headers(playwright, custom_agent):
+    from rustwright import _rustwright
+
+    headers = {"Authorization": "Bearer forwarding-secret"}
+    if custom_agent:
+        headers["uSeR-aGeNt"] = "custom-client"
+    expected_agent = headers.get("uSeR-aGeNt", _rustwright._DEFAULT_USER_AGENT)
     websocket_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     websocket_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     websocket_listener.bind(("127.0.0.1", 0))
@@ -3622,6 +3633,7 @@ def test_chromium_connect_over_cdp_forwards_headers(playwright):
             pass
 
         def do_GET(self):
+            assert self.headers.get_all("User-Agent") == [expected_agent]
             http_seen.append((self.path, self.headers.get("Authorization")))
             body = json.dumps(
                 {
@@ -3647,15 +3659,17 @@ def test_chromium_connect_over_cdp_forwards_headers(playwright):
         with pytest.raises(Error) as exc:
             playwright.chromium.connect_over_cdp(
                 f"http://{http_host}:{http_port}",
-                headers={"Authorization": "Bearer forwarding-secret"},
+                headers=headers,
                 timeout=1_000,
             )
         assert wait_until(lambda: http_seen) == [
-            ("/json/version", "Bearer forwarding-secret")
+            ("/json/version/", "Bearer forwarding-secret")
         ]
         raw_websocket_request = wait_until(lambda: websocket_seen)[0].lower()
         assert "authorization: bearer forwarding-secret" in raw_websocket_request
-        assert str(exc.value) == SAFE_CONNECT_FAILED
+        assert raw_websocket_request.count("user-agent:") == 1
+        assert f"user-agent: {expected_agent.lower()}" in raw_websocket_request
+        assert "WebSocket Upgrade" in str(exc.value)
         assert "forwarding-secret" not in str(exc.value)
     finally:
         http_server.shutdown()
@@ -3709,12 +3723,16 @@ def test_chromium_connect_over_cdp_option_validation_matches_playwright(playwrig
     )
 
 
-def test_chromium_connect_over_cdp_http_status_error_matches_playwright(playwright):
+@pytest.mark.parametrize("proxy", [False, True])
+def test_chromium_connect_over_cdp_http_status_error_matches_playwright(monkeypatch, proxy):
+    seen = []
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def do_GET(self):
+            seen.append((self.path, self.headers["Host"]))
             body = b"no classic cdp here"
             self.send_response(500)
             self.send_header("Content-Type", "text/plain")
@@ -3726,20 +3744,35 @@ def test_chromium_connect_over_cdp_http_status_error_matches_playwright(playwrig
     host, port = http_server.server_address
     http_thread = threading.Thread(target=_serve_forever_fast, args=(http_server,), daemon=True)
     http_thread.start()
-    endpoint = f"http://{host}:{port}"
+    local = f"http://{host}:{port}"
+    endpoint = "http://browser.invalid:9222" if proxy else local
 
     try:
-        with pytest.raises(Error) as exc:
-            playwright.chromium.connect_over_cdp(endpoint, timeout=1_000)
+        with monkeypatch.context() as patch:
+            for key in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"):
+                patch.delenv(key, raising=False)
+            if proxy:
+                patch.setenv("HTTP_PROXY", local)
+            instance = sync_playwright().start()
+        try:
+            with pytest.raises(Error) as exc:
+                instance.chromium.connect_over_cdp(endpoint, timeout=1_000)
+        finally:
+            instance.stop()
     finally:
         http_server.shutdown()
         http_server.server_close()
 
-    assert str(exc.value) == REMOTE_DISCOVERY_FAILED
+    assert seen == [((endpoint if proxy else "") + "/json/version/", urlparse(endpoint).netloc)]
+    assert str(exc.value).splitlines()[0] == (
+        f"{CDP_ERROR}Unexpected status 500 when connecting to {endpoint}/json/version/."
+    )
+    assert "no classic cdp here" not in str(exc.value)
 
 
-def test_chromium_connect_over_cdp_websocket_status_error_matches_playwright(playwright):
-    body = b"<html><head><title>502 Bad Gateway</title></head></html>"
+@pytest.mark.parametrize("html", [False, True])
+def test_chromium_connect_over_cdp_websocket_status_error_matches_playwright(playwright, html):
+    body = b"<html><title>502 Bad Gateway</title></html>" if html else b"Server\r\n unavailable"
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -3749,11 +3782,13 @@ def test_chromium_connect_over_cdp_websocket_status_error_matches_playwright(pla
 
         def do_GET(self):
             self.send_response(502, "Bad Gateway")
-            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Type", "text/html" if html else "text/plain")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(body[:5])
+            self.wfile.flush()
+            self.wfile.write(body[5:])
 
     http_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     host, port = http_server.server_address
@@ -3769,9 +3804,9 @@ def test_chromium_connect_over_cdp_websocket_status_error_matches_playwright(pla
         http_server.server_close()
 
     message = str(exc.value)
-    assert message == SAFE_CONNECT_FAILED
-    assert endpoint not in message
+    assert message.splitlines()[0] == f"{CDP_ERROR}WebSocket error: {endpoint} 502 Bad Gateway"
     assert body.decode("utf-8") not in message
+    assert ("Server unavailable" in message) == (not html)
 
 
 def test_chromium_connect_option_validation_matches_playwright(playwright):
@@ -3895,7 +3930,7 @@ def test_connect_over_cdp_http_raw_cdp_uses_json_version_only(playwright):
     connected = None
 
     def responder(path, _headers, _count):
-        assert path == "/json/version"
+        assert path == "/json/version/"
         return (
             200,
             "application/json",
@@ -3909,7 +3944,7 @@ def test_connect_over_cdp_http_raw_cdp_uses_json_version_only(playwright):
         page = connected.new_page()
         page.set_content("<title>HTTP discovery</title>")
         assert page.title() == "HTTP discovery"
-        assert [path for path, _ in requests] == ["/json/version"]
+        assert [path for path, _ in requests] == ["/json/version/"]
     finally:
         if connected is not None:
             connected.close()
@@ -3923,7 +3958,7 @@ def test_connect_boundary_counters_cover_public_http_discovery(playwright):
     connected = None
 
     def responder(path, _headers, _count):
-        assert path == "/json/version"
+        assert path == "/json/version/"
         return (
             200,
             "application/json",
@@ -3935,7 +3970,7 @@ def test_connect_boundary_counters_cover_public_http_discovery(playwright):
     _rustwright._test_reset_connect_boundary_counters()
     try:
         connected = playwright.chromium.connect_over_cdp(endpoint)
-        assert [path for path, _ in requests] == ["/json/version"]
+        assert [path for path, _ in requests] == ["/json/version/"]
         assert _connect_boundary_counters() == {
             "DNS resolution": 2,
             "discovery HTTP request": 1,
@@ -3952,14 +3987,11 @@ def test_connect_boundary_counters_cover_public_http_discovery(playwright):
 
 @pytest.mark.parametrize(
     "version_body",
-    [
-        "Running",
-        json.dumps({"Browser": "Chromium"}),
-    ],
+    ["Running", "[]", "null"],
 )
 def test_connect_over_cdp_http_playwright_discovery_is_definitive(version_body: str):
     def responder(path, _headers, _count):
-        if path == "/json/version":
+        if path == "/json/version/":
             return 200, "application/json", version_body, 0
         assert path == "/json"
         return 200, "application/json", json.dumps({"wsEndpointPath": "/"}), 0
@@ -3976,7 +4008,7 @@ def test_connect_over_cdp_http_playwright_discovery_is_definitive(version_body: 
             )
             == DEFINITIVE_PLAYWRIGHT_DISCOVERY
         )
-        assert [path for path, _ in requests] == ["/json/version", "/json"]
+        assert [path for path, _ in requests] == ["/json/version/", "/json"]
     finally:
         server.shutdown()
         server.server_close()
@@ -3984,7 +4016,7 @@ def test_connect_over_cdp_http_playwright_discovery_is_definitive(version_body: 
 
 def test_connect_over_cdp_http_malformed_discovery_is_neutral():
     def responder(path, _headers, _count):
-        body = "{" if path == "/json/version" else json.dumps(["wrong shape"])
+        body = "{" if path == "/json/version/" else json.dumps(["wrong shape"])
         return 200, "application/json", body, 0
 
     server, endpoint, requests = _start_remote_http_fixture(responder)
@@ -3997,53 +4029,35 @@ def test_connect_over_cdp_http_malformed_discovery_is_neutral():
                 endpoint,
                 timeout=1_000,
             )
-            == REMOTE_DISCOVERY_FAILED
+            == f"{CDP_ERROR}Invalid JSON at {endpoint}/json/version/ (line 1, column 1)"
         )
-        assert [path for path, _ in requests] == ["/json/version", "/json"]
+        assert [path for path, _ in requests] == ["/json/version/", "/json"]
     finally:
         server.shutdown()
         server.server_close()
 
 
 @pytest.mark.parametrize(
-    ("first_response", "second_response", "expected"),
+    ("first_response", "expected"),
     [
-        (
-            None,
-            (200, "application/json", json.dumps({"wsEndpointPath": "/"}), 0),
-            DEFINITIVE_PLAYWRIGHT_DISCOVERY,
-        ),
-        (
-            None,
-            (502, "text/plain", "proxy secret", 0),
-            REMOTE_DISCOVERY_FAILED,
-        ),
-        (
-            (500, "text/plain", "first secret", 0),
-            None,
-            REMOTE_DISCOVERY_FAILED,
-        ),
+        (None, "HTTP discovery request failed"),
+        ((500, "text/plain", "first secret", 0), "Unexpected status 500"),
+        ((302, "text/plain", "redirect", 0), "Unexpected status 302"),
+        ((200, "application/json", '{"webSocketDebuggerUrl":"file:///bad"}', 0), "Invalid URL"),
     ],
 )
-def test_connect_over_cdp_http_transport_failures_follow_ordered_classifier(
-    first_response, second_response, expected: str
-):
+def test_connect_over_cdp_http_transport_failures_follow_ordered_classifier(first_response, expected: str):
     def responder(path, _headers, _count):
-        return first_response if path == "/json/version" else second_response
+        return first_response
 
     server, endpoint, requests = _start_remote_http_fixture(responder)
     try:
-        assert (
-            _surface_connection_error(
-                "rustwright.sync_api",
-                "chromium",
-                "connect_over_cdp",
-                endpoint,
-                timeout=1_000,
-            )
-            == expected
+        message = _surface_connection_error(
+            "rustwright.sync_api", "chromium", "connect_over_cdp", endpoint, timeout=1_000,
         )
-        assert [path for path, _ in requests] == ["/json/version", "/json"]
+        assert expected in message
+        assert "first secret" not in message
+        assert [path for path, _ in requests] == ["/json/version/"]
     finally:
         server.shutdown()
         server.server_close()
@@ -4054,7 +4068,7 @@ def test_connect_over_cdp_http_mixed_401_forwards_headers_and_detects_playwright
 
     def responder(path, headers, _count):
         assert headers["authorization"] == secret
-        if path == "/json/version":
+        if path == "/json/version/":
             return 401, "text/plain", "unauthorized", 0
         return 200, "application/json", json.dumps({"wsEndpointPath": "/"}), 0
 
@@ -4068,8 +4082,8 @@ def test_connect_over_cdp_http_mixed_401_forwards_headers_and_detects_playwright
             timeout=1_000,
             headers={"Authorization": secret},
         )
-        assert message == DEFINITIVE_PLAYWRIGHT_DISCOVERY
-        assert [path for path, _ in requests] == ["/json/version", "/json"]
+        assert message.startswith(f"{CDP_ERROR}Unexpected status 401 when connecting to {endpoint}/json/version/.")
+        assert [path for path, _ in requests] == ["/json/version/"]
         assert secret not in message
     finally:
         server.shutdown()
@@ -4112,8 +4126,8 @@ def test_connect_over_cdp_http_two_401_bodies_are_neutral_and_redacted(surface: 
                 "Cookie": secrets["cookie"],
             },
         )
-        assert message == REMOTE_DISCOVERY_FAILED
-        assert len(requests) == 2
+        assert message.startswith(f"{CDP_ERROR}Unexpected status 401 when connecting to {endpoint}/json/version/.")
+        assert [path for path, _ in requests] == ["/json/version/"]
         for secret in [*secrets.values(), body, "body-secret", "password"]:
             assert secret not in message
     finally:
@@ -4124,41 +4138,8 @@ def test_connect_over_cdp_http_two_401_bodies_are_neutral_and_redacted(surface: 
 @pytest.mark.parametrize(
     ("input_suffix", "expected_paths"),
     [
-        (
-            "/tenant/root?token=query-secret",
-            [
-                "/tenant/root/json/version?token=query-secret",
-                "/tenant/root/json?token=query-secret",
-            ],
-        ),
-        (
-            "/tenant/root/json/version?token=query-secret",
-            [
-                "/tenant/root/json/version?token=query-secret",
-                "/tenant/root/json?token=query-secret",
-            ],
-        ),
-        (
-            "/tenant/root/json?token=query-secret",
-            [
-                "/tenant/root/json/version?token=query-secret",
-                "/tenant/root/json?token=query-secret",
-            ],
-        ),
-        (
-            "/tenant/root/json/version",
-            [
-                "/tenant/root/json/version",
-                "/tenant/root/json",
-            ],
-        ),
-        (
-            "/tenant/root/json",
-            [
-                "/tenant/root/json/version",
-                "/tenant/root/json",
-            ],
-        ),
+        (f"/tenant/root{suffix}?token=query-secret#discard", ["/tenant/root/json/version/?token=query-secret"])
+        for suffix in ("", "/", "/json", "/json/", "/json/version", "/json/version/")
     ],
 )
 def test_connect_over_cdp_http_derives_routes_with_path_query_and_suffix(
@@ -4176,7 +4157,7 @@ def test_connect_over_cdp_http_derives_routes_with_path_query_and_suffix(
             endpoint + input_suffix,
             timeout=1_000,
         )
-        assert message == REMOTE_DISCOVERY_FAILED
+        assert message == f"{CDP_ERROR}Invalid URL at {endpoint}/tenant/root/json/version/"
         assert [path for path, _ in requests] == expected_paths
         assert "query-secret" not in message
     finally:
@@ -4186,18 +4167,18 @@ def test_connect_over_cdp_http_derives_routes_with_path_query_and_suffix(
 
 def test_connect_over_cdp_http_deadline_is_shared_across_both_routes():
     def responder(path, _headers, _count):
-        delay = 0.12 if path == "/json/version" else 0.20
-        return 200, "application/json", "{}", delay
+        delay = 0.12 if path == "/json/version/" else 0.20
+        return 200, "application/json", "[]", delay
 
     server, endpoint, requests = _start_remote_http_fixture(responder)
     started = time.monotonic()
     try:
         with sync_playwright() as playwright_instance:
-            with pytest.raises(TimeoutError):
+            with pytest.raises(TimeoutError, match="Timeout 250ms exceeded"):
                 playwright_instance.chromium.connect_over_cdp(endpoint, timeout=250)
         elapsed = time.monotonic() - started
         assert 0.20 <= elapsed < 0.36
-        assert [path for path, _ in requests] == ["/json/version", "/json"]
+        assert [path for path, _ in requests] == ["/json/version/", "/json"]
     finally:
         server.shutdown()
         server.server_close()
@@ -4208,7 +4189,7 @@ def test_connect_over_cdp_http_deadline_continues_through_upgrade_and_setup(play
     connected = None
 
     def responder(path, _headers, _count):
-        assert path == "/json/version"
+        assert path == "/json/version/"
         return (
             200,
             "application/json",
@@ -4221,7 +4202,7 @@ def test_connect_over_cdp_http_deadline_continues_through_upgrade_and_setup(play
     try:
         connected = playwright.chromium.connect_over_cdp(endpoint, timeout=1_000)
         assert time.monotonic() - started < 1.0
-        assert [path for path, _ in requests] == ["/json/version"]
+        assert [path for path, _ in requests] == ["/json/version/"]
     finally:
         if connected is not None:
             connected.close()
@@ -4249,7 +4230,7 @@ def test_connect_over_cdp_http_deadline_expires_across_discovery_upgrade_and_set
     )
 
     def responder(path, _headers, _count):
-        assert path == "/json/version"
+        assert path == "/json/version/"
         return (
             200,
             "application/json",
@@ -4263,11 +4244,11 @@ def test_connect_over_cdp_http_deadline_expires_across_discovery_upgrade_and_set
     started = time.monotonic()
     try:
         with sync_playwright() as playwright_instance:
-            with pytest.raises(TimeoutError):
+            with pytest.raises(TimeoutError, match="Timeout 250ms exceeded"):
                 playwright_instance.chromium.connect_over_cdp(endpoint, timeout=250)
         elapsed = time.monotonic() - started
         assert 0.20 <= elapsed < 0.30
-        assert [path for path, _ in requests] == ["/json/version"]
+        assert [path for path, _ in requests] == ["/json/version/"]
         assert len(websocket_requests) == 1
         assert [stage for stage, _ in stage_budgets] == [
             "Upgrade",
@@ -4294,7 +4275,7 @@ def test_connect_over_cdp_http_deadline_expires_across_discovery_upgrade_and_set
 )
 def test_connect_over_cdp_definitive_error_matches_all_public_surfaces(surface: str):
     def responder(path, _headers, _count):
-        if path == "/json/version":
+        if path == "/json/version/":
             return 200, "text/plain", "Running", 0
         return 200, "application/json", json.dumps({"wsEndpointPath": "/"}), 0
 
@@ -4375,7 +4356,7 @@ def test_connect_over_cdp_valid_cdp_event_disarms_suspected_protocol_heuristic()
             endpoint,
             timeout=1_000,
         )
-        assert message == SAFE_CONNECT_FAILED
+        assert "WebSocket error: Failed to receive a valid CDP reply" in message
         assert "Playwright wire protocol" not in message
         assert nested_secret not in message
         assert len(requests) == 1
@@ -4426,7 +4407,7 @@ def test_connect_over_cdp_upgrade_rejection_redacts_url_userinfo_query_and_body(
                 "Cookie": "session=cookie-secret",
             },
         )
-        assert message == SAFE_CONNECT_FAILED
+        assert message.splitlines()[0] == f"{CDP_ERROR}WebSocket error: ws://{host}:{port}/socket 502 Bad Gateway"
         assert request_count == 1
         for secret in [
             endpoint,
@@ -4490,7 +4471,7 @@ def test_connect_over_cdp_empty_upgrade_rejection_never_falls_back_to_get(surfac
             endpoint,
             timeout=1_000,
         )
-        assert message == SAFE_CONNECT_FAILED
+        assert message.splitlines()[0] == f"{CDP_ERROR}WebSocket error: ws://{host}:{port}/socket 502 Bad Gateway"
         assert requests == ["/socket"]
         assert sentinel not in message
     finally:
@@ -10119,11 +10100,13 @@ def test_history_redirect_abort_rejects_stale_attachment_response(page, http_ser
     page.goto(saved_url)
     page.goto(f"{http_server}/history-redirect-after")
 
-    with pytest.raises(
-        Error,
-        match=r"Page\.go_back: net::ERR_EMPTY_RESPONSE at .*/history-redirect-blocked",
-    ):
+    with pytest.raises(Error) as exc_info:
         page.go_back(timeout=2_000)
+    assert str(exc_info.value).splitlines() == [
+        "Page.go_back: net::ERR_EMPTY_RESPONSE",
+        "Call log:",
+        '  - waiting for navigation until "load"',
+    ]
 
 
 def test_select_option_navigation_during_dispatch_is_not_retried(page, http_server):
@@ -39309,9 +39292,14 @@ def test_async_frame_navigation_waits_leave_one_worker_free():
                 await page.set_content('<iframe name="child"></iframe>')
                 child = page.frame(name="child")
                 assert child is not None
-                with pytest.raises(async_api.Error, match=r"^Frame\.expect_navigation: Navigating frame was detached!$"):
+                with pytest.raises(async_api.Error) as detached:
                     async with child.expect_navigation(timeout=3_000):
                         await page.evaluate("() => document.querySelector('iframe').remove()")
+                assert str(detached.value).splitlines()[:3] == [
+                    "Frame.expect_navigation: Navigating frame was detached!",
+                    "Call log:",
+                    '  - waiting for navigation until "load"',
+                ]
                 await browser.close()
         finally:
             async_api.configure_async_executor()
@@ -39330,14 +39318,18 @@ def test_async_expect_navigation_timeout_message_matches_playwright():
             await page.set_content('<button id="go">go</button>')
 
             try:
-                async with page.expect_navigation(timeout=50):
+                async with page.expect_navigation(url="**/never", timeout=50):
                     await page.click("#go")
             except AsyncTimeoutError as exc:
-                first_line = str(exc).splitlines()[0]
+                lines = str(exc).splitlines()
             else:
                 raise AssertionError("async expect_navigation unexpectedly succeeded")
 
-            assert first_line == "Page.expect_navigation: Timeout 50ms exceeded."
+            assert lines == [
+                "Page.expect_navigation: Timeout 50ms exceeded.",
+                "Call log:",
+                '  - waiting for navigation to "**/never" until "load"',
+            ]
             await browser.close()
 
     asyncio.run(run())
@@ -39469,7 +39461,11 @@ def test_async_goto_timeout_message_matches_playwright(http_server):
             async def expect_timeout(operation, expected_message: str) -> None:
                 with pytest.raises(AsyncTimeoutError) as exc_info:
                     await operation()
-                assert str(exc_info.value).splitlines()[0] == expected_message
+                lines = str(exc_info.value).splitlines()
+                assert lines[0] == expected_message
+                assert lines[1] == "Call log:"
+                assert lines[2].startswith(f'  - navigating to "{http_server}/async-goto-timeout-')
+                assert lines[2].endswith('", waiting until "load"')
 
             async def cleanup(pattern, handler, expected_message: str) -> None:
                 try:

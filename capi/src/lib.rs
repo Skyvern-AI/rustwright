@@ -200,7 +200,7 @@ fn timeout(value: c_double) -> Option<f64> {
 }
 
 unsafe fn browser_ref<'a>(browser: *mut RwBrowser) -> Result<&'a RwBrowser, String> {
-    // SAFETY: The caller owns a live handle created by rw_chromium_launch.
+    // SAFETY: The caller owns a live browser handle.
     unsafe { browser.as_ref() }.ok_or_else(|| "browser handle must not be NULL".to_string())
 }
 
@@ -810,6 +810,28 @@ pub unsafe extern "C" fn rw_chromium_launch(
         let browser = rw::rustwright_launch_chromium(options).map_err(|error| error.to_string())?;
         // SAFETY: Validated above.
         unsafe { *out_browser = Box::into_raw(Box::new(RwBrowser { inner: browser })) };
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rw_chromium_connect_over_cdp(
+    endpoint: *const c_char,
+    timeout_ms: c_double,
+    headers_json: *const c_char,
+    out_browser: *mut *mut RwBrowser,
+) -> c_int {
+    ffi_status(|| {
+        if out_browser.is_null() {
+            return Err("out_browser must not be NULL".to_string());
+        }
+        // SAFETY: The caller provides a writable slot and live UTF-8 strings.
+        unsafe { *out_browser = ptr::null_mut() };
+        let endpoint = unsafe { required_str(endpoint, "endpoint")? };
+        let headers = unsafe { optional_str(headers_json, "headers_json")? };
+        let inner = rw::rustwright_connect_over_cdp_json(endpoint, timeout(timeout_ms), headers)
+            .map_err(|error| error.to_string())?;
+        unsafe { *out_browser = Box::into_raw(Box::new(RwBrowser { inner })) };
         Ok(())
     })
 }

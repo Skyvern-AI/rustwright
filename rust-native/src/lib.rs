@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 pub use rustwright_core::{
     ActionFailureError, ActionTimeoutError, ActionabilityError, CancelToken, CommandWritten,
-    FailureKind, FailureMetadata, FailurePhase, FailureTargetKind, RwError as Error,
+    ConnectionError, ConnectionStep, FailureKind, FailureMetadata, FailurePhase, FailureTargetKind,
+    RwError as Error, ScreenshotLocator, ScreenshotOptions,
 };
 
 /// Result type returned by the native API.
@@ -80,12 +81,12 @@ pub struct ConnectOptions {
 }
 
 impl ConnectOptions {
-    /// Create options with the default 60-second attach timeout.
+    /// Create options with the default 30-second attach timeout.
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
             headers: Vec::new(),
-            timeout: Duration::from_secs(60),
+            timeout: Duration::from_secs(30),
         }
     }
 
@@ -370,32 +371,6 @@ impl ActionOptions {
         Self {
             timeout: Some(timeout_ms),
         }
-    }
-}
-
-/// Screenshot options matching the alpha Node surface.
-#[derive(Clone, Debug, Default)]
-pub struct ScreenshotOptions {
-    pub path: Option<String>,
-    pub full_page: Option<bool>,
-    pub clip: Option<Value>,
-    pub timeout: Option<f64>,
-    pub image_type: Option<String>,
-    pub quality: Option<u32>,
-    pub omit_background: Option<bool>,
-}
-
-impl ScreenshotOptions {
-    /// Also write the screenshot to this path.
-    pub fn path(mut self, path: impl Into<String>) -> Self {
-        self.path = Some(path.into());
-        self
-    }
-
-    /// Capture the entire scrollable page.
-    pub fn full_page(mut self, full_page: bool) -> Self {
-        self.full_page = Some(full_page);
-        self
     }
 }
 
@@ -1450,19 +1425,7 @@ impl Page {
         options: ScreenshotOptions,
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<u8>> {
-        self.inner.screenshot_with_options(
-            rustwright_core::ScreenshotOptions {
-                path: options.path,
-                full_page: options.full_page,
-                clip: options.clip,
-                timeout: options.timeout,
-                image_type: options.image_type,
-                quality: options.quality,
-                omit_background: options.omit_background,
-                scale: None,
-            },
-            cancel,
-        )
+        self.inner.screenshot_with_options(options, cancel)
     }
 
     /// Close this page.

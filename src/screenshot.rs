@@ -1,7 +1,23 @@
-use super::{OperationDeadline, PageInner, RwError, RwResult};
+use super::{
+    capture_screenshot_when_ready, duration_millis_u64, screenshot_capture_params_json,
+    write_output_file, BrowserInner, OperationDeadline, PageInner, RwError, RwResult,
+};
+use base64::Engine;
+use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+/// A selector and its outermost-to-innermost frame selectors.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScreenshotLocator {
+    pub selector: String,
+    #[serde(default)]
+    pub frame: Vec<String>,
+}
 
 /// Options shared by the native screenshot bindings.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -17,9 +33,28 @@ pub struct ScreenshotOptions {
     pub omit_background: Option<bool>,
     /// Use `css` for one output pixel per CSS pixel. The default is `device`.
     pub scale: Option<String>,
+    pub caret: Option<String>,
+    pub animations: Option<String>,
+    pub style: Option<String>,
+    #[serde(default)]
+    pub mask: Vec<ScreenshotLocator>,
+    pub mask_color: Option<String>,
+    pub target: Option<ScreenshotLocator>,
 }
 
 impl ScreenshotOptions {
+    /// Also write the screenshot to this path.
+    pub fn path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    /// Capture the entire scrollable page.
+    pub fn full_page(mut self, full_page: bool) -> Self {
+        self.full_page = Some(full_page);
+        self
+    }
+
     pub(super) fn from_args(
         path: Option<&str>,
         full_page: Option<bool>,
@@ -37,7 +72,7 @@ impl ScreenshotOptions {
             image_type: image_type.map(str::to_owned),
             quality,
             omit_background,
-            scale: None,
+            ..Self::default()
         })
     }
 }
@@ -59,6 +94,7 @@ struct Sizes {
 
 // A scrolling body can extend beyond the document size reported by CDP.
 const PAGE_SIZES: &str = r#"(() => {
+  if (!document.documentElement) return null;
   const roots = [document.documentElement, document.body].filter(Boolean);
   const extent = axis => Math.max(0, ...roots.map(node =>
     Math.max(node['scroll' + axis], node['offset' + axis] || 0, node['client' + axis])
@@ -68,32 +104,6 @@ const PAGE_SIZES: &str = r#"(() => {
     document: [extent('Width'), extent('Height')],
   };
 })()"#;
-
-async fn size_context(
-    page: &Arc<PageInner>,
-    deadline: OperationDeadline,
-) -> RwResult<(super::World, Value)> {
-    let session = &page.session_id;
-    super::reconcile_frame_cache_invalidations(page);
-    super::ensure_frame_tree_session_after_reconcile(
-        page,
-        session,
-        deadline,
-        deadline.remaining()?,
-    )
-    .await?;
-    let frame_id = page
-        .main_frame_id(&page.browser.client, session, deadline.remaining()?)
-        .await?;
-    let resolution = super::LocatorSessionResolution {
-        frame_scope: None,
-        session_id: session.clone(),
-        frame_id: Some(frame_id),
-        locator_json: String::new(),
-        ownership_generation: page.frame_state.lock().unwrap().frame_ownership_generation,
-    };
-    super::execution_context_for_locator_resolution(page, &resolution, deadline).await
-}
 
 #[derive(Clone, Copy, Deserialize)]
 struct Rect {
@@ -127,16 +137,16 @@ impl Rect {
     }
 }
 
-pub(super) struct Request {
+struct Request {
     clip: Option<Rect>,
     full_page: bool,
     css: bool,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Capture {
-    pub clip: Option<Value>,
-    pub beyond_viewport: bool,
+struct Capture {
+    clip: Option<Value>,
+    beyond_viewport: bool,
 }
 
 fn number(value: &Value, field: &str) -> RwResult<f64> {
@@ -146,7 +156,20 @@ fn number(value: &Value, field: &str) -> RwResult<f64> {
 }
 
 impl Request {
-    pub fn new(options: &ScreenshotOptions) -> RwResult<Self> {
+    fn new(options: &ScreenshotOptions) -> RwResult<Self> {
+        if !matches!(
+            options.animations.as_deref(),
+            None | Some("allow" | "disabled")
+        ) {
+            return Err(RwError::Message(
+                "animations: expected one of (disabled|allow)".into(),
+            ));
+        }
+        if !matches!(options.caret.as_deref(), None | Some("hide" | "initial")) {
+            return Err(RwError::Message(
+                "caret: expected one of (hide|initial)".into(),
+            ));
+        }
         let clip = options.clip.as_ref().map(Rect::deserialize).transpose()?;
         if let Some(rect) = clip {
             for (name, size) in [("width", rect.width), ("height", rect.height)] {
@@ -182,7 +205,7 @@ impl Request {
         self.clip.is_none() && !self.full_page && !self.css
     }
 
-    pub fn needs_metrics(&self, context: &Context) -> bool {
+    fn needs_metrics(&self, context: &Context) -> bool {
         if self.plain_viewport() {
             return false;
         }
@@ -196,48 +219,55 @@ impl Request {
         self.full_page || (context.viewport.is_none() && !self.plain_viewport())
     }
 
-    pub async fn measure(
+    async fn measure(
         &self,
-        page: &Arc<PageInner>,
+        page: &PageInner,
         context: &Context,
+        sizes: Option<Sizes>,
         deadline: OperationDeadline,
     ) -> RwResult<Capture> {
-        if !self.needs_metrics(context) {
-            return self.resolve(context, &Value::Null, &Sizes::default());
+        let document_clip = self.full_page || context.element_scroll.is_some();
+        let need_scale = self.css && !context.viewport.is_some_and(|(_, _, factor)| factor > 0.0);
+        if !self.needs_metrics(context) || (document_clip && sizes.is_some() && !need_scale) {
+            return self.resolve(context, &Value::Null, &sizes.unwrap_or_default());
         }
-        let client = &page.browser.client;
-        let session = Some(page.session_id.as_str());
-        let context_id = if self.needs_sizes(context) {
-            Some(size_context(page, deadline).await?)
-        } else {
-            None
-        };
-        let metrics = client.send(
-            "Page.getLayoutMetrics",
-            json!({}),
-            session,
-            deadline.remaining()?,
-        );
-        let Some((world, context_id)) = context_id else {
-            return self.resolve(context, &metrics.await?, &Sizes::default());
-        };
-        let sizes = client.send(
-            "Runtime.evaluate",
-            json!({"contextId": context_id, "expression": PAGE_SIZES, "returnByValue": true}),
-            session,
-            deadline.remaining()?,
-        );
-        let (metrics, result) = tokio::try_join!(metrics, sizes).map_err(|error| {
-            if super::is_locator_wait_context_loss(&error) {
-                client.worlds().lock().unwrap().retire(&world);
+        let metrics = loop {
+            let reply = page
+                .browser
+                .client
+                .send(
+                    "Page.getLayoutMetrics",
+                    json!({}),
+                    Some(&page.session_id),
+                    deadline.remaining()?,
+                )
+                .await;
+            match reply {
+                Err(error) if super::is_locator_wait_context_loss(&error) => {
+                    if let Some(end) = super::locator_wait_terminal_error(page) {
+                        return Err(end);
+                    }
+                    tokio::time::sleep(deadline.remaining_capped(Duration::from_millis(5))?).await;
+                }
+                result => break result?,
             }
-            error
-        })?;
-        let sizes = serde_json::from_str(&super::runtime_result_to_json(
-            client,
-            &page.session_id,
-            &result,
-        )?)?;
+        };
+        // Chromium can still copy the old surface after its execution context is gone.
+        let sizes = match sizes {
+            Some(sizes) => sizes,
+            None if self.needs_sizes(context) => {
+                let layout = &metrics["cssLayoutViewport"];
+                let content = &metrics["cssContentSize"];
+                Sizes {
+                    viewport: (
+                        number(layout, "clientWidth")?,
+                        number(layout, "clientHeight")?,
+                    ),
+                    document: (number(content, "width")?, number(content, "height")?),
+                }
+            }
+            None => Sizes::default(),
+        };
         self.resolve(context, &metrics, &sizes)
     }
 
@@ -331,7 +361,6 @@ pub(super) const PROJECT_RECT: &str = r#"((rect, view, frame) => {
   return { x, y, width, height, scrollX: view.scrollX, scrollY: view.scrollY };
 })"#;
 
-#[cfg(feature = "python")]
 pub(super) async fn probe(
     page: &Arc<PageInner>,
     locator_json: &str,
@@ -391,6 +420,708 @@ return {PROJECT_RECT}({rect}, null, frame);
         }
     }
     Ok(state.to_string())
+}
+
+// The receiver is the utility world's private serializer object. We know its
+// handle before dispatch, even if the caller drops the future before the reply.
+const PREPARE: &str = r#"async function({ style, hideCaret, disableAnimations, fonts, measure, watchFocus }) {
+  const undo = [];
+  const roots = [document];
+  if (style || disableAnimations) {
+    for (const root of roots) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let el = walker.nextNode(); el; el = walker.nextNode())
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
+  }
+  const hidden = new Set();
+  const hideFocusedCaret = () => {
+    // Follow focus through open shadow roots without walking a large document.
+    let el = document.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    if (el && (el.matches('input, textarea') || el.isContentEditable) && !hidden.has(el)) {
+      hidden.add(el);
+      const property = 'caret-color';
+      const value = el.style.getPropertyValue(property);
+      const priority = el.style.getPropertyPriority(property);
+      const original = el.getAttribute('style');
+      el.style.setProperty(property, 'transparent', 'important');
+      const applied = el.getAttribute('style');
+      undo.push(() => {
+        if (el.getAttribute('style') === applied) {
+          if (original === null) el.removeAttribute('style');
+          else el.setAttribute('style', original);
+        } else if (el.style.getPropertyValue(property) === 'transparent') {
+          el.style.setProperty(property, value, priority);
+        }
+      });
+    }
+  };
+  const restore = () => {
+    for (const dispose of undo) {
+      try { dispose(); } catch {}
+    }
+  };
+  try {
+    if (style) {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(style);
+      for (const root of roots) {
+        root.adoptedStyleSheets.push(sheet);
+        undo.push(() => {
+          const i = root.adoptedStyleSheets.indexOf(sheet);
+          if (i >= 0) root.adoptedStyleSheets.splice(i, 1);
+        });
+      }
+    }
+    if (hideCaret) hideFocusedCaret();
+    if (disableAnimations) {
+      const resume = new Set();
+      const play = () => {
+        for (const animation of resume) {
+          try { animation.play(); } catch {}
+        }
+      };
+      try {
+        for (const root of roots) {
+          const stop = () => {
+            for (const animation of root.getAnimations()) {
+              if (!animation.effect || animation.playbackRate === 0 || resume.has(animation)) continue;
+              if (typeof ScrollTimeline !== 'undefined' && animation.timeline instanceof ScrollTimeline) continue;
+              try {
+                if (Number.isFinite(animation.effect.getComputedTiming().endTime)) {
+                  animation.finish();
+                } else {
+                  animation.cancel();
+                  resume.add(animation);
+                }
+              } catch {}
+            }
+          };
+          root.addEventListener('transitionrun', stop);
+          root.addEventListener('animationstart', stop);
+          undo.push(() => {
+            root.removeEventListener('transitionrun', stop);
+            root.removeEventListener('animationstart', stop);
+          });
+          stop();
+        }
+      } finally {
+        undo.push(play);
+      }
+    }
+  } catch (error) {
+    restore();
+    throw error;
+  }
+  if (undo.length) this.restoreScreenshot = restore;
+  // A settled promise wins the race. Only a pending font load needs another call.
+  const pending = fonts && document.fonts && await Promise.race([document.fonts.ready, null]) === null;
+  if (hideCaret && (pending || watchFocus || undo.length)) {
+    for (const root of roots) {
+      root.addEventListener('focusin', hideFocusedCaret, true);
+      undo.push(() => root.removeEventListener('focusin', hideFocusedCaret, true));
+    }
+    this.restoreScreenshot = restore;
+  }
+  return { changed: !!undo.length, pending, sizes: measure && !pending ? __SIZES__ : null };
+}"#;
+
+const MASK: &str = r#"function(elements, color) {
+  const boxes = elements.map(el => el.getBoundingClientRect()).filter(r => r.width && r.height);
+  if (!boxes.length) return;
+  const host = document.createElement('div');
+  const shadow = host.attachShadow({ mode: 'closed' });
+  host.style.cssText = `all:initial!important; position:absolute!important; inset:0 auto auto 0!important;
+    display:block!important; width:0!important; height:0!important; overflow:visible!important;
+    pointer-events:none!important; z-index:2147483647!important; forced-color-adjust:none!important;`;
+  if (host.showPopover) host.popover = 'manual';
+  this.removeScreenshotMask = () => host.remove();
+  document.documentElement.appendChild(host);
+  if (host.showPopover) host.showPopover();
+  const origin = host.getBoundingClientRect();
+  for (const box of boxes) {
+    const overlay = document.createElement('div');
+    overlay.style.cssText = `position:absolute; left:${box.x - origin.x}px; top:${box.y - origin.y}px;
+      width:${box.width}px; height:${box.height}px; forced-color-adjust:none;`;
+    overlay.style.backgroundColor = color;
+    shadow.appendChild(overlay);
+  }
+}"#;
+
+const RESTORE: &str = r#"function() {
+  try { this.removeScreenshotMask?.(); }
+  finally {
+    delete this.removeScreenshotMask;
+    const restore = this.restoreScreenshot;
+    delete this.restoreScreenshot;
+    restore?.();
+  }
+}"#;
+
+struct Frame {
+    id: String,
+    session: String,
+    holder: Option<(super::World, String)>,
+    changed: bool,
+    pending_fonts: bool,
+    sizes: Option<Sizes>,
+}
+
+impl Frame {
+    fn new(id: &str, session: &str) -> Self {
+        Self {
+            id: id.into(),
+            session: session.into(),
+            holder: None,
+            changed: false,
+            pending_fonts: false,
+            sizes: None,
+        }
+    }
+
+    async fn call(
+        &self,
+        page: &PageInner,
+        function: &str,
+        argument: Value,
+        deadline: OperationDeadline,
+    ) -> RwResult<Value> {
+        let client = &page.browser.client;
+        let (world, id) = self
+            .holder
+            .as_ref()
+            .ok_or(RwError::ExecutionContextDestroyed)?;
+        let reply = world
+            .until_retired(client.send(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": id, "functionDeclaration": function,
+                    "arguments": [{"value": argument}], "awaitPromise": true, "returnByValue": true,
+                }),
+                Some(&self.session),
+                deadline.remaining()?,
+            ))
+            .await
+            .map_err(|error| {
+                if super::is_locator_wait_context_loss(&error)
+                    || super::stale_evaluation_object(&error)
+                {
+                    client.worlds().lock().unwrap().retire(world);
+                }
+                error
+            })?;
+        let result = super::check_evaluation_reply(
+            client,
+            &self.session,
+            &reply,
+            super::ExceptionStack::Raw,
+        )?;
+        Ok(result["value"].clone())
+    }
+
+    async fn connect(&mut self, page: &PageInner, deadline: OperationDeadline) -> RwResult<()> {
+        let client = &page.browser.client;
+        let (world, _) = super::utility_context(client, &self.session, &self.id, deadline).await?;
+        let id = super::world_codec(client, &world, None, None, deadline)
+            .await
+            .map_err(|error| {
+                if super::is_locator_wait_context_loss(&error) {
+                    client.worlds().lock().unwrap().retire(&world);
+                }
+                error
+            })?;
+        self.holder = Some((world, id));
+        Ok(())
+    }
+
+    async fn prepare(
+        &mut self,
+        page: &PageInner,
+        options: &ScreenshotOptions,
+        fonts: bool,
+        measure: bool,
+        deadline: OperationDeadline,
+    ) -> RwResult<()> {
+        self.connect(page, deadline).await?;
+        self.changed = true;
+        let args = json!({
+            "style": options.style,
+            "hideCaret": options.caret.as_deref() != Some("initial"),
+            "disableAnimations": options.animations.as_deref() == Some("disabled"),
+            "fonts": fonts, "measure": measure,
+            "watchFocus": options.target.is_some() || !options.mask.is_empty(),
+        });
+        let script = PREPARE.replace("__SIZES__", if measure { PAGE_SIZES } else { "null" });
+        let result = self.call(page, &script, args, deadline).await?;
+        self.changed = result["changed"] == true;
+        self.pending_fonts = result["pending"] == true;
+        self.sizes = serde_json::from_value(result["sizes"].clone())?;
+        Ok(())
+    }
+
+    async fn wait_for_fonts(
+        &mut self,
+        page: &PageInner,
+        measure: bool,
+        deadline: OperationDeadline,
+    ) -> RwResult<()> {
+        let sizes = if measure { PAGE_SIZES } else { "null" };
+        let script = format!("async function() {{ await document.fonts.ready; return {sizes}; }}");
+        let result = self.call(page, &script, Value::Null, deadline).await?;
+        self.sizes = serde_json::from_value(result)?;
+        Ok(())
+    }
+
+    async fn mask(
+        &mut self,
+        page: &PageInner,
+        queries: &[String],
+        color: &str,
+        deadline: OperationDeadline,
+    ) -> RwResult<()> {
+        if self.holder.is_none() {
+            self.connect(page, deadline).await?;
+        }
+        let (world, id) = self
+            .holder
+            .as_ref()
+            .ok_or(RwError::ExecutionContextDestroyed)?;
+        // Use the same query factory as locator reads. It owns the frame's ARIA references.
+        let Some(template) = queries
+            .iter()
+            .map(|query| super::locator_template(query, ""))
+            .max_by_key(|template| template.kind)
+        else {
+            return Ok(());
+        };
+        let script = format!(
+            "function(color) {{ const api = this.locators[{}](document); \
+             const elements = [{}].flatMap(spec => api.all(spec)); \
+             return ({MASK}).call(this, elements, color); }}",
+            template.kind,
+            queries.join(",")
+        );
+        self.changed = true;
+        let client = &page.browser.client;
+        let (reply, _) = super::send_serialized_evaluate(
+            client,
+            world,
+            id,
+            &script,
+            Some(template.runtime()),
+            deadline,
+            json!([{"value":color}]),
+            true,
+            false,
+            None,
+            None,
+        )
+        .await?;
+        super::check_evaluation_reply(client, &self.session, &reply, super::ExceptionStack::Raw)?;
+        Ok(())
+    }
+}
+
+// A navigation may leave a live context in a renderer that no longer answers.
+// Listen before submitting work, including while creating a lazy utility world.
+async fn stalled(page: &PageInner, id: &str, session: &str, cursor: u64) -> RwResult<()> {
+    loop {
+        let change = {
+            let mut log = page.browser.client.event_log.lock().unwrap();
+            if log.active_dialogs.contains_key(session)
+                || log.active_dialogs.contains_key(&page.session_id)
+            {
+                return Ok(());
+            }
+            let docs = log.documents.page(&page.session_id)?;
+            if docs.local_frame_revision(id, session).is_none()
+                || docs.evaluation_stalled(id, &docs.main_frame, cursor)
+            {
+                return Ok(());
+            }
+            docs.changed.clone().notified_owned()
+        };
+        change.await;
+    }
+}
+
+fn timeout(deadline: OperationDeadline, reason: &str) -> RwError {
+    let ms = super::duration_millis_u64(deadline.timeout);
+    let message = format!("Timeout {ms}ms exceeded.\nCall log:\n  - {reason}");
+    super::ActionTimeoutError::from_attempt_raw_json(
+        "screenshot",
+        "screenshot",
+        json!({"message":message}).to_string(),
+        &Value::Null,
+        None,
+        super::FillAttemptEvidence::Resolve,
+    )
+    .into()
+}
+
+async fn prepare_frames(
+    page: &Arc<PageInner>,
+    frames: &mut Vec<Frame>,
+    options: &ScreenshotOptions,
+    font_frame: Option<&str>,
+    measure: bool,
+    deadline: OperationDeadline,
+) -> RwResult<u64> {
+    let (cursor, main) = {
+        let mut log = page.browser.client.event_log.lock().unwrap();
+        let cursor = log.cursor();
+        let docs = log.documents.page(&page.session_id)?;
+        frames.extend(
+            docs.local_frames()
+                .map(|(id, session)| Frame::new(id, session)),
+        );
+        (cursor, docs.main_frame.clone())
+    };
+    let font_frame = font_frame.unwrap_or(&main);
+    join_all(frames.iter_mut().map(|frame| {
+        let main_frame = frame.id == main;
+        let fonts = frame.id == font_frame;
+        async move {
+            let id = frame.id.clone();
+            let session = frame.session.clone();
+            let prepare = frame.prepare(page, options, fonts, main_frame && measure, deadline);
+            let remaining = deadline
+                .at
+                .saturating_duration_since(tokio::time::Instant::now());
+            let limit = if main_frame {
+                remaining
+            } else {
+                (remaining / 2).min(Duration::from_millis(500))
+            };
+            tokio::select! {
+                biased;
+                _ = stalled(page, &id, &session, cursor) => (),
+                _ = tokio::time::timeout(limit, prepare) => (),
+            }
+        }
+    }))
+    .await;
+
+    if let Some(frame) = frames.iter_mut().find(|frame| frame.pending_fonts) {
+        let id = frame.id.clone();
+        let session = frame.session.clone();
+        let measure = measure && id == main;
+        tokio::select! {
+            biased;
+            _ = stalled(page, &id, &session, cursor) => (),
+            result = frame.wait_for_fonts(page, measure, deadline) => {
+                if matches!(result, Err(RwError::Timeout(_))) || deadline.remaining().is_err() {
+                    return Err(timeout(deadline, "waiting for fonts to load..."));
+                }
+            }
+        }
+    }
+    Ok(cursor)
+}
+
+async fn mask_elements(
+    page: &Arc<PageInner>,
+    frames: &mut Vec<Frame>,
+    options: &ScreenshotOptions,
+    deadline: OperationDeadline,
+) -> RwResult<()> {
+    if options.mask.is_empty() {
+        return Ok(());
+    }
+    let color = options
+        .mask_color
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("#FF00FF");
+    let mut groups = std::collections::HashMap::<(String, String), Vec<String>>::new();
+    for mask in &options.mask {
+        let compiled = super::compile_selector(&mask.selector, &mask.frame)?;
+        let route = match super::resolve_locator_action_session(
+            page.clone(),
+            compiled.wire(false),
+            deadline,
+        )
+        .await
+        {
+            Ok(route) => route,
+            Err(error)
+                if super::is_transient_probe_error(&error)
+                    || matches!(error, RwError::FrameDetached) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(id) = route.frame_id else { continue };
+        groups
+            .entry((id, route.session_id))
+            .or_default()
+            .push(route.locator_json);
+    }
+    let cursor = page.browser.client.event_cursor();
+    for ((id, session), queries) in groups {
+        // An iframe may have attached while the page was loading fonts.
+        let index = frames
+            .iter()
+            .position(|f| {
+                f.id == id
+                    && f.session == session
+                    && !f
+                        .holder
+                        .as_ref()
+                        .is_some_and(|(world, _)| world.state.lock().unwrap().gone)
+            })
+            .unwrap_or_else(|| {
+                frames.push(Frame::new(&id, &session));
+                frames.len() - 1
+            });
+        let frame = &mut frames[index];
+        tokio::select! {
+            biased;
+            _ = stalled(page, &id, &session, cursor) => (),
+            result = frame.mask(page, &queries, color, deadline) => match result {
+                Err(error) if super::is_locator_wait_context_loss(&error)
+                    || super::stale_evaluation_object(&error) => (),
+                result => result?,
+            },
+        }
+    }
+    Ok(())
+}
+
+async fn element_clip(
+    page: &Arc<PageInner>,
+    locator: &str,
+    deadline: OperationDeadline,
+) -> RwResult<(Rect, (f64, f64))> {
+    let script = super::locator_probe_state_body(
+        r#"{"project_rect":true,"scroll":true,"stable":true,"stable_position_required":false}"#,
+    )?;
+    let mut reason = "no element matched";
+    loop {
+        let wire = match probe(page, locator, 0, &script.body, true, deadline).await {
+            Err(RwError::Timeout(_)) => return Err(timeout(deadline, reason)),
+            result => result?,
+        };
+        let state = super::decode_runtime_serialized_value(serde_json::from_str(&wire)?);
+        if let Some(error) = super::strict_violation_error(&state, true, "screenshot") {
+            return Err(error);
+        }
+        let rect = &state["rect"];
+        reason = if state["count"] == 0 {
+            "no element matched"
+        } else if state["visible"] != true
+            || state["has_layout"] != true
+            || number(rect, "width")? <= 0.0
+            || number(rect, "height")? <= 0.0
+        {
+            "element is not visible"
+        } else if state["stable"] != true {
+            "element is not stable"
+        } else {
+            return Ok((
+                Rect::deserialize(rect)?,
+                (number(rect, "scrollX")?, number(rect, "scrollY")?),
+            ));
+        };
+        let delay = deadline
+            .remaining_capped(Duration::from_millis(20))
+            .map_err(|_| timeout(deadline, reason))?;
+        tokio::time::sleep(delay).await;
+    }
+}
+
+struct ScreenshotRestoreGuard {
+    page: Arc<PageInner>,
+    lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+    frames: Vec<Frame>,
+    commands: Vec<(&'static str, Value)>,
+}
+
+impl ScreenshotRestoreGuard {
+    fn start(&mut self) -> Option<oneshot::Receiver<RwResult<()>>> {
+        if self.commands.is_empty() && !self.frames.iter().any(|frame| frame.changed) {
+            return None;
+        }
+        let lock = self.lock.take()?;
+        // Enqueue synchronously, even in Drop, before the caller can issue its next
+        // page action. A cancelled caller need not stay alive to drain the replies.
+        let page = Arc::clone(&self.page);
+        let client = &page.browser.client;
+        let mut documents = Vec::new();
+        for frame in self.frames.iter().filter(|frame| frame.changed) {
+            let Some((_, id)) = &frame.holder else {
+                continue;
+            };
+            let params =
+                json!({"objectId":id, "functionDeclaration":RESTORE, "returnByValue":true});
+            if let Ok(command) = client.enqueue(
+                "Runtime.callFunctionOn",
+                params,
+                Some(&frame.session),
+                Duration::from_millis(500),
+            ) {
+                documents.push(command);
+            }
+        }
+        let commands = self
+            .commands
+            .drain(..)
+            .map(|(method, params)| {
+                client.enqueue(
+                    method,
+                    params,
+                    Some(&page.session_id),
+                    Duration::from_secs(5),
+                )
+            })
+            .collect::<Vec<_>>();
+        let (done, reply) = oneshot::channel();
+        self.page.browser.runtime.spawn(async move {
+            // The document may already be gone. Browser overrides outlive it.
+            let documents = join_all(documents.into_iter().map(super::QueuedCdpCommand::wait));
+            let overrides = join_all(
+                commands
+                    .into_iter()
+                    .map(|command| async move { command?.wait().await }),
+            );
+            let (_, results) = tokio::join!(documents, overrides);
+            page.background_override_active
+                .store(false, Ordering::SeqCst);
+            drop(lock);
+            let _ = done.send(results.into_iter().try_for_each(|result| result.map(drop)));
+        });
+        Some(reply)
+    }
+}
+
+impl Drop for ScreenshotRestoreGuard {
+    fn drop(&mut self) {
+        drop(self.start());
+    }
+}
+
+pub(super) async fn page_screenshot_async(
+    page: Arc<PageInner>,
+    options: ScreenshotOptions,
+    mut context: Context,
+) -> RwResult<Vec<u8>> {
+    let deadline = OperationDeadline::new(BrowserInner::command_timeout(options.timeout));
+    let image_type = options.image_type.as_deref().unwrap_or("png");
+    let mut request = Request::new(&options)?;
+    let client = Arc::clone(&page.browser.client);
+    let session_id = page.session_id.clone();
+    let transparent_background = options.omit_background.unwrap_or(false) && image_type != "jpeg";
+    let lock = tokio::time::timeout_at(deadline.at, Arc::clone(&page.screenshot_lock).lock_owned())
+        .await
+        .map_err(|_| RwError::Timeout(duration_millis_u64(deadline.timeout)))?;
+    let mut restore = ScreenshotRestoreGuard {
+        page: Arc::clone(&page),
+        lock: Some(lock),
+        frames: Vec::new(),
+        commands: Vec::new(),
+    };
+    let capture_result = async {
+        let target = options
+            .target
+            .as_ref()
+            .map(|target| super::compile_selector(&target.selector, &target.frame))
+            .transpose()?;
+        let font_frame = match &target {
+            Some(target)
+                if target.spec()["kind"] == "frame" || super::aria::has_ref(target.wire(true)) =>
+            {
+                super::resolve_locator_action_session(page.clone(), target.wire(true), deadline)
+                    .await?
+                    .frame_id
+            }
+            _ => None,
+        };
+        let document_cursor = prepare_frames(
+            &page,
+            &mut restore.frames,
+            &options,
+            font_frame.as_deref(),
+            request.needs_sizes(&context) || (target.is_some() && context.viewport.is_none()),
+            deadline,
+        )
+        .await?;
+        if let Some(target) = target {
+            let (clip, scroll) = element_clip(&page, target.wire(true), deadline)
+                .await
+                .map_err(|error| super::named_strict_error(error, target.source()))?;
+            request.clip = Some(clip);
+            context.element_scroll = Some(scroll);
+        }
+        let sizes = restore
+            .frames
+            .iter_mut()
+            .find_map(|frame| frame.sizes.take());
+        let capture = request.measure(&page, &context, sizes, deadline).await?;
+        if transparent_background {
+            let method = "Emulation.setDefaultBackgroundColorOverride";
+            page.background_override_active
+                .store(true, Ordering::SeqCst);
+            restore.commands.push((method, json!({})));
+            client
+                .send_raw_params_json(
+                    method,
+                    "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}",
+                    Some(&session_id),
+                    deadline.remaining()?,
+                )
+                .await?;
+        }
+        mask_elements(&page, &mut restore.frames, &options, deadline).await?;
+        let params = screenshot_capture_params_json(
+            image_type,
+            capture.beyond_viewport,
+            options.quality,
+            capture.clip.as_ref(),
+        )?;
+        if capture.beyond_viewport && context.has_touch {
+            restore.commands.push((
+                "Emulation.setTouchEmulationEnabled",
+                json!({"enabled":true}),
+            ));
+        }
+        capture_screenshot_when_ready(&client, &session_id, &params, deadline, document_cursor)
+            .await
+            .map_err(|error| {
+                if super::is_screenshot_without_frame_error(&error)
+                    && super::main_frame_navigated_since(&client, &session_id, document_cursor)
+                {
+                    RwError::Message("Cannot take a screenshot while page is navigating".into())
+                } else {
+                    error
+                }
+            })
+    }
+    .await;
+    let result = capture_result.map_err(|error| match error {
+        RwError::Timeout(_) => RwError::Timeout(duration_millis_u64(deadline.timeout)),
+        other => other,
+    })?;
+    let reply = restore.start();
+    drop(restore);
+    let base64_data = result.get("data").and_then(Value::as_str).unwrap_or("");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(base64_data)
+        .map_err(|error| RwError::Message(error.to_string()))?;
+    if let Some(reply) = reply {
+        // A late restore keeps the lock but does not cost the caller a successful picture.
+        if let Ok(Ok(restored)) = tokio::time::timeout_at(deadline.at, reply).await {
+            restored?;
+        }
+    }
+    if let Some(path) = options.path {
+        let path_bytes = bytes.clone();
+        tokio::task::spawn_blocking(move || write_output_file(&path, &path_bytes))
+            .await
+            .map_err(|error| RwError::Message(error.to_string()))??;
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

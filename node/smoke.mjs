@@ -45,7 +45,7 @@ function messageOfFailure(promise) {
 }
 
 function isTimeout(error, message) {
-  return error instanceof errors.TimeoutError && error.name === 'TimeoutError' && error.message === message;
+  return error instanceof errors.TimeoutError && error.name === 'TimeoutError' && error.message.split('\n')[0] === message;
 }
 
 // Navigation calls, waiters, and the TimeoutError of each call that runs out of time.
@@ -108,8 +108,10 @@ async function checkNavigation(browser) {
     // Each call that runs out of time fails with TimeoutError and the Playwright message.
     const noUrl = await failureOf(page.waitForURL('**/never', { timeout: 300 }));
     check(isTimeout(noUrl, 'page.waitForURL: Timeout 300ms exceeded.'), `waitForURL() must fail with TimeoutError, got ${noUrl && noUrl.message}`);
+    check(noUrl.message.includes('waiting for navigation to "**/never" until "load"'), noUrl.message);
     const hung = await failureOf(page.goto(`${site.origin}/hang`, { timeout: 300 }));
     check(isTimeout(hung, 'page.goto: Timeout 300ms exceeded.'), `goto() must fail with TimeoutError, got ${hung && hung.message}`);
+    check(hung.message.includes(`navigating to "${site.origin}/hang", waiting until "load"`), hung.message);
     await page.goto(`${site.origin}/stuck`, { waitUntil: 'domcontentloaded' });
     page.setDefaultNavigationTimeout(250);
     const noLoad = await failureOf(page.waitForLoadState('load'));

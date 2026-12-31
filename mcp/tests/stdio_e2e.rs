@@ -4459,7 +4459,7 @@ fn remote_mode_e2e_transmits_headers_and_reports_mid_session_death() {
         "params":{"name":"browser_navigate","arguments":{"url":page_server.url()}}
     }));
     let request = version_stub.finish().to_ascii_lowercase();
-    assert!(request.starts_with("get /json/version http/1.1"));
+    assert!(request.starts_with("get /json/version/ http/1.1"));
     assert!(request.contains("x-rustwright-test: recorded-header-value"));
 
     let navigated = server.receive();

@@ -197,10 +197,18 @@ int32_t rw_chromium_executable_path(char **out_path);
  */
 int32_t rw_chromium_launch(const char *options_json, RwBrowser **out_browser);
 
+/**
+ * Attach to a running Chromium browser by channel or CDP URL. Pass a UTF-8
+ * JSON object of headers or NULL. Use NaN for 30 seconds or 0 for no limit.
+ * Close and free the returned handle. Closing it leaves the browser running.
+ */
+int32_t rw_chromium_connect_over_cdp(const char *endpoint, double timeout_ms,
+                                    const char *headers_json, RwBrowser **out_browser);
+
 /** Create a fresh page. The returned handle must be freed with rw_page_free. */
 int32_t rw_browser_new_page(RwBrowser *b, RwPage **out_page);
 
-/** Close Chromium and its pages. The handle remains valid until freed. */
+/** Close a launched browser or disconnect an attachment. The handle stays valid until freed. */
 int32_t rw_browser_close(RwBrowser *b);
 
 /**
@@ -300,8 +308,10 @@ int32_t rw_page_evaluate(RwPage *p,
  * Capture a screenshot and return caller-owned bytes.
  *
  * `options_json` may be NULL or a Node ScreenshotOptions-shaped object with
- * `path`, `fullPage`, `clip`, `scale`, `timeout`, `type`, `quality`, and
- * `omitBackground`. Free the exact returned pointer/length pair with
+ * `path`, `fullPage`, `clip`, `scale`, `timeout`, `type`, `quality`, `omitBackground`,
+ * `animations`, `caret`, `style`, `mask` and `maskColor`. Each entry in `mask` has
+ * a `selector` and an optional `frame` array of outer-to-inner frame selectors.
+ * Free the exact returned pointer/length pair with
  * rw_bytes_free. Empty output is represented by NULL and length zero.
  */
 int32_t rw_page_screenshot(RwPage *p,

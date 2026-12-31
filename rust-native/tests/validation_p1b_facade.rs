@@ -411,14 +411,14 @@ fn validation_headers_reach_http_resolution_and_failures_are_sanitized() {
         )
         .expect("connect through validation HTTP resolver");
     let request = stub.finish().to_ascii_lowercase();
-    assert!(request.starts_with("get /json/version http/1.1"));
+    assert!(request.starts_with("get /json/version/ http/1.1"));
     assert!(request.contains(&format!("{header_name}: {header_value}")));
     attached
         .close()
         .expect("close validation header attachment");
     owner.close().expect("close validation header owner");
 
-    let dead_endpoint = "ws://127.0.0.1:1/validation-endpoint-secret";
+    let dead_endpoint = "ws://127.0.0.1:1/socket?token=validation-endpoint-secret";
     let error = match chromium().connect_over_cdp(
         ConnectOptions::new(dead_endpoint)
             .header(header_name, header_value)
@@ -427,7 +427,7 @@ fn validation_headers_reach_http_resolution_and_failures_are_sanitized() {
         Ok(_) => panic!("validation dead endpoint unexpectedly connected"),
         Err(error) => error,
     };
-    assert!(matches!(error, Error::ConnectFailed));
+    assert!(matches!(error, Error::Connection(_)));
     let text = error.to_string().to_ascii_lowercase();
     assert!(!text.contains(dead_endpoint));
     assert!(!text.contains(header_name));
@@ -449,7 +449,7 @@ fn validation_dead_endpoint_is_connect_failed_bounded_and_invalid_input_is_typed
         Err(error) => error,
     };
     let elapsed = started.elapsed();
-    assert!(matches!(error, Error::ConnectFailed));
+    assert!(matches!(error, Error::Connection(_)));
     assert!(elapsed < Duration::from_secs(3));
 
     let invalid = match chromium().connect_over_cdp(
