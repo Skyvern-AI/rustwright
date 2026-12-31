@@ -140,7 +140,10 @@ async fn read(
     hook: &Option<ActionPollHook>,
     cancel: Option<&CancelToken>,
 ) -> RwResult<String> {
-    if let Some(callback) = hook.as_ref().filter(|_| selector.is_some() && !options.ai) {
+    if let Some(callback) = page
+        .locator_handler_hook(hook)
+        .filter(|_| selector.is_some() && !options.ai)
+    {
         let callback = Arc::clone(callback);
         let token = cancel.cloned();
         tokio::task::spawn_blocking(move || {

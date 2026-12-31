@@ -46,9 +46,11 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream};
 
+mod actions;
 #[cfg(any(feature = "python", test))]
 mod api_request;
 mod aria;
+mod call_log;
 mod cookies;
 use cookies::{
     cdp_cookie_params, cookie_for_clear, cookie_matches_urls, playwright_cookie_from_cdp,
@@ -2138,6 +2140,13 @@ impl ActionTimeoutError {
 
 impl std::fmt::Display for ActionTimeoutError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.state == "pointer" {
+            if let Ok(info) = serde_json::from_str::<Value>(&self.last_info_json) {
+                if let Some(message) = info["message"].as_str() {
+                    return formatter.write_str(message);
+                }
+            }
+        }
         if self.count == 0 {
             return write!(
                 formatter,
@@ -2915,83 +2924,9 @@ fn mouse_event_payload(
         "button": button,
         "buttons": buttons,
         "clickCount": click_count,
+        "force": if buttons == 0 { 0.0 } else { 0.5 },
         "modifiers": modifiers,
     })
-}
-
-fn mouse_event_payload_json(
-    event_type: &str,
-    x: f64,
-    y: f64,
-    button: &str,
-    buttons: i64,
-    click_count: i64,
-    modifiers: i64,
-) -> RwResult<String> {
-    Ok(format!(
-        "{{\"type\":{},\"x\":{},\"y\":{},\"button\":{},\"buttons\":{},\"clickCount\":{},\"modifiers\":{}}}",
-        serde_json::to_string(event_type)?,
-        serde_json::to_string(&x)?,
-        serde_json::to_string(&y)?,
-        serde_json::to_string(button)?,
-        buttons,
-        click_count,
-        modifiers
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn mouse_click_batch_json(
-    start_x: f64,
-    start_y: f64,
-    target_x: f64,
-    target_y: f64,
-    step_count: u32,
-    button: &str,
-    button_mask: i64,
-    click_count: i64,
-    initial_buttons: i64,
-    modifiers: i64,
-) -> RwResult<Vec<String>> {
-    let steps = step_count.max(1);
-    let mut events = Vec::with_capacity(steps as usize + click_count.max(0) as usize * 2);
-    for index in 1..=steps {
-        let fraction = index as f64 / steps as f64;
-        let x = start_x + (target_x - start_x) * fraction;
-        let y = start_y + (target_y - start_y) * fraction;
-        events.push(mouse_event_payload_json(
-            "mouseMoved",
-            x,
-            y,
-            "none",
-            initial_buttons,
-            0,
-            modifiers,
-        )?);
-    }
-    if click_count > 0 {
-        for count in 1..=click_count {
-            events.push(mouse_event_payload_json(
-                "mousePressed",
-                target_x,
-                target_y,
-                button,
-                initial_buttons | button_mask,
-                count,
-                modifiers,
-            )?);
-            events.push(mouse_event_payload_json(
-                "mouseReleased",
-                target_x,
-                target_y,
-                button,
-                initial_buttons & !button_mask,
-                count,
-                modifiers,
-            )?);
-        }
-    }
-    Ok(events)
 }
 
 fn chromium_permission_mapping(
@@ -3054,6 +2989,8 @@ mod tests {
         events: broadcast::Sender<Value>,
         event_log: Arc<Mutex<CdpEventLog>>,
         fill_value: Option<String>,
+        pointer_replies: VecDeque<Value>,
+        drop_mouse_response: Option<String>,
         fill_guard_key: Option<String>,
         focus_target: bool,
         response_delay: Option<Duration>,
@@ -3144,7 +3081,13 @@ mod tests {
                 self.fail_next_delete_after_begin = false;
                 return command;
             }
-            if fail_before_begin || drop_response {
+            if fail_before_begin
+                || drop_response
+                || self.drop_mouse_response.as_ref().is_some_and(|event| {
+                    command["method"] == "Input.dispatchMouseEvent"
+                        && command["params"]["type"] == event.as_str()
+                })
+            {
                 return command;
             }
             let result = match command["method"].as_str() {
@@ -3164,7 +3107,18 @@ mod tests {
                 }
                 Some("Runtime.evaluate") | Some("Runtime.callFunctionOn") => {
                     let expression = evaluation_source;
-                    let value = if expression.contains("doc.activeElement !== fallback") {
+                    let value = if expression.contains("this.pointer.prepare(")
+                        || expression.contains("this.pointer.observe(")
+                    {
+                        match self.pointer_replies.pop_front() {
+                            // Withhold one probe reply to exercise its own timeout.
+                            Some(Value::Null) => return command,
+                            Some(value) => value,
+                            None => {
+                                json!({"status":"enabled","preview":"<button disabled></button>"})
+                            }
+                        }
+                    } else if expression.contains("doc.activeElement !== fallback") {
                         Value::Bool(!self.focus_target)
                     } else if let Some(fill_value) = &self.fill_value {
                         if expression
@@ -3260,8 +3214,9 @@ mod tests {
             if let Some(delay) = response_delay {
                 tokio::time::sleep(delay).await;
             }
-            let lose_context = evaluation_source.contains("commitment: 'commencing'")
-                && std::mem::take(&mut self.lose_context_after_commencing_receipt);
+            let lose_context = (evaluation_source.contains("commitment: 'commencing'")
+                && std::mem::take(&mut self.lose_context_after_commencing_receipt))
+                || result["result"]["value"]["status"] == "destroyed";
             let response = if evaluation_source.contains("fallback.focus();") {
                 self.focus_response_error_after_execution
                     .take()
@@ -3373,6 +3328,8 @@ mod tests {
                 events,
                 event_log,
                 fill_value: None,
+                pointer_replies: VecDeque::new(),
+                drop_mouse_response: None,
                 fill_guard_key: None,
                 focus_target: true,
                 response_delay: None,
@@ -3430,7 +3387,7 @@ mod tests {
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
                 native_viewport: Mutex::new(None),
-                mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                input: Arc::default(),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
@@ -3440,6 +3397,7 @@ mod tests {
                 detach_session_on_drop: AtomicBool::new(false),
                 console_records: Mutex::new(ConsoleRecordStore::default()),
                 network_interest: AtomicBool::new(true),
+                locator_handler_interest: AtomicBool::new(false),
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
@@ -5715,7 +5673,7 @@ multiline-compatible = """4.5.6"""
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
                 native_viewport: Mutex::new(None),
-                mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                input: Arc::default(),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
@@ -5725,6 +5683,7 @@ multiline-compatible = """4.5.6"""
                 detach_session_on_drop: AtomicBool::new(false),
                 console_records: Mutex::new(ConsoleRecordStore::default()),
                 network_interest: AtomicBool::new(true),
+                locator_handler_interest: AtomicBool::new(false),
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
@@ -5878,7 +5837,7 @@ multiline-compatible = """4.5.6"""
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
                 native_viewport: Mutex::new(None),
-                mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                input: Arc::default(),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
@@ -5888,6 +5847,7 @@ multiline-compatible = """4.5.6"""
                 detach_session_on_drop: AtomicBool::new(false),
                 console_records: Mutex::new(ConsoleRecordStore::default()),
                 network_interest: AtomicBool::new(true),
+                locator_handler_interest: AtomicBool::new(false),
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
@@ -6573,6 +6533,7 @@ multiline-compatible = """4.5.6"""
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
                 console_records: Mutex::new(ConsoleRecordStore::default()),
                 network_interest: AtomicBool::new(true),
+                locator_handler_interest: AtomicBool::new(false),
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
@@ -6581,7 +6542,7 @@ multiline-compatible = """4.5.6"""
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
                 native_viewport: Mutex::new(None),
-                mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                input: Arc::default(),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
@@ -8174,26 +8135,146 @@ multiline-compatible = """4.5.6"""
         ));
     }
 
-    #[test]
-    fn native_actionability_success_requires_every_click_state() {
-        let actionable = json!({
-            "attached": true,
-            "visible": true,
-            "enabled": true,
-            "receives_events": true,
-            "stable": true,
-        });
-        assert!(actionability_state_succeeds(&actionable));
-        for field in [
-            "attached",
-            "visible",
-            "enabled",
-            "receives_events",
-            "stable",
+    #[tokio::test]
+    async fn native_actionability_success_requires_every_click_state() {
+        for (first, presses, success) in [
+            (Value::Null, 1, true),
+            (json!({"status":"destroyed"}), 1, true),
+            (json!({"status":"missing"}), 1, true),
+            (json!({"status":"detached"}), 1, true),
+            (json!({"drop":"mousePressed"}), 1, false),
+            (json!({"drop":"mouseReleased"}), 1, false),
+            (json!({"status":"visible"}), 1, true),
+            (json!({"status":"enabled"}), 1, true),
+            (json!({"status":"stable"}), 1, true),
+            (json!({"status":"inert"}), 1, true),
+            (json!({"status":"blocked","reason":"overlay"}), 1, true),
+            (json!({"status":"blocked","reason":"late handler"}), 1, true),
+            (json!({"blocked":"overlay"}), 2, true),
+            (json!({"lost":true}), 1, false),
         ] {
-            let mut pending = actionable.clone();
-            pending[field] = Value::Bool(false);
-            assert!(!actionability_state_succeeds(&pending));
+            let (page, mut peer) = input_protocol_page(None);
+            peer.event_log
+                .lock()
+                .unwrap()
+                .documents
+                .register("test-session", "test-frame");
+            let ready = json!({"status":"ready","x":11,"y":13,"preview":"<button>Go</button>"});
+            let resolved = json!({"status":"resolved"});
+            let lost_probe = first.is_null();
+            let missing = first["status"] == "missing";
+            let late = first["reason"] == "late handler";
+            page.inner
+                .locator_handler_interest
+                .store(!late, Ordering::Release);
+            let resolve_again = lost_probe
+                || missing
+                || first["status"] == "destroyed"
+                || first["status"] == "detached";
+            peer.drop_mouse_response = first["drop"].as_str().map(str::to_owned);
+            let missing_input = peer.drop_mouse_response.is_some();
+            let retry =
+                resolve_again || first.get("status").is_some() || first.get("blocked").is_some();
+            if !missing && !late {
+                peer.pointer_replies.push_back(resolved.clone());
+            }
+            if missing_input {
+                peer.pointer_replies.extend([ready, json!({"done":true})]);
+            } else {
+                if !lost_probe && first.get("status").is_none() {
+                    peer.pointer_replies.push_back(ready.clone());
+                }
+                peer.pointer_replies.push_back(first);
+                if late {
+                    // Retry again after the one-use handler has been consumed.
+                    peer.pointer_replies
+                        .push_back(json!({"status":"blocked","reason":"overlay"}));
+                }
+                if resolve_again {
+                    peer.pointer_replies.push_back(resolved);
+                }
+                peer.pointer_replies.extend([ready, json!({"done":true})]);
+            }
+            let target = actions::ActionTarget {
+                compiled: compile_selector("button", &[]).unwrap(),
+                strict: true,
+                handle: None,
+            };
+            let mut plan = actions::ActionPlan::new(
+                target,
+                "click",
+                Default::default(),
+                if lost_probe {
+                    DISABLED_ACTION_TIMEOUT
+                } else if missing_input {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(1)
+                },
+            )
+            .unwrap();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let count = polls.clone();
+            let owner = page.inner.clone();
+            plan.on_poll = Some(Arc::new(move |remaining| {
+                assert!(!remaining.is_zero());
+                assert!(owner.input.try_lock().is_ok());
+                if late {
+                    owner
+                        .locator_handler_interest
+                        .store(false, Ordering::Release);
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }));
+            let mut task = tokio::spawn(actions::run(page.inner.clone(), plan, None));
+            let mut sent = 0;
+            let mut lookups = 0usize;
+            let limit = tokio::time::Instant::now() + Duration::from_secs(5);
+            let result = loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(limit) => panic!("pointer attempt stalled"),
+                    outcome = &mut task => break outcome.unwrap(),
+                    command = peer.next_command() => {
+                        if command["params"]["type"] == "mousePressed" {
+                            sent += 1;
+                            assert_eq!(command["params"]["x"], 11.0);
+                        }
+                        if command.pointer("/params/arguments/1/value/spec").is_some() {
+                            let options = &command["params"]["arguments"][1]["value"];
+                            if late {
+                                assert!(options.get("resolveOnly").is_none());
+                                page.inner.locator_handler_interest.store(true, Ordering::Release);
+                            } else {
+                                assert_eq!(options["resolveOnly"], true);
+                            }
+                            lookups += 1;
+                        }
+                    }
+                }
+            };
+            assert_eq!(result.is_ok(), success, "{result:?}");
+            assert_eq!(
+                (sent, lookups),
+                (presses, if resolve_again { 2 } else { 1 })
+            );
+            let attempts = if retry && !missing { 2 } else { 1 };
+            assert_eq!(
+                polls.load(Ordering::SeqCst),
+                if late { 1 } else { lookups + attempts }
+            );
+            if missing_input {
+                let error = result.unwrap_err();
+                assert!(matches!(&error, RwError::ActionTimeout(_)));
+                assert_eq!(
+                    error.failure_metadata(),
+                    FillAttemptEvidence::SettleWritten.metadata()
+                );
+                let text = error.to_string();
+                assert!(text.starts_with("Timeout 250ms exceeded.\nCall log:"));
+                assert!(text.contains("locator resolved to <button>Go</button>"));
+                assert!(text.ends_with("performing click action"));
+            }
         }
     }
 
@@ -8586,13 +8667,24 @@ multiline-compatible = """4.5.6"""
         if delayed_response {
             peer.response_delay = Some(Duration::from_millis(100));
         }
-        let operation = tokio::spawn(page_click_actionable_wait_async(
-            Arc::clone(&page.inner),
-            selector_to_locator_json("#target").unwrap(),
-            0,
-            Some(40.0),
-            true,
-        ));
+        peer.event_log
+            .lock()
+            .unwrap()
+            .documents
+            .register("test-session", "test-frame");
+        let target = actions::ActionTarget {
+            compiled: compile_selector("#target", &[]).unwrap(),
+            strict: true,
+            handle: None,
+        };
+        let plan = actions::ActionPlan::new(
+            target,
+            "click",
+            actions::Options::default(),
+            Duration::from_millis(40),
+        )
+        .unwrap();
+        let operation = tokio::spawn(actions::run(page.inner.clone(), plan, None));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             if operation.is_finished() {
@@ -8628,6 +8720,17 @@ multiline-compatible = """4.5.6"""
             real_click_timeout_metadata(false).await,
             FillAttemptEvidence::Resolve.metadata()
         );
+        use crate::call_log::{CallLog, Event};
+        let mut log = CallLog::default();
+        log.push(Event::Detached);
+        for _ in 0..65 {
+            log.push(Event::Attempt("click", true, false));
+            log.push(Event::Delay(500));
+            log.push(Event::Blocked("<div>".into()));
+        }
+        let text = log.render();
+        assert!(text.contains("\n  - element was detached from the DOM, retrying"));
+        assert!(text.contains("\n  65 × retrying click action"));
     }
 
     #[test]
@@ -9067,13 +9170,30 @@ multiline-compatible = """4.5.6"""
         assert_eq!(decoded["info"]["attached"], true);
     }
 
-    #[test]
-    fn default_native_mouse_batch_matches_sync_sequence() {
-        let events = mouse_click_batch_json(5.0, 6.0, 25.0, 30.0, 1, "left", 1, 1, 2, 8)
-            .unwrap()
-            .into_iter()
-            .map(|event| serde_json::from_str::<Value>(&event).unwrap())
-            .collect::<Vec<_>>();
+    #[tokio::test]
+    async fn default_native_mouse_batch_matches_sync_sequence() {
+        let (client, mut peer) = input_cdp_transport();
+        let dispatch = dispatch_mouse_click_sequence_in_session(
+            &client,
+            "test-session",
+            5.,
+            6.,
+            25.,
+            30.,
+            1,
+            "left",
+            1,
+            1,
+            0.,
+            2,
+            8,
+            OperationDeadline::new(Duration::from_secs(1)),
+            None,
+        );
+        let (result, commands) = tokio::join!(dispatch, peer.commands(3));
+        result.unwrap();
+        let events: Vec<_> = commands.iter().map(|c| &c["params"]).collect();
+        assert_eq!(events[1]["force"], 0.5);
         assert_eq!(events.len(), 3);
         assert_eq!(
             events
@@ -9094,6 +9214,90 @@ multiline-compatible = """4.5.6"""
         assert!(events.iter().all(|event| event["x"] == 25.0));
         assert!(events.iter().all(|event| event["y"] == 30.0));
         assert!(events.iter().all(|event| event["modifiers"] == 8));
+
+        let mut harness = navigation_test_harness(8);
+        let client = harness.page.browser.client.clone();
+        let stepped = dispatch_mouse_click_sequence_in_session(
+            &client,
+            "page-session",
+            0.,
+            0.,
+            30.,
+            60.,
+            3,
+            "left",
+            1,
+            1,
+            0.,
+            0,
+            0,
+            OperationDeadline::new(Duration::from_secs(1)),
+            None,
+        );
+        let peer = async {
+            for x in [10., 20., 30.] {
+                let command = harness.next_command("Input.dispatchMouseEvent").await;
+                assert_eq!(command["params"]["x"], x);
+                assert_eq!(command["params"]["type"], "mouseMoved");
+                assert!(harness.try_next_command_any().is_none());
+                harness.reply(&command, json!({}));
+            }
+            for kind in ["mousePressed", "mouseReleased"] {
+                let command = harness.next_command("Input.dispatchMouseEvent").await;
+                assert_eq!(command["params"]["type"], kind);
+                harness.reply(&command, json!({}));
+            }
+        };
+        let (result, ()) = tokio::join!(stepped, peer);
+        result.unwrap();
+
+        let deadline = OperationDeadline::new(Duration::from_secs(1));
+        let mut input = harness.page.lock_input(deadline).await.unwrap();
+        // Neither a refused press nor an abandoned reply may add a held button.
+        for refused in [true, false] {
+            let event = json!({"type":"mousePressed","button":"middle"});
+            let mut press = Box::pin(input.mouse_event(&client, "page-session", event, deadline));
+            assert!(futures_util::poll!(&mut press).is_pending());
+            let command = harness.next_command("Input.dispatchMouseEvent").await;
+            if refused {
+                harness.reply_error(&command, "press refused");
+                assert!(press.await.is_err());
+            }
+        }
+        let raw = async {
+            for event in [
+                json!({"type":"mousePressed","button":"right"}),
+                json!({"type":"mouseMoved","x":20,"y":20,"steps":2}),
+                json!({"type":"mousePressed","button":"left"}),
+                json!({"type":"mouseReleased","button":"left"}),
+                json!({"type":"mouseMoved","x":30,"y":30}),
+                json!({"type":"mouseReleased","button":"right"}),
+            ] {
+                input
+                    .mouse_event(&client, "page-session", event, deadline)
+                    .await
+                    .unwrap();
+            }
+        };
+        let peer = async {
+            for (kind, button, buttons) in [
+                ("mousePressed", "right", 2),
+                ("mouseMoved", "right", 2),
+                ("mouseMoved", "right", 2),
+                ("mousePressed", "left", 3),
+                ("mouseReleased", "left", 2),
+                ("mouseMoved", "none", 2),
+                ("mouseReleased", "right", 0),
+            ] {
+                let event = harness.next_command("Input.dispatchMouseEvent").await;
+                assert_eq!(event["params"]["type"], kind);
+                assert_eq!(event["params"]["button"], button);
+                assert_eq!(event["params"]["buttons"], buttons);
+                harness.reply(&event, json!({}));
+            }
+        };
+        tokio::join!(raw, peer);
+        assert_eq!(input.buttons, 0);
     }
 
     #[test]
@@ -9107,17 +9311,6 @@ multiline-compatible = """4.5.6"""
         assert_eq!(owners[0]["inner"]["steps"][1]["index"], 1);
         assert_eq!(owners[1]["kind"], "frame");
         assert_eq!(owners[1]["inner"]["inner"]["steps"][1]["index"], 2);
-
-        let mut offset = (0.0, 0.0);
-        assert!(accumulate_frame_offset(
-            &mut offset,
-            &json!({ "x": 10.5, "y": 20.25 })
-        ));
-        assert!(accumulate_frame_offset(
-            &mut offset,
-            &json!({ "x": 3.0, "y": 4.75 })
-        ));
-        assert_eq!(offset, (13.5, 25.0));
     }
 
     #[test]
@@ -9787,6 +9980,7 @@ multiline-compatible = """4.5.6"""
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
             console_records: Mutex::new(ConsoleRecordStore::default()),
             network_interest: AtomicBool::new(true),
+            locator_handler_interest: AtomicBool::new(false),
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
@@ -9795,7 +9989,7 @@ multiline-compatible = """4.5.6"""
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
             native_viewport: Mutex::new(None),
-            mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            input: Arc::default(),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -9864,6 +10058,7 @@ multiline-compatible = """4.5.6"""
                 "pointer-session",
                 30.0,
                 40.0,
+                0,
                 0,
                 async {
                     wait_for_drag_intercepted(
@@ -10211,6 +10406,7 @@ multiline-compatible = """4.5.6"""
                 30.0,
                 40.0,
                 0,
+                0,
                 async { Ok(Some(json!({ "items": [] }))) },
                 |drag_data| async move {
                     assert!(drag_data.is_some());
@@ -10247,6 +10443,7 @@ multiline-compatible = """4.5.6"""
                 30.0,
                 40.0,
                 0,
+                0,
                 async { Ok(None) },
                 |_| async { Ok(DragOutcome::NoInterceptedDrop) },
             ),
@@ -10273,6 +10470,7 @@ multiline-compatible = """4.5.6"""
                 "pointer-session",
                 30.0,
                 40.0,
+                0,
                 0,
                 async { Ok(Some(json!({ "items": [] }))) },
                 |_| async { Err(RwError::Message("completion failed".to_string())) },
@@ -10316,6 +10514,7 @@ multiline-compatible = """4.5.6"""
             alive_tx,
         };
 
+        let mut input = actions::InputState::default();
         let (result, commands) = tokio::join!(
             dispatch_physical_drag_sequence_in_session(
                 &client,
@@ -10325,7 +10524,7 @@ multiline-compatible = """4.5.6"""
                 20.0,
                 110.0,
                 220.0,
-                0,
+                &mut input,
                 OperationDeadline::new(Duration::from_millis(500)),
             ),
             async {
@@ -10403,6 +10602,7 @@ multiline-compatible = """4.5.6"""
             alive_tx,
         };
 
+        let mut input = actions::InputState::default();
         let (result, commands) = tokio::join!(
             dispatch_physical_drag_sequence_in_session(
                 &client,
@@ -10412,7 +10612,7 @@ multiline-compatible = """4.5.6"""
                 20.0,
                 110.0,
                 220.0,
-                0,
+                &mut input,
                 OperationDeadline::new(Duration::from_millis(20)),
             ),
             async {
@@ -10828,6 +11028,7 @@ multiline-compatible = """4.5.6"""
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
                 console_records: Mutex::new(ConsoleRecordStore::default()),
                 network_interest: AtomicBool::new(true),
+                locator_handler_interest: AtomicBool::new(false),
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
@@ -10836,7 +11037,7 @@ multiline-compatible = """4.5.6"""
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
                 native_viewport: Mutex::new(None),
-                mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                input: Arc::default(),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
@@ -13408,6 +13609,7 @@ multiline-compatible = """4.5.6"""
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
             console_records: Mutex::new(ConsoleRecordStore::default()),
             network_interest: AtomicBool::new(true),
+            locator_handler_interest: AtomicBool::new(false),
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
@@ -13416,7 +13618,7 @@ multiline-compatible = """4.5.6"""
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
             native_viewport: Mutex::new(None),
-            mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            input: Arc::default(),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -20718,47 +20920,41 @@ return this.dataset.mainWorldOverride === "observed";
             assert!(!state.page.ready("click-child-session"));
         }
 
+        harness.emit(json!({
+            "sessionId":"click-child-session", "method":"Page.frameAttached",
+            "params":{"frameId":"inner-frame","parentFrameId":"click-child-frame"}
+        }));
         let click_page = Arc::clone(&harness.page);
-        let locator_json = json!({
-            "kind": "frame",
-            "frame_selector": "#child",
-            "frame_strict": true,
-            "inner": { "kind": "css", "selector": "#frame-button" },
-        })
-        .to_string();
         let mut click = tokio::spawn(async move {
-            page_pointer_actionable_async(
-                click_page,
-                locator_json,
-                0,
-                Duration::from_secs(1),
-                true,
-                PhysicalPointerAction::Click {
-                    click_count: 1,
-                    name: "click",
-                },
-                None,
-            )
-            .await
+            for (selector, fixed) in [
+                ("#frame-button", None),
+                (
+                    "#inner >> internal:control=enter-frame >> button",
+                    Some("click-child-frame"),
+                ),
+            ] {
+                let target = actions::ActionTarget {
+                    compiled: compile_selector(selector, &["#child".to_owned()])?,
+                    strict: true,
+                    handle: None,
+                };
+                let options = actions::Options {
+                    frame_id: fixed.map(str::to_owned),
+                    ..Default::default()
+                };
+                let plan =
+                    actions::ActionPlan::new(target, "click", options, Duration::from_secs(1))?;
+                assert!(actions::run(click_page.clone(), plan, None).await?);
+            }
+            Ok::<(), RwError>(())
         });
-        let actionable = json!({
-            "count": 1,
-            "strict_violation": false,
-            "attached": true,
-            "visible": true,
-            "enabled": true,
-            "stable": true,
-            "receives_events": true,
-            "point_x": 12.0,
-            "point_y": 18.0,
-            "rect_x": 10.0,
-            "rect_y": 15.0,
-        });
+        let actionable = json!({"status":"ready","x":12.0,"y":18.0});
         let stealth = harness
             .next_command("Page.addScriptToEvaluateOnNewDocument")
             .await;
         let mut writes = vec![focus.clone(), file_chooser.clone(), stealth.clone()];
         let mut chooser_pending = true;
+        let mut prepared = 0usize;
         let click_result = tokio::time::timeout(Duration::from_millis(150), async {
             loop {
                 tokio::select! {
@@ -20801,21 +20997,20 @@ return this.dataset.mainWorldOverride === "observed";
                                     json!({ "result": { "type": "boolean", "value": false } }),
                                 );
                             }
-                            "DOM.describeNode" => harness.reply(
-                                &command,
-                                json!({ "node": { "frameId": "click-child-frame" } }),
-                            ),
+                            "DOM.describeNode" => {
+                                let id = if session_id == Some("page-session") {
+                                    "click-child-frame"
+                                } else {
+                                    "inner-frame"
+                                };
+                                harness.reply(&command, json!({"node":{"frameId":id}}));
+                            }
                             "Page.createIsolatedWorld"
                                 if session_id == Some("click-child-session") =>
                             {
-                                assert_eq!(
-                                    command["params"]["frameId"],
-                                    "click-child-frame"
-                                );
-                                harness.reply(
-                                    &command,
-                                    json!({ "executionContextId": 1 }),
-                                );
+                                let frame = ["click-child-frame", "inner-frame"][prepared];
+                                assert_eq!(command["params"]["frameId"], frame);
+                                harness.reply(&command, json!({"executionContextId":prepared + 1}));
                             }
                             "Runtime.evaluate" | "Runtime.callFunctionOn"
                                 if session_id == Some("click-child-session")
@@ -20833,47 +21028,19 @@ return this.dataset.mainWorldOverride === "observed";
                                             }
                                         }),
                                     );
-                                } else if expression.contains("receives_events") {
-                                    harness.reply(
-                                        &command,
-                                        json!({ "result": { "type": "object", "value": actionable } }),
-                                    );
+                                } else if method == "Runtime.evaluate" {
+                                    harness.reply(&command, json!({"result":{"type":"object","objectId":"inner-owner"}}));
+                                } else if command["params"]["objectId"] == "inner-owner" {
+                                    harness.reply(&command, json!({"result":{"type":"boolean","value":true}}));
+                                } else if expression.contains("this.pointer.prepare(") {
+                                    assert_eq!(command["params"]["arguments"][1]["value"]["depth"], prepared);
+                                    prepared += 1;
+                                    harness.reply(&command, json!({"result":{"value":actionable}}));
                                 } else {
-                                    harness.reply(
-                                        &command,
-                                        json!({ "result": { "type": "object", "objectId": "frame-button" } }),
-                                    );
+                                    assert!(expression.contains("this.pointer.observe("));
+                                    harness.reply(&command, json!({"result":{"value":{"done":true}}}));
                                 }
                             }
-                            "Runtime.callFunctionOn"
-                                if session_id == Some("click-child-session") =>
-                            {
-                                let function = command["params"]["functionDeclaration"]
-                                    .as_str()
-                                    .expect("function declaration");
-                                if function.contains(RUNTIME_VALUE_SERIALIZER) {
-                                    harness.reply(
-                                        &command,
-                                        json!({
-                                            "result": {
-                                                "type": "object",
-                                                "objectId": "frame-serializer",
-                                            }
-                                        }),
-                                    );
-                                } else if function.contains("receives_events") {
-                                    harness.reply(
-                                        &command,
-                                        json!({ "result": { "type": "object", "value": actionable } }),
-                                    );
-                                } else {
-                                    panic!("unexpected frame function: {function}");
-                                }
-                            }
-                            "DOM.getBoxModel" => harness.reply(
-                                &command,
-                                json!({ "model": { "border": [10, 15, 14, 15, 14, 21, 10, 21] } }),
-                            ),
                             "Runtime.releaseObject" | "Runtime.releaseObjectGroup" => harness.reply(&command, json!({})),
                             "Input.dispatchMouseEvent" => {
                                 if chooser_pending {
@@ -20900,6 +21067,7 @@ return this.dataset.mainWorldOverride === "observed";
         .await
         .expect("frame-locator click dispatch must promptly reach and complete input");
         click_result.unwrap();
+        assert_eq!(prepared, 2);
 
         let focus_index = writes
             .iter()
@@ -24535,44 +24703,15 @@ return this.dataset.mainWorldOverride === "observed";
                             "result": {
                                 "type": "object",
                                 "value": {
-                                    "count": 1,
-                                    "strict_violation": false,
-                                    "attached": true,
-                                    "visible": true,
-                                    "enabled": true,
-                                    "stable": true,
-                                    "receives_events": true,
-                                    "point_x": 5.0,
-                                    "point_y": 6.0,
-                                    "rect_x": 0.0,
-                                    "rect_y": 0.0
+                                    "status":"ready", "x":5.0, "y":6.0
                                 }
                             }
                         }),
                     )
                     .await;
-                harness
-                    .reply_next(
-                        "Page.getFrameTree",
-                        json!({ "frameTree": { "frame": { "id": "frame-main", "url": "https://example.test/dialog" } } }),
-                    )
-                    .await;
-                // The element lookup uses the cached utility world of the frame, so no
-                // second `Page.createIsolatedWorld` comes before it.
-                harness
-                    .reply_next_runtime_evaluation(
-                        json!({ "result": { "type": "object", "objectId": "node-dialog" } }),
-                    )
-                    .await;
-                harness
-                    .reply_next(
-                        "DOM.getBoxModel",
-                        json!({ "model": { "border": [0, 0, 10, 0, 10, 12, 0, 12] } }),
-                    )
-                    .await;
-                harness.reply_next("Runtime.releaseObject", json!({})).await;
                 let mut ordering_barrier = None;
                 let mut dialog_handled = false;
+                let mut press = None;
                 let mut mouse_released = false;
                 while !mouse_released || !dialog_handled || ordering_barrier.is_none() {
                     let command = harness.next_command_any().await;
@@ -24580,8 +24719,8 @@ return this.dataset.mainWorldOverride === "observed";
                         Some("Input.dispatchMouseEvent") => {
                             let event_type = command.pointer("/params/type").and_then(Value::as_str);
                             assert!(
-                                harness.events.receiver_count() >= 2,
-                                "public dialog and settlement receivers must exist before click dispatch"
+                                harness.events.receiver_count() >= 1,
+                                "the public dialog receiver must exist before click dispatch"
                             );
                             if event_type == Some("mousePressed") {
                                 harness.emit(json!({
@@ -24589,6 +24728,9 @@ return this.dataset.mainWorldOverride === "observed";
                                     "method": "Page.javascriptDialogOpening",
                                     "params": { "type": "confirm", "message": "continue?" }
                                 }));
+                                // The dialog interrupts the press itself, before its acknowledgement.
+                                press = Some(command);
+                                continue;
                             }
                             harness.reply(&command, json!({}));
                             if event_type == Some("mouseReleased") {
@@ -24596,14 +24738,22 @@ return this.dataset.mainWorldOverride === "observed";
                                 mouse_released = true;
                             }
                         }
-                        Some("Runtime.evaluate") => {
+                        Some("Runtime.callFunctionOn") => {
+                            assert!(input_command_expression(&command).unwrap().contains("this.pointer.observe("));
+                            assert!(mouse_released, "observer must follow release");
+                            assert_eq!(command["params"]["awaitPromise"], false);
                             assert!(ordering_barrier.is_none(), "duplicate ordering barrier");
                             ordering_barrier = Some(command);
                         }
                         Some("Page.handleJavaScriptDialog") => {
                             assert!(!dialog_handled, "dialog must be handled exactly once");
                             assert_eq!(command["params"]["accept"], accept);
+                            harness.emit(json!({
+                                "sessionId":"page-session","method":"Page.javascriptDialogClosed",
+                                "params":{"result":accept}
+                            }));
                             harness.reply(&command, json!({}));
+                            harness.reply(&press.take().unwrap(), json!({}));
                             dialog_command_tx.send(()).unwrap();
                             dialog_handled = true;
                         }
@@ -24615,7 +24765,7 @@ return this.dataset.mainWorldOverride === "observed";
                 let barrier = ordering_barrier.expect("pointer ordering barrier");
                 harness.reply(
                     &barrier,
-                    json!({ "result": { "type": "undefined" } }),
+                    json!({"result":{"value":{"done":true}}}),
                 );
                 responder_done_tx.send(()).unwrap();
             });
@@ -24676,6 +24826,9 @@ return this.dataset.mainWorldOverride === "observed";
         Scroll,
         Hover,
         Check,
+        CheckPending,
+        ClickPendingNavigation,
+        HoverDialog,
     }
 
     fn run_public_settled_action(action: PublicSettledAction) {
@@ -24684,7 +24837,7 @@ return this.dataset.mainWorldOverride === "observed";
             inner: Arc::clone(&harness.page),
         };
         let handle = harness.page.browser.runtime.handle().clone();
-        handle.spawn(async move {
+        let responder = handle.spawn(async move {
             harness
                 .reply_next(
                     "Page.navigate",
@@ -24730,21 +24883,12 @@ return this.dataset.mainWorldOverride === "observed";
 
             if matches!(action, PublicSettledAction::Scroll) {
                 let dispatch = harness.next_command("Runtime.callFunctionOn").await;
-                assert!(
-                    harness.events.receiver_count() >= 1,
-                    "scroll settlement must subscribe before its dispatch"
-                );
-                harness.reply(
-                    &dispatch,
-                    json!({ "result": { "type": "boolean", "value": true } }),
-                );
-                harness
-                    .reply_next(
-                        "Runtime.evaluate",
-                        json!({ "result": { "type": "undefined" } }),
-                    )
-                    .await;
-                return;
+                assert_eq!(dispatch["params"]["arguments"][1]["value"]["onlyScroll"], true);
+                harness.reply(&dispatch, json!({"result":{"value":{"status":"scroll"}}}));
+                harness.reply_next("Runtime.callFunctionOn", json!({"result":{"objectId":"node-scroll"}})).await;
+                harness.reply_next("DOM.scrollIntoViewIfNeeded", json!({})).await;
+                harness.reply_next("Runtime.callFunctionOn", json!({"result":{"value":{"status":"done"}}})).await;
+                return harness;
             }
 
             harness
@@ -24754,83 +24898,95 @@ return this.dataset.mainWorldOverride === "observed";
                         "result": {
                             "type": "object",
                             "value": {
-                                "count": 1,
-                                "strict_violation": false,
-                                "attached": true,
-                                "visible": true,
-                                "enabled": true,
-                                "stable": true,
-                                "receives_events": true,
-                                "point_x": 5.0,
-                                "point_y": 6.0,
-                                "rect_x": 0.0,
-                                "rect_y": 0.0
+                                "status":"ready", "x":5.0, "y":6.0
                             }
                         }
                     }),
                 )
                 .await;
-            harness
-                .reply_next(
-                    "Page.getFrameTree",
-                    json!({ "frameTree": { "frame": { "id": "frame-main", "url": "https://example.test/action" } } }),
-                )
-                .await;
-            // The element lookup uses the cached utility world of the frame, so no
-            // second `Page.createIsolatedWorld` comes before it.
-            harness
-                .reply_next_runtime_evaluation(
-                    json!({ "result": { "type": "object", "objectId": "node-1" } }),
-                )
-                .await;
-            harness
-                .reply_next(
-                    "DOM.getBoxModel",
-                    json!({ "model": { "border": [0, 0, 10, 0, 10, 12, 0, 12] } }),
-                )
-                .await;
-            harness.reply_next("Runtime.releaseObject", json!({})).await;
-
-            if matches!(action, PublicSettledAction::Check) {
-                let check = harness.next_command("Runtime.callFunctionOn").await;
-                assert_eq!(check["params"]["objectId"], "public-action-serializer");
-                assert!(check["params"]["functionDeclaration"].as_str().unwrap().contains(NATIVE_CHECKED_STATE_JS));
-                let state = json!({"valid": true, "checked": false, "native_radio": false});
-                let value = json!(state.to_string()).to_string();
-                harness.reply(&check, json!({"result":{"type":"string","value":value}}));
+            let mut inputs = Vec::new();
+            let hover = matches!(
+                action,
+                PublicSettledAction::Hover | PublicSettledAction::HoverDialog
+            );
+            let types: &[&str] = if hover {
+                &["mouseMoved"]
+            } else {
+                &["mouseMoved", "mousePressed", "mouseReleased"]
+            };
+            for event_type in types {
+                let command = harness.next_command("Input.dispatchMouseEvent").await;
+                assert_eq!(command["params"]["type"], *event_type);
+                inputs.push(command);
             }
-
-            loop {
-                let command = harness.next_command_any().await;
-                let method = command["method"].as_str().unwrap();
-                if method == "Input.dispatchMouseEvent" {
-                    assert!(
-                        harness.events.receiver_count() >= 1,
-                        "pointer settlement must subscribe before input dispatch"
-                    );
-                    let event_type = command.pointer("/params/type").and_then(Value::as_str);
+            if hover {
+                assert!(tokio::time::timeout(Duration::from_millis(20), harness.next_command_any()).await.is_err());
+                harness.reply(&inputs.pop().unwrap(), json!({}));
+            }
+            let mut observe = harness.next_command("Runtime.callFunctionOn").await;
+            assert!(input_command_expression(&observe).unwrap().contains("this.pointer.observe("));
+            assert_eq!(observe["params"]["awaitPromise"], false);
+            assert_eq!(observe["params"]["objectId"], "public-action-serializer");
+            assert_eq!(observe["params"]["arguments"][1]["value"], hover);
+            if matches!(
+                action,
+                PublicSettledAction::CheckPending | PublicSettledAction::ClickPendingNavigation
+            ) {
+                harness.reply(&observe, json!({"result":{"value":{"pending":true}}}));
+                // Even if the release is acknowledged first, the move is still outstanding.
+                harness.reply(&inputs[2], json!({}));
+                harness.reply(&inputs[1], json!({}));
+                assert!(tokio::time::timeout(Duration::from_millis(20), harness.next_command_any()).await.is_err());
+                harness.reply(&inputs[0], json!({}));
+                let final_read = harness.next_command("Runtime.callFunctionOn").await;
+                assert_eq!(final_read["params"]["functionDeclaration"], observe["params"]["functionDeclaration"]);
+                assert_eq!(final_read["params"]["arguments"][0], observe["params"]["arguments"][0]);
+                assert_eq!(final_read["params"]["arguments"][1]["value"], true);
+                if matches!(action, PublicSettledAction::CheckPending) {
+                    harness.emit(json!({
+                        "sessionId":"page-session","method":"Page.frameRequestedNavigation",
+                        "params":{"frameId":"frame-main","disposition":"currentTab"}
+                    }));
+                    // A real check must still wait for the verdict and the checked state.
+                    assert!(tokio::time::timeout(
+                        Duration::from_millis(20), harness.next_command_any()
+                    ).await.is_err());
+                }
+                observe = final_read;
+            } else {
+                for command in inputs {
                     harness.reply(&command, json!({}));
-                    if matches!(action, PublicSettledAction::Hover)
-                        || event_type == Some("mouseReleased")
-                    {
-                        break;
-                    }
-                } else {
-                    panic!("unexpected action command: {command}");
                 }
             }
-            harness
-                .reply_next(
-                    "Runtime.evaluate",
-                    json!({ "result": { "type": "undefined" } }),
-                )
-                .await;
-            if matches!(action, PublicSettledAction::Check) {
-                let check = harness.next_command("Runtime.callFunctionOn").await;
-                assert_eq!(check["params"]["objectId"], "public-action-serializer");
-                assert!(check["params"]["functionDeclaration"].as_str().unwrap().contains(NATIVE_CHECKED_STATE_JS));
-                harness.reply(&check, json!({"result":{"type":"string","value":"true"}}));
+            match action {
+                PublicSettledAction::ClickPendingNavigation => harness.emit(json!({
+                    "sessionId":"page-session","method":"Network.requestWillBeSent",
+                    "params":{"frameId":"frame-main","type":"Document","loaderId":"next",
+                        "requestId":"next","request":{"url":"https://example.test/next"}}
+                })),
+                PublicSettledAction::HoverDialog => harness.emit(json!({
+                    "sessionId":"page-session","method":"Page.javascriptDialogOpening",
+                    "params":{"type":"alert","message":"waiting"}
+                })),
+                _ => {
+                    harness.reply(&observe, json!({"result":{"value":{"done":true,"checked":!hover}}}));
+                    return harness;
+                }
             }
+            // The action must finish without either the observer or its private cleanup reply.
+            let release = harness.next_command("Runtime.callFunctionOn").await;
+            assert!(input_command_expression(&release).unwrap().contains("this.pointer?.release("));
+            assert_eq!(release["params"]["arguments"][0], observe["params"]["arguments"][0]);
+            let id = observe["id"].as_u64().unwrap();
+            assert!(!harness.pending.lock().unwrap().contains_key(&id));
+            assert!(!harness.page.browser.client.outstanding.lock().unwrap().contains_key(&id));
+            let next = harness.next_command("Runtime.evaluate").await;
+            assert_ne!(next["id"], observe["id"]);
+            if hover {
+                harness.reply(&observe, json!({"result":{"value":{"blocked":"late"}}}));
+            }
+            harness.reply(&next, json!({"result":{"value":42}}));
+            harness
         });
 
         page.goto(
@@ -24842,18 +24998,55 @@ return this.dataset.mainWorldOverride === "observed";
         .expect("public goto prerequisite");
         match action {
             PublicSettledAction::Scroll => page.scroll_into_view("#target"),
-            PublicSettledAction::Hover => page.hover("#target"),
-            PublicSettledAction::Check => page.check("#target"),
+            PublicSettledAction::Hover | PublicSettledAction::HoverDialog => page.hover("#target"),
+            PublicSettledAction::ClickPendingNavigation => {
+                let mut options = actions::Options::default();
+                options.no_wait_after = true;
+                let target = actions::ActionTarget {
+                    compiled: compile_selector("#target", &[]).unwrap(),
+                    strict: true,
+                    handle: None,
+                };
+                let plan =
+                    actions::ActionPlan::new(target, "click", options, Duration::from_secs(1))
+                        .unwrap();
+                handle
+                    .block_on(actions::run(page.inner.clone(), plan, None))
+                    .map(|_| ())
+            }
+            PublicSettledAction::Check | PublicSettledAction::CheckPending => page.check("#target"),
         }
         .expect("public settled action");
+        if matches!(
+            action,
+            PublicSettledAction::ClickPendingNavigation | PublicSettledAction::HoverDialog
+        ) {
+            assert!(page.inner.input.try_lock().is_ok());
+            let next = handle
+                .block_on(page.inner.browser.client.send(
+                    "Runtime.evaluate",
+                    json!({"expression":"42"}),
+                    Some(&page.inner.session_id),
+                    Duration::from_secs(1),
+                ))
+                .unwrap();
+            assert_eq!(next["result"]["value"], 42);
+        }
+        let mut harness = handle.block_on(responder).unwrap();
+        if !matches!(action, PublicSettledAction::Scroll) {
+            assert!(harness.try_next_command_any().is_none());
+        }
     }
 
     #[test]
-    fn public_goto_then_scroll_hover_and_check_subscribe_before_dispatch() {
+    fn public_goto_then_scroll_hover_and_check_order_observation_after_input() {
         for action in [
             PublicSettledAction::Scroll,
             PublicSettledAction::Hover,
             PublicSettledAction::Check,
+            PublicSettledAction::CheckPending,
+            PublicSettledAction::ClickPendingNavigation,
+            PublicSettledAction::HoverDialog,
         ] {
             run_public_settled_action(action);
         }
@@ -31367,6 +31560,9 @@ impl CdpEventLog {
                 let Some(session) = event["sessionId"].as_str() else {
                     return true;
                 };
+                if let Ok(docs) = self.documents.page(session) {
+                    docs.auto_dialog_open = false;
+                }
                 if self
                     .active_dialogs
                     .get(session)
@@ -31376,6 +31572,7 @@ impl CdpEventLog {
                 }
             }
             "Page.lifecycleEvent"
+            | "Page.javascriptDialogOpening"
             | "Page.frameRequestedNavigation"
             | "Page.frameAttached"
             | "Page.frameDetached"
@@ -31434,6 +31631,8 @@ impl CdpEventLog {
                                     .await;
                             });
                         }
+                        // Auto-handled dialogs block evaluation but never enter active_dialogs.
+                        docs.auto_dialog_open = true;
                         event["__rustwright_auto_dialog"] = json!(true);
                     } else if docs.popup && !docs.first_document {
                         event["__rustwright_before_commit"] = json!(true);
@@ -33057,93 +33256,6 @@ impl CdpClient {
             Err(_) => Err(RwError::Timeout(timeout.as_millis() as u64)),
         }
     }
-
-    async fn send_batch_raw_params_json(
-        &self,
-        method: &str,
-        params_json_list: Vec<String>,
-        session_id: Option<&str>,
-        timeout: Duration,
-    ) -> RwResult<Vec<Value>> {
-        let method_json = serde_json::to_string(method)?;
-        let session_id_json = match session_id {
-            Some(session_id) => Some(serde_json::to_string(session_id)?),
-            None => None,
-        };
-        let retention_gate = self.retention_gate();
-        let retention_guard = retention_gate
-            .lock_for_write()
-            .ok_or(RwError::Disconnected)?;
-        if !self.is_connected() {
-            return Err(RwError::Disconnected);
-        }
-        let mut receivers = Vec::with_capacity(params_json_list.len());
-        for params_json in params_json_list {
-            let id = next_command_id(&self.next_id);
-            let (tx, rx) = oneshot::channel();
-            self.pending.lock().unwrap().insert(id, (tx, None));
-            self.outstanding.lock().unwrap().insert(
-                id,
-                CdpOutstandingCommand {
-                    tree_cursor: 0,
-                    reply_cursor: None,
-                    id,
-                    method: method.to_string(),
-                    session_id: session_id.map(ToString::to_string),
-                    started_at: Instant::now(),
-                    write_state: Arc::new(CdpWriteState::new()),
-                },
-            );
-            let pending_guard = PendingCommandGuard::new(
-                id,
-                &self.pending,
-                &self.outstanding,
-                &self.traffic_log,
-                &retention_gate,
-            );
-
-            let payload = if let Some(session_id_json) = &session_id_json {
-                format!(
-                    "{{\"id\":{id},\"method\":{method_json},\"params\":{params_json},\"sessionId\":{session_id_json}}}"
-                )
-            } else {
-                format!("{{\"id\":{id},\"method\":{method_json},\"params\":{params_json}}}")
-            };
-
-            if self
-                .write_tx
-                .send(CdpOutgoing::Text {
-                    payload,
-                    tracker: None,
-                    diagnostic_id: Some(id),
-                })
-                .is_err()
-            {
-                drop(retention_guard);
-                self.mark_closed();
-                return Err(RwError::Disconnected);
-            }
-            self.record_sent_command(method);
-            receivers.push((id, rx, pending_guard));
-        }
-        drop(retention_guard);
-
-        let mut results = Vec::with_capacity(receivers.len());
-        for (_id, rx, _pending_guard) in receivers {
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(result)) => results.push(result.map_err(|error| match error {
-                    RwError::Message(message) => RwError::Cdp {
-                        method: method.to_string(),
-                        message,
-                    },
-                    other => other,
-                })?),
-                Ok(Err(_)) => return Err(RwError::Disconnected),
-                Err(_) => return Err(RwError::Timeout(timeout.as_millis() as u64)),
-            }
-        }
-        Ok(results)
-    }
 }
 
 /// Waits just long enough to classify a command whose reply never arrived.
@@ -34213,6 +34325,7 @@ struct PageInner {
     iframe_setup_tasks: IframeSetupTaskRegistry,
     console_records: Mutex<ConsoleRecordStore>,
     network_interest: AtomicBool,
+    locator_handler_interest: AtomicBool,
     console_capture: ConsoleCaptureState,
     console_replay_until_event_cursor: Mutex<HashMap<String, u64>>,
     observation_event_cursor: AtomicU64,
@@ -34221,7 +34334,7 @@ struct PageInner {
     background_override_active: Arc<AtomicBool>,
     screenshot_lock: Arc<tokio::sync::Mutex<()>>,
     native_viewport: Mutex<Option<(u32, u32)>>,
-    mouse_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
+    input: Arc<tokio::sync::Mutex<actions::InputState>>,
     fill_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
     default_timeouts: Mutex<DefaultTimeoutRegister>,
     lifecycle: Arc<CloseLifecycle>,
@@ -38565,30 +38678,6 @@ struct HitTestedLocatorPoint {
     rect: ActionabilityRect,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum PhysicalPointerAction {
-    Click {
-        click_count: i64,
-        name: &'static str,
-    },
-    Drag,
-    Hover,
-}
-
-impl PhysicalPointerAction {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Click { name, .. } => name,
-            Self::Drag => "drag",
-            Self::Hover => "hover",
-        }
-    }
-
-    fn requires_enabled(self) -> bool {
-        !matches!(self, Self::Hover)
-    }
-}
-
 fn actionability_probe_body(
     strict: bool,
     position_x: Option<f64>,
@@ -38741,6 +38830,7 @@ async fn dispatch_mouse_click_sequence_in_session(
     initial_buttons: i64,
     modifiers: i64,
     deadline: OperationDeadline,
+    mut queued: Option<oneshot::Sender<()>>,
 ) -> RwResult<()> {
     let steps = step_count.max(1);
     let move_payload = |index: u32| {
@@ -38771,11 +38861,10 @@ async fn dispatch_mouse_click_sequence_in_session(
             modifiers,
         )
     };
-    // A click with no delay sends its last move with the presses and releases as
-    // one batch. Each earlier move keeps its own round trip: the renderer can
-    // merge moves that arrive together, and then the page gets fewer move events.
+    // Chromium can coalesce moves. Complete every requested step before pressing.
     let has_delay = delay_ms > 0.0;
-    for index in 1..=steps - u32::from(!has_delay) {
+    let batch_move = !has_delay && steps == 1;
+    for index in 1..=steps - u32::from(batch_move) {
         client
             .send(
                 "Input.dispatchMouseEvent",
@@ -38789,9 +38878,10 @@ async fn dispatch_mouse_click_sequence_in_session(
         return dispatch_mouse_click_batch_in_session(
             client,
             session_id,
-            move_payload(steps),
+            batch_move.then(|| move_payload(steps)),
             (1..=click_count.max(0)).map(|count| (press_payload(count), release_payload(count))),
             deadline,
+            queued,
         )
         .await;
     }
@@ -38820,16 +38910,29 @@ async fn dispatch_mouse_click_sequence_in_session(
         } else {
             Ok(())
         };
-        let release_result = client
-            .send(
-                "Input.dispatchMouseEvent",
-                release_payload(count),
-                Some(session_id),
-                RELEASE_CLEANUP_TIMEOUT,
-            )
-            .await
-            .map(|_| ());
+        let release_timeout = if press_result.is_ok() && delay_result.is_ok() {
+            deadline.remaining().unwrap_or(RELEASE_CLEANUP_TIMEOUT)
+        } else {
+            RELEASE_CLEANUP_TIMEOUT
+        };
+        let release_result = match client.enqueue(
+            "Input.dispatchMouseEvent",
+            release_payload(count),
+            Some(session_id),
+            release_timeout,
+        ) {
+            Ok(release) => {
+                if count == click_count {
+                    if let Some(queued) = queued.take() {
+                        let _ = queued.send(());
+                    }
+                }
+                release.wait().await.map(|_| ())
+            }
+            Err(error) => Err(error),
+        };
         committed_click_dispatch_result(press_result, delay_result, release_result)?;
+        deadline.remaining()?;
         if count < click_count {
             tokio::time::timeout(deadline.remaining()?, tokio::time::sleep(delay))
                 .await
@@ -38841,7 +38944,7 @@ async fn dispatch_mouse_click_sequence_in_session(
     Ok(())
 }
 
-/// Sends the last move of a click and each press and release as one batch.
+/// Sends the optional single move and each press and release as one batch.
 ///
 /// The engine writes the events in order and then waits for the answers. The
 /// browser dispatches the input of one session in the order of arrival. So the
@@ -38853,14 +38956,15 @@ async fn dispatch_mouse_click_sequence_in_session(
 /// when the move or a press gets no answer before the deadline, the click can
 /// still reach the page later, as it can after a press with no answer in a
 /// click that sends one command at a time. Each press has its release. The
-/// engine waits for the answer to a release only when its press succeeded, and
-/// that wait has its own time budget.
+/// engine waits for the answer to a release only when its press succeeded.
+/// That wait uses the original deadline.
 async fn dispatch_mouse_click_batch_in_session(
     client: &CdpClient,
     session_id: &str,
-    last_move: Value,
+    last_move: Option<Value>,
     clicks: impl Iterator<Item = (Value, Value)>,
     deadline: OperationDeadline,
+    queued: Option<oneshot::Sender<()>>,
 ) -> RwResult<()> {
     let remaining = deadline.remaining()?;
     let enqueue = |payload: Value, timeout: Duration| {
@@ -38871,29 +38975,43 @@ async fn dispatch_mouse_click_batch_in_session(
             timeout,
         )
     };
-    let last_move = enqueue(last_move, remaining)?;
+    let last_move = last_move
+        .map(|payload| enqueue(payload, remaining))
+        .transpose()?;
     let mut answers = Vec::new();
     for (press, release) in clicks {
         let press = enqueue(press, remaining)?;
-        let release = enqueue(release, RELEASE_CLEANUP_TIMEOUT)?;
+        let release = enqueue(release, remaining)?;
         answers.push(async move {
             let press_result = press.wait().await;
             let release_result = if press_result.is_ok() {
-                release.wait().await.map(|_| ())
+                release
+                    .wait_with_deadline(Some(deadline.at))
+                    .await
+                    .map(|_| ())
             } else {
                 Ok(())
             };
             (press_result, release_result)
         });
     }
-    // The time limit of a written command starts with the wait for its answer. The
-    // waits for the move and for each press start here. The wait for a release
-    // starts when its press has a result.
-    let (move_result, click_results) =
-        tokio::join!(last_move.wait(), futures_util::future::join_all(answers));
+    if let Some(queued) = queued {
+        let _ = queued.send(());
+    }
+    // Each release is already queued, even if its press never gets an answer.
+    let (move_result, click_results) = tokio::join!(
+        async {
+            if let Some(command) = last_move {
+                command.wait().await?;
+            }
+            Ok::<(), RwError>(())
+        },
+        futures_util::future::join_all(answers)
+    );
     move_result?;
     for (press_result, release_result) in click_results {
-        committed_click_dispatch_result(press_result, Ok(()), release_result)?;
+        press_result?;
+        release_result?;
     }
     Ok(())
 }
@@ -38905,13 +39023,13 @@ fn committed_click_dispatch_result(
     delay_result: RwResult<()>,
     release_result: RwResult<()>,
 ) -> RwResult<()> {
-    if let Err(error) = release_result {
-        eprintln!(
-            "rustwright: mouse release cleanup received no confirmation after committed click: {error}"
-        );
-    }
     press_result?;
-    delay_result
+    delay_result?;
+    match release_result {
+        // Cleanup has a separate budget. The owning action enforces its own deadline.
+        Err(RwError::Timeout(_)) => Ok(()),
+        other => other,
+    }
 }
 
 #[derive(Debug)]
@@ -39173,11 +39291,10 @@ async fn wait_for_actionable_locator_point(
     position_y: Option<f64>,
     timeout: Duration,
     strict: bool,
-    action: PhysicalPointerAction,
     deadline: OperationDeadline,
 ) -> RwResult<ResolvedLocatorPoint> {
     let mut last_state = None;
-    let requires_enabled = action.requires_enabled();
+    let requires_enabled = true;
 
     loop {
         if tokio::time::Instant::now() >= deadline.at {
@@ -39222,7 +39339,7 @@ async fn wait_for_actionable_locator_point(
         if state.strict_violation {
             return Err(RwError::AmbiguousLocator {
                 count: state.count as u64,
-                action: action.name().into(),
+                action: "drag".into(),
             });
         }
 
@@ -39257,7 +39374,7 @@ async fn wait_for_actionable_locator_point(
                 position_y,
                 hit_tested,
                 strict,
-                action.name(),
+                "drag",
                 deadline,
             )
             .await
@@ -39287,95 +39404,6 @@ async fn wait_for_actionable_locator_point(
     }
 }
 
-async fn dispatch_actionable_pointer_action(
-    page: &Arc<PageInner>,
-    resolved: &ResolvedLocatorPoint,
-    action: PhysicalPointerAction,
-    deadline: OperationDeadline,
-) -> RwResult<()> {
-    let mut events = page.browser.client.subscribe();
-    match action {
-        PhysicalPointerAction::Click { click_count, .. } => {
-            dispatch_mouse_click_sequence_in_session(
-                &page.browser.client,
-                &resolved.session_id,
-                resolved.x,
-                resolved.y,
-                resolved.x,
-                resolved.y,
-                1,
-                "left",
-                1,
-                click_count,
-                0.0,
-                0,
-                0,
-                deadline,
-            )
-            .await?;
-        }
-        PhysicalPointerAction::Drag => {
-            return Err(RwError::Message(
-                "drag requires both a source and target locator".to_string(),
-            ));
-        }
-        PhysicalPointerAction::Hover => {
-            dispatch_mouse_move_sequence_in_session(
-                &page.browser.client,
-                &resolved.session_id,
-                0.0,
-                0.0,
-                resolved.x,
-                resolved.y,
-                1,
-                0,
-                0,
-                deadline,
-            )
-            .await?;
-        }
-    }
-    settle_after_pointer_action(page, &resolved.session_id, &mut events, deadline).await
-}
-
-async fn page_pointer_actionable_async(
-    page: Arc<PageInner>,
-    locator_json: String,
-    index: usize,
-    timeout: Duration,
-    strict: bool,
-    action: PhysicalPointerAction,
-    cancel: Option<CancelToken>,
-) -> RwResult<()> {
-    let deadline = OperationDeadline::new(timeout);
-    let resolved = cancelable(
-        cancel.clone(),
-        wait_for_actionable_locator_point(
-            Arc::clone(&page),
-            &locator_json,
-            index,
-            None,
-            None,
-            timeout,
-            strict,
-            action,
-            deadline,
-        ),
-    )
-    .await?;
-
-    // Cancellation is intentionally observed only before this handoff. Once
-    // actionability resolves, the physical action is committed: dispatch and
-    // its ordering settlement are owned by this future. Late cancellation is
-    // persistent for later operations but cannot make this action return
-    // Cancelled for an accepted press.
-    dispatch_committed_physical_action(
-        cancel.as_ref(),
-        dispatch_actionable_pointer_action(&page, &resolved, action, deadline),
-    )
-    .await
-}
-
 async fn page_drag_and_drop_actionable_async(
     page: Arc<PageInner>,
     start_selector: &str,
@@ -39386,7 +39414,6 @@ async fn page_drag_and_drop_actionable_async(
     let start_locator_json = compile_selector(start_selector, &[])?;
     let end_locator_json = compile_selector(end_selector, &[])?;
     let deadline = OperationDeadline::new(timeout);
-    let action = PhysicalPointerAction::Drag;
     let (start, end) = cancelable(cancel.clone(), async {
         let start = wait_for_actionable_locator_point(
             Arc::clone(&page),
@@ -39396,7 +39423,6 @@ async fn page_drag_and_drop_actionable_async(
             None,
             timeout,
             true,
-            action,
             deadline,
         )
         .await
@@ -39409,7 +39435,6 @@ async fn page_drag_and_drop_actionable_async(
             None,
             timeout,
             true,
-            action,
             deadline,
         )
         .await
@@ -39423,6 +39448,8 @@ async fn page_drag_and_drop_actionable_async(
     })
     .await?;
 
+    let mut input = cancelable(cancel.clone(), page.lock_input(deadline)).await?;
+    input.reconcile(&page, deadline).await?;
     // Both endpoints and the physical input sequence share one deadline.
     // Cancellation is too late once this owned mouse phase commits: the helper
     // disables drag interception and releases the button on every exit.
@@ -39436,123 +39463,11 @@ async fn page_drag_and_drop_actionable_async(
             start.y,
             end.x,
             end.y,
-            0,
+            &mut input,
             deadline,
         )
         .await?;
         settle_after_pointer_action(&page, &start.session_id, &mut events, deadline).await
-    })
-    .await
-}
-
-async fn page_set_checked_actionable_async(
-    page: Arc<PageInner>,
-    locator_json: String,
-    timeout: Duration,
-    strict: bool,
-    checked: bool,
-    cancel: Option<CancelToken>,
-) -> RwResult<()> {
-    let deadline = OperationDeadline::new(timeout);
-    let action = PhysicalPointerAction::Click {
-        click_count: 1,
-        name: if checked { "check" } else { "uncheck" },
-    };
-    let prepare = || async {
-        let resolved = wait_for_actionable_locator_point(
-            Arc::clone(&page),
-            &locator_json,
-            0,
-            None,
-            None,
-            timeout,
-            strict,
-            action,
-            deadline,
-        )
-        .await?;
-        let state = evaluate_resolved_locator_body(
-            EvaluationKind::EngineRead,
-            &page,
-            &resolved,
-            &format!("return JSON.stringify({NATIVE_CHECKED_STATE_JS});"),
-            deadline,
-        )
-        .await?;
-        let encoded = state
-            .as_str()
-            .ok_or_else(|| RwError::Message("invalid checked state".to_string()))?;
-        let state = serde_json::from_str::<Value>(encoded)?;
-        if !state.get("valid").and_then(Value::as_bool).unwrap_or(false) {
-            return Err(RwError::Message(
-                "element is not a checkbox, radio button, or checked ARIA control".to_string(),
-            ));
-        }
-        let current = state
-            .get("checked")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if current == checked {
-            return Ok(None);
-        }
-        if !checked
-            && state
-                .get("native_radio")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        {
-            return Err(RwError::Message(
-                "radio buttons cannot be unchecked directly".to_string(),
-            ));
-        }
-        Ok(Some(resolved))
-    };
-    let resolved = cancelable(
-        cancel.clone(),
-        run_evaluation(&page, EvaluationKind::EngineRead, deadline, prepare),
-    )
-    .await?;
-    let Some(resolved) = resolved else {
-        return Ok(());
-    };
-
-    // As with click/double-click, cancellation is too late after preparation:
-    // the native click, release cleanup, settlement, and state verification
-    // complete as one owned phase.
-    dispatch_committed_physical_action(cancel.as_ref(), async {
-        dispatch_actionable_pointer_action(&page, &resolved, action, deadline).await?;
-        let body = format!("return {NATIVE_CHECKED_STATE_JS}.checked;");
-        let updated = match evaluate_resolved_locator_body(
-            EvaluationKind::EngineRead,
-            &page,
-            &resolved,
-            &body,
-            deadline,
-        )
-        .await
-        {
-            Err(RwError::ExecutionContextDestroyed) => {
-                let (value, _) = evaluate_locator_action_with_deadline(
-                    EvaluationKind::EngineRead,
-                    &page,
-                    &locator_json,
-                    0,
-                    &body,
-                    deadline,
-                )
-                .await?;
-                serde_json::from_str::<Value>(&value)?
-            }
-            result => result?,
-        }
-        .as_bool()
-        .unwrap_or(false);
-        if updated != checked {
-            return Err(RwError::Message(
-                "native click did not change the checked state".to_string(),
-            ));
-        }
-        Ok(())
     })
     .await
 }
@@ -39601,6 +39516,7 @@ async fn run_drag_with_cleanup<Start, Complete, Completion>(
     pointer_session_id: &str,
     release_x: f64,
     release_y: f64,
+    release_buttons: i64,
     modifiers: i64,
     start: Start,
     complete: Complete,
@@ -39635,7 +39551,7 @@ where
                     release_x,
                     release_y,
                     "left",
-                    0,
+                    release_buttons,
                     1,
                     modifiers,
                 ),
@@ -39663,94 +39579,41 @@ async fn dispatch_physical_drag_sequence_in_session(
     start_y: f64,
     target_x: f64,
     target_y: f64,
-    modifiers: i64,
+    input: &mut actions::InputState,
     deadline: OperationDeadline,
 ) -> RwResult<()> {
-    run_drag_with_cleanup(
+    let modifiers = input.modifiers;
+    let release_buttons = input.buttons & !1;
+    let drag = async {
+        input
+            .begin_drag(client, pointer_session_id, [start_x, start_y], deadline)
+            .await?;
+        input
+            .move_to(
+                client,
+                pointer_session_id,
+                [target_x, target_y],
+                PHYSICAL_DRAG_STEPS,
+                modifiers,
+                deadline,
+            )
+            .await?;
+        Ok(DragOutcome::NoInterceptedDrop)
+    };
+    let result = run_drag_with_cleanup(
         client,
         interception_session_id,
         pointer_session_id,
         target_x,
         target_y,
+        release_buttons,
         modifiers,
         async { Ok(None) },
-        |_| async {
-            dispatch_mouse_move_sequence_in_session(
-                client,
-                pointer_session_id,
-                0.0,
-                0.0,
-                start_x,
-                start_y,
-                1,
-                0,
-                modifiers,
-                deadline,
-            )
-            .await?;
-            let mut press =
-                mouse_event_payload("mousePressed", start_x, start_y, "left", 1, 1, modifiers);
-            press["force"] = json!(0.5);
-            client
-                .send(
-                    "Input.dispatchMouseEvent",
-                    press,
-                    Some(pointer_session_id),
-                    deadline.remaining()?,
-                )
-                .await?;
-            dispatch_mouse_move_sequence_in_session(
-                client,
-                pointer_session_id,
-                start_x,
-                start_y,
-                target_x,
-                target_y,
-                PHYSICAL_DRAG_STEPS,
-                1,
-                modifiers,
-                deadline,
-            )
-            .await?;
-            Ok(DragOutcome::NoInterceptedDrop)
-        },
+        |_| drag,
     )
-    .await
-}
-
-async fn dispatch_mouse_move_sequence_in_session(
-    client: &CdpClient,
-    session_id: &str,
-    start_x: f64,
-    start_y: f64,
-    target_x: f64,
-    target_y: f64,
-    step_count: u32,
-    buttons: i64,
-    modifiers: i64,
-    deadline: OperationDeadline,
-) -> RwResult<()> {
-    let steps = step_count.max(1);
-    for index in 1..=steps {
-        let fraction = index as f64 / steps as f64;
-        let x = start_x + (target_x - start_x) * fraction;
-        let y = start_y + (target_y - start_y) * fraction;
-        let move_button = if buttons == 0 { "none" } else { "left" };
-        let mut payload =
-            mouse_event_payload("mouseMoved", x, y, move_button, buttons, 0, modifiers);
-        if buttons != 0 {
-            payload["force"] = json!(0.5);
-        }
-        client
-            .send(
-                "Input.dispatchMouseEvent",
-                payload,
-                Some(session_id),
-                deadline.remaining()?,
-            )
-            .await?;
-    }
-    Ok(())
+    .await;
+    input.finish_drag(target_x, target_y);
+    result
 }
 
 async fn pointer_action_ordering_barrier(
@@ -41175,14 +41038,14 @@ async fn send_serialized_evaluate(
     };
     let enqueue =
         |source: &str, args: Value, value: bool, timeout, state: Option<&Arc<CdpWriteState>>| {
-            let params = json!({
+            let mut params = json!({
                 "objectId": serializer_object_id,
                 "functionDeclaration": source,
-                "arguments": args,
                 "awaitPromise": await_promise,
                 "returnByValue": value,
                 "userGesture": true
             });
+            params["arguments"] = args;
             client.enqueue_with_state(
                 "Runtime.callFunctionOn",
                 params,
@@ -43540,20 +43403,21 @@ async fn describe_frame_owner(
     let Some(object_id) = remote.get("objectId").and_then(Value::as_str) else {
         return Ok(None);
     };
-    let described = client
-        .send(
+    let (described, accessible) = tokio::join!(
+        biased;
+        client.send(
             "DOM.describeNode",
             json!({ "objectId": object_id, "depth": 0 }),
             Some(session_id),
             deadline.remaining()?,
-        )
-        .await?;
-    let frame_id = described
+        ),
+        frame_owner_same_origin(client, session_id, object_id, deadline, visibility)
+    );
+    let frame_id = described?
         .pointer("/node/frameId")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let same_origin_accessible =
-        frame_owner_same_origin(client, session_id, object_id, deadline, visibility).await?;
+    let same_origin_accessible = accessible?;
     Ok(Some(FrameOwnerResolution {
         frame_id,
         same_origin_accessible,
@@ -45048,17 +44912,6 @@ async fn element_handle_wait_for_selector_async(
     wait_for_selector_result(&json, timeout)
 }
 
-fn native_action_body(template: &str) -> String {
-    template
-        .replace("__SCROLL__", "true")
-        .replace("__SCROLL_BEHAVIOR__", "auto")
-        .replace("__PROBE_RECT__", LOCATOR_PROBE_RECT)
-        .replace("__STABLE__", "true")
-        .replace("__RECEIVES_EVENTS__", "true")
-        .replace("__STABLE_POSITION_REQUIRED__", "true")
-        .replace("__ACTION_POSITION__", "null")
-}
-
 fn native_fill_body(value: &str, strict: bool, forced: bool) -> RwResult<LocatorFillScript> {
     locator_fill_body(value, strict, forced)
 }
@@ -45202,174 +45055,12 @@ fn strict_violation_error(info: &Value, strict: bool, action: &str) -> Option<Rw
     })
 }
 
-fn actionability_state_succeeds(info: &Value) -> bool {
-    [
-        "attached",
-        "visible",
-        "enabled",
-        "receives_events",
-        "stable",
-    ]
-    .into_iter()
-    .all(|field| info.get(field).and_then(Value::as_bool).unwrap_or(false))
-}
-
-fn click_point_from_state(info: &Value) -> Option<(f64, f64)> {
-    let rect = info.get("rect")?;
-    let x = rect.get("x")?.as_f64()?;
-    let y = rect.get("y")?.as_f64()?;
-    let width = rect.get("width")?.as_f64()?;
-    let height = rect.get("height")?.as_f64()?;
-    (width > 0.0 && height > 0.0).then_some((x + width / 2.0, y + height / 2.0))
-}
-
+#[cfg(any(feature = "python", test))]
 fn frame_owner_specs_for_point_translation(spec: &Value) -> Vec<Value> {
     let chain = leading_frame_chain(spec);
     (1..=chain.len())
         .map(|end| frame_owner_spec_for_chain(&chain[..end]))
         .collect()
-}
-
-fn accumulate_frame_offset(offset: &mut (f64, f64), value: &Value) -> bool {
-    let Some(owner_x) = value.get("x").and_then(Value::as_f64) else {
-        return false;
-    };
-    let Some(owner_y) = value.get("y").and_then(Value::as_f64) else {
-        return false;
-    };
-    offset.0 += owner_x;
-    offset.1 += owner_y;
-    true
-}
-
-async fn frame_viewport_offset_for_page(
-    page: Arc<PageInner>,
-    locator_json: &str,
-    deadline: Instant,
-) -> RwResult<(f64, f64)> {
-    let spec = selector::lowered(locator_json)?;
-    let owner_specs = frame_owner_specs_for_point_translation(&spec);
-    let mut offset = (0.0, 0.0);
-    for owner_spec in owner_specs {
-        let timeout = deadline.saturating_duration_since(Instant::now());
-        if timeout.is_zero() {
-            return Err(RwError::Timeout(0));
-        }
-        let json = evaluate_locator_for_page(
-            EvaluationKind::EngineRead,
-            Arc::clone(&page),
-            owner_spec.to_string(),
-            0,
-            r#"
-if (!el) return null;
-const rect = el.getBoundingClientRect();
-return {
-  x: rect.x + (Number(el.clientLeft) || 0),
-  y: rect.y + (Number(el.clientTop) || 0)
-};
-"#
-            .to_string(),
-            timeout,
-        )
-        .await?;
-        let value = decode_runtime_serialized_value(serde_json::from_str::<Value>(&json)?);
-        if !accumulate_frame_offset(&mut offset, &value) {
-            return Ok(offset);
-        }
-    }
-    Ok(offset)
-}
-
-async fn page_click_actionable_wait_async(
-    page: Arc<PageInner>,
-    locator_json: String,
-    index: usize,
-    timeout_ms: Option<f64>,
-    strict: bool,
-) -> RwResult<(f64, f64, f64)> {
-    let timeout_ms = Some(sanitize_action_timeout_ms(timeout_ms, true));
-    let deadline = action_deadline(action_timeout_duration(timeout_ms, true));
-    let body = native_action_body(LOCATOR_TARGET_STATE_TEMPLATE);
-    let mut last_info = json!({ "count": 0 });
-    let mut last_info_json = last_info.to_string();
-    let actionable_info = loop {
-        ensure_native_action_owner_available(&page, "click")?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let command_timeout = action_poll_timeout(timeout_ms, true, remaining);
-        let evaluation = evaluate_locator_for_page(
-            EvaluationKind::EngineRead,
-            Arc::clone(&page),
-            locator_json.clone(),
-            index,
-            body.clone(),
-            command_timeout,
-        )
-        .await;
-        let json = match evaluation {
-            Ok(json) => json,
-            Err(RwError::Timeout(_)) => {
-                ensure_native_action_owner_available(&page, "click")?;
-                if Instant::now() >= deadline {
-                    return Err(ActionTimeoutError::from_attempt_raw_json(
-                        "actionable",
-                        "click",
-                        last_info_json,
-                        &last_info,
-                        None,
-                        FillAttemptEvidence::Resolve,
-                    )
-                    .into());
-                }
-                tokio::time::sleep(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(20)),
-                )
-                .await;
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let info = decode_runtime_serialized_value(serde_json::from_str::<Value>(&json)?);
-        if let Some(error) = strict_violation_error(&info, strict, "click") {
-            return Err(error);
-        }
-        if actionability_state_succeeds(&info) {
-            break info;
-        }
-        if Instant::now() >= deadline {
-            return Err(ActionTimeoutError::from_attempt_raw_json(
-                "actionable",
-                "click",
-                json,
-                &info,
-                None,
-                FillAttemptEvidence::Resolve,
-            )
-            .into());
-        }
-        last_info = info;
-        last_info_json = json;
-        tokio::time::sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(20)),
-        )
-        .await;
-    };
-
-    let (local_x, local_y) = click_point_from_state(&actionable_info)
-        .ok_or_else(|| RwError::Message("Locator.click: No element matches locator".to_string()))?;
-    ensure_native_action_owner_available(&page, "click")?;
-    let (offset_x, offset_y) =
-        frame_viewport_offset_for_page(Arc::clone(&page), &locator_json, deadline).await?;
-    let target_x = local_x + offset_x;
-    let target_y = local_y + offset_y;
-    let remaining_ms = deadline
-        .saturating_duration_since(Instant::now())
-        .as_secs_f64()
-        * 1_000.0;
-    Ok((target_x, target_y, remaining_ms))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45420,9 +45111,15 @@ fn classify_fill_attempt(result: &Value, action: &str) -> RwResult<FillAttempt> 
 
 type ActionPollHook = Arc<dyn Fn(Duration) -> RwResult<()> + Send + Sync>;
 
+impl PageInner {
+    fn locator_handler_hook<'a, T>(&self, hook: &'a Option<T>) -> Option<&'a T> {
+        hook.as_ref()
+            .filter(|_| self.locator_handler_interest.load(Ordering::Acquire))
+    }
+}
+
 #[cfg(feature = "python")]
 fn python_action_poll_hook(callback: Py<PyAny>) -> ActionPollHook {
-    let callback = Arc::new(callback);
     Arc::new(move |remaining| {
         Python::attach(|py| {
             callback
@@ -45434,7 +45131,7 @@ fn python_action_poll_hook(callback: Py<PyAny>) -> ActionPollHook {
     })
 }
 
-async fn run_action_poll_hook(hook: &Option<ActionPollHook>, remaining: Duration) -> RwResult<()> {
+async fn run_action_poll_hook(hook: Option<&ActionPollHook>, remaining: Duration) -> RwResult<()> {
     let Some(hook) = hook else {
         return Ok(());
     };
@@ -45465,7 +45162,7 @@ async fn page_fill_actionable_async(
         strict,
         action,
         fill_script,
-        on_poll,
+        if forced { None } else { on_poll },
     )
     .await
 }
@@ -45493,7 +45190,9 @@ async fn page_fill_actionable_with_script_async(
         FillGuardDropCleanup::new(Arc::clone(&page), fill_script.guard_key.clone());
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if let Err(error) = run_action_poll_hook(&on_poll, remaining).await {
+        if let Err(error) =
+            run_action_poll_hook(page.locator_handler_hook(&on_poll), remaining).await
+        {
             let _ = cleanup_retained_fill_guard(
                 Arc::clone(&page),
                 &locator_json,
@@ -45980,177 +45679,6 @@ async fn page_close_async(
     .await
 }
 
-async fn dispatch_mouse_click_sequence_locked_async(
-    page: Arc<PageInner>,
-    start_x: f64,
-    start_y: f64,
-    target_x: f64,
-    target_y: f64,
-    step_count: u32,
-    button: String,
-    button_mask: i64,
-    click_count: i64,
-    delay_after_press: f64,
-    initial_buttons: i64,
-    modifiers: i64,
-    timeout: Duration,
-) -> RwResult<()> {
-    let client = Arc::clone(&page.browser.client);
-    let session_id = page.session_id.clone();
-    let steps = step_count.max(1);
-    if delay_after_press == 0.0 {
-        let events = mouse_click_batch_json(
-            start_x,
-            start_y,
-            target_x,
-            target_y,
-            steps,
-            button.as_str(),
-            button_mask,
-            click_count,
-            initial_buttons,
-            modifiers,
-        )?;
-        client
-            .send_batch_raw_params_json(
-                "Input.dispatchMouseEvent",
-                events,
-                Some(&session_id),
-                timeout,
-            )
-            .await?;
-        return Ok(());
-    }
-
-    for index in 1..=steps {
-        let fraction = index as f64 / steps as f64;
-        let x = start_x + (target_x - start_x) * fraction;
-        let y = start_y + (target_y - start_y) * fraction;
-        client
-            .send(
-                "Input.dispatchMouseEvent",
-                mouse_event_payload("mouseMoved", x, y, "none", initial_buttons, 0, modifiers),
-                Some(&session_id),
-                timeout,
-            )
-            .await?;
-    }
-
-    if click_count > 0 {
-        for count in 1..=click_count {
-            client
-                .send(
-                    "Input.dispatchMouseEvent",
-                    mouse_event_payload(
-                        "mousePressed",
-                        target_x,
-                        target_y,
-                        button.as_str(),
-                        initial_buttons | button_mask,
-                        count,
-                        modifiers,
-                    ),
-                    Some(&session_id),
-                    timeout,
-                )
-                .await?;
-            if delay_after_press > 0.0 {
-                tokio::time::sleep(Duration::from_secs_f64(delay_after_press / 1_000.0)).await;
-            }
-
-            client
-                .send(
-                    "Input.dispatchMouseEvent",
-                    mouse_event_payload(
-                        "mouseReleased",
-                        target_x,
-                        target_y,
-                        button.as_str(),
-                        initial_buttons & !button_mask,
-                        count,
-                        modifiers,
-                    ),
-                    Some(&session_id),
-                    timeout,
-                )
-                .await?;
-            if count < click_count && delay_after_press > 0.0 {
-                tokio::time::sleep(Duration::from_secs_f64(delay_after_press / 1_000.0)).await;
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn dispatch_mouse_click_sequence_async(
-    page: Arc<PageInner>,
-    start_x: f64,
-    start_y: f64,
-    target_x: f64,
-    target_y: f64,
-    step_count: u32,
-    button: String,
-    button_mask: i64,
-    click_count: i64,
-    delay_after_press: f64,
-    initial_buttons: i64,
-    modifiers: i64,
-    timeout: Duration,
-) -> RwResult<()> {
-    let _dispatch_guard = page.mouse_dispatch_lock.lock().await;
-    dispatch_mouse_click_sequence_locked_async(
-        Arc::clone(&page),
-        start_x,
-        start_y,
-        target_x,
-        target_y,
-        step_count,
-        button,
-        button_mask,
-        click_count,
-        delay_after_press,
-        initial_buttons,
-        modifiers,
-        timeout,
-    )
-    .await
-}
-
-async fn dispatch_mouse_click_async(
-    page: Arc<PageInner>,
-    target_x: f64,
-    target_y: f64,
-    start_x: f64,
-    start_y: f64,
-    initial_buttons: i64,
-    modifiers: i64,
-    remaining_ms: f64,
-) -> RwResult<()> {
-    let remaining = action_timeout_duration(Some(remaining_ms), false);
-    let deadline = action_deadline(remaining);
-    let _dispatch_guard = tokio::time::timeout(remaining, page.mouse_dispatch_lock.lock())
-        .await
-        .map_err(|_| RwError::Timeout(remaining.as_millis() as u64))?;
-    ensure_native_action_owner_available(&page, "click")?;
-    let timeout = deadline.saturating_duration_since(Instant::now());
-    dispatch_mouse_click_sequence_locked_async(
-        Arc::clone(&page),
-        start_x,
-        start_y,
-        target_x,
-        target_y,
-        1,
-        "left".to_string(),
-        1,
-        1,
-        0.0,
-        initial_buttons,
-        modifiers,
-        timeout,
-    )
-    .await
-}
-
 #[cfg(feature = "python")]
 impl PyPage {
     fn setting(&self, command: PageCommand, timeout_ms: Option<f64>) -> PyResult<()> {
@@ -46292,66 +45820,55 @@ impl PyPage {
         )
     }
 
-    #[pyo3(signature = (selector, strict, timeout_ms=None))]
-    fn click_actionable_wait_async(
+    #[pyo3(signature = (selector, strict, method, options, *, frame=None, handle=None, on_poll=None, cancel=None))]
+    fn action(
         &self,
         py: Python<'_>,
         selector: &str,
         strict: bool,
-        timeout_ms: Option<f64>,
-    ) -> PyResult<Py<PyAny>> {
-        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
-        let locator_json = compiled.wire(strict);
-        let page = Arc::clone(&self.inner);
-        let runtime = page.browser.runtime.handle().clone();
-        python_future_on(
-            py,
-            runtime,
-            selector_result(
-                page_click_actionable_wait_async(
-                    page,
-                    locator_json.to_string(),
-                    0,
-                    timeout_ms,
-                    strict,
-                ),
-                selector.to_owned(),
-            ),
-            |py, value| Ok(value.into_pyobject(py)?.unbind().into_any()),
-        )
+        method: &str,
+        options: &str,
+        frame: Option<Vec<String>>,
+        handle: Option<&str>,
+        on_poll: Option<Py<PyAny>>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<bool> {
+        let mut plan =
+            actions::ActionPlan::python(selector, strict, method, options, frame, handle)
+                .map_err(py_err)?;
+        plan.on_poll = on_poll.map(python_action_poll_hook);
+        let page = self.inner.clone();
+        let browser = page.browser.clone();
+        let token = cancel.map(|c| c.token.clone());
+        py.detach(move || browser.block_on_raw(actions::run(page, plan, token)))
+            .map_err(py_err)
     }
 
-    fn dispatch_mouse_click_async(
+    #[pyo3(signature = (selector, strict, method, options, *, frame=None, handle=None, on_poll=None))]
+    fn action_async(
         &self,
         py: Python<'_>,
-        x: f64,
-        y: f64,
-        start_x: f64,
-        start_y: f64,
-        initial_buttons: i64,
-        modifiers: i64,
-        remaining_ms: f64,
+        selector: &str,
+        strict: bool,
+        method: &str,
+        options: &str,
+        frame: Option<Vec<String>>,
+        handle: Option<&str>,
+        on_poll: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let page = Arc::clone(&self.inner);
-        let runtime = page.browser.runtime.handle().clone();
+        let mut plan =
+            actions::ActionPlan::python(selector, strict, method, options, frame, handle)
+                .map_err(py_err)?;
+        plan.on_poll = on_poll.map(python_action_poll_hook);
         python_future_on(
             py,
-            runtime,
-            dispatch_mouse_click_async(
-                page,
-                x,
-                y,
-                start_x,
-                start_y,
-                initial_buttons,
-                modifiers,
-                remaining_ms,
-            ),
-            |py, ()| Ok(py.None()),
+            self.inner.browser.runtime.handle().clone(),
+            actions::run(self.inner.clone(), plan, None),
+            |py, value| value.into_py_any(py),
         )
     }
 
-    #[pyo3(signature = (selector, strict, value, timeout_ms=None))]
+    #[pyo3(signature = (selector, strict, value, timeout_ms=None, on_poll=None))]
     fn fill_actionable_async(
         &self,
         py: Python<'_>,
@@ -46359,6 +45876,7 @@ impl PyPage {
         strict: bool,
         value: &str,
         timeout_ms: Option<f64>,
+        on_poll: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let compiled = compile_selector(selector, &[]).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
@@ -46377,7 +45895,7 @@ impl PyPage {
                     strict,
                     false,
                     "fill".to_string(),
-                    None,
+                    on_poll.map(python_action_poll_hook),
                 ),
                 selector.to_owned(),
             ),
@@ -46618,6 +46136,12 @@ impl PyPage {
         }
     }
 
+    fn set_locator_handler_interest(&self, enabled: bool) {
+        self.inner
+            .locator_handler_interest
+            .store(enabled, Ordering::Release);
+    }
+
     fn set_network_interest(&self, enabled: bool) {
         self.inner
             .network_interest
@@ -46779,35 +46303,20 @@ impl PyPage {
         events_json: &str,
         timeout_ms: Option<f64>,
     ) -> PyResult<()> {
-        let mut events = serde_json::from_str::<Vec<Value>>(events_json)
+        let events = serde_json::from_str::<Vec<Value>>(events_json)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
         let timeout = BrowserInner::command_timeout(timeout_ms);
         py.detach(move || {
             browser.block_on(async move {
-                for event in &mut events {
-                    let delay_after_ms = event
-                        .get("__delayAfterMs")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0)
-                        .max(0.0);
-                    if let Some(object) = event.as_object_mut() {
-                        object.remove("__delayAfterMs");
-                    }
-                    client
-                        .send(
-                            "Input.dispatchMouseEvent",
-                            event.take(),
-                            Some(&session_id),
-                            timeout,
-                        )
+                let deadline = OperationDeadline::new(timeout);
+                let mut input = page.lock_input(deadline).await?;
+                input.reconcile(&page, deadline).await?;
+                for event in events {
+                    input
+                        .mouse_event(&page.browser.client, &page.session_id, event, deadline)
                         .await?;
-                    if delay_after_ms > 0.0 {
-                        tokio::time::sleep(Duration::from_secs_f64(delay_after_ms / 1000.0)).await;
-                    }
                 }
                 Ok(())
             })
@@ -46816,7 +46325,7 @@ impl PyPage {
     }
 
     #[pyo3(signature = (selector, strict, action_json, timeout_ms=None, cancel=None, *, frame=None))]
-    fn dispatch_locator_pointer_action(
+    fn dispatch_drag(
         &self,
         py: Python<'_>,
         selector: &str,
@@ -46839,15 +46348,8 @@ impl PyPage {
         py.detach(move || {
             browser.block_on(async move {
                 let deadline = OperationDeadline::new(timeout);
-                let kind = action
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| RwError::Message("pointer action is missing kind".to_string()))?;
-                let number = |name: &str| {
-                    action.get(name).and_then(Value::as_f64).ok_or_else(|| {
-                        RwError::Message(format!("pointer action is missing {name}"))
-                    })
-                };
+                let mut input = cancelable(cancel.clone(), page.lock_input(deadline)).await?;
+                input.reconcile(&page, deadline).await?;
                 let integer = |name: &str, default: i64| {
                     action.get(name).and_then(Value::as_i64).unwrap_or(default)
                 };
@@ -46860,164 +46362,62 @@ impl PyPage {
                     position.and_then(|value| value.get("y")).and_then(Value::as_f64),
                     None,
                     strict,
-                    kind,
+                    "drag",
                     deadline,
                 ))
                 .await.map_err(|e| named_strict_error(e, selector))?;
-                let top_x = number("targetX")?;
-                let top_y = number("targetY")?;
-                let start_x = number("startX")? - (top_x - resolved.x);
-                let start_y = number("startY")? - (top_y - resolved.y);
                 let steps = integer("steps", 1).max(1) as u32;
-                let initial_buttons = integer("initialButtons", 0);
-                let modifiers = integer("modifiers", 0);
+                let modifiers = input.modifiers;
                 let mut detach_events = client.subscribe();
 
-                match kind {
-                    "click" | "dblclick" | "check" | "uncheck" => {
-                        let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
-                        let button = action
-                            .get("button")
-                            .and_then(Value::as_str)
-                            .unwrap_or("left");
-                        dispatch_mouse_click_sequence_in_session(
+                {
+                    let target_selector = action
+                        .get("targetLocator")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| RwError::Message("drag action is missing target locator".to_string()))?;
+                    let path: Vec<String> = serde_json::from_value(action["targetFrame"].clone())?;
+                    let target_compiled = compile_selector(target_selector, &path)?;
+                    let target_position = action.get("targetPosition").and_then(Value::as_object);
+                    let target = cancelable(cancel.clone(), resolve_locator_point(
+                        Arc::clone(&page),
+                        target_compiled.wire(strict),
+                        0,
+                        target_position.and_then(|value| value.get("x")).and_then(Value::as_f64),
+                        target_position.and_then(|value| value.get("y")).and_then(Value::as_f64),
+                        None,
+                        strict,
+                        "drag target",
+                        deadline,
+                    ))
+                    .await.map_err(|e| named_strict_error(e, target_selector))?;
+                    if target.session_id != resolved.session_id {
+                        return Err(RwError::Message(
+                            "drag source and target must belong to the same CDP target".to_string(),
+                        ));
+                    }
+                    let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
+                    input
+                        .begin_drag(
                             &client,
                             &resolved.session_id,
-                            start_x,
-                            start_y,
-                            resolved.x,
-                            resolved.y,
-                            steps,
-                            button,
-                            integer("buttonMask", 1),
-                            integer("clickCount", 1),
-                            action.get("delayMs").and_then(Value::as_f64).unwrap_or(0.0).max(0.0),
-                            initial_buttons,
-                            modifiers,
+                            [resolved.x, resolved.y],
                             deadline,
                         )
                         .await?;
-                    }
-                    "hover" => {
-                        let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
-                        dispatch_mouse_move_sequence_in_session(
-                            &client,
-                            &resolved.session_id,
-                            start_x,
-                            start_y,
-                            resolved.x,
-                            resolved.y,
-                            steps,
-                            initial_buttons,
-                            modifiers,
-                            deadline,
-                        )
-                        .await?;
-                    }
-                    "tap" => {
-                        let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
-                        client
-                            .send(
-                                "Input.dispatchTouchEvent",
-                                json!({
-                                    "type": "touchStart",
-                                    "touchPoints": [{
-                                        "x": resolved.x,
-                                        "y": resolved.y,
-                                        "id": 0,
-                                        "radiusX": 1,
-                                        "radiusY": 1,
-                                        "force": 1,
-                                    }],
-                                    "modifiers": modifiers,
-                                }),
-                                Some(&resolved.session_id),
-                                deadline.remaining()?,
-                            )
-                            .await?;
-                        client
-                            .send(
-                                "Input.dispatchTouchEvent",
-                                json!({
-                                    "type": "touchEnd",
-                                    "touchPoints": [],
-                                    "modifiers": modifiers,
-                                }),
-                                Some(&resolved.session_id),
-                                deadline.remaining()?,
-                            )
-                            .await?;
-                    }
-                    "drag" => {
-                        let target_selector = action
-                            .get("targetLocator")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| RwError::Message("drag action is missing target locator".to_string()))?;
-                        let path: Vec<String> = serde_json::from_value(action["targetFrame"].clone())?;
-                        let target_compiled = compile_selector(target_selector, &path)?;
-                        let target_position = action.get("targetPosition").and_then(Value::as_object);
-                        let target = cancelable(cancel.clone(), resolve_locator_point(
-                            Arc::clone(&page),
-                            target_compiled.wire(strict),
-                            0,
-                            target_position.and_then(|value| value.get("x")).and_then(Value::as_f64),
-                            target_position.and_then(|value| value.get("y")).and_then(Value::as_f64),
-                            None,
-                            strict,
-                            "drag target",
-                            deadline,
-                        ))
-                        .await.map_err(|e| named_strict_error(e, target_selector))?;
-                        if target.session_id != resolved.session_id {
-                            return Err(RwError::Message(
-                                "drag source and target must belong to the same CDP target".to_string(),
-                            ));
-                        }
-                        let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
-                        dispatch_mouse_move_sequence_in_session(
-                            &client,
-                            &resolved.session_id,
-                            start_x,
-                            start_y,
-                            resolved.x,
-                            resolved.y,
-                            1,
-                            initial_buttons,
-                            modifiers,
-                            deadline,
-                        )
-                        .await?;
-                        let mut press = mouse_event_payload(
-                            "mousePressed",
-                            resolved.x,
-                            resolved.y,
-                            "left",
-                            1,
-                            1,
-                            modifiers,
-                        );
-                        press["force"] = json!(0.5);
-                        client
-                            .send(
-                                "Input.dispatchMouseEvent",
-                                press,
-                                Some(&resolved.session_id),
-                                deadline.remaining()?,
-                            )
-                            .await?;
-                        run_drag_with_cleanup(
-                            &client,
-                            &page.session_id,
-                            &resolved.session_id,
-                            target.x,
-                            target.y,
-                            modifiers,
-                            async {
-                                evaluate_resolved_locator_body(
-                                    EvaluationKind::EngineWrite,
-                                    &page,
-                                    &resolved,
-                                    r#"
+                    let result = run_drag_with_cleanup(
+                        &client,
+                        &page.session_id,
+                        &resolved.session_id,
+                        target.x,
+                        target.y,
+                        input.buttons & !1,
+                        modifiers,
+                        async {
+                            evaluate_resolved_locator_body(
+                                EvaluationKind::EngineWrite,
+                                &page,
+                                &resolved,
+                                r#"
 if (!el) throw new Error('No element matches locator');
 const win = el.ownerDocument.defaultView || window;
 let dragEvent = null;
@@ -47039,90 +46439,72 @@ win.__rustwrightCleanupDrag = async () => {
 };
 return true;
 "#,
-                                    deadline,
+                                deadline,
+                            )
+                            .await?;
+                            let mut drag_events = client.subscribe();
+                            client
+                                .send(
+                                    "Input.setInterceptDrags",
+                                    json!({ "enabled": true }),
+                                    Some(&page.session_id),
+                                    deadline.remaining()?,
                                 )
                                 .await?;
-                                let mut drag_events = client.subscribe();
-                                client
-                                    .send(
-                                        "Input.setInterceptDrags",
-                                        json!({ "enabled": true }),
-                                        Some(&page.session_id),
-                                        deadline.remaining()?,
-                                    )
-                                    .await?;
-                                let first_fraction = 1.0 / f64::from(steps);
-                                let first_x =
-                                    resolved.x + (target.x - resolved.x) * first_fraction;
-                                let first_y =
-                                    resolved.y + (target.y - resolved.y) * first_fraction;
-                                dispatch_mouse_move_sequence_in_session(
+                            let first_fraction = 1.0 / f64::from(steps);
+                            let first_x =
+                                resolved.x + (target.x - resolved.x) * first_fraction;
+                            let first_y =
+                                resolved.y + (target.y - resolved.y) * first_fraction;
+                            input
+                                .move_to(
                                     &client,
                                     &resolved.session_id,
-                                    resolved.x,
-                                    resolved.y,
-                                    first_x,
-                                    first_y,
-                                    1,
+                                    [first_x, first_y],
                                     1,
                                     modifiers,
                                     deadline,
                                 )
                                 .await?;
-                                let started = evaluate_resolved_locator_body(
-                                    EvaluationKind::EngineWrite,
-                                    &page,
-                                    &resolved,
-                                    r#"
+                            let started = evaluate_resolved_locator_body(
+                                EvaluationKind::EngineWrite,
+                                &page,
+                                &resolved,
+                                r#"
 if (!el) return false;
 const win = el.ownerDocument.defaultView || window;
 return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
 "#,
+                                deadline,
+                            )
+                            .await?
+                            .as_bool()
+                            .unwrap_or(false);
+                            if started {
+                                wait_for_drag_intercepted(
+                                    &mut drag_events,
+                                    &resolved.session_id,
                                     deadline,
                                 )
-                                .await?
-                                .as_bool()
-                                .unwrap_or(false);
-                                if started {
-                                    wait_for_drag_intercepted(
-                                        &mut drag_events,
-                                        &resolved.session_id,
-                                        deadline,
-                                    )
-                                    .await
-                                    .map(Some)
-                                } else {
-                                    Ok(None)
-                                }
-                            },
-                            |drag_data| async {
-                                if let Some(drag_data) = drag_data {
-                                    for index in 1..=steps {
-                                        let fraction = f64::from(index) / f64::from(steps);
-                                        let x = resolved.x + (target.x - resolved.x) * fraction;
-                                        let y = resolved.y + (target.y - resolved.y) * fraction;
-                                        client
-                                            .send(
-                                                "Input.dispatchDragEvent",
-                                                json!({
-                                                    "type": if index == 1 { "dragEnter" } else { "dragOver" },
-                                                    "x": x,
-                                                    "y": y,
-                                                    "data": drag_data,
-                                                    "modifiers": modifiers,
-                                                }),
-                                                Some(&resolved.session_id),
-                                                deadline.remaining()?,
-                                            )
-                                            .await?;
-                                    }
+                                .await
+                                .map(Some)
+                            } else {
+                                Ok(None)
+                            }
+                        },
+                        |drag_data| async {
+                            if let Some(drag_data) = drag_data {
+                                for index in 1..=steps {
+                                    let fraction = f64::from(index) / f64::from(steps);
+                                    let x = resolved.x + (target.x - resolved.x) * fraction;
+                                    let y = resolved.y + (target.y - resolved.y) * fraction;
                                     client
                                         .send(
                                             "Input.dispatchDragEvent",
                                             json!({
-                                                "type": "drop",
-                                                "x": target.x,
-                                                "y": target.y,
+                                                "type": if index == 1 { "dragEnter" } else { "dragOver" },
+                                                "x": x,
+                                                "y": y,
                                                 "data": drag_data,
                                                 "modifiers": modifiers,
                                             }),
@@ -47130,19 +46512,30 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                                             deadline.remaining()?,
                                         )
                                         .await?;
-                                    Ok(DragOutcome::InterceptedDrop)
-                                } else {
-                                    Ok(DragOutcome::NoInterceptedDrop)
                                 }
-                            },
-                        )
-                        .await?;
-                    }
-                    _ => {
-                        return Err(RwError::Message(format!(
-                            "unsupported locator pointer action: {kind}"
-                        )));
-                    }
+                                client
+                                    .send(
+                                        "Input.dispatchDragEvent",
+                                        json!({
+                                            "type": "drop",
+                                            "x": target.x,
+                                            "y": target.y,
+                                            "data": drag_data,
+                                            "modifiers": modifiers,
+                                        }),
+                                        Some(&resolved.session_id),
+                                        deadline.remaining()?,
+                                    )
+                                    .await?;
+                                Ok(DragOutcome::InterceptedDrop)
+                            } else {
+                                Ok(DragOutcome::NoInterceptedDrop)
+                            }
+                        },
+                    )
+                    .await;
+                    input.finish_drag(target.x, target.y);
+                    result?;
                 }
 
                 settle_after_pointer_action(
@@ -47158,57 +46551,59 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
     }
 
     #[pyo3(signature = (
-        start_x,
-        start_y,
         target_x,
         target_y,
         step_count,
         button,
-        button_mask,
         click_count,
         delay_ms,
-        initial_buttons,
         modifiers,
         timeout_ms=None
     ))]
     fn dispatch_mouse_click_sequence(
         &self,
         py: Python<'_>,
-        start_x: f64,
-        start_y: f64,
         target_x: f64,
         target_y: f64,
         step_count: u32,
         button: &str,
-        button_mask: i64,
         click_count: i64,
         delay_ms: Option<f64>,
-        initial_buttons: i64,
         modifiers: i64,
         timeout_ms: Option<f64>,
     ) -> PyResult<()> {
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
         let timeout = BrowserInner::command_timeout(timeout_ms);
-        let button = button.to_string();
+        let (button, button_mask) = actions::InputState::button(button);
         let delay_after_press = delay_ms.unwrap_or(0.0).max(0.0);
 
         py.detach(move || {
-            browser.block_on(dispatch_mouse_click_sequence_async(
-                page,
-                start_x,
-                start_y,
-                target_x,
-                target_y,
-                step_count,
-                button,
-                button_mask,
-                click_count,
-                delay_after_press,
-                initial_buttons,
-                modifiers,
-                timeout,
-            ))
+            browser.block_on(async move {
+                let deadline = OperationDeadline::new(timeout);
+                let mut state = page.lock_input(deadline).await?;
+                state.reconcile(&page, deadline).await?;
+                let (start_x, start_y, initial_buttons) =
+                    state.begin_click(target_x, target_y, button_mask, click_count);
+                dispatch_mouse_click_sequence_in_session(
+                    &page.browser.client,
+                    &page.session_id,
+                    start_x,
+                    start_y,
+                    target_x,
+                    target_y,
+                    step_count,
+                    button,
+                    button_mask,
+                    click_count,
+                    delay_after_press,
+                    initial_buttons,
+                    modifiers,
+                    deadline,
+                    None,
+                )
+                .await
+            })
         })
         .map_err(py_err)
     }
@@ -48587,10 +47982,23 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let timeout = native_input_timeout(timeout_ms);
         let send_outcome = py.detach(move || {
             browser.block_on_raw(async move {
-                page.browser
+                let mut input = page.input.lock().await;
+                let outcome = page
+                    .browser
                     .client
-                    .send_with_write_status(&method, params, Some(&page.session_id), timeout)
-                    .await
+                    .send_with_write_status(
+                        &method,
+                        params.clone(),
+                        Some(&page.session_id),
+                        timeout,
+                    )
+                    .await;
+                if method == "Input.dispatchKeyEvent"
+                    && outcome.write_status != TransportWriteStatus::NotWritten
+                {
+                    input.key(&params);
+                }
+                outcome
             })
         });
         let write_status = match send_outcome.write_status {
@@ -51345,6 +50753,7 @@ impl RustwrightNavigationHarness {
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
             console_records: Mutex::new(ConsoleRecordStore::default()),
             network_interest: AtomicBool::new(true),
+            locator_handler_interest: AtomicBool::new(false),
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
@@ -51353,7 +50762,7 @@ impl RustwrightNavigationHarness {
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
             native_viewport: Mutex::new(None),
-            mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            input: Arc::default(),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -53327,24 +52736,32 @@ impl RustwrightPage {
         strict: bool,
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
-        let page = Arc::clone(&self.inner);
-        let locator_json = compile_selector(selector, &[])?.wire(strict).to_owned();
-        let timeout = self.action_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        browser
-            .block_on_raw(page_pointer_actionable_async(
-                page,
-                locator_json,
-                0,
-                timeout,
-                strict,
-                PhysicalPointerAction::Click {
-                    click_count: 1,
-                    name: "click",
-                },
-                cancel.cloned(),
-            ))
-            .map_err(|e| named_strict_error(e, selector))
+        self.pointer(selector, strict, "click", timeout_ms, cancel)
+    }
+
+    fn pointer(
+        &self,
+        selector: &str,
+        strict: bool,
+        method: &str,
+        timeout_ms: Option<f64>,
+        cancel: Option<&CancelToken>,
+    ) -> RwResult<()> {
+        let target = actions::ActionTarget {
+            compiled: compile_selector(selector, &[])?,
+            strict,
+            handle: None,
+        };
+        let plan = actions::ActionPlan::new(
+            target,
+            method,
+            actions::Options::default(),
+            self.action_timeout(timeout_ms),
+        )?;
+        self.inner
+            .browser
+            .block_on_raw(actions::run(self.inner.clone(), plan, cancel.cloned()))
+            .map(|_| ())
     }
 
     /// Strictly resolve and double-click the matching element through physical input.
@@ -53358,24 +52775,7 @@ impl RustwrightPage {
         timeout_ms: Option<f64>,
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
-        let locator_json = selector_to_locator_json(selector)?;
-        let page = Arc::clone(&self.inner);
-        let timeout = self.action_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        browser
-            .block_on_raw(page_pointer_actionable_async(
-                page,
-                locator_json,
-                0,
-                timeout,
-                true,
-                PhysicalPointerAction::Click {
-                    click_count: 2,
-                    name: "dblclick",
-                },
-                cancel.cloned(),
-            ))
-            .map_err(|e| named_strict_error(e, selector))
+        self.pointer(selector, true, "dblclick", timeout_ms, cancel)
     }
 
     /// Strictly resolve two selectors and physically drag the first to the second.
@@ -53731,21 +53131,7 @@ return JSON.stringify([...el.selectedOptions].map(option => option.value));
         timeout_ms: Option<f64>,
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
-        let locator_json = selector_to_locator_json(selector)?;
-        let page = Arc::clone(&self.inner);
-        let timeout = self.action_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        browser
-            .block_on_raw(page_pointer_actionable_async(
-                page,
-                locator_json,
-                0,
-                timeout,
-                true,
-                PhysicalPointerAction::Hover,
-                cancel.cloned(),
-            ))
-            .map_err(|e| named_strict_error(e, selector))
+        self.pointer(selector, true, "hover", timeout_ms, cancel)
     }
 
     /// Check the matching checkbox through a native mouse click.
@@ -53841,13 +53227,13 @@ return JSON.stringify([...el.selectedOptions].map(option => option.value));
         timeout_ms: Option<f64>,
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
-        let locator_json = selector_to_locator_json(selector)?;
-        let page = Arc::clone(&self.inner);
-        let timeout = self.action_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        browser.block_on_raw(cancelable(cancel.cloned(), async move {
-            scroll_locator_into_view(&page, &locator_json, OperationDeadline::new(timeout)).await
-        }))
+        self.pointer(
+            selector,
+            true,
+            "scroll_into_view_if_needed",
+            timeout_ms,
+            cancel,
+        )
     }
 
     /// Scroll the page viewport and wait briefly for the visual position to settle.
@@ -53992,20 +53378,13 @@ return waitForScrollSettle();
         timeout_ms: Option<f64>,
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
-        let locator_json = selector_to_locator_json(selector)?;
-        let page = Arc::clone(&self.inner);
-        let timeout = self.action_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        browser
-            .block_on_raw(page_set_checked_actionable_async(
-                page,
-                locator_json,
-                timeout,
-                true,
-                checked,
-                cancel.cloned(),
-            ))
-            .map_err(|e| named_strict_error(e, selector))
+        self.pointer(
+            selector,
+            true,
+            if checked { "check" } else { "uncheck" },
+            timeout_ms,
+            cancel,
+        )
     }
 
     fn evaluate_locator_bool(&self, selector: &str, body: &str) -> RwResult<bool> {
@@ -54261,33 +53640,6 @@ fn native_navigation_detail_from_cdp(
         }
         _ => None,
     }
-}
-
-async fn scroll_locator_into_view(
-    page: &Arc<PageInner>,
-    locator_json: &str,
-    deadline: OperationDeadline,
-) -> RwResult<()> {
-    let body = format!(
-        r#"{SCROLL_SETTLE_JS}
-if (!el) throw new Error('No element matches locator');
-el.scrollIntoView({{ block: 'center', inline: 'center' }});
-return waitForScrollSettle();"#
-    );
-    // Subscribe before dispatching the scroll evaluation. The evaluation may
-    // synchronously trigger navigation/lifecycle work, so subscribing after it
-    // returns can miss the only ordering signal needed by settlement.
-    let mut events = page.browser.client.subscribe();
-    let (_, resolution) = evaluate_locator_action_with_deadline(
-        EvaluationKind::EngineWrite,
-        page,
-        locator_json,
-        0,
-        &body,
-        deadline,
-    )
-    .await?;
-    settle_after_pointer_action(page, &resolution.session_id, &mut events, deadline).await
 }
 
 async fn focus_locator_for_native_input(
@@ -55878,6 +55230,7 @@ async fn attach_existing_page_unregistered(
         iframe_setup_tasks: IframeSetupTaskRegistry::default(),
         console_records: Mutex::new(ConsoleRecordStore::default()),
         network_interest: AtomicBool::new(true),
+        locator_handler_interest: AtomicBool::new(false),
         console_capture: ConsoleCaptureState::default(),
         console_replay_until_event_cursor: Mutex::new(HashMap::new()),
         observation_event_cursor: AtomicU64::new(event_stream_start_cursor),
@@ -55888,7 +55241,7 @@ async fn attach_existing_page_unregistered(
         background_override_active: Arc::new(AtomicBool::new(false)),
         screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
         native_viewport: Mutex::new(None),
-        mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+        input: Arc::default(),
         fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
         default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
         lifecycle: Arc::new(CloseLifecycle::new()),
@@ -58368,6 +57721,7 @@ mod native_console_record_tests {
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
             console_records: Mutex::new(ConsoleRecordStore::default()),
             network_interest: AtomicBool::new(true),
+            locator_handler_interest: AtomicBool::new(false),
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
@@ -58376,7 +57730,7 @@ mod native_console_record_tests {
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
             native_viewport: Mutex::new(None),
-            mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            input: Arc::default(),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
@@ -67372,10 +66726,10 @@ const CSS_VISIBLE: &str = r#"
     range.collapse(true);
     return box.width > 0 && box.height > 0;
   };
-  const hasContents = (root, key, read, rect, visit) => {
+  const hasContents = (root, key, read, rect, visit, style) => {
     const entry = data(root);
     if (!rect && entry[key] !== undefined) return entry[key];
-    const single = read(root, rect);
+    const single = read(root, rect, style);
     if (single !== undefined) return entry[key] = single;
     // Walk display:contents depth first and stop at the first visible child.
     const path = [root];
@@ -67402,15 +66756,14 @@ const CSS_VISIBLE: &str = r#"
     return false;
   };
   const hasBox = (el, style) => style.visibility === 'visible' && checkVisibility.call(el);
-  const boxVisible = (el, rect) => {
-    const style = getComputedStyle(el);
+  const boxVisible = (el, rect, style = getComputedStyle(el)) => {
     if (style.display === 'contents') return;
     if (!hasBox(el, style)) return false;
     rect ??= el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
-  const visible = (el, rect) => !!el && (el.ownerDocument?.defaultView === null ||
-    el.isConnected && hasContents(el, 'visible', boxVisible, rect));
+  const visible = (el, rect, style) => !!el && (el.ownerDocument?.defaultView === null ||
+    el.isConnected && hasContents(el, 'visible', boxVisible, rect, undefined, style));
   const observe = MutationObserver;
 "#;
 

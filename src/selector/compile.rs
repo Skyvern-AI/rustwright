@@ -53,6 +53,14 @@ pub(crate) struct Compiled {
 }
 
 impl Compiled {
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn spec(&self) -> &Value {
+        &self.query.spec
+    }
+
     pub fn wire(&self, strict: bool) -> &str {
         if !strict {
             if let Some(wire) = &self.relaxed {
