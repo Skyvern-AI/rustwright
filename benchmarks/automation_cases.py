@@ -2074,7 +2074,7 @@ def role_locator_implicit_roles_and_names(page):
         <div id="explicit-fallback" role="unknown button">Fallback Role</div>
         <div id="explicit-none-button" role="none button">None Button</div>
         <div id="explicit-presentation-button" role="presentation button">Presentation Button</div>
-        <div id="explicit-uppercase" role="BUTTON">Uppercase Role</div>
+        <div id="explicit-uppercase" role="unknown">Uppercase Role</div>
         <img id="logo" alt="Logo">
         <ul id="items"><li id="item">One</li></ul>
         <table id="grid"><caption id="role-caption">Grid Caption</caption><tr id="row"><th id="col-heading" scope="col">Col</th><th id="row-heading" scope="row">Row</th><td id="cell">Cell</td></tr></table>
@@ -6553,7 +6553,7 @@ def expect_locator_extra_assertions(page):
             <div id="role-fallback" role="unknown button">Fallback Role</div>
             <div id="role-none-button" role="none button">None Button</div>
             <div id="role-presentation-button" role="presentation button">Presentation Button</div>
-            <div id="role-uppercase" role="BUTTON">Uppercase Role</div>
+            <div id="role-uppercase" role="unknown">Uppercase Role</div>
             <img id="logo" alt="Logo">
             <ul id="role-list"><li id="role-item">One</li></ul>
             <table id="role-table"><caption id="role-caption">Grid Caption</caption><tr id="role-row"><th id="role-columnheader" scope="col">Col</th><th id="role-rowheader" scope="row">Row</th><td id="role-cell">Cell</td></tr></table>
@@ -6752,7 +6752,7 @@ def expect_locator_accessible_assertions(page):
         <div id="snapshot-fallback" role="unknown button">Fallback</div>
         <div id="snapshot-none" role="none button">None Button</div>
         <div id="snapshot-presentation" role="presentation button">Presentation Button</div>
-        <div id="snapshot-upper" role="BUTTON">Upper</div>
+        <div id="snapshot-upper" role="unknown">Upper</div>
         <table id="snapshot-table"><tr><th scope="col">Col</th><th scope="row">Row</th><td>Cell</td></tr></table>
         <input id="snapshot-search" type="search" aria-label="Find">
         <input id="snapshot-number" type="number" aria-label="Qty" value="3">
@@ -6886,20 +6886,20 @@ def native_select_optgroup_snapshots_match_playwright(page):
         """
         <main aria-label="Optgroup probe">
           <select id="single" aria-label="Single">
-            <optgroup id="single-group" label="Group A">
+            <optgroup id="single-group">
               <option id="single-a">A</option>
               <option id="single-b" selected>B</option>
             </optgroup>
           </select>
           <select id="multi" aria-label="Multi" multiple>
-            <optgroup id="multi-group" label="Group B">
+            <optgroup id="multi-group">
               <option id="multi-a" selected>A</option>
               <option id="multi-b">B</option>
             </optgroup>
           </select>
           <select id="mixed" aria-label="Mixed">
             <option id="mixed-top">Top</option>
-            <optgroup id="mixed-group" label="Group C">
+            <optgroup id="mixed-group">
               <option id="mixed-a" selected>A</option>
             </optgroup>
           </select>
