@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 pub use rustwright_core::{
     ActionFailureError, ActionTimeoutError, ActionabilityError, CancelToken, CommandWritten,
     ConnectionError, ConnectionStep, FailureKind, FailureMetadata, FailurePhase, FailureTargetKind,
-    RwError as Error, ScreenshotLocator, ScreenshotOptions,
+    ManagedConnectOptions, RwError as Error, ScreenshotLocator, ScreenshotOptions,
 };
 
 /// Result type returned by the native API.
@@ -48,6 +48,32 @@ impl Chromium {
     ) -> Result<Browser> {
         let options_json = serde_json::to_string(&options)?;
         let inner = rustwright_core::rustwright_launch_chromium_with_cancel(&options_json, cancel)?;
+        Ok(Browser { inner })
+    }
+
+    /// Connect to a Rustwright server.
+    pub fn connect(&self, endpoint: &str, options: ManagedConnectOptions) -> Result<Browser> {
+        self.connect_with_cancel(endpoint, options, None)
+    }
+
+    pub fn connect_with_cancel(
+        &self,
+        endpoint: &str,
+        options: ManagedConnectOptions,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Browser> {
+        let inner = rustwright_core::rustwright_connect(endpoint, options, cancel)?;
+        Ok(Browser { inner })
+    }
+
+    /// Dropping the future cancels the connection.
+    pub async fn connect_async(
+        &self,
+        endpoint: &str,
+        options: ManagedConnectOptions,
+    ) -> Result<Browser> {
+        let inner =
+            rustwright_core::rustwright_connect_async(endpoint.into(), options, None).await?;
         Ok(Browser { inner })
     }
 
