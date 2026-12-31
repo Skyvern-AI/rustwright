@@ -32,6 +32,13 @@ All notable user-facing changes to Rustwright are documented in this file.
   default viewport from the start. `new_page()` and popups need fewer round trips.
 - Cross-site frames now receive the page's user agent, extra headers, offline
   mode and media settings.
+- `expect(page).to_have_url()` now compares strings literally after resolving the
+  base URL. Use a compiled regular expression for patterns. Page and locator
+  assertions retry across navigation and can pass on the first check even
+  with a one-millisecond timeout.
+- Async page and locator assertions now let other calls run even with a single
+  executor worker. Negated assertions reject invalid regular expressions,
+  unavailable inner text and errors while reading JavaScript properties.
 - Python response events now arrive as soon as Chrome reports the response.
   Header methods wait for full headers, including cookies, while `headers`
   stays available immediately.
