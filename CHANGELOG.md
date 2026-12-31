@@ -6,6 +6,12 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Added
 
+- Python API request contexts now support `cookies()`, `add_cookies()`, and
+  `clear_cookies()`. Standalone contexts preserve imported origin data when
+  you export storage state. Use `indexed_db=True` or `opfs=True` to include
+  those records.
+- Use `FormData` to send repeated fields in Python forms and multipart
+  requests. Multipart requests also accept files as `pathlib.Path` values.
 - The remote-browser guide (`docs/REMOTE_BROWSERS.md`) now has an example for a
   hosted browser endpoint: a complete `wss://` URL with a path and a query goes
   to `connect_over_cdp()` unchanged, and the token stays in an environment
@@ -70,9 +76,37 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- Async Python requests in the same context can now run in parallel.
+  The timeout includes the wait for a worker, DNS lookup, connection and
+  response. Closing a context or losing the browser connection stops pending
+  requests and releases response bodies. The first disposal reason is kept.
+- Python API requests make one attempt by default. With a positive
+  `max_retries`, any method, including POST, can retry if the connection
+  drops before all response headers arrive or while reading a compressed
+  body. Incomplete uncompressed bodies, malformed chunks and damaged
+  compressed data fail without a retry.
+- Python API requests keep credentials after a Basic challenge and use
+  URL credentials when no authorization header is set.
+- Python API requests use only the configured proxy and check bypass domains
+  at each hop. They use CONNECT, return proxy responses such as 407 and
+  connect to HTTPS proxies over TLS. An HTTPS request through an HTTPS
+  proxy raises an error before connecting.
+- Python API requests preserve leading double slashes in paths and accept
+  cookie expiry dates without seconds or with a numeric time zone.
 - In Python, a routed request exposes its headers immediately and reports the
   browser's final headers once they arrive. Repeated `Cookie` fields now use
   a semicolon and a space between cookie pairs.
+- Python API requests decode gzip and deflate responses, including gzip
+  responses with multiple members. Errors from `fail_on_status_code=True`
+  include up to 1,000 characters of response text.
+- Python API requests use lowercase host names, escape paths, append query parameters
+  and encode query and form values like Playwright (omitting `None` and writing
+  `True`, `False` and `1.0` as `true`, `false` and `1`).
+  They keep empty bodies, send compact UTF-8 JSON and raise `Error` before
+  sending for invalid header names or values, conflicting arguments or
+  unsupported data such as `bytearray`.
+  Passing `headers` to `route.fetch()` replaces all original request headers,
+  even with an empty dictionary.
 - In Python, `headers_array()` preserves the order, spelling and repeated
   values the browser reports for requests and responses. `response.http_version()`
   returns `HTTP/1.1` for a missing version or `http/1.1`, `HTTP/2.0` for `h2`,
