@@ -47,13 +47,17 @@ impl Delivery {
     }
 
     pub(super) fn end(&self, key: u64, reason: &'static str) {
-        if self.state.lock().unwrap().interests.remove(&key).is_some() {
+        if lock_unpoisoned(&self.state)
+            .interests
+            .remove(&key)
+            .is_some()
+        {
             self.push(Item::End(key, reason));
         }
     }
 
     fn push(&self, item: Item) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         if self.stopped.is_cancelled() {
             return;
         }
@@ -100,7 +104,7 @@ impl Delivery {
 
     pub(super) fn stop(&self) {
         self.finish();
-        let abandoned = std::mem::take(&mut *self.state.lock().unwrap());
+        let abandoned = std::mem::take(&mut *lock_unpoisoned(&self.state));
         drop(abandoned);
     }
 }

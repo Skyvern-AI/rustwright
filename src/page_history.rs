@@ -5,8 +5,8 @@
 //! history lock before taking another lock or awaiting a reply.
 
 use super::{
-    console_from_event, page_error_event_text, CdpClient, CdpOutgoing, CdpRuntimeState,
-    ConsoleArgs, PageInner,
+    console_from_event, lock_unpoisoned, page_error_event_text, CdpClient, CdpOutgoing,
+    CdpRuntimeState, ConsoleArgs, PageInner,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -291,7 +291,7 @@ pub(super) fn worker_sessions(page: &PageInner) -> Vec<String> {
 }
 
 pub(super) fn release(page: &PageInner) {
-    let mut runtime = page.browser.client.runtime_state.lock().unwrap();
+    let mut runtime = lock_unpoisoned(&page.browser.client.runtime_state);
     let runtime = &mut *runtime;
     let sessions = &mut runtime.history_readers;
     sessions
@@ -363,7 +363,7 @@ impl HistoryReaders {
                 || (id.as_str() != session
                     && (self.pages.contains_key(id) || self.children.contains_key(id)))
         });
-        let mut state = history.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&history.state);
         state.enabling = 0;
         state.page_replay.clear();
         let reader = state.reader.clone();
@@ -395,7 +395,7 @@ impl HistoryReaders {
         self.pending.retain(|_, (id, _)| id.as_str() != session);
         let owner = self.readers.remove(session);
         if let Some(history) = owner.and_then(|owner| owner.upgrade()) {
-            let mut state = history.state.lock().unwrap();
+            let mut state = lock_unpoisoned(&history.state);
             let frames = state.frames.upgrade();
             state.reader = None;
             state.enabled_read = None;
@@ -404,7 +404,7 @@ impl HistoryReaders {
             state.finished = state.issued;
             drop(state);
             if let Some(frames) = frames {
-                let mut state = frames.lock().unwrap();
+                let mut state = lock_unpoisoned(&frames);
                 state.page.sessions.remove(session);
                 state.notify_session_update();
             }
@@ -836,7 +836,7 @@ struct ReadWait<'a> {
 
 impl Drop for ReadWait<'_> {
     fn drop(&mut self) {
-        let mut state = self.history.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.history.state);
         if self.number > state.finished {
             state.abandoned = state.abandoned.max(self.number);
         }

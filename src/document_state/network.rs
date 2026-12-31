@@ -1,112 +1,42 @@
-use super::{string, NavigationKind::Failed, PageDocuments, Request, Session};
-use crate::{apply_response_extra_info, navigation_response_from_event, request_from_event};
+use super::{string, Handle, NavigationKind::Failed, PageDocuments, Request, Session, SessionKey};
 use serde_json::Value;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::time::Instant;
 
-const MAX_EARLY_HEADERS: usize = 256;
-
+// A frame and its watches share this generation even when another frame
+// uses the same wire ID, or a later restore reuses the loader.
 #[derive(Default)]
 pub(super) struct Document {
-    pub(super) frame: String,
-    pub(super) session: String,
-    pub(super) source_ended: bool,
-    request: Option<Value>,
-    pub(super) response: Option<Arc<Value>>,
-    pub(super) finished: bool,
-    headers: VecDeque<Value>,
-    skip_headers: usize,
-    cached: bool,
-    awaiting_headers: bool,
+    pub(super) loader: String,
+    hop: std::sync::Mutex<Option<Handle>>,
 }
 
 impl Document {
-    pub(super) fn url(&self) -> Option<&str> {
-        self.request.as_ref()?.get("url")?.as_str()
+    pub(super) fn new(loader: &str) -> Arc<Self> {
+        Arc::new(Self {
+            loader: loader.into(),
+            ..Default::default()
+        })
     }
 
-    fn event(&mut self, method: &str, event: &Value) {
-        let p = &event["params"];
-        match method {
-            "Network.requestWillBeSent" => {
-                if !p["redirectResponse"].is_null()
-                    && p["redirectHasExtraInfo"] == true
-                    && !self.cached
-                {
-                    if self.request.is_some() {
-                        self.skip_headers += 1;
-                    } else {
-                        // An unseen redirect has no response slot of its own.
-                        self.headers.pop_front();
-                    }
-                }
-                self.cached = false;
-                self.request = request_from_event(event, self.request.take());
-            }
-            "Network.requestServedFromCache" => {
-                self.cached = true;
-                self.awaiting_headers = false;
-            }
-            "Network.responseReceivedExtraInfo" => {
-                if self.headers.len() < MAX_EARLY_HEADERS
-                    && (self.awaiting_headers || self.response.is_none())
-                {
-                    self.headers.push_back(p.clone());
-                }
-            }
-            "Network.responseReceived" => {
-                let Some(mut response) = navigation_response_from_event(
-                    event,
-                    None, // The main frame can change its id after the request started.
-                    p["requestId"].as_str(),
-                    self.request.clone(),
-                    None,
-                    None,
-                ) else {
-                    return;
-                };
-                if p["hasExtraInfo"] == true
-                    && !self.cached
-                    && p["response"]["fromDiskCache"] != true
-                {
-                    self.awaiting_headers = true;
-                    response["pending_headers"] = Value::Bool(true);
-                }
-                self.response = Some(Arc::new(response));
-            }
-            "Network.loadingFinished" | "Network.loadingFailed" => self.finished = true,
-            _ => {}
-        }
-        // Only hops advertising extra info consume slots on the second CDP channel.
-        while self.skip_headers > 0 && self.headers.pop_front().is_some() {
-            self.skip_headers -= 1;
-        }
-        if self.awaiting_headers {
-            if let (Some(response), Some(extra)) = (&mut self.response, self.headers.pop_front()) {
-                let response = Arc::make_mut(response);
-                apply_response_extra_info(response, &extra);
-                response.as_object_mut().unwrap().remove("pending_headers");
-                self.awaiting_headers = false;
-            }
-        }
-        if self.response.is_some() && !self.awaiting_headers {
-            self.headers.clear();
-        }
+    pub(super) fn selected(&self) -> Option<Handle> {
+        self.hop.lock().unwrap().clone()
     }
 }
 
 impl PageDocuments {
-    pub fn response_headers(&self, key: &str) -> Option<Option<Arc<Value>>> {
-        let doc = self.records.get(key)?;
-        Some(if doc.awaiting_headers {
-            None
-        } else {
-            doc.response.clone()
-        })
+    pub(super) fn transfer(&mut self, frame: &str, session: &SessionKey) {
+        self.frames.get_mut(frame).unwrap().pending_source_ended = false;
+        for key in &self.frames[frame].requests {
+            let request = self.requests.get_mut(key).unwrap();
+            if request.navigation.is_some() {
+                request.hop.transfer(session);
+                request.session = session.id.to_string();
+            }
+        }
     }
 
-    pub(super) fn finish(&mut self, key: &str, now: Instant) {
+    pub(super) fn finish(&mut self, key: &u64, now: Instant) {
         let Some(req) = self.requests.remove(key) else {
             return;
         };
@@ -114,7 +44,7 @@ impl PageDocuments {
             return;
         };
         f.requests.remove(key);
-        if !req.excluded {
+        if req.counted {
             f.busy -= 1;
             if f.busy == 0 {
                 self.start_idle(&req.frame, now);
@@ -126,90 +56,78 @@ impl PageDocuments {
         &mut self,
         p: &Value,
         key: &str,
+        hop: &Handle,
         source: &Session,
         session: &str,
         now: Instant,
-    ) -> bool {
+    ) {
         let id = if source.worker {
             source.root.as_str()
         } else {
             string(p, "frameId")
         };
         let Some(f) = self.frames.get(id) else {
-            return false;
+            return;
         };
         let nav = !source.worker && p["type"] == "Document" && p["loaderId"] == key;
         let loader = string(p, "loaderId");
         if !source.worker
-            && !self.requests.contains_key(key)
-            && (f.owner != session || (!nav && !loader.is_empty() && loader != f.loader.as_ref()))
+            && (f.owner != session || (!nav && !loader.is_empty() && loader != f.current.loader))
         {
-            return false;
+            return;
         }
         let url = string(&p["request"], "url");
         if url.starts_with("data:") {
-            return false;
+            return;
         }
         self.advance(now);
-        let excluded = matches!(string(p, "type"), "EventSource" | "Preflight")
+        let previous = hop.previous.and_then(|old| {
+            self.frames.get_mut(id).unwrap().requests.remove(&old);
+            self.requests.remove(&old)
+        });
+        let excluded = hop.kind.is_none()
+            || matches!(string(p, "type"), "EventSource" | "Preflight")
             || p["initiator"]["type"] == "preflight"
-            || url.ends_with("/favicon.ico");
-        if let Some(r) = self.requests.get_mut(key) {
-            if r.session != session || r.frame != id {
-                return false;
-            }
-            if excluded && !r.excluded {
-                r.excluded = true;
-                self.frames.get_mut(id).unwrap().busy -= 1;
-                self.start_idle(id, now);
-            }
-        } else {
-            self.requests.insert(
-                key.into(),
-                Request {
-                    frame: id.into(),
-                    session: session.into(),
-                    excluded,
-                },
-            );
-            let doc = self.frames.get_mut(id).unwrap();
-            doc.requests.insert(key.into());
-            if !excluded {
-                doc.busy += 1;
-                self.stop_idle(id);
-            }
-        }
-        if !nav {
-            return false;
-        }
-        if !self.records.contains_key(key) {
-            let f = self.frames.get_mut(id).unwrap();
-            let loader = if f.fired[0] && f.loader.as_ref() == key {
+            || previous.as_ref().is_some_and(|r| r.excluded);
+        let was_busy = previous.as_ref().is_some_and(|r| r.counted);
+        let counted = !excluded && (previous.is_none() || was_busy);
+        let f = self.frames.get_mut(id).unwrap();
+        let navigation = nav.then(|| {
+            let doc = if let Some(previous) = previous.and_then(|r| r.navigation) {
+                previous
+            } else if f.fired[0] && f.current.loader == key && f.current.selected().is_none() {
                 if !url.is_empty() && f.url.get().is_none() {
                     f.set_url(url.into());
                 }
-                f.loader.clone()
+                f.current.clone()
             } else {
-                let loader: Arc<str> = key.into();
-                let old = f.pending.replace(loader.clone());
-                self.release(old);
-                loader
+                let doc = Document::new(key);
+                f.committing = f.pending.replace(doc.clone());
+                f.pending_source_ended = false;
+                doc
             };
-            let mut doc = Document {
+            *doc.hop.lock().unwrap() = Some(hop.clone());
+            doc
+        });
+        self.requests.insert(
+            hop.id,
+            Request {
+                hop: hop.clone(),
+                navigation,
                 frame: id.into(),
                 session: session.into(),
-                ..Default::default()
-            };
-            self.early.retain(|(s, k, extra)| {
-                if s == session && k == key {
-                    doc.headers.push_back(extra.clone());
-                    return false;
-                }
-                true
-            });
-            self.records.insert(loader, doc);
+                excluded,
+                counted,
+            },
+        );
+        f.requests.insert(hop.id);
+        if !was_busy && counted {
+            f.busy += 1;
+            self.stop_idle(id);
+        } else if was_busy && !counted {
+            f.busy -= 1;
+            self.start_idle(id, now);
         }
-        true
     }
 
     pub(super) fn network(
@@ -219,6 +137,7 @@ impl PageDocuments {
         event: &Value,
         source: &Session,
         now: Instant,
+        hop: Handle,
     ) {
         let p = &event["params"];
         let key = string(p, "requestId");
@@ -226,62 +145,37 @@ impl PageDocuments {
         if key.is_empty() {
             return;
         }
-        if method == "Network.requestWillBeSent"
-            && !self.start_request(p, key, source, session, now)
-        {
+        if method == "Network.requestWillBeSent" {
+            self.start_request(p, key, &hop, source, session, now);
             return;
         }
-        let terminal = matches!(method, "Network.loadingFinished" | "Network.loadingFailed");
-        if terminal {
-            if let Some(r) = self.requests.get(key) {
-                if r.session != session && self.frames[&r.frame].owner != session {
-                    return;
-                }
-                self.advance(now);
-                self.finish(key, now);
-            }
+        if !matches!(method, "Network.loadingFinished" | "Network.loadingFailed") {
+            return;
         }
-        let Some(record) = self.records.get_mut(key) else {
-            if method == "Network.responseReceivedExtraInfo" && !self.requests.contains_key(key) {
-                if self.early.len() >= MAX_EARLY_HEADERS {
-                    self.early.pop_front();
-                }
-                self.early
-                    .push_back((session.into(), key.into(), p.clone()));
-            }
+        let Some(request) = self.requests.get(&hop.id) else {
             return;
         };
-        let Some(frame) = self.frames.get_mut(&record.frame) else {
-            return;
-        };
-        if record.session != session && !(terminal && frame.owner == session) {
-            return;
-        }
-        record.event(method, event);
-        if method == "Network.loadingFailed" && frame.pending.as_deref() == Some(key) {
-            let message = p["errorText"]
-                .as_str()
-                .filter(|text| !text.is_empty())
-                .or_else(|| p["blockedReason"].as_str())
-                .unwrap_or("net::ERR_FAILED")
-                .to_owned();
-            let url = record.url().unwrap_or_default().to_owned();
-            if record.frame == self.main_frame {
+        let failed = request.navigation.as_ref().and_then(|doc| {
+            let pending = self.frames.get(&request.frame)?.pending.as_ref()?;
+            (method == "Network.loadingFailed" && Arc::ptr_eq(doc, pending))
+                .then(|| request.frame.clone())
+        });
+        self.advance(now);
+        self.finish(&hop.id, now);
+        if let Some(id) = failed {
+            if id == self.main_frame {
                 self.requested = false;
             }
-            let id = record.frame.clone();
-            let old = frame.pending.take();
             self.publish(
                 &id,
                 Failed {
                     loader: key.into(),
-                    url,
-                    message,
+                    url: hop.url(),
+                    message: hop.navigation_failure(),
                 },
                 seq,
             );
-            self.release(old);
+            self.frames.get_mut(&id).unwrap().pending = None;
         }
-        self.changed.notify_waiters();
     }
 }

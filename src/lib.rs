@@ -16,12 +16,14 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 #[cfg(feature = "test-support")]
 use std::sync::LazyLock;
-#[cfg(feature = "python")]
+#[cfg(any(feature = "python", test))]
 use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+#[cfg(feature = "python")]
+use futures_util::TryFutureExt;
 use futures_util::{stream::FuturesUnordered, SinkExt, StreamExt};
 #[cfg(feature = "python")]
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
@@ -51,6 +53,9 @@ mod document_state;
 use document_state::{Documents, LoadState, NavigationKind, PageDocuments};
 #[cfg(any(feature = "python", test))]
 mod interception;
+mod network;
+use network::headers::{self, HeaderList};
+use network::record::{Handle as NetworkHandle, NetworkStore, Stored as StoredHop};
 #[cfg(any(feature = "python", test))]
 mod new_targets;
 #[cfg(any(feature = "python", test))]
@@ -331,7 +336,7 @@ impl CloseLifecycle {
     }
 
     fn start_with_before_unload(&self, before_unload: bool) -> CloseStart {
-        let mut phase = self.phase.lock().unwrap();
+        let mut phase = lock_unpoisoned(&self.phase);
         match &*phase {
             ClosePhase::Open => {
                 let generation = self
@@ -363,7 +368,7 @@ impl CloseLifecycle {
     ) {
         let outcome = CloseOutcome::from_result(result);
         {
-            let mut phase = self.phase.lock().unwrap();
+            let mut phase = lock_unpoisoned(&self.phase);
             let Some(before_unload_generation) = (match &*phase {
                 ClosePhase::Closing {
                     generation: active_generation,
@@ -395,7 +400,7 @@ impl CloseLifecycle {
     }
 
     fn is_closing_or_closed(&self) -> bool {
-        !matches!(*self.phase.lock().unwrap(), ClosePhase::Open)
+        !matches!(*lock_unpoisoned(&self.phase), ClosePhase::Open)
     }
 
     fn blocks_evaluation(&self) -> bool {
@@ -427,7 +432,7 @@ impl CloseLifecycle {
     }
 
     fn allows_events_during_close(&self) -> bool {
-        let phase = self.phase.lock().unwrap();
+        let phase = lock_unpoisoned(&self.phase);
         matches!(
             &*phase,
             ClosePhase::Closing {
@@ -565,12 +570,12 @@ impl PendingCommandGuard {
 impl Drop for PendingCommandGuard {
     fn drop(&mut self) {
         let Some(_retention_guard) = self.retention_gate.lock_for_write() else {
-            self.pending.lock().unwrap().remove(&self.id);
-            self.outstanding.lock().unwrap().remove(&self.id);
+            lock_unpoisoned(&self.pending).remove(&self.id);
+            lock_unpoisoned(&self.outstanding).remove(&self.id);
             return;
         };
         let was_pending = {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = lock_unpoisoned(&self.pending);
             // A cancelled attachment still needs its reply to detach the late id.
             if matches!(
                 pending.get(&self.id),
@@ -580,12 +585,10 @@ impl Drop for PendingCommandGuard {
             }
             pending.remove(&self.id).is_some()
         };
-        let outstanding = self.outstanding.lock().unwrap().remove(&self.id);
+        let outstanding = lock_unpoisoned(&self.outstanding).remove(&self.id);
         if was_pending {
             if let Some(outstanding) = outstanding {
-                self.traffic_log
-                    .lock()
-                    .unwrap()
+                lock_unpoisoned(&self.traffic_log)
                     .push(outstanding.traffic_entry("abandoned-without-response"));
             }
         }
@@ -3628,7 +3631,6 @@ mod tests {
                 navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
                 frame_state: Arc::new(Mutex::new(PageFrameState::new("test-session".to_string()))),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -3642,6 +3644,7 @@ mod tests {
                 close_target_on_drop: AtomicBool::new(false),
                 detach_session_on_drop: AtomicBool::new(false),
                 console_records: Mutex::new(ConsoleRecordStore::default()),
+                network_interest: AtomicBool::new(true),
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
@@ -5913,7 +5916,6 @@ multiline-compatible = """4.5.6"""
                 navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
                 frame_state: Arc::new(Mutex::new(PageFrameState::new("test-session".to_string()))),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -5927,6 +5929,7 @@ multiline-compatible = """4.5.6"""
                 close_target_on_drop: AtomicBool::new(false),
                 detach_session_on_drop: AtomicBool::new(false),
                 console_records: Mutex::new(ConsoleRecordStore::default()),
+                network_interest: AtomicBool::new(true),
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
@@ -6076,7 +6079,6 @@ multiline-compatible = """4.5.6"""
                 navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
                 frame_state: Arc::new(Mutex::new(PageFrameState::new("test-session".to_string()))),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -6090,6 +6092,7 @@ multiline-compatible = """4.5.6"""
                 close_target_on_drop: AtomicBool::new(false),
                 detach_session_on_drop: AtomicBool::new(false),
                 console_records: Mutex::new(ConsoleRecordStore::default()),
+                network_interest: AtomicBool::new(true),
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
@@ -6773,8 +6776,8 @@ multiline-compatible = """4.5.6"""
                 navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
                 frame_state: Arc::new(Mutex::new(PageFrameState::new("test-session".to_string()))),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
                 console_records: Mutex::new(ConsoleRecordStore::default()),
+                network_interest: AtomicBool::new(true),
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
@@ -9971,8 +9974,8 @@ multiline-compatible = """4.5.6"""
             navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
             frame_state: Arc::new(Mutex::new(frame_state)),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-            network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
             console_records: Mutex::new(ConsoleRecordStore::default()),
+            network_interest: AtomicBool::new(true),
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
@@ -11050,8 +11053,8 @@ multiline-compatible = """4.5.6"""
                     "session-{generation}"
                 )))),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
                 console_records: Mutex::new(ConsoleRecordStore::default()),
+                network_interest: AtomicBool::new(true),
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
@@ -11143,27 +11146,7 @@ multiline-compatible = """4.5.6"""
 
     #[cfg(feature = "python")]
     #[test]
-    fn page_event_lease_rolls_back_and_merges_network_state_transactionally() {
-        fn store(url: &str, next_seq: u64) -> NetworkRequestStore {
-            let mut store = NetworkRequestStore::new(next_seq);
-            let snapshot = NetworkRequestSnapshot {
-                seq: next_seq - 1,
-                request: json!({ "url": url }),
-                redirect_ancestry: Vec::new(),
-            };
-            store.requests = HashMap::from([(
-                "request-1".to_string(),
-                NetworkRequestEntry {
-                    current: snapshot.clone(),
-                    applied_by_seq: BTreeMap::from([(next_seq - 1, snapshot)]),
-                },
-            )]);
-            store.applied_order = VecDeque::from([(next_seq - 1, "request-1".to_string())]);
-            store
-        }
-
-        let shared_requests = Arc::new(Mutex::new(store("https://example.test/start", 5)));
-        let working_requests = Arc::new(Mutex::new(store("https://example.test/final", 8)));
+    fn page_event_lease_rolls_back_only_the_delivery_cursor() {
         let (_sender, receiver) = broadcast::channel(4);
         let receiver_slot = Arc::new(Mutex::new(None));
         let state_slot = Arc::new(Mutex::new(None));
@@ -11178,22 +11161,12 @@ multiline-compatible = """4.5.6"""
             receiver_slot: Arc::clone(&receiver_slot),
             state_slot: Arc::clone(&state_slot),
             cursor_slot: Arc::clone(&cursor_slot),
-            requests: Arc::clone(&shared_requests),
-            working_requests: Arc::clone(&working_requests),
             page: None,
             restored: None,
         };
 
         drop(lease);
         assert_eq!(*cursor_slot.lock().unwrap(), 5);
-        assert_eq!(shared_requests.lock().unwrap().next_applied_seq, 5);
-        assert_eq!(
-            shared_requests.lock().unwrap().requests["request-1"]
-                .current
-                .request["url"],
-            "https://example.test/start"
-        );
-
         let receiver = receiver_slot.lock().unwrap().take();
         let state = state_slot.lock().unwrap().take();
         let committed_lease = PageEventStreamLease {
@@ -11206,92 +11179,18 @@ multiline-compatible = """4.5.6"""
             receiver_slot: Arc::clone(&receiver_slot),
             state_slot: Arc::clone(&state_slot),
             cursor_slot: Arc::clone(&cursor_slot),
-            requests: Arc::clone(&shared_requests),
-            working_requests,
             page: None,
             restored: None,
         };
-        {
-            let mut live = shared_requests.lock().unwrap();
-            let concurrent_request = json!({
-                "url": "https://example.test/concurrent",
-                "method": "POST",
-                "headers": { "x-concurrent": "preserved" },
-                "redirected_from": { "url": "https://example.test/start" },
-            });
-            live.requests.insert(
-                "request-1".to_string(),
-                NetworkRequestEntry {
-                    current: NetworkRequestSnapshot {
-                        seq: 9,
-                        request: concurrent_request.clone(),
-                        redirect_ancestry: vec![4],
-                    },
-                    applied_by_seq: BTreeMap::from([(
-                        9,
-                        NetworkRequestSnapshot {
-                            seq: 9,
-                            request: concurrent_request,
-                            redirect_ancestry: vec![4],
-                        },
-                    )]),
-                },
-            );
-            live.next_applied_seq = 10;
-            live.applied_order = VecDeque::from([(9, "request-1".to_string())]);
-        }
         committed_lease.deliver();
         assert_eq!(*cursor_slot.lock().unwrap(), 8);
-        assert_eq!(shared_requests.lock().unwrap().next_applied_seq, 10);
-        assert_eq!(
-            shared_requests.lock().unwrap().requests["request-1"]
-                .current
-                .request["url"],
-            "https://example.test/concurrent"
-        );
-        assert_eq!(
-            shared_requests.lock().unwrap().requests["request-1"]
-                .current
-                .request["method"],
-            "POST"
-        );
-        assert_eq!(
-            shared_requests.lock().unwrap().requests["request-1"]
-                .current
-                .request["headers"]["x-concurrent"],
-            "preserved"
-        );
-        assert_eq!(
-            shared_requests.lock().unwrap().requests["request-1"]
-                .current
-                .request["redirected_from"]["url"],
-            "https://example.test/start"
-        );
     }
 
     #[cfg(feature = "python")]
     #[test]
-    fn delivered_page_event_lease_does_not_merge_after_page_release() {
+    fn delivered_page_event_lease_does_not_commit_after_page_release() {
         let harness = navigation_test_harness(4);
-        let page = Arc::clone(&harness.page);
-        let shared_requests = Arc::clone(&page.network_requests);
-        let mut working_store = NetworkRequestStore::new(2);
-        let snapshot = NetworkRequestSnapshot {
-            seq: 1,
-            request: json!({ "url": "https://example.test/late" }),
-            redirect_ancestry: Vec::new(),
-        };
-        working_store.requests.insert(
-            "request-1".to_string(),
-            NetworkRequestEntry {
-                current: snapshot.clone(),
-                applied_by_seq: BTreeMap::from([(1, snapshot)]),
-            },
-        );
-        working_store
-            .applied_order
-            .push_back((1, "request-1".to_string()));
-        let working_requests = Arc::new(Mutex::new(working_store));
+        let page = harness.page.clone();
         let (_sender, receiver) = broadcast::channel(4);
         let receiver_slot = Arc::new(Mutex::new(None));
         let state_slot = Arc::new(Mutex::new(None));
@@ -11305,9 +11204,7 @@ multiline-compatible = """4.5.6"""
             delivered: true,
             receiver_slot,
             state_slot,
-            cursor_slot,
-            requests: Arc::clone(&shared_requests),
-            working_requests,
+            cursor_slot: cursor_slot.clone(),
             page: Some(page.clone()),
             restored: None,
         };
@@ -11315,409 +11212,19 @@ multiline-compatible = """4.5.6"""
         page.release_memory_buffers();
         drop(lease);
 
-        assert!(shared_requests.lock().unwrap().requests.is_empty());
-    }
-
-    #[cfg(feature = "python")]
-    #[test]
-    fn network_backfill_tombstone_resets_store_and_reports_overflow() {
-        fn request_event(url: &str) -> Value {
-            json!({
-                "sessionId": "page-session",
-                "method": "Network.requestWillBeSent",
-                "params": {
-                    "requestId": url,
-                    "request": {
-                        "url": url,
-                        "method": "GET",
-                        "headers": {},
-                    },
-                },
-            })
-        }
-
-        let mut event_log = CdpEventLog::new();
-        event_log.push(request_event("https://example.test/before"));
-        let mut tombstone = json!({
-            "sessionId": "page-session",
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": "tombstone",
-                "request": {
-                    "url": "https://example.test/tombstone",
-                    "method": "POST",
-                    "headers": {"x-tombstone": "must-not-apply"},
-                },
-            },
-        });
-        tombstone
-            .as_object_mut()
-            .unwrap()
-            .insert(CDP_EVENT_UNREPLAYABLE_MARKER.to_string(), Value::Bool(true));
-        event_log.push(tombstone);
-        event_log.push(request_event("https://example.test/current"));
-        let current_event = event_log.entries_since(0)[2].1.clone();
-        let event_log = Arc::new(Mutex::new(event_log));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(0)));
-        let mut state = NetworkObservationState::new();
-
-        let result = process_network_observation_event(
-            2,
-            &current_event,
-            &event_log,
-            "page-session",
-            &requests,
-            true,
-            &mut state,
-        );
-
-        assert_eq!(result, Err(1));
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.next_applied_seq, 3);
-        assert!(requests.requests.is_empty());
-        assert!(requests.applied_order.is_empty());
-        drop(requests);
-        assert!(state.pending_responses.is_empty());
-        assert!(state.response_extra_infos.is_empty());
-    }
-
-    #[cfg(feature = "python")]
-    #[test]
-    fn stale_page_event_ack_does_not_restore_requests_cleared_by_overflow() {
-        fn store(url: &str, next_seq: u64) -> NetworkRequestStore {
-            let mut store = NetworkRequestStore::new(next_seq);
-            let snapshot = NetworkRequestSnapshot {
-                seq: next_seq - 1,
-                request: json!({
-                    "url": url,
-                    "method": "STALE",
-                    "headers": { "x-stale": "must-not-return" },
-                }),
-                redirect_ancestry: Vec::new(),
-            };
-            store.requests = HashMap::from([(
-                "request-1".to_string(),
-                NetworkRequestEntry {
-                    current: snapshot.clone(),
-                    applied_by_seq: BTreeMap::from([(next_seq - 1, snapshot)]),
-                },
-            )]);
-            store.applied_order = VecDeque::from([(next_seq - 1, "request-1".to_string())]);
-            store
-        }
-
-        let shared_requests = Arc::new(Mutex::new(store("https://example.test/stale", 8)));
-        let working_requests = Arc::new(Mutex::new(shared_requests.lock().unwrap().clone()));
-        let (_sender, receiver) = broadcast::channel(4);
-        let receiver_slot = Arc::new(Mutex::new(None));
-        let state_slot = Arc::new(Mutex::new(None));
-        let cursor_slot = Arc::new(Mutex::new(5));
-        let lease = PageEventStreamLease {
-            receiver: Some(receiver),
-            state: Some(PageEventStreamState::new()),
-            rollback_state: Some(PageEventStreamState::new()),
-            cursor: 8,
-            rollback_cursor: 5,
-            delivered: false,
-            receiver_slot,
-            state_slot,
-            cursor_slot,
-            requests: Arc::clone(&shared_requests),
-            working_requests,
-            page: None,
-            restored: None,
-        };
-
-        shared_requests.lock().unwrap().reset_after_overflow(20);
-        lease.deliver();
-
-        let requests = shared_requests.lock().unwrap();
-        assert_eq!(requests.next_applied_seq, 20);
-        assert!(requests.requests.is_empty());
-        assert!(requests.applied_order.is_empty());
-        drop(requests);
-
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let mut state = NetworkObservationState::new();
-        let initial = json!({
-            "sessionId": "page-session",
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": "request-1",
-                "documentURL": "https://example.test/fresh-start",
-                "request": {
-                    "url": "https://example.test/fresh-start",
-                    "method": "GET",
-                    "headers": { "x-fresh-start": "present" },
-                },
-            },
-        });
-        let redirect = json!({
-            "sessionId": "page-session",
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": "request-1",
-                "documentURL": "https://example.test/fresh-final",
-                "redirectResponse": { "status": 302 },
-                "request": {
-                    "url": "https://example.test/fresh-final",
-                    "method": "POST",
-                    "headers": { "x-fresh-final": "present" },
-                },
-            },
-        });
-        let response = json!({
-            "sessionId": "page-session",
-            "method": "Network.responseReceived",
-            "params": {
-                "requestId": "request-1",
-                "response": {
-                    "url": "https://example.test/fresh-final",
-                    "status": 200,
-                    "headers": {},
-                },
-            },
-        });
-        process_network_observation_event(
-            20,
-            &initial,
-            &event_log,
-            "page-session",
-            &shared_requests,
-            true,
-            &mut state,
-        )
-        .unwrap();
-        process_network_observation_event(
-            21,
-            &redirect,
-            &event_log,
-            "page-session",
-            &shared_requests,
-            true,
-            &mut state,
-        )
-        .unwrap();
-        let response = process_network_observation_event(
-            22,
-            &response,
-            &event_log,
-            "page-session",
-            &shared_requests,
-            true,
-            &mut state,
-        )
-        .unwrap()
-        .unwrap()
-        .2;
-        assert_eq!(response["request"]["method"], "POST");
-        assert_eq!(response["request"]["headers"]["x-fresh-final"], "present");
-        assert_eq!(
-            response["request"]["redirected_from"]["url"],
-            "https://example.test/fresh-start"
-        );
-        assert!(response["request"]["headers"]["x-stale"].is_null());
-    }
-
-    #[cfg(feature = "python")]
-    #[test]
-    fn delayed_page_event_ack_merges_only_mutations_at_or_after_reset_cursor() {
-        fn request_event(url: &str, method: &str, headers: Value, redirect: bool) -> Value {
-            let mut params = json!({
-                "requestId": "request-1",
-                "documentURL": url,
-                "request": {
-                    "url": url,
-                    "method": method,
-                    "headers": headers,
-                },
-            });
-            if redirect {
-                params["redirectResponse"] = json!({ "status": 302 });
-            }
-            json!({
-                "sessionId": "page-session",
-                "method": "Network.requestWillBeSent",
-                "params": params,
-            })
-        }
-
-        let shared_requests = Arc::new(Mutex::new(NetworkRequestStore::new(7_999)));
-        let working_requests = Arc::new(Mutex::new(shared_requests.lock().unwrap().clone()));
-        {
-            let mut working = working_requests.lock().unwrap();
-            let stale = request_event(
-                "https://example.test/stale",
-                "STALE",
-                json!({ "x-stale": "must-not-return" }),
-                false,
-            );
-            let valid_start = request_event(
-                "https://example.test/current-start",
-                "GET",
-                json!({ "x-current-start": "present" }),
-                false,
-            );
-            let valid_redirect = request_event(
-                "https://example.test/current-final",
-                "POST",
-                json!({ "x-current-final": "present" }),
-                true,
-            );
-            apply_network_request_mutation(7_999, &stale, "page-session", &mut working, true)
-                .unwrap();
-            apply_network_request_mutation(8_999, &valid_start, "page-session", &mut working, true)
-                .unwrap();
-            apply_network_request_mutation(
-                9_000,
-                &valid_redirect,
-                "page-session",
-                &mut working,
-                true,
-            )
-            .unwrap();
-            working.next_applied_seq = 9_001;
-        }
-
-        let (_sender, receiver) = broadcast::channel(4);
-        let lease = PageEventStreamLease {
-            receiver: Some(receiver),
-            state: Some(PageEventStreamState::new()),
-            rollback_state: Some(PageEventStreamState::new()),
-            cursor: 9_001,
-            rollback_cursor: 7_999,
-            delivered: false,
-            receiver_slot: Arc::new(Mutex::new(None)),
-            state_slot: Arc::new(Mutex::new(None)),
-            cursor_slot: Arc::new(Mutex::new(7_999)),
-            requests: Arc::clone(&shared_requests),
-            working_requests,
-            page: None,
-            restored: None,
-        };
-
-        shared_requests.lock().unwrap().reset_after_overflow(8_000);
-        lease.deliver();
-
-        {
-            let requests = shared_requests.lock().unwrap();
-            let entry = &requests.requests["request-1"];
-            assert!(!entry.applied_by_seq.contains_key(&7_999));
-            assert!(entry.applied_by_seq.contains_key(&8_999));
-            assert!(entry.applied_by_seq.contains_key(&9_000));
-        }
-
-        let response_event = json!({
-            "sessionId": "page-session",
-            "method": "Network.responseReceived",
-            "params": {
-                "requestId": "request-1",
-                "hasExtraInfo": false,
-                "response": {
-                    "url": "https://example.test/current-final",
-                    "status": 200,
-                    "headers": {},
-                },
-            },
-        });
-        let response = process_network_observation_event(
-            9_001,
-            &response_event,
-            &Arc::new(Mutex::new(CdpEventLog::new())),
-            "page-session",
-            &shared_requests,
-            true,
-            &mut NetworkObservationState::new(),
-        )
-        .unwrap()
-        .unwrap()
-        .2;
-        assert_eq!(response["request"]["method"], "POST");
-        assert_eq!(response["request"]["headers"]["x-current-final"], "present");
-        assert_eq!(
-            response["request"]["redirected_from"]["url"],
-            "https://example.test/current-start"
-        );
-        assert!(response["request"]["headers"]["x-stale"].is_null());
-    }
-
-    #[cfg(feature = "python")]
-    #[test]
-    fn delayed_page_event_ack_prunes_redirect_ancestry_before_reset_cursor() {
-        fn request_event(url: &str, redirect: bool) -> Value {
-            let mut params = json!({
-                "requestId": "request-1",
-                "documentURL": url,
-                "request": {
-                    "url": url,
-                    "method": "GET",
-                    "headers": {},
-                },
-            });
-            if redirect {
-                params["redirectResponse"] = json!({ "status": 302 });
-            }
-            json!({
-                "sessionId": "page-session",
-                "method": "Network.requestWillBeSent",
-                "params": params,
-            })
-        }
-
-        let shared_requests = Arc::new(Mutex::new(NetworkRequestStore::new(7_999)));
-        let working_requests = Arc::new(Mutex::new(shared_requests.lock().unwrap().clone()));
-        {
-            let mut working = working_requests.lock().unwrap();
-            let initial = request_event("https://example.test/pre-reset", false);
-            let redirect = request_event("https://example.test/post-reset", true);
-            apply_network_request_mutation(7_999, &initial, "page-session", &mut working, true)
-                .unwrap();
-            apply_network_request_mutation(9_000, &redirect, "page-session", &mut working, true)
-                .unwrap();
-            working.next_applied_seq = 9_001;
-        }
-
-        let (_sender, receiver) = broadcast::channel(4);
-        let lease = PageEventStreamLease {
-            receiver: Some(receiver),
-            state: Some(PageEventStreamState::new()),
-            rollback_state: Some(PageEventStreamState::new()),
-            cursor: 9_001,
-            rollback_cursor: 7_999,
-            delivered: false,
-            receiver_slot: Arc::new(Mutex::new(None)),
-            state_slot: Arc::new(Mutex::new(None)),
-            cursor_slot: Arc::new(Mutex::new(7_999)),
-            requests: Arc::clone(&shared_requests),
-            working_requests,
-            page: None,
-            restored: None,
-        };
-
-        shared_requests.lock().unwrap().reset_after_overflow(8_000);
-        lease.deliver();
-
-        let requests = shared_requests.lock().unwrap();
-        let entry = &requests.requests["request-1"];
-        assert!(!entry.applied_by_seq.contains_key(&7_999));
-        assert!(entry.applied_by_seq.contains_key(&9_000));
-        assert_eq!(
-            entry.current.request["url"],
-            "https://example.test/post-reset"
-        );
-        assert!(entry.current.request["redirected_from"].is_null());
+        assert_eq!(*cursor_slot.lock().unwrap(), 0);
     }
 
     #[test]
     fn combined_page_stream_reuses_network_state_and_preserves_lifecycle_order() {
         let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(1)));
         let mut state = PageEventStreamState::new();
         let request = json!({
             "sessionId": "page-session",
             "method": "Network.requestWillBeSent",
             "params": {
                 "requestId": "request-1",
+                "frameId": "main",
                 "loaderId": "loader-1",
                 "documentURL": "https://example.test/",
                 "type": "Document",
@@ -11759,55 +11266,33 @@ multiline-compatible = """4.5.6"""
             }
         });
 
-        process_page_observation_event(
-            1,
-            &request,
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
         let mut batch = Vec::new();
-        append_ready_page_events(&mut batch, &mut state, 64);
+        event_log
+            .lock()
+            .unwrap()
+            .documents
+            .register("page-session", "main");
+        for (seq, event) in [request, response, finished, extra].into_iter().enumerate() {
+            event_log.lock().unwrap().push(event.clone());
+            process_page_observation_event(
+                seq as u64,
+                &event,
+                &event_log,
+                "page-session",
+                &mut state,
+            );
+            append_ready_page_events(&mut batch, &mut state, 64);
+            assert_eq!(batch.len(), (seq + 1).min(3));
+        }
         assert_eq!(batch[0]["kind"], "request");
-        assert!(requests.lock().unwrap().requests.contains_key("request-1"));
-
-        process_page_observation_event(
-            2,
-            &response,
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
-        process_page_observation_event(
-            3,
-            &finished,
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
-        append_ready_page_events(&mut batch, &mut state, 64);
-        assert_eq!(batch.len(), 1);
-
-        process_page_observation_event(
-            4,
-            &extra,
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
-        append_ready_page_events(&mut batch, &mut state, 64);
-        assert_eq!(batch[1]["seq"], 2);
         assert_eq!(batch[1]["kind"], "response");
+        assert_eq!(batch[2]["kind"], "requestfinished");
+        assert_eq!(batch[1]["payload"]["hop_id"], batch[0]["payload"]["hop_id"]);
+        let hop = event_log.lock().unwrap().network_at(0).unwrap();
         assert_eq!(
-            batch[1]["payload"]["all_headers"]["content-type"],
+            hop.navigation().unwrap()["all_headers"]["content-type"],
             "text/html"
         );
-        assert_eq!(batch[2]["seq"], 3);
-        assert_eq!(batch[2]["kind"], "requestfinished");
     }
 
     pub(super) fn page_event_stream_snapshot_barriers(
@@ -11820,6 +11305,50 @@ multiline-compatible = """4.5.6"""
 
     #[tokio::test]
     async fn beforeunload_stream_drains_dialog_before_terminal_receipt() {
+        // A frame callback can install a response listener before the next receipt.
+        let h = navigation_test_harness(8);
+        let page = &h.page;
+        let (mut events, mut cursor, mut state) =
+            PageEventStreamState::subscribe_page_event_stream(page);
+        let (_close, close_rx) = watch::channel(false);
+        let (_alive, alive_rx) = watch::channel(true);
+        h.emit(goto_document_request("r"));
+        h.emit(goto_frame_navigated("r", GOTO_TEST_URL));
+        let mut reply = goto_document_response("r");
+        reply["params"]["hasExtraInfo"] = json!(true);
+        h.emit(reply);
+        h.emit(json!({"sessionId":"page-session","method":"Network.loadingFinished","params":{"requestId":"r"}}));
+        for (interest, expected) in [
+            (false, vec!["framenavigated"]),
+            (true, vec!["response", "requestfinished"]),
+        ] {
+            page.network_interest.store(interest, Ordering::Release);
+            let (batch, _) = wait_for_page_event_batch(
+                &mut events,
+                h.event_log.clone(),
+                &mut cursor,
+                "page-session",
+                &mut state,
+                page,
+                close_rx.clone(),
+                alive_rx.clone(),
+                Duration::ZERO,
+                64,
+            )
+            .await;
+            assert_eq!(
+                batch
+                    .iter()
+                    .map(|e| e["kind"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        let answer = h.event_log.lock().unwrap().network_at(2).unwrap();
+        let mut value = answer.navigation().unwrap();
+        let wait = answer.native_headers(&mut value, tokio::time::Instant::now());
+        assert!(futures_util::poll!(Box::pin(wait)).is_ready());
+        assert!(value.get("all_headers").is_none());
         for terminal in [
             json!({"method": "Target.targetDestroyed", "params": {"targetId": "test-target"}}),
             json!({"method": "Inspector.detached", "sessionId": "page-session", "params": {}}),
@@ -11856,7 +11385,7 @@ multiline-compatible = """4.5.6"""
                 let publish = async {
                     if pending_response {
                         harness.emit(json!({"sessionId": "page-session", "method": "Network.requestWillBeSent",
-                            "params": {"requestId": "pending", "type": "Document",
+                            "params": {"requestId": "pending", "frameId": "main", "type": "Document",
                                 "request": {"url": "https://example.test/", "method": "GET", "headers": {}}}}));
                         harness.emit(json!({"sessionId": "page-session", "method": "Network.responseReceived",
                             "params": {"requestId": "pending", "type": "Document", "hasExtraInfo": true,
@@ -11877,7 +11406,6 @@ multiline-compatible = """4.5.6"""
                     Arc::clone(&harness.event_log),
                     &mut cursor,
                     "page-session",
-                    Arc::clone(&page.network_requests),
                     &mut state,
                     &page,
                     close_rx.clone(),
@@ -11917,7 +11445,6 @@ multiline-compatible = """4.5.6"""
                         Arc::clone(&harness.event_log),
                         &mut cursor,
                         "page-session",
-                        Arc::clone(&page.network_requests),
                         &mut state,
                         &page,
                         close_rx.clone(),
@@ -11948,7 +11475,6 @@ multiline-compatible = """4.5.6"""
                 assert!(batch
                     .windows(2)
                     .all(|pair| pair[0]["seq"].as_u64() < pair[1]["seq"].as_u64()));
-                assert!(state.network.pending_responses.is_empty());
                 assert!(state.ready.is_empty());
                 assert_eq!(cursor, harness.event_log.lock().unwrap().cursor());
             }
@@ -11969,7 +11495,7 @@ multiline-compatible = """4.5.6"""
         let _closing = page.lifecycle.start_with_before_unload(true);
         harness.emit(
             json!({"sessionId": "page-session", "method": "Network.requestWillBeSent",
-            "params": {"requestId": "pending", "type": "Document",
+            "params": {"requestId": "pending", "frameId": "main", "type": "Document",
                 "request": {"url": "https://example.test/", "method": "GET", "headers": {}}}}),
         );
         harness.emit(
@@ -11987,18 +11513,10 @@ multiline-compatible = """4.5.6"""
                     &event,
                     &harness.event_log,
                     "page-session",
-                    &page.network_requests,
                     state,
                     Some(page),
                 );
             }
-            // This pin tests terminal draining, independent of time spent waiting for the GIL.
-            state
-                .network
-                .pending_responses
-                .get_mut("pending")
-                .unwrap()
-                .deadline = tokio::time::Instant::now() + DISABLED_ACTION_TIMEOUT;
             *stream.cursor.lock().unwrap() = harness.event_log.lock().unwrap().cursor();
         }
         for index in 0..64 {
@@ -12016,17 +11534,11 @@ multiline-compatible = """4.5.6"""
         Python::attach(|py| {
             let first: Vec<Value> =
                 serde_json::from_str(&stream.wait_batch(py, Some(100.0), 64).unwrap()).unwrap();
-            assert_eq!(first.len(), 1);
+            assert_eq!(first.len(), 64);
             assert_eq!(first[0]["kind"], "request");
-            stream.ack_batch();
-            let full: Vec<Value> =
-                serde_json::from_str(&stream.wait_batch(py, Some(100.0), 64).unwrap()).unwrap();
-            assert_eq!(full.len(), 64);
-            assert_eq!(full[0]["kind"], "response");
-            assert!(full[1..].iter().all(|event| event["kind"] == "console"));
-            let terminal_cursor = stream.event_cursor();
-            let log_cursor = harness.event_log.lock().unwrap().cursor();
-            assert_eq!(terminal_cursor, log_cursor);
+            assert_eq!(first[1]["kind"], "response");
+            assert!(first[2..].iter().all(|event| event["kind"] == "console"));
+            let terminal_cursor = harness.event_log.lock().unwrap().cursor();
             assert!(!stream.is_closed());
             stream.ack_batch();
             let last: Vec<Value> =
@@ -12035,7 +11547,7 @@ multiline-compatible = """4.5.6"""
                 last.iter()
                     .map(|event| event["kind"].as_str().unwrap())
                     .collect::<Vec<_>>(),
-                ["console", "dialog", "_closed"]
+                ["console", "console", "dialog", "_closed"]
             );
             assert_eq!(stream.event_cursor(), terminal_cursor);
             // Native closure acknowledges reading, not Python dispatch. The
@@ -12076,7 +11588,6 @@ multiline-compatible = """4.5.6"""
                     Arc::clone(&harness.event_log),
                     &mut cursor,
                     "page-session",
-                    Arc::clone(&page.network_requests),
                     &mut state,
                     page,
                     close_rx.clone(),
@@ -12127,7 +11638,6 @@ multiline-compatible = """4.5.6"""
                         Arc::clone(&harness.event_log),
                         &mut cursor,
                         "page-session",
-                        Arc::clone(&page.network_requests),
                         &mut state,
                         page,
                         close_rx.clone(),
@@ -12159,7 +11669,6 @@ multiline-compatible = """4.5.6"""
                         Arc::clone(&harness.event_log),
                         &mut cursor,
                         "page-session",
-                        Arc::clone(&page.network_requests),
                         &mut state,
                         page,
                         close_rx.clone(),
@@ -12192,13 +11701,29 @@ multiline-compatible = """4.5.6"""
             "params": {"type": "alert", "message": "cleanup"}}),
         );
         let log = Arc::clone(&harness.event_log);
+        let open = {
+            let mut log = log.lock().unwrap();
+            let seq = log.cursor();
+            log.push(goto_document_request("pending"));
+            log.network_at(seq).unwrap()
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let harness = harness;
+            let _watch = navigation_watch(&harness, None);
+            #[cfg(feature = "python")]
+            let waiter = PyPage {
+                inner: harness.page.clone(),
+            }
+            .network_event_waiter("response")
+            .unwrap();
+            #[cfg(feature = "python")]
+            let _cursor = waiter.cursor.lock().unwrap();
             let _guard = harness.event_log.lock().unwrap();
             panic!("simulate an assertion while holding the event log");
         }));
         assert!(result.is_err());
         assert!(log.is_poisoned());
+        assert_eq!(open.failure(u64::MAX).as_deref(), Some("net::ERR_ABORTED"));
         assert!(log
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -12208,36 +11733,37 @@ multiline-compatible = """4.5.6"""
 
     #[test]
     fn reset_active_dialog_recovery_respects_delivery_and_close() {
-        for backfill in [false, true] {
+        {
             for disposition in ["queued", "delivered", "closed"] {
                 let harness = navigation_test_harness(8);
                 let page = &harness.page;
                 let mut state = PageEventStreamState::for_page(page);
+                harness.emit(
+                    json!({"sessionId":"page-session","method":"Network.requestWillBeSent",
+                    "params":{"requestId":"pending","frameId":"main","request":{}}}),
+                );
                 harness.emit(json!({"sessionId": "page-session", "method": "Network.responseReceived",
                     "params": {"requestId": "pending", "hasExtraInfo": true, "response": {"status": 200}}}));
                 harness.emit(
                     json!({"sessionId": "page-session", "method": "Page.javascriptDialogOpening",
                     "params": {"type": "beforeunload", "message": "queued"}}),
                 );
-                let entries = harness.event_log.lock().unwrap().entries_since(0);
+                let entries = harness.event_log.lock().unwrap().entries_since(1);
                 for (seq, event) in entries {
                     process_page_observation_event_with_page(
                         seq,
                         &event,
                         &harness.event_log,
                         "page-session",
-                        &page.network_requests,
                         &mut state,
                         Some(page),
                     );
                 }
                 let mut batch = Vec::new();
-                append_ready_page_events(&mut batch, &mut state, 64);
-                assert!(batch.is_empty());
-                assert_eq!(state.ready[&1]["kind"], "dialog");
-                assert_eq!(state.network.earliest_pending_seq(), Some(0));
+                append_ready_page_events(&mut batch, &mut state, 1);
+                assert_eq!(batch.pop().unwrap()["kind"], "response");
+                assert_eq!(state.ready[&2]["kind"], "dialog");
                 if disposition == "delivered" {
-                    state.network.pending_responses.clear();
                     append_ready_page_events(&mut batch, &mut state, 64);
                     assert_eq!(batch[0]["kind"], "dialog");
                 } else if disposition == "closed" {
@@ -12249,13 +11775,6 @@ multiline-compatible = """4.5.6"""
                         "params": {"type": "log", "args": (0..9).map(|index|
                             json!({"type": "string", "value": format!("{index}:{}", "x".repeat(8_193))})
                         ).collect::<Vec<_>>()}}));
-                    if backfill {
-                        // The request store must backfill the real tombstone.
-                        page.network_requests.lock().unwrap().next_applied_seq = tombstone_seq;
-                        harness.emit(
-                            json!({"sessionId": "other-session", "method": "Test.unrelated"}),
-                        );
-                    }
                     let (seq, event) = {
                         let log = harness.event_log.lock().unwrap();
                         assert_eq!(log.oldest_seq(), 0);
@@ -12268,11 +11787,9 @@ multiline-compatible = """4.5.6"""
                         &event,
                         &harness.event_log,
                         "page-session",
-                        &page.network_requests,
                         &mut state,
                         Some(page),
                     );
-                    assert!(state.network.pending_responses.is_empty());
                 }
                 batch.clear();
                 append_ready_page_events(&mut batch, &mut state, 64);
@@ -12347,9 +11864,6 @@ multiline-compatible = """4.5.6"""
                                         assert_eq!(log.oldest_seq(), 0);
                                         assert!(is_unreplayable_cdp_event(&log.events.back().unwrap().event));
                                         drop(log);
-                                        // Async request snapshots backfill the tombstone on the
-                                        // next event. Keep that reset ahead of the pump's marker.
-                                        emit(json!({"sessionId": "other-session", "method": "Test.unrelated"}));
                                     } else {
                                         for _ in 0..=CDP_EVENT_LOG_LIMIT {
                                             emit(json!({"sessionId": "other-session", "method": "Test.unrelated"}));
@@ -12380,7 +11894,7 @@ multiline-compatible = """4.5.6"""
                             .getattr("exercise_dialog_overflow_pump")
                             .unwrap()
                             .call1((Py::new(py, stream).unwrap(), publish, async_mode, ownership,
-                                if async_mode && tombstone { 4 } else { 2 }))
+                                2))
                             .unwrap_or_else(|error| {
                                 error.print(py);
                                 panic!("dialog overflow pump failed: async={async_mode}, ownership={ownership}, kind={kind}, tombstone={tombstone}");
@@ -12620,7 +12134,6 @@ multiline-compatible = """4.5.6"""
             Arc::clone(&event_log),
             &mut cursor,
             "page-session",
-            Arc::clone(&page.network_requests),
             &mut state,
             &page,
             close_rx,
@@ -12723,7 +12236,6 @@ multiline-compatible = """4.5.6"""
             Arc::clone(&event_log),
             &mut cursor,
             "page-session",
-            Arc::clone(&page.network_requests),
             &mut state,
             &page,
             close_rx,
@@ -13083,7 +12595,6 @@ multiline-compatible = """4.5.6"""
             Arc::clone(&event_log),
             &mut cursor,
             "page-session",
-            Arc::clone(&page.network_requests),
             &mut state,
             &page,
             close_rx,
@@ -13103,7 +12614,6 @@ multiline-compatible = """4.5.6"""
             Arc::clone(&event_log),
             &mut cursor,
             "page-session",
-            Arc::clone(&page.network_requests),
             &mut state,
             &page,
             close_rx,
@@ -13120,7 +12630,6 @@ multiline-compatible = """4.5.6"""
     #[test]
     fn combined_page_stream_filters_sessions_and_merges_frame_navigation_methods() {
         let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(5)));
         let mut state = PageEventStreamState::new();
         let wrong_session = json!({
             "sessionId": "other-session",
@@ -13133,22 +12642,8 @@ multiline-compatible = """4.5.6"""
             "params": { "frameId": "frame-1", "url": "https://example.test/#hash" }
         });
 
-        process_page_observation_event(
-            5,
-            &wrong_session,
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
-        process_page_observation_event(
-            6,
-            &same_document,
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
+        process_page_observation_event(5, &wrong_session, &event_log, "page-session", &mut state);
+        process_page_observation_event(6, &same_document, &event_log, "page-session", &mut state);
         let mut batch = Vec::new();
         append_ready_page_events(&mut batch, &mut state, 64);
         assert_eq!(batch.len(), 1);
@@ -14356,8 +13851,8 @@ multiline-compatible = """4.5.6"""
                 &browser.client,
             ))),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-            network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
             console_records: Mutex::new(ConsoleRecordStore::default()),
+            network_interest: AtomicBool::new(true),
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
@@ -17841,26 +17336,22 @@ return this.dataset.mainWorldOverride === "observed";
         let harness = navigation_test_harness(8);
         warm_main_frame_cache(&harness.page);
 
-        handle_page_oopif_event(
-            Arc::clone(&harness.page),
-            json!({
-                "__rustwright_cdp_event_seq": 0,
-                "sessionId": "page-session",
-                "method": "Network.requestWillBeSent",
-                "params": {
-                    "requestId": "initial-document",
-                    "frameId": "main-frame",
-                    "loaderId": "loader-initial",
-                    "type": "Document",
-                    "request": {
-                        "url": "https://example.test/initial",
-                        "method": "GET",
-                        "headers": {}
-                    }
+        let start = harness.event_log.lock().unwrap().push(json!({
+            "sessionId": "page-session",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "initial-document",
+                "frameId": "main-frame",
+                "loaderId": "loader-initial",
+                "type": "Document",
+                "request": {
+                    "url": "https://example.test/initial",
+                    "method": "GET",
+                    "headers": {}
                 }
-            }),
-        )
-        .await;
+            }
+        }));
+        handle_page_oopif_event(Arc::clone(&harness.page), start).await;
 
         let initial_index = {
             let mut network = harness.page.native_network_records.lock().unwrap();
@@ -17874,33 +17365,23 @@ return this.dataset.mainWorldOverride === "observed";
             request.index
         };
 
-        handle_page_oopif_event(
-            Arc::clone(&harness.page),
-            json!({
-                "__rustwright_cdp_event_seq": 1,
-                "sessionId": "page-session",
-                "method": "Network.responseReceived",
-                "params": {
-                    "requestId": "initial-document",
-                    "response": {
-                        "status": 200,
-                        "headers": {"content-type": "text/html"},
-                        "mimeType": "text/html"
-                    }
+        harness.emit(json!({
+            "sessionId": "page-session",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "initial-document",
+                "response": {
+                    "status": 200,
+                    "headers": {"content-type": "text/html"},
+                    "mimeType": "text/html"
                 }
-            }),
-        )
-        .await;
-        handle_page_oopif_event(
-            Arc::clone(&harness.page),
-            json!({
-                "__rustwright_cdp_event_seq": 2,
-                "sessionId": "page-session",
-                "method": "Network.loadingFinished",
-                "params": {"requestId": "initial-document"}
-            }),
-        )
-        .await;
+            }
+        }));
+        harness.emit(json!({
+            "sessionId": "page-session",
+            "method": "Network.loadingFinished",
+            "params": {"requestId": "initial-document"}
+        }));
 
         let mut network = harness.page.native_network_records.lock().unwrap();
         let current = network.read(false, false);
@@ -18012,17 +17493,17 @@ return this.dataset.mainWorldOverride === "observed";
                 network
                     .records
                     .iter()
-                    .map(|entry| entry.record.url.as_str())
+                    .filter_map(|entry| Some(entry.hop.pin()?.url()))
                     .collect::<HashSet<_>>(),
                 HashSet::from([
-                    "https://example.test/after-lag",
-                    "https://example.test/app.js",
+                    "https://example.test/after-lag".to_owned(),
+                    "https://example.test/app.js".to_owned(),
                 ])
             );
             assert!(network
                 .records
                 .iter()
-                .all(|entry| entry.record.navigation_epoch == 1));
+                .all(|entry| entry.navigation_epoch == 1));
         }
         assert_eq!(
             harness.page.frame_state.lock().unwrap().frames["main-frame"].url,
@@ -20416,7 +19897,6 @@ return this.dataset.mainWorldOverride === "observed";
             &tombstone,
             &harness.event_log,
             "page-session",
-            &harness.page.network_requests,
             &mut stream_state,
             Some(&harness.page),
         );
@@ -20427,7 +19907,6 @@ return this.dataset.mainWorldOverride === "observed";
             &console,
             &harness.event_log,
             "page-session",
-            &harness.page.network_requests,
             &mut stream_state,
             Some(&harness.page),
         );
@@ -25445,9 +24924,13 @@ return this.dataset.mainWorldOverride === "observed";
         let response = page
             .go_back_with_cancel(Some("commit"), Duration::from_secs(1), None)
             .unwrap();
-        let mut expected_request =
-            request_from_event(&goto_document_request("back-loader"), None).unwrap();
-        expected_request["url"] = json!("https://example.test/a");
+        let expected_request = json!({
+            "request_id": "back-loader", "loader_id": "back-loader", "frame_id": "main",
+            "resource_type": "Document", "is_navigation_request": true,
+            "url": "https://example.test/a", "method": "GET", "headers": {},
+            "timestamp": null, "wall_time": null, "post_data": null, "post_data_entries": null,
+            "timing": null, "redirect_hop": 0
+        });
         assert_eq!(
             response,
             json!({
@@ -25523,9 +25006,13 @@ return this.dataset.mainWorldOverride === "observed";
         let response = page
             .go_forward_with_cancel(Some("commit"), Duration::from_secs(1), None)
             .unwrap();
-        let mut expected_request =
-            request_from_event(&goto_document_request("forward-loader"), None).unwrap();
-        expected_request["url"] = json!("https://example.test/b");
+        let expected_request = json!({
+            "request_id": "forward-loader", "loader_id": "forward-loader", "frame_id": "main",
+            "resource_type": "Document", "is_navigation_request": true,
+            "url": "https://example.test/b", "method": "GET", "headers": {},
+            "timestamp": null, "wall_time": null, "post_data": null, "post_data_entries": null,
+            "timing": null, "redirect_hop": 0
+        });
         assert_eq!(
             response,
             json!({
@@ -27424,7 +26911,10 @@ return this.dataset.mainWorldOverride === "observed";
         h.emit(json!({"sessionId":"page-session","method":"Page.frameNavigated","params":{
             "type":"BackForwardCacheRestore","frame":{"id":"activated","url":GOTO_TEST_URL,"loaderId":"b"}}}));
         let result = watch.finish(LoadState::Load, true).await.unwrap();
-        assert_eq!(result.response.unwrap()["status"], 200);
+        assert_eq!(
+            result.response.unwrap().navigation().unwrap()["status"],
+            200
+        );
         let _still_attached = navigation_watch(&h, Some("existing"));
         assert!(
             futures_util::poll!(Box::pin(restored.select(SelectNavigation::Next, 0))).is_pending()
@@ -27515,10 +27005,13 @@ return this.dataset.mainWorldOverride === "observed";
         let idle = watch.finish(LoadState::NetworkIdle, false);
         tokio::pin!(idle);
         assert!(futures_util::poll!(&mut idle).is_pending());
-        h.emit(goto_frame_navigated("later", "about:blank"));
         h.emit(goto_document_response("owned"));
+        h.emit(goto_frame_navigated("later", "about:blank"));
         let result = watch.finish(LoadState::Load, true).await.unwrap();
-        assert_eq!(result.response.unwrap()["status"], 200);
+        assert_eq!(
+            result.response.unwrap().navigation().unwrap()["status"],
+            200
+        );
         idle.await.unwrap();
     }
 
@@ -27700,7 +27193,16 @@ return this.dataset.mainWorldOverride === "observed";
             "load",
         );
         tokio::pin!(navigation);
-        assert_eq!(navigation.await.unwrap().response.unwrap()["status"], 200);
+        assert_eq!(
+            navigation
+                .await
+                .unwrap()
+                .response
+                .unwrap()
+                .navigation()
+                .unwrap()["status"],
+            200
+        );
         h.emit(json!({"sessionId":"remote","method":"Page.navigatedWithinDocument","params":{"frameId":"child","url":"about:blank#next"}}));
         let frame = json!({"id":"child","loaderId":"new","url":GOTO_TEST_URL,"name":"named"});
         let tree = h
@@ -27918,7 +27420,7 @@ return this.dataset.mainWorldOverride === "observed";
             redirect["params"]["redirectHasExtraInfo"] = json!(true);
             redirect["params"]["redirectResponse"] = json!({"status":302});
             h.emit(redirect);
-            if !early && !late {
+            if !early {
                 h.emit(extra("first"));
             }
             if cached {
@@ -27934,11 +27436,11 @@ return this.dataset.mainWorldOverride === "observed";
             let std::task::Poll::Ready(Ok(result)) = result else {
                 panic!("response should be ready")
             };
-            let response = result.response.unwrap();
+            let response = result.response.unwrap().navigation().unwrap();
             if cached {
                 assert!(response["all_headers"].is_null());
             } else {
-                assert_eq!(response["pending_headers"], true);
+                assert!(response.get("all_headers").is_none());
                 h.emit(json!({"sessionId":"page-session","method":"Network.loadingFinished","params":{"requestId":"r"}}));
                 h.emit(extra("last"));
                 h.emit(extra("surplus"));
@@ -27947,6 +27449,8 @@ return this.dataset.mainWorldOverride === "observed";
                     .await
                     .unwrap()
                     .response
+                    .unwrap()
+                    .navigation()
                     .unwrap();
                 assert_eq!(complete["all_headers"]["hop"], "last");
             }
@@ -28066,7 +27570,6 @@ return this.dataset.mainWorldOverride === "observed";
     async fn console_replay_overlapping_windows_preserve_page_stream_and_waiter_events() {
         let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
         let mut state = PageEventStreamState::for_session("page-session".to_string());
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(0)));
         for method in ["Runtime.consoleAPICalled", "Runtime.exceptionThrown"] {
             let (first_event, second_event, first_cutoff) = {
                 let mut log = event_log.lock().unwrap();
@@ -28091,7 +27594,6 @@ return this.dataset.mainWorldOverride === "observed";
                     event,
                     &event_log,
                     "page-session",
-                    &requests,
                     &mut state,
                 );
             }
@@ -28305,24 +27807,15 @@ return this.dataset.mainWorldOverride === "observed";
         log.push(event);
         let retained = log.entries_since(0).remove(0).1;
         let event_log = Arc::new(Mutex::new(log));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(0)));
         let mut state = PageEventStreamState::new();
 
-        process_page_observation_event(
-            0,
-            &retained,
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
+        process_page_observation_event(0, &retained, &event_log, "page-session", &mut state);
 
         assert_eq!(state.ready.get(&0).unwrap()["kind"], "_overflow");
         assert_eq!(
             state.ready.get(&0).unwrap()["payload"]["reason"],
             "unreplayable_event"
         );
-        assert_eq!(requests.lock().unwrap().next_applied_seq, 1);
     }
 
     #[test]
@@ -28362,7 +27855,14 @@ return this.dataset.mainWorldOverride === "observed";
     fn late_dispatch_after_terminal_release_cannot_resurrect_retained_state() {
         let harness = navigation_test_harness(4);
         let client = Arc::clone(&harness.page.browser.client);
+        let open = {
+            let mut log = harness.event_log.lock().unwrap();
+            let seq = log.cursor();
+            log.push(goto_document_request("pending"));
+            log.network_at(seq).unwrap()
+        };
         client.release_memory_buffers();
+        assert_eq!(open.failure(u64::MAX).as_deref(), Some("net::ERR_ABORTED"));
 
         harness.emit(json!({
             "sessionId": "page-session",
@@ -29061,7 +28561,8 @@ return this.dataset.mainWorldOverride === "observed";
         .expect("missing lifecycle reconciliation should stay bounded");
         assert!(
             result.is_ok(),
-            "ready document should satisfy navigation: {result:?}"
+            "ready document should satisfy navigation: {:?}",
+            result.err()
         );
     }
 
@@ -29200,7 +28701,10 @@ return this.dataset.mainWorldOverride === "observed";
             .expect("the commit of the document must end the wait")
             .expect("commit wait");
         assert!(!result.same_document);
-        assert_eq!(result.response.expect("the response")["status"], 200);
+        assert_eq!(
+            result.response.expect("the response").navigation().unwrap()["status"],
+            200
+        );
     }
 
     #[tokio::test]
@@ -29292,7 +28796,7 @@ return this.dataset.mainWorldOverride === "observed";
         assert!(
             matches!(result, Err(RwError::Timeout(200))),
             "a frame tree with a different document must not end the wait: {:?}",
-            result.map(|result| result.response)
+            result.map(|result| result.response.map(|hop| hop.id))
         );
     }
 
@@ -29413,7 +28917,10 @@ return this.dataset.mainWorldOverride === "observed";
             .await
             .expect("the load event of the new document must end the wait")
             .expect("load wait");
-        assert_eq!(result.response.expect("the response")["status"], 200);
+        assert_eq!(
+            result.response.expect("the response").navigation().unwrap()["status"],
+            200
+        );
     }
 
     #[tokio::test]
@@ -29532,7 +29039,10 @@ return this.dataset.mainWorldOverride === "observed";
                 let result = result
                     .expect("the answer of the browser must end the wait")
                     .expect("load wait");
-                assert_eq!(result.response.expect("the response")["status"], 200);
+                assert_eq!(
+                    result.response.expect("the response").navigation().unwrap()["status"],
+                    200
+                );
             } else {
                 assert!(
                     result.is_err(),
@@ -29706,176 +29216,30 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[test]
-    fn network_request_mutation_is_idempotent_per_event_sequence() {
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(10)));
-        let mut stream_state = NetworkObservationState::new();
-        let mut waiter_state = NetworkObservationState::new();
-        let initial = json!({
-            "sessionId": "page-session",
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": "request-1",
-                "documentURL": "https://example.test/start",
-                "request": { "url": "https://example.test/start", "method": "GET", "headers": {} }
-            }
-        });
-        let redirect = json!({
-            "sessionId": "page-session",
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": "request-1",
-                "documentURL": "https://example.test/final",
-                "redirectResponse": { "status": 302 },
-                "request": { "url": "https://example.test/final", "method": "GET", "headers": {} }
-            }
-        });
-
-        process_network_observation_event(
-            10,
-            &initial,
-            &event_log,
-            "page-session",
-            &requests,
-            true,
-            &mut stream_state,
-        )
-        .unwrap();
-        process_network_observation_event(
-            10,
-            &initial,
-            &event_log,
-            "page-session",
-            &requests,
-            false,
-            &mut waiter_state,
-        )
-        .unwrap();
-        let first = process_network_observation_event(
-            11,
-            &redirect,
-            &event_log,
-            "page-session",
-            &requests,
-            true,
-            &mut stream_state,
-        )
-        .unwrap()
-        .unwrap()
-        .2;
-        let duplicate = process_network_observation_event(
-            11,
-            &redirect,
-            &event_log,
-            "page-session",
-            &requests,
-            false,
-            &mut waiter_state,
-        )
-        .unwrap()
-        .unwrap()
-        .2;
-
-        assert_eq!(first, duplicate);
-        assert_eq!(duplicate["url"], "https://example.test/final");
+    fn network_replay_reads_the_same_redirect_without_mutating_it() {
+        let mut log = CdpEventLog::new();
+        log.documents.register("page-session", "main");
+        log.push(goto_document_request("r"));
+        let mut next = goto_document_request("r");
+        next["params"]["redirectResponse"] = json!({"status":302});
+        log.push(next);
+        let successor = log.network_at(1).unwrap();
+        let original = log.network_at(0).unwrap();
+        let first = successor.event("page-session", 1, "request").unwrap();
         assert_eq!(
-            duplicate["redirected_from"]["url"],
-            "https://example.test/start"
+            first,
+            successor.event("page-session", 1, "request").unwrap()
         );
-        assert!(duplicate["redirected_from"]["redirected_from"].is_null());
-    }
-
-    #[test]
-    fn network_request_mutation_backfills_redirect_when_later_sequence_arrives_first() {
-        let mut log = CdpEventLog {
-            next_seq: 10,
-            ..CdpEventLog::new()
-        };
-        let initial = json!({
-            "sessionId": "page-session",
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": "request-1",
-                "documentURL": "https://example.test/start",
-                "request": { "url": "https://example.test/start", "method": "GET", "headers": {} }
-            }
-        });
-        let redirect = json!({
-            "sessionId": "page-session",
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": "request-1",
-                "documentURL": "https://example.test/final",
-                "redirectResponse": { "status": 302 },
-                "request": { "url": "https://example.test/final", "method": "GET", "headers": {} }
-            }
-        });
-        log.push(initial.clone());
-        log.push(redirect.clone());
-        let event_log = Arc::new(Mutex::new(log));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(10)));
-        let mut consumer_a = NetworkObservationState::new();
-        let mut consumer_b = NetworkObservationState::new();
-
-        let first_redirect = process_network_observation_event(
-            11,
-            &redirect,
-            &event_log,
-            "page-session",
-            &requests,
-            false,
-            &mut consumer_b,
-        )
-        .unwrap()
-        .unwrap()
-        .2;
-        process_network_observation_event(
-            10,
-            &initial,
-            &event_log,
-            "page-session",
-            &requests,
-            true,
-            &mut consumer_a,
-        )
-        .unwrap();
-        let consumer_b_redirect = process_network_observation_event(
-            11,
-            &redirect,
-            &event_log,
-            "page-session",
-            &requests,
-            false,
-            &mut consumer_b,
-        )
-        .unwrap()
-        .unwrap()
-        .2;
-        let consumer_a_redirect = process_network_observation_event(
-            11,
-            &redirect,
-            &event_log,
-            "page-session",
-            &requests,
-            true,
-            &mut consumer_a,
-        )
-        .unwrap()
-        .unwrap()
-        .2;
-
-        assert_eq!(first_redirect, consumer_b_redirect);
-        assert_eq!(consumer_b_redirect, consumer_a_redirect);
         assert_eq!(
-            consumer_a_redirect["redirected_from"]["url"],
-            "https://example.test/start"
+            first["redirected_from"],
+            original.event("page-session", 1, "request").unwrap()
         );
+        assert_ne!(first["hop_id"], first["redirected_from"]["hop_id"]);
     }
 
     #[test]
     fn combined_page_stream_releases_overlapping_responses_in_sequence_order() {
         let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(20)));
         let mut state = PageEventStreamState::new();
         let response = |request_id: &str, url: &str| {
             json!({
@@ -29901,51 +29265,35 @@ return this.dataset.mainWorldOverride === "observed";
             "params": { "type": "log", "args": [{ "type": "string", "value": "ready" }] }
         });
 
-        process_page_observation_event(
-            20,
-            &response("request-a", "https://example.test/a"),
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
-        process_page_observation_event(
-            21,
-            &response("request-b", "https://example.test/b"),
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
-        process_page_observation_event(
-            22,
-            &console,
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
-        process_page_observation_event(
-            23,
-            &extra("request-b"),
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
+        {
+            let mut log = event_log.lock().unwrap();
+            log.documents.register("page-session", "main");
+            log.next_seq = 18;
+            log.push(goto_document_request("request-a"));
+            log.push(goto_document_request("request-b"));
+        }
         let mut batch = Vec::new();
-        append_ready_page_events(&mut batch, &mut state, 64);
-        assert!(batch.is_empty());
-
-        process_page_observation_event(
-            24,
-            &extra("request-a"),
-            &event_log,
-            "page-session",
-            &requests,
-            &mut state,
-        );
-        append_ready_page_events(&mut batch, &mut state, 64);
+        for (i, event) in [
+            response("request-a", "https://example.test/a"),
+            response("request-b", "https://example.test/b"),
+            console,
+            extra("request-b"),
+            extra("request-a"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            event_log.lock().unwrap().push(event.clone());
+            process_page_observation_event(
+                20 + i as u64,
+                &event,
+                &event_log,
+                "page-session",
+                &mut state,
+            );
+            append_ready_page_events(&mut batch, &mut state, 64);
+            assert_eq!(batch.len(), (i + 1).min(3));
+        }
         assert_eq!(
             batch
                 .iter()
@@ -31883,7 +31231,16 @@ impl Write for CountingWriter {
 
 fn retained_cdp_event_size(event: &Value) -> usize {
     let mut writer = CountingWriter { bytes: 0 };
-    serde_json::to_writer(&mut writer, event).map_or(usize::MAX, |_| writer.bytes)
+    let result = match event.as_object() {
+        Some(object) if object.contains_key(headers::ORDER) => serde::Serializer::collect_map(
+            &mut serde_json::Serializer::new(&mut writer),
+            object
+                .iter()
+                .filter(|(name, _)| name.as_str() != headers::ORDER),
+        ),
+        _ => serde_json::to_writer(&mut writer, event),
+    };
+    result.map_or(usize::MAX, |_| writer.bytes)
 }
 
 fn retained_object_fields(value: &Value, fields: &[&str]) -> Value {
@@ -32035,7 +31392,12 @@ fn compact_retained_cdp_event(mut event: Value) -> (Value, usize) {
     if original_size <= CDP_EVENT_LOG_MAX_ENTRY_BYTES {
         return (event, original_size);
     }
+    // A truncated order array would hide fields still present in the header map.
+    let order = event.as_object_mut().and_then(|o| o.remove(headers::ORDER));
     compact_retained_cdp_value(&mut event);
+    if let Some(order) = order {
+        event[headers::ORDER] = order;
+    }
     if retained_cdp_event_size(&event) > CDP_EVENT_LOG_MAX_ENTRY_BYTES {
         let mut retained = serde_json::Map::new();
         for key in ["sessionId", "method", "__rustwright_cdp_event_seq"] {
@@ -32107,6 +31469,13 @@ mod lock_order {
     }
 }
 
+// Cleanup can run during unwinding, when panicking again would abort the process.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct CdpRetentionGate {
     write_lock: Mutex<()>,
     enabled: AtomicBool,
@@ -32122,7 +31491,7 @@ impl CdpRetentionGate {
 
     fn lock(&self) -> MutexGuard<'_, ()> {
         lock_order::assert_retention_gate_may_be_locked();
-        self.write_lock.lock().unwrap()
+        lock_unpoisoned(&self.write_lock)
     }
 
     fn lock_for_write(&self) -> Option<MutexGuard<'_, ()>> {
@@ -32221,13 +31590,16 @@ impl ConsoleReplayWindow {
     }
 }
 
+#[derive(Clone)]
 struct CdpEventLogEntry {
+    hop: Option<StoredHop>,
     sequence: u64,
     event: Value,
     retained_bytes: usize,
 }
 
 struct CdpEventLog {
+    network: NetworkStore,
     documents: Documents,
     next_seq: u64,
     events: VecDeque<CdpEventLogEntry>,
@@ -32255,6 +31627,7 @@ impl CdpEventLog {
         Self {
             next_seq: 0,
             documents: Documents::default(),
+            network: NetworkStore::default(),
             events: VecDeque::with_capacity(CDP_EVENT_LOG_LIMIT),
             retained_bytes: 0,
             retention_gate: Arc::new(CdpRetentionGate::new()),
@@ -32394,6 +31767,20 @@ impl CdpEventLog {
     fn update_documents(&mut self, seq: u64, method: &str, event: &Value) -> bool {
         match method {
             "Target.attachedToTarget" => {
+                let p = &event["params"];
+                if p["targetInfo"]["type"] == "service_worker" {
+                    if let (Some(id), Some(target)) = (
+                        p["sessionId"].as_str(),
+                        p["targetInfo"]["targetId"].as_str(),
+                    ) {
+                        self.documents.service(
+                            id,
+                            target,
+                            p["targetInfo"]["browserContextId"].as_str(),
+                        );
+                    }
+                    return true;
+                }
                 let Some((page, root)) = self.documents.owner(event) else {
                     return event["params"]["targetInfo"]["type"] != "iframe";
                 };
@@ -32417,6 +31804,9 @@ impl CdpEventLog {
                     ) {
                         return false;
                     }
+                    if let Some(parent) = event["sessionId"].as_str() {
+                        self.documents.link_parent(session, parent);
+                    }
                     if info["type"] == "iframe" {
                         self.documents.attached(
                             session,
@@ -32428,15 +31818,24 @@ impl CdpEventLog {
             }
             "Target.detachedFromTarget" => {
                 if let Some(session) = event["params"]["sessionId"].as_str() {
+                    if !self.documents.frame_session(session) {
+                        self.network.close(seq, session);
+                    }
                     self.documents.remove(session);
                 }
             }
             "Inspector.detached" => {
                 if let Some(session) = event["sessionId"].as_str() {
+                    if !self.documents.frame_session(session) {
+                        self.network.close(seq, session);
+                    }
                     self.documents.remove(session);
                 }
             }
             "Target.targetDestroyed" | "Target.targetCrashed" | "Inspector.targetCrashed" => {
+                for id in self.documents.ended_sessions(event) {
+                    self.network.close(seq, &id);
+                }
                 self.documents.end_pages(event);
             }
             "Page.lifecycleEvent"
@@ -32465,19 +31864,39 @@ impl CdpEventLog {
             | "Page.documentOpened"
             | "Page.frameStoppedLoading"
             | "Page.domContentEventFired"
-            | "Page.loadEventFired"
-            | "Network.responseReceived"
-            | "Network.responseReceivedExtraInfo"
-            | "Network.requestServedFromCache"
-            | "Network.requestWillBeSent"
-            | "Network.loadingFinished"
-            | "Network.loadingFailed" => self.documents.push(seq, method, event),
+            | "Page.loadEventFired" => self.documents.push(seq, method, event),
             _ => {}
         }
         true
     }
 
+    fn retire_requests(&mut self, session: &str) -> bool {
+        let mut retired = self.documents.retired(session);
+        retired.sort_unstable_by_key(|hop| hop.id);
+        let start = self.next_seq;
+        for handle in retired {
+            let seq = self.next_seq;
+            if let Some(failed) = self.network.abandon(seq, &handle) {
+                advance_lifetime_counter(&mut self.next_seq);
+                // Internal replay only. User CDP sessions keep the original wire events.
+                self.retain_event(
+                    seq,
+                    json!({"method":"Network.loadingFailed",
+                    "sessionId": &*failed.page,"__rustwright_cdp_event_seq":seq,
+                    "params":{"errorText":"net::ERR_ABORTED"}}),
+                    Some(failed),
+                );
+            }
+        }
+        self.next_seq != start
+    }
+
     fn push(&mut self, mut event: Value) -> Value {
+        let method = event["method"].as_str().unwrap_or_default();
+        let accepted = self.update_documents(self.next_seq, method, &event);
+        if method.starts_with("Page.") || method == "Target.attachedToTarget" {
+            self.retire_requests(event["sessionId"].as_str().unwrap_or_default());
+        }
         let seq = self.next_seq;
         advance_lifetime_counter(&mut self.next_seq);
         if let Some(object) = event.as_object_mut() {
@@ -32487,7 +31906,25 @@ impl CdpEventLog {
             );
         }
         let method = event.get("method").and_then(Value::as_str);
-        let accepted = self.update_documents(seq, method.unwrap_or_default(), &event);
+        let session = event["sessionId"].as_str().unwrap_or_default();
+        let mut hop = None;
+        if let Some(name) = method {
+            if name.starts_with("Network.") || name == "Fetch.requestPaused" {
+                if let Some(owner) = self.documents.network_owner(session) {
+                    let public = name != "Network.requestWillBeSent"
+                        || self.documents.public_request(session, &event);
+                    hop = self.network.apply(seq, &event, owner, public);
+                    if let Some(handle) = &hop {
+                        if let Some(signal) =
+                            self.documents
+                                .network_event(seq, name, &event, handle.clone())
+                        {
+                            self.network.wake.push(signal);
+                        }
+                    }
+                }
+            }
+        }
         if is_frame_cache_invalidation_method(method) {
             self.newest_frame_cache_event_seq = Some(seq);
         }
@@ -32516,29 +31953,75 @@ impl CdpEventLog {
             }
             _ => {}
         }
+        // Raw sessions and the live broadcast still receive the original params.
+        let mut retained = if hop.is_some()
+            || matches!(
+                method,
+                Some("Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo")
+            ) {
+            let mut entry = retained_object_fields(
+                &event,
+                &["method", "sessionId", "__rustwright_cdp_event_seq"],
+            );
+            entry["params"] = retained_object_fields(
+                &event["params"],
+                &[
+                    "requestId",
+                    "loaderId",
+                    "frameId",
+                    "type",
+                    "errorText",
+                    "blockedReason",
+                    "timestamp",
+                    "wallTime",
+                ],
+            );
+            entry
+        } else {
+            event.clone()
+        };
         if !accepted {
             event["__rustwright_rejected_frame"] = json!(true);
+            retained["__rustwright_rejected_frame"] = json!(true);
         }
-        let (retained_event, retained_bytes) = compact_retained_cdp_event(event.clone());
+        self.retain_event(seq, retained, hop);
+        event
+    }
+
+    fn retain_event(&mut self, seq: u64, retained: Value, hop: Option<NetworkHandle>) {
+        let (retained_event, retained_bytes) = compact_retained_cdp_event(retained);
+        let oldest = self.oldest_seq().min(seq);
+        self.network.reserve_receipt(seq, retained_bytes, oldest);
         self.retained_bytes = self.retained_bytes.saturating_add(retained_bytes);
         self.events.push_back(CdpEventLogEntry {
+            hop: hop.as_ref().map(NetworkHandle::stored),
             sequence: seq,
             event: retained_event,
             retained_bytes,
         });
-        while self.events.len() > CDP_EVENT_LOG_LIMIT
-            || self.retained_bytes > CDP_EVENT_LOG_MAX_BYTES
-        {
+        loop {
+            let oldest = self.oldest_seq();
+            self.network.trim(
+                oldest,
+                CDP_EVENT_LOG_MAX_BYTES.saturating_sub(self.retained_bytes),
+            );
+            if self.events.len() <= CDP_EVENT_LOG_LIMIT
+                && self.retained_bytes + self.network.retained_bytes <= CDP_EVENT_LOG_MAX_BYTES
+            {
+                break;
+            }
             let Some(evicted) = self.events.pop_front() else {
                 break;
             };
+            if let Some(hop) = evicted.hop {
+                self.network.evict(&hop.page, evicted.sequence);
+            }
             self.retained_bytes = self.retained_bytes.saturating_sub(evicted.retained_bytes);
         }
         let oldest_seq = self.oldest_seq();
         if oldest_seq != 0 && oldest_seq % 256 == 0 {
             self.prune_console_replay_cutoffs();
         }
-        event
     }
 
     fn register_action_dispatch(
@@ -32584,12 +32067,39 @@ impl CdpEventLog {
         result
     }
 
+    fn network_at(&self, seq: u64) -> Option<NetworkHandle> {
+        let entry = self
+            .events
+            .get(seq.checked_sub(self.oldest_seq())? as usize)?;
+        entry.hop.as_ref()?.pin()
+    }
+
     fn clear_retained(&mut self) {
+        self.network = NetworkStore::default();
         self.events = VecDeque::new();
         self.retained_bytes = 0;
         self.action_dispatch_receipts = HashMap::new();
         self.console_replay_windows = HashMap::new();
         self.active_dialogs = HashMap::new();
+    }
+
+    fn delivery_entries(
+        &self,
+        cursor: u64,
+        limit: usize,
+    ) -> Vec<(u64, Value, Option<NetworkHandle>)> {
+        self.events
+            .iter()
+            .skip(cursor.saturating_sub(self.oldest_seq()) as usize)
+            .take(limit)
+            .map(|e| {
+                (
+                    e.sequence,
+                    e.event.clone(),
+                    e.hop.as_ref().and_then(StoredHop::pin),
+                )
+            })
+            .collect()
     }
 
     fn entries_since(&self, cursor: u64) -> Vec<(u64, Value)> {
@@ -32694,7 +32204,16 @@ fn dispatch_cdp_payload_with_diagnostics(
                     command.tree_cursor,
                     receipt,
                 );
+                let retired = log.retire_requests(session);
                 log.deliver_attachments(session, &events);
+                let wake = std::mem::take(&mut log.network.wake);
+                drop(log);
+                if retired {
+                    let _ = events.send(Value::Null);
+                }
+                for notify in wake {
+                    notify.notify_waiters();
+                }
             }
         }
         traffic_log
@@ -32810,6 +32329,11 @@ fn dispatch_cdp_payload_with_diagnostics(
         }
         event_log.record_action_dispatch_receipt(&payload);
         let payload = event_log.push(payload);
+        let wake = std::mem::take(&mut event_log.network.wake);
+        drop(event_log);
+        for notify in wake {
+            notify.notify_waiters();
+        }
         let _ = events.send(payload);
     }
 }
@@ -32862,7 +32386,7 @@ fn ensure_ws_request_path(
 }
 
 fn cdp_frame(bytes: &[u8]) -> Option<Value> {
-    if let Ok(value) = serde_json::from_slice(bytes) {
+    if let Ok(value) = headers::decode(bytes) {
         return Some(value);
     }
     let mut repaired = bytes.to_vec();
@@ -32885,7 +32409,7 @@ fn cdp_frame(bytes: &[u8]) -> Option<Value> {
             _ => i += 2,
         }
     }
-    if let Ok(value) = serde_json::from_slice(&repaired) {
+    if let Ok(value) = headers::decode(&repaired) {
         return Some(value);
     }
     #[derive(Deserialize)]
@@ -33428,10 +32952,7 @@ impl CdpClient {
     }
 
     fn settle_action_dispatch(&self, session_id: &str, dispatch_id: &str) -> Option<String> {
-        self.event_log
-            .lock()
-            .unwrap()
-            .settle_action_dispatch(session_id, dispatch_id)
+        lock_unpoisoned(&self.event_log).settle_action_dispatch(session_id, dispatch_id)
     }
 
     fn is_connected(&self) -> bool {
@@ -33439,11 +32960,7 @@ impl CdpClient {
     }
 
     fn retention_gate(&self) -> Arc<CdpRetentionGate> {
-        self.event_log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retention_gate
-            .clone()
+        lock_unpoisoned(&self.event_log).retention_gate.clone()
     }
 
     fn retention_enabled(&self) -> bool {
@@ -33462,24 +32979,33 @@ impl CdpClient {
         if !self.alive.swap(false, Ordering::SeqCst) {
             return;
         }
+        let wake = {
+            let mut log = lock_unpoisoned(&self.event_log);
+            let seq = log.cursor();
+            log.network.finish_open(seq, None);
+            std::mem::take(&mut log.network.wake)
+        };
+        for signal in wake {
+            signal.notify_waiters();
+        }
         {
-            let mut state = self.runtime_state.lock().unwrap();
+            let mut state = lock_unpoisoned(&self.runtime_state);
             state.attached_target_tx = None;
             state.users.disconnect();
         }
         let pending_commands = {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = lock_unpoisoned(&self.pending);
             pending.drain().collect::<Vec<_>>()
         };
         let closed_commands = {
-            let mut outstanding = self.outstanding.lock().unwrap();
+            let mut outstanding = lock_unpoisoned(&self.outstanding);
             pending_commands
                 .iter()
                 .filter_map(|(id, _)| outstanding.remove(id))
                 .collect::<Vec<_>>()
         };
         {
-            let mut traffic_log = self.traffic_log.lock().unwrap();
+            let mut traffic_log = lock_unpoisoned(&self.traffic_log);
             for command in closed_commands {
                 traffic_log.push(command.traffic_entry("transport-closed"));
             }
@@ -33500,14 +33026,14 @@ impl CdpClient {
         // no reader or in-flight handler can repopulate the stores after this clear.
         self.retention_gate().disable();
         {
-            let mut log = self.event_log.lock().unwrap();
+            let mut log = lock_unpoisoned(&self.event_log);
             log.documents = Documents::default();
             log.clear_retained();
         }
-        self.traffic_log.lock().unwrap().clear_for_close();
-        self.runtime_state.lock().unwrap().clear_for_close();
-        self.pending.lock().unwrap().clear();
-        self.outstanding.lock().unwrap().clear();
+        lock_unpoisoned(&self.traffic_log).clear_for_close();
+        lock_unpoisoned(&self.runtime_state).clear_for_close();
+        lock_unpoisoned(&self.pending).clear();
+        lock_unpoisoned(&self.outstanding).clear();
     }
 
     fn record_sent_command(&self, method: &str) {
@@ -33678,13 +33204,13 @@ impl CdpClient {
             // A user session can fall back to the connection root on older endpoints.
             self.runtime_state.lock().unwrap().discovery = Arc::default();
         }
-        self.pending.lock().unwrap().insert(id, (tx, user));
+        lock_unpoisoned(&self.pending).insert(id, (tx, user));
         let tree_cursor = if engine && method == "Page.getFrameTree" {
             self.event_log.lock().unwrap().cursor()
         } else {
             0
         };
-        self.outstanding.lock().unwrap().insert(
+        lock_unpoisoned(&self.outstanding).insert(
             id,
             CdpOutstandingCommand {
                 tree_cursor,
@@ -33720,7 +33246,7 @@ impl CdpClient {
         let send_result = {
             // Event insertion and command enqueue share this mutex boundary, so every
             // stamped event is ordered unambiguously before or after the command.
-            let _event_log = self.event_log.lock().unwrap();
+            let _event_log = lock_unpoisoned(&self.event_log);
             self.write_tx.send(CdpOutgoing::Text {
                 payload: payload.to_string(),
                 tracker: state.map(|state| CdpWriteTracker {
@@ -34338,7 +33864,7 @@ impl AttachedPageRegistry {
     }
 
     fn remove_page(&self, target_id: &str, generation: u64, page: *const PageInner) {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = lock_unpoisoned(&self.entries);
         if entries
             .get(target_id)
             .is_some_and(|entry| entry.generation == generation && entry.page.as_ptr() == page)
@@ -34546,7 +34072,7 @@ impl BrowserInner {
             CloseStart::Wait(_) => return Ok(()),
             CloseStart::Lead { sender, generation } => (sender, generation),
         };
-        let owns_browser_process = self.process.lock().unwrap().is_some();
+        let owns_browser_process = lock_unpoisoned(&self.process).is_some();
         if owns_browser_process && tokio::runtime::Handle::try_current().is_err() {
             let client = Arc::clone(&self.client);
             let _ = self.block_on_raw(async move {
@@ -34565,11 +34091,11 @@ impl BrowserInner {
     /// Ends the browser process that this browser owns, then removes the temporary profile
     /// directory of the launch. Does nothing for a browser that it did not launch.
     fn end_owned_process(&self) -> RwResult<()> {
-        let result = match self.process.lock().unwrap().take() {
+        let result = match lock_unpoisoned(&self.process).take() {
             Some(mut child) => reap_browser_process(&mut child),
             None => Ok(()),
         };
-        self.profile_dir.lock().unwrap().take();
+        lock_unpoisoned(&self.profile_dir).take();
         result.map_err(RwError::Io)
     }
 }
@@ -35185,7 +34711,7 @@ impl IframeSetupTaskRegistry {
     }
 
     fn abort_all(&self) {
-        let mut handles = self.handles.lock().unwrap();
+        let mut handles = lock_unpoisoned(&self.handles);
         for (_, entry) in handles.drain() {
             if let Some(handle) = entry.handle {
                 handle.abort();
@@ -35206,8 +34732,8 @@ struct PageInner {
     navigation_transition_lock: Mutex<NavigationTransitionState>,
     frame_state: Arc<Mutex<PageFrameState>>,
     iframe_setup_tasks: IframeSetupTaskRegistry,
-    network_requests: Arc<Mutex<NetworkRequestStore>>,
     console_records: Mutex<ConsoleRecordStore>,
+    network_interest: AtomicBool,
     console_capture: ConsoleCaptureState,
     console_replay_until_event_cursor: Mutex<HashMap<String, u64>>,
     observation_event_cursor: AtomicU64,
@@ -35269,11 +34795,11 @@ impl AttachedSessionCleanup {
     }
 
     fn set_session(&self, session_id: String) {
-        *self.session_id.lock().unwrap() = Some(session_id);
+        *lock_unpoisoned(&self.session_id) = Some(session_id);
     }
 
     fn disarm(&self) {
-        self.session_id.lock().unwrap().take();
+        lock_unpoisoned(&self.session_id).take();
     }
 
     fn start(self: &Arc<Self>) -> bool {
@@ -35287,16 +34813,12 @@ impl AttachedSessionCleanup {
         {
             return true;
         }
-        let Some(session_id) = self.session_id.lock().unwrap().take() else {
+        let Some(session_id) = lock_unpoisoned(&self.session_id).take() else {
             self.done.send_replace(true);
             return false;
         };
         if self.remove_documents {
-            self.browser
-                .client
-                .event_log
-                .lock()
-                .unwrap()
+            lock_unpoisoned(&self.browser.client.event_log)
                 .documents
                 .remove(&session_id);
         }
@@ -35499,10 +35021,7 @@ impl PageInner {
     }
 
     fn clear_worker_resume_handoffs_locked(&self) {
-        self.frame_state
-            .lock()
-            .unwrap()
-            .clear_worker_resume_handoffs();
+        lock_unpoisoned(&self.frame_state).clear_worker_resume_handoffs();
     }
 
     fn release_memory_buffers(&self) {
@@ -35522,16 +35041,18 @@ impl PageInner {
             .users
             .owner_closed(self);
         {
-            let mut log = self
-                .browser
-                .client
-                .event_log
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut log = lock_unpoisoned(&self.browser.client.event_log);
             log.active_dialogs.remove(&self.session_id);
+            let seq = log.cursor();
+            log.network.close(seq, &self.session_id);
+            log.network.release_page(&self.session_id);
             log.documents.remove(&self.session_id);
+            let wake = std::mem::take(&mut log.network.wake);
+            drop(log);
+            for notify in wake {
+                notify.notify_waiters();
+            }
         }
-        self.network_requests.lock().unwrap().clear_for_close();
         self.native_network_records
             .lock()
             .unwrap()
@@ -35614,184 +35135,21 @@ impl Drop for PageInner {
         }
         self.close_in_background();
         {
-            let mut log = self
-                .browser
-                .client
-                .event_log
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut log = lock_unpoisoned(&self.browser.client.event_log);
             log.active_dialogs.remove(&self.session_id);
+            let seq = log.cursor();
+            log.network.close(seq, &self.session_id);
+            log.network.release_page(&self.session_id);
             log.documents.remove(&self.session_id);
-        }
-    }
-}
-
-#[derive(Clone)]
-struct NetworkRequestStore {
-    requests: HashMap<String, NetworkRequestEntry>,
-    next_applied_seq: u64,
-    applied_order: VecDeque<(u64, String)>,
-    reset_clock: Arc<AtomicU64>,
-    reset_generation: u64,
-    reset_cursor: u64,
-}
-
-#[derive(Clone)]
-struct NetworkRequestSnapshot {
-    seq: u64,
-    request: Value,
-    redirect_ancestry: Vec<u64>,
-}
-
-impl NetworkRequestSnapshot {
-    fn clone_pruning_redirects_before(&self, reset_cursor: u64) -> Self {
-        let mut snapshot = self.clone();
-        let mut current = &mut snapshot.request;
-        let mut retained_ancestors = 0;
-        for ancestor_seq in &self.redirect_ancestry {
-            if *ancestor_seq < reset_cursor {
-                current.as_object_mut().unwrap().remove("redirected_from");
-                snapshot.redirect_ancestry.truncate(retained_ancestors);
-                return snapshot;
-            }
-            let Some(redirected_from) = current.get_mut("redirected_from") else {
-                snapshot.redirect_ancestry.truncate(retained_ancestors);
-                return snapshot;
-            };
-            current = redirected_from;
-            retained_ancestors += 1;
-        }
-        if current.get("redirected_from").is_some() {
-            current.as_object_mut().unwrap().remove("redirected_from");
-        }
-        snapshot
-    }
-}
-
-impl NetworkRequestStore {
-    fn new(next_applied_seq: u64) -> Self {
-        Self {
-            requests: HashMap::new(),
-            next_applied_seq,
-            applied_order: VecDeque::new(),
-            reset_clock: Arc::new(AtomicU64::new(0)),
-            reset_generation: 0,
-            reset_cursor: next_applied_seq,
-        }
-    }
-
-    fn reset_after_overflow(&mut self, next_applied_seq: u64) {
-        self.requests.clear();
-        self.next_applied_seq = next_applied_seq;
-        self.applied_order.clear();
-        self.reset_generation = self.reset_clock.fetch_add(1, Ordering::SeqCst) + 1;
-        self.reset_cursor = next_applied_seq;
-    }
-    fn clear_for_close(&mut self) {
-        self.reset_after_overflow(self.next_applied_seq);
-    }
-
-    fn record_applied_request(&mut self, seq: u64, request_id: String) {
-        self.applied_order.push_back((seq, request_id));
-        while self.applied_order.len() > CDP_EVENT_LOG_LIMIT {
-            let Some((oldest_seq, oldest_request_id)) = self.applied_order.pop_front() else {
-                break;
-            };
-            if let Some(entry) = self.requests.get_mut(&oldest_request_id) {
-                entry.applied_by_seq.remove(&oldest_seq);
-            }
-        }
-    }
-
-    fn merge_committed(&mut self, committed: &Self) {
-        if committed.reset_generation > self.reset_generation {
-            let reset_cursor = committed.reset_cursor;
-            self.applied_order.retain(|(seq, _)| *seq >= reset_cursor);
-            self.requests.retain(|_, entry| {
-                entry.applied_by_seq.retain(|seq, _| *seq >= reset_cursor);
-                for snapshot in entry.applied_by_seq.values_mut() {
-                    *snapshot = snapshot.clone_pruning_redirects_before(reset_cursor);
-                }
-                if let Some((_, newest)) = entry.applied_by_seq.last_key_value() {
-                    entry.current = newest.clone();
-                    true
-                } else {
-                    false
-                }
-            });
-            self.reset_generation = committed.reset_generation;
-            self.reset_cursor = reset_cursor;
-        }
-        let reset_cursor = self.reset_cursor;
-        let committed_predates_reset = committed.reset_generation < self.reset_generation;
-        for (request_id, committed_entry) in &committed.requests {
-            let mut committed_mutations = committed_entry.applied_by_seq.range(reset_cursor..);
-            let Some((first_seq, first_snapshot)) = committed_mutations.next() else {
-                continue;
-            };
-            let first_snapshot = if committed_predates_reset {
-                first_snapshot.clone_pruning_redirects_before(reset_cursor)
-            } else {
-                first_snapshot.clone()
-            };
-            let live_entry =
-                self.requests
-                    .entry(request_id.clone())
-                    .or_insert_with(|| NetworkRequestEntry {
-                        current: first_snapshot.clone(),
-                        applied_by_seq: BTreeMap::new(),
-                    });
-            live_entry
-                .applied_by_seq
-                .entry(*first_seq)
-                .or_insert(first_snapshot);
-            for (seq, snapshot) in committed_mutations {
-                let snapshot = if committed_predates_reset {
-                    snapshot.clone_pruning_redirects_before(reset_cursor)
-                } else {
-                    snapshot.clone()
-                };
-                live_entry.applied_by_seq.entry(*seq).or_insert(snapshot);
-            }
-            if let Some((_, newest)) = live_entry.applied_by_seq.last_key_value() {
-                live_entry.current = newest.clone();
-            }
-        }
-        self.next_applied_seq = self.next_applied_seq.max(committed.next_applied_seq);
-
-        let mut applied = BTreeMap::new();
-        for (seq, request_id) in self
-            .applied_order
-            .iter()
-            .chain(committed.applied_order.iter())
-            .filter(|(seq, _)| *seq >= reset_cursor)
-        {
-            applied.insert((*seq, request_id.clone()), ());
-        }
-        let mut retained = applied
-            .into_keys()
-            .rev()
-            .take(CDP_EVENT_LOG_LIMIT)
-            .collect::<Vec<_>>();
-        retained.reverse();
-        let retained_set = retained.iter().cloned().collect::<HashSet<_>>();
-        self.applied_order = retained.iter().cloned().collect();
-        for (request_id, entry) in &mut self.requests {
-            entry
-                .applied_by_seq
-                .retain(|seq, _| retained_set.contains(&(*seq, request_id.clone())));
-            if let Some((_, newest)) = entry.applied_by_seq.last_key_value() {
-                entry.current = newest.clone();
+            let wake = std::mem::take(&mut log.network.wake);
+            drop(log);
+            for notify in wake {
+                notify.notify_waiters();
             }
         }
     }
 }
 
-impl Default for NetworkRequestStore {
-    fn default() -> Self {
-        Self::new(0)
-    }
-}
 #[derive(Default)]
 struct AcceptedNavigationEpochs {
     by_sequence: BTreeMap<u64, u64>,
@@ -35973,17 +35331,15 @@ struct NativeNetworkRecordStore {
     current_loader_id: Option<String>,
     accepted_navigation_epochs: AcceptedNavigationEpochs,
     records: VecDeque<NativeNetworkEntry>,
-    active_by_request: HashMap<(String, String), u64>,
-    evictions_by_epoch: HashMap<u64, u64>,
+    evictions: u64,
+    current_evictions: u64,
 }
 
 #[derive(Clone)]
 struct NativeNetworkEntry {
-    record: RustwrightNetworkRecord,
-    request_id: String,
-    session_id: String,
-    content_type: String,
-    body_unavailable_reason: Option<String>,
+    index: u64,
+    navigation_epoch: u64,
+    hop: StoredHop,
 }
 
 struct NativeNetworkBodyRef {
@@ -36003,8 +35359,8 @@ impl NativeNetworkRecordStore {
             current_loader_id: None,
             accepted_navigation_epochs: AcceptedNavigationEpochs::default(),
             records: VecDeque::with_capacity(NATIVE_NETWORK_RECORD_CAPACITY),
-            active_by_request: HashMap::new(),
-            evictions_by_epoch: HashMap::new(),
+            evictions: 0,
+            current_evictions: 0,
         }
     }
     fn clear_for_close(&mut self) {
@@ -36013,16 +35369,14 @@ impl NativeNetworkRecordStore {
         self.navigation_start_index = 0;
         self.current_loader_id = None;
         self.records = VecDeque::new();
-        self.active_by_request = HashMap::new();
-        self.evictions_by_epoch = HashMap::new();
+        self.evictions = 0;
+        self.current_evictions = 0;
     }
     fn reset_after_unreplayable(&mut self) {
-        let epoch = self.navigation_epoch;
         self.accepted_navigation_epochs = AcceptedNavigationEpochs::default();
         self.records.clear();
-        self.active_by_request.clear();
-        self.evictions_by_epoch.clear();
-        self.evictions_by_epoch.insert(epoch, 1);
+        self.evictions = 1;
+        self.current_evictions = 1;
     }
 
     fn begin_document_navigation(
@@ -36036,6 +35390,7 @@ impl NativeNetworkRecordStore {
         }
         let advanced = loader_id.is_none() || self.current_loader_id.as_deref() != loader_id;
         if advanced {
+            self.current_evictions = 0;
             self.navigation_epoch = self.navigation_epoch.saturating_add(1);
             self.navigation_start_index = start_index;
             self.current_loader_id = loader_id.map(ToString::to_string);
@@ -36053,6 +35408,7 @@ impl NativeNetworkRecordStore {
         if !self.accepted_navigation_epochs.accepts(sequence) {
             return NavigationEpochTransition::Rejected;
         }
+        self.current_evictions = 0;
         self.navigation_epoch = self.navigation_epoch.saturating_add(1);
         self.navigation_start_index = start_index;
         self.accepted_navigation_epochs
@@ -36073,42 +35429,12 @@ impl NativeNetworkRecordStore {
     fn push(&mut self, entry: NativeNetworkEntry) {
         if self.records.len() == NATIVE_NETWORK_RECORD_CAPACITY {
             if let Some(evicted) = self.records.pop_front() {
-                let key = (evicted.session_id, evicted.request_id);
-                if self.active_by_request.get(&key) == Some(&evicted.record.index) {
-                    self.active_by_request.remove(&key);
-                }
-                *self
-                    .evictions_by_epoch
-                    .entry(evicted.record.navigation_epoch)
-                    .or_default() += 1;
+                self.evictions += 1;
+                self.current_evictions +=
+                    u64::from(evicted.navigation_epoch == self.navigation_epoch);
             }
         }
-        let key = (entry.session_id.clone(), entry.request_id.clone());
-        self.active_by_request.insert(key, entry.record.index);
         self.records.push_back(entry);
-    }
-
-    fn active_mut(
-        &mut self,
-        session_id: &str,
-        request_id: &str,
-    ) -> Option<&mut NativeNetworkEntry> {
-        let index = self
-            .active_by_request
-            .get(&(session_id.to_owned(), request_id.to_owned()))
-            .copied()?;
-        self.records
-            .iter_mut()
-            .find(|entry| entry.record.index == index)
-    }
-
-    fn finish_redirect(&mut self, session_id: &str, request_id: &str, response: &Value) {
-        if let Some(entry) = self.active_mut(session_id, request_id) {
-            apply_native_network_response(entry, response);
-            entry.record.completed = true;
-            entry.body_unavailable_reason =
-                Some("redirect response body is unavailable".to_owned());
-        }
     }
 
     fn read(
@@ -36117,48 +35443,28 @@ impl NativeNetworkRecordStore {
         clear: bool,
     ) -> RustwrightNetworkRecords {
         let navigation_epoch = self.navigation_epoch;
-        let records = self
-            .records
-            .iter()
-            .filter(|entry| {
-                include_previous_navigations || entry.record.navigation_epoch == navigation_epoch
-            })
-            .map(|entry| entry.record.clone())
-            .collect::<Vec<_>>();
+        let mut records = Vec::new();
+        self.records.retain(|entry| {
+            let current = entry.navigation_epoch == navigation_epoch;
+            let Some(hop) = entry.hop.pin() else {
+                self.evictions += 1;
+                self.current_evictions += u64::from(current);
+                return false;
+            };
+            if include_previous_navigations || current {
+                records.push(hop.native(entry.index, entry.navigation_epoch));
+                return !clear;
+            }
+            true
+        });
         let evicted = if include_previous_navigations {
-            self.evictions_by_epoch.values().copied().sum()
+            self.evictions
         } else {
-            self.evictions_by_epoch
-                .get(&navigation_epoch)
-                .copied()
-                .unwrap_or(0)
+            self.current_evictions
         };
         if clear {
-            if include_previous_navigations {
-                self.records.clear();
-                self.active_by_request.clear();
-                self.evictions_by_epoch.clear();
-            } else {
-                let removed = self
-                    .records
-                    .iter()
-                    .filter(|entry| entry.record.navigation_epoch == navigation_epoch)
-                    .map(|entry| {
-                        (
-                            (entry.session_id.clone(), entry.request_id.clone()),
-                            entry.record.index,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                self.records
-                    .retain(|entry| entry.record.navigation_epoch != navigation_epoch);
-                for (key, index) in removed {
-                    if self.active_by_request.get(&key) == Some(&index) {
-                        self.active_by_request.remove(&key);
-                    }
-                }
-                self.evictions_by_epoch.remove(&navigation_epoch);
-            }
+            self.evictions -= evicted;
+            self.current_evictions = 0;
         }
         RustwrightNetworkRecords {
             records,
@@ -36171,34 +35477,9 @@ impl NativeNetworkRecordStore {
     fn body_ref(&self, index: u64) -> Option<NativeNetworkBodyRef> {
         self.records
             .iter()
-            .find(|entry| entry.record.index == index)
-            .map(|entry| NativeNetworkBodyRef {
-                request_id: entry.request_id.clone(),
-                session_id: entry.session_id.clone(),
-                content_type: entry.content_type.clone(),
-                unavailable_reason: entry.body_unavailable_reason.clone(),
-                response_status: entry.record.response_status,
-                completed: entry.record.completed,
-            })
+            .find(|entry| entry.index == index)
+            .and_then(|entry| Some(entry.hop.pin()?.body_ref()))
     }
-}
-
-fn metadata_headers(value: Option<&Value>) -> Vec<(String, String)> {
-    let Some(headers) = value.and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    headers
-        .iter()
-        .map(|(name, value)| {
-            (
-                name.clone(),
-                value
-                    .as_str()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| value.to_string()),
-            )
-        })
-        .collect()
 }
 
 fn header_content_type(headers: &[(String, String)]) -> String {
@@ -36240,50 +35521,6 @@ fn bounded_network_text_body(bytes: &[u8], max_bytes: usize) -> RustwrightNetwor
         total_bytes,
         truncated: delivered_bytes < total_bytes,
     }
-}
-
-fn apply_native_network_response(entry: &mut NativeNetworkEntry, response: &Value) {
-    entry.record.response_status =
-        response
-            .get("status")
-            .and_then(Value::as_f64)
-            .and_then(|status| {
-                (0.0..=f64::from(u16::MAX))
-                    .contains(&status)
-                    .then_some(status as u16)
-            });
-    entry.record.response_headers = metadata_headers(response.get("headers"));
-    entry.content_type = header_content_type(&entry.record.response_headers);
-    if entry.content_type.is_empty() {
-        entry.content_type = response
-            .get("mimeType")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-    }
-}
-
-fn apply_native_network_response_extra_info(entry: &mut NativeNetworkEntry, params: &Value) {
-    entry.record.response_status =
-        params
-            .get("statusCode")
-            .and_then(Value::as_f64)
-            .and_then(|status| {
-                (0.0..=f64::from(u16::MAX))
-                    .contains(&status)
-                    .then_some(status as u16)
-            });
-    entry.record.response_headers = metadata_headers(params.get("headers"));
-    let content_type = header_content_type(&entry.record.response_headers);
-    if !content_type.is_empty() {
-        entry.content_type = content_type;
-    }
-}
-
-#[derive(Clone)]
-struct NetworkRequestEntry {
-    current: NetworkRequestSnapshot,
-    applied_by_seq: BTreeMap<u64, NetworkRequestSnapshot>,
 }
 
 #[derive(Clone, Debug)]
@@ -36914,7 +36151,9 @@ impl PageFrameState {
 
     #[cfg(test)]
     fn cache_execution_context(&mut self, frame: &str, session: &str, id: Value) -> bool {
-        if !self.session_owns_frame(frame, session) {
+        if !self.owns_session(session)
+            || self.frame_sessions.get(frame).map(String::as_str) != Some(session)
+        {
             return false;
         }
         let world = self
@@ -38199,6 +37438,59 @@ struct PyWorker {
 }
 
 #[cfg(feature = "python")]
+#[pyclass(name = "_NetworkHandle")]
+struct PyNetworkHandle(NetworkHandle);
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl PyNetworkHandle {
+    #[pyo3(signature = (revision, kind))]
+    fn snapshot(&self, revision: Option<u64>, kind: &str) -> Option<String> {
+        self.0
+            .event(&self.0.page, revision.unwrap_or(u64::MAX), kind)
+            .map(|v| v.to_string())
+    }
+
+    #[pyo3(signature = (revision=None))]
+    fn failure(&self, revision: Option<u64>) -> Option<String> {
+        self.0.failure(revision.unwrap_or(u64::MAX))
+    }
+
+    #[pyo3(signature = (revision=None))]
+    fn post(&self, py: Python<'_>, revision: Option<u64>) -> Option<Py<PyBytes>> {
+        self.0
+            .post(revision.unwrap_or(u64::MAX))
+            .map(|v| PyBytes::new(py, &v).unbind())
+    }
+
+    #[pyo3(signature = (revision=None))]
+    fn headers(&self, revision: Option<u64>) -> String {
+        self.0.headers(revision.unwrap_or(u64::MAX))
+    }
+
+    fn response_visible(&self, revision: u64) -> bool {
+        self.0.response_visible(revision)
+    }
+
+    #[pyo3(signature = (revision=None))]
+    fn timing(&self, revision: Option<u64>) -> String {
+        self.0.timing(revision.unwrap_or(u64::MAX)).to_string()
+    }
+}
+
+#[cfg(feature = "python")]
+#[pyclass(name = "_RoutePin")]
+struct PyRoutePin(Arc<OnceLock<NetworkHandle>>);
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl PyRoutePin {
+    fn handle(&self) -> Option<PyNetworkHandle> {
+        self.0.get().cloned().map(PyNetworkHandle)
+    }
+}
+
+#[cfg(feature = "python")]
 #[pyclass(name = "_NetworkEventWaiter")]
 struct PyNetworkEventWaiter {
     browser: Arc<BrowserInner>,
@@ -38208,7 +37500,6 @@ struct PyNetworkEventWaiter {
     cursor: Mutex<u64>,
     session_id: String,
     kind: String,
-    requests: Arc<Mutex<NetworkRequestStore>>,
 }
 
 #[cfg(feature = "python")]
@@ -38220,7 +37511,6 @@ struct PyPageEventStream {
     event_log: Arc<Mutex<CdpEventLog>>,
     cursor: Arc<Mutex<u64>>,
     session_id: String,
-    requests: Arc<Mutex<NetworkRequestStore>>,
     state: Arc<Mutex<Option<PageEventStreamState>>>,
     pending_batch: Arc<Mutex<Option<PendingPageEventBatch>>>,
     close_tx: watch::Sender<bool>,
@@ -38230,7 +37520,8 @@ struct PyPageEventStream {
 
 #[derive(Clone)]
 struct PageEventStreamState {
-    network: NetworkObservationState,
+    // Pin the handles in a batch until the consumer advances or rolls back.
+    delivering: Vec<NetworkHandle>,
     ready: BTreeMap<u64, Value>,
     terminal_cursor: Option<u64>,
     main_session_id: String,
@@ -38286,8 +37577,6 @@ struct PageEventStreamLease {
     receiver_slot: Arc<Mutex<Option<broadcast::Receiver<Value>>>>,
     state_slot: Arc<Mutex<Option<PageEventStreamState>>>,
     cursor_slot: Arc<Mutex<u64>>,
-    requests: Arc<Mutex<NetworkRequestStore>>,
-    working_requests: Arc<Mutex<NetworkRequestStore>>,
     page: Option<Arc<PageInner>>,
     restored: Option<watch::Sender<bool>>,
 }
@@ -38320,15 +37609,13 @@ impl PageEventStreamLease {
     }
 
     fn commit_delivered(&mut self) {
-        *self.state_slot.lock().unwrap() = self.state.take();
-        *self.cursor_slot.lock().unwrap() = self.cursor;
-        let committed = self.working_requests.lock().unwrap().clone();
-        self.requests.lock().unwrap().merge_committed(&committed);
+        *lock_unpoisoned(&self.state_slot) = self.state.take();
+        *lock_unpoisoned(&self.cursor_slot) = self.cursor;
     }
 
     fn restore_rollback(&mut self) {
-        *self.state_slot.lock().unwrap() = self.rollback_state.take();
-        *self.cursor_slot.lock().unwrap() = self.rollback_cursor;
+        *lock_unpoisoned(&self.state_slot) = self.rollback_state.take();
+        *lock_unpoisoned(&self.cursor_slot) = self.rollback_cursor;
     }
     fn restore(&mut self) {
         if self.delivered {
@@ -38357,9 +37644,7 @@ impl PageEventStreamLease {
 impl Drop for PageEventStreamLease {
     fn drop(&mut self) {
         #[cfg(test)]
-        let handoff = tests::page_event_stream_handoff_barriers()
-            .lock()
-            .unwrap()
+        let handoff = lock_unpoisoned(tests::page_event_stream_handoff_barriers())
             .remove(&(Arc::as_ptr(&self.state_slot) as usize));
         #[cfg(test)]
         if let Some(barrier) = &handoff {
@@ -38372,7 +37657,7 @@ impl Drop for PageEventStreamLease {
         self.restore();
         // The receiver is the availability token. Publish it only after state, cursor,
         // and request history have all been restored or committed.
-        *self.receiver_slot.lock().unwrap() = self.receiver.take();
+        *lock_unpoisoned(&self.receiver_slot) = self.receiver.take();
         if let Some(restored) = &self.restored {
             restored.send_replace(true);
         }
@@ -38395,7 +37680,7 @@ impl PageEventStreamState {
             owned_sessions.insert(main_session_id.clone());
         }
         Self {
-            network: NetworkObservationState::new(),
+            delivering: Vec::new(),
             ready: BTreeMap::new(),
             terminal_cursor: None,
             main_session_id,
@@ -38458,10 +37743,6 @@ impl PageEventStreamState {
             }
             if is_unreplayable_cdp_event(&event) {
                 page_state.reset_after_overflow();
-                page.network_requests
-                    .lock()
-                    .unwrap()
-                    .reset_after_overflow(sequence.saturating_add(1));
                 page_state.ready.insert(
                     sequence,
                     page_event_envelope(
@@ -38613,7 +37894,6 @@ impl PageEventStreamState {
     }
 
     fn reset_after_overflow(&mut self) {
-        self.network = NetworkObservationState::new();
         self.ready.clear();
         self.replay_windows.clear();
     }
@@ -39477,16 +38757,26 @@ impl PyNavigationWaiter {
 
 #[cfg(feature = "python")]
 impl RustwrightDocumentWatch {
-    async fn step(&self, op: &str, state: &str) -> RwResult<String> {
+    async fn step(&self, op: &str, state: &str) -> RwResult<PyNavigation> {
         match op {
-            "next" => return self.select(SelectNavigation::Next, 0).await,
-            "event" => return self.select(SelectNavigation::Event, 0).await,
+            "next" => {
+                return self
+                    .select(SelectNavigation::Next, 0)
+                    .await
+                    .map(|value| (value, None))
+            }
+            "event" => {
+                return self
+                    .select(SelectNavigation::Event, 0)
+                    .await
+                    .map(|value| (value, None))
+            }
             "current" => {
                 return self
                     .until(|docs| {
                         let ready =
                             self.initial_url.get().is_some() || docs.next(self.key, 1)?.is_some();
-                        Ok(ready.then(|| self.current_url()))
+                        Ok(ready.then(|| (self.current_url(), None)))
                     })
                     .await
             }
@@ -39495,7 +38785,15 @@ impl RustwrightDocumentWatch {
         let result = self
             .finish(LoadState::parse(state)?, op == "response")
             .await?;
-        Ok(result.response.unwrap_or(Value::Null).to_string())
+        Ok(result.python())
+    }
+}
+
+#[cfg(feature = "python")]
+fn navigation_step_py(py: Python<'_>, (value, handle): PyNavigation) -> PyResult<Py<PyAny>> {
+    match handle {
+        Some(handle) => Ok((value, handle).into_pyobject(py)?.unbind().into_any()),
+        None => Ok(value.into_pyobject(py)?.unbind().into_any()),
     }
 }
 
@@ -39518,13 +38816,14 @@ impl PyNavigationWaiter {
         op: &str,
         state: &str,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-    ) -> PyResult<String> {
+    ) -> PyResult<Py<PyAny>> {
         let watch = self.get()?;
-        wait_with_signals(
+        let value = wait_with_signals(
             py,
             &watch.page.browser,
             cancelable(cancel.map(|c| c.token.clone()), watch.step(op, state)),
-        )
+        )?;
+        navigation_step_py(py, value)
     }
 
     #[pyo3(signature = (op, state="load"))]
@@ -39536,7 +38835,7 @@ impl PyNavigationWaiter {
             py,
             handle,
             async move { watch.step(&op, &state).await },
-            |py, value| Ok(value.into_pyobject(py)?.unbind().into_any()),
+            navigation_step_py,
         )
     }
 }
@@ -45244,7 +44543,7 @@ async fn page_goto_async(
     wait_until: String,
     timeout: Duration,
     referer: Option<String>,
-) -> RwResult<String> {
+) -> RwResult<NavigationWaitResult> {
     let deadline = OperationDeadline::new(timeout);
     let started_at = Instant::now();
     let client = Arc::clone(&page.browser.client);
@@ -45279,6 +44578,27 @@ async fn page_goto_async(
         }
         Err(error) => return Err(error),
     };
+    if result["errorText"] == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" {
+        let loader = result["loaderId"].as_str();
+        let recovery = watch.until(|docs| {
+            docs.goto_error(
+                watch.key,
+                event_cursor,
+                loader,
+                url_without_fragment(&target_url),
+            )
+        });
+        if let Ok(Ok(hop)) = tokio::time::timeout_at(
+            deadline
+                .at
+                .min(tokio::time::Instant::now() + Duration::from_secs(1)),
+            recovery,
+        )
+        .await
+        {
+            return Ok(completed_navigation(Some(hop), false));
+        }
+    }
     check_navigate_answer(&client, "Page.goto", &result, &target_url)?;
     let navigation_frame_id = result
         .get("frameId")
@@ -45289,7 +44609,7 @@ async fn page_goto_async(
             .select(SelectNavigation::Goto(None, &target_url), event_cursor)
             .await?;
         watch.finish(LoadState::parse(&wait_until)?, false).await?;
-        return Ok(Value::Null.to_string());
+        return Ok(completed_navigation(None, true));
     };
     let navigation_frame_id = match navigation_frame_id {
         Some(frame_id) => frame_id,
@@ -45344,10 +44664,11 @@ async fn page_goto_async(
             .await?;
         watch.finish(LoadState::NetworkIdle, false).await?;
     }
-    Ok(response
-        .response
-        .unwrap_or_else(|| goto_response_fallback(&target_url, Some(loader)))
-        .to_string())
+    let mut response = response;
+    if response.response.is_none() {
+        response.fallback = goto_response_fallback(&target_url, Some(loader));
+    }
+    Ok(response)
 }
 
 fn is_cdp_session_loss(error: &RwError) -> bool {
@@ -45509,9 +44830,11 @@ async fn page_goto_observed_impl(
         )
         .await?;
     }
-    Ok(observation_from_wait(response, || {
-        goto_response_fallback(&target_url, Some(loader))
-    }))
+    let mut response = response;
+    if response.response.is_none() && !response.same_document {
+        response.fallback = goto_response_fallback(&target_url, Some(loader));
+    }
+    Ok(observation_from_wait(deadline, response).await)
 }
 
 /// A navigation and its initial load states belong to one operation.
@@ -45526,13 +44849,7 @@ pub struct RustwrightDocumentWatch {
 
 impl Drop for RustwrightDocumentWatch {
     fn drop(&mut self) {
-        let mut log = self
-            .page
-            .browser
-            .client
-            .event_log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut log = lock_unpoisoned(&self.page.browser.client.event_log);
         log.documents.unwatch(&self.page.session_id, self.key);
     }
 }
@@ -45707,7 +45024,7 @@ impl RustwrightDocumentWatch {
                 Reload => matches!(nav.kind, NewDocument),
                 Goto(None, _) => matches!(nav.kind, SameDocument),
                 Goto(Some(loader), url) => {
-                    if matches!(nav.kind, NewDocument) && nav.loader.as_ref() != loader {
+                    if matches!(nav.kind, NewDocument) && nav.loader() != loader {
                         return Err(RwError::Message(format!(
                             "Navigation to \"{url}\" is interrupted by another navigation to \"{}\"", address
                         )));
@@ -45743,7 +45060,7 @@ impl RustwrightDocumentWatch {
                     .map(|value| (value, same)))
             })
             .await?;
-        Ok(completed_navigation(response.as_deref().cloned(), same))
+        Ok(completed_navigation(response, same))
     }
 
     async fn navigate(
@@ -45806,6 +45123,18 @@ async fn page_reload_observed_impl(
     timeout: Duration,
 ) -> RwResult<NavigationObservation> {
     let deadline = OperationDeadline::new(timeout);
+    let result = page_reload_wait(page, client, session_id, wait_until, timeout).await?;
+    Ok(observation_from_wait(deadline, result).await)
+}
+
+async fn page_reload_wait(
+    page: Arc<PageInner>,
+    client: Arc<CdpClient>,
+    session_id: String,
+    wait_until: String,
+    timeout: Duration,
+) -> RwResult<NavigationWaitResult> {
+    let deadline = OperationDeadline::new(timeout);
     let watch = RustwrightDocumentWatch::traversal(&page, deadline)?;
     let mut events = client.subscribe();
     let cursor = loop {
@@ -45831,10 +45160,9 @@ async fn page_reload_observed_impl(
             Err(error) => return Err(error),
         }
     };
-    let result = watch
+    watch
         .navigate(SelectNavigation::Reload, cursor, &wait_until)
-        .await?;
-    Ok(observation_from_wait(result, || Value::Null))
+        .await
 }
 
 async fn page_history_observed_async(
@@ -45858,6 +45186,26 @@ async fn page_history_observed_impl(
     wait_until: String,
     timeout: Duration,
 ) -> RwResult<HistoryNavigationObservation> {
+    let deadline = OperationDeadline::new(timeout);
+    let Some(result) =
+        page_history_wait(page, client, session_id, offset, wait_until, timeout).await?
+    else {
+        return Ok(no_history_navigation_observation());
+    };
+    Ok(HistoryNavigationObservation {
+        had_entry: true,
+        navigation: observation_from_wait(deadline, result).await,
+    })
+}
+
+async fn page_history_wait(
+    page: Arc<PageInner>,
+    client: Arc<CdpClient>,
+    session_id: String,
+    offset: i64,
+    wait_until: String,
+    timeout: Duration,
+) -> RwResult<Option<NavigationWaitResult>> {
     let deadline = OperationDeadline::new(timeout);
     let watch = RustwrightDocumentWatch::traversal(&page, deadline)?;
     let history = watch
@@ -45884,7 +45232,7 @@ async fn page_history_observed_impl(
             message: "response did not include entries".to_string(),
         })?;
     if target_index < 0 || target_index as usize >= entries.len() {
-        return Ok(no_history_navigation_observation());
+        return Ok(None);
     }
     let entry = &entries[target_index as usize];
     let entry_id = entry
@@ -45910,10 +45258,7 @@ async fn page_history_observed_impl(
     let result = watch
         .navigate(SelectNavigation::History(method), cursor, &wait_until)
         .await?;
-    Ok(HistoryNavigationObservation {
-        had_entry: true,
-        navigation: observation_from_wait(result, || Value::Null),
-    })
+    Ok(Some(result))
 }
 
 fn is_locator_wait_context_loss(error: &RwError) -> bool {
@@ -47727,7 +47072,7 @@ impl PyPage {
             py,
             runtime,
             page_goto_async(page, url, wait_until, timeout, referer),
-            |py, value| Ok(value.into_pyobject(py)?.unbind().into_any()),
+            |py, value| Ok(value.python().into_pyobject(py)?.unbind().into_any()),
         )
     }
 
@@ -48081,36 +47426,104 @@ impl PyPage {
         self.inner.main_frame_id.lock().unwrap().clone()
     }
 
-    fn navigation_headers(&self, request_id: &str) -> Option<String> {
+    fn network_handle(&self, id: u64) -> Option<PyNetworkHandle> {
+        self.inner
+            .browser
+            .client
+            .event_log
+            .lock()
+            .unwrap()
+            .network
+            .handle(id)
+            .map(PyNetworkHandle)
+    }
+
+    fn set_network_interest(&self, enabled: bool) {
+        self.inner
+            .network_interest
+            .store(enabled, Ordering::Release);
+    }
+
+    fn set_network_routes(&self, enabled: bool) {
         let page = &self.inner;
-        page.browser
-            .block_on(async {
-                let wait = async {
-                    loop {
-                        let notified = {
-                            let mut log = page.browser.client.event_log.lock().unwrap();
-                            let docs = log.documents.page(&page.session_id).ok()?;
-                            if let Some(response) = docs.response_headers(request_id)? {
-                                return Some(response);
-                            }
-                            docs.changed.clone().notified_owned()
-                        };
-                        notified.await;
-                    }
-                };
-                Ok(tokio::time::timeout(Duration::from_millis(100), wait)
-                    .await
-                    .ok()
-                    .flatten())
+        let mut log = page.browser.client.event_log.lock().unwrap();
+        if enabled {
+            log.network.routes.insert(page.session_id.clone());
+        } else {
+            log.network.routes.remove(&page.session_id);
+        }
+    }
+
+    fn network_user_route(&self, alias: u64) -> PyRoutePin {
+        let mut log = self.inner.browser.client.event_log.lock().unwrap();
+        let pin = log.network.user_route(alias);
+        let wake = std::mem::take(&mut log.network.wake);
+        drop(log);
+        for notify in wake {
+            notify.notify_waiters();
+        }
+        PyRoutePin(pin)
+    }
+
+    fn page_requests(&self) -> PyResult<Vec<(String, PyNetworkHandle)>> {
+        let page = &self.inner;
+        let history: Vec<_> = page
+            .browser
+            .client
+            .event_log
+            .lock()
+            .unwrap()
+            .documents
+            .page(&page.session_id)
+            .map_err(py_err)?
+            .history
+            .iter()
+            .cloned()
+            .collect();
+        Ok(history
+            .into_iter()
+            .filter_map(|h| {
+                let request = h.event(&page.session_id, u64::MAX, "request")?;
+                Some((request.to_string(), PyNetworkHandle(h)))
             })
-            .ok()
-            .flatten()
-            .map(|response| {
-                json!({
-                    "all_headers":response["all_headers"],"headers_text":response["headers_text"]
-                })
-                .to_string()
-            })
+            .collect())
+    }
+
+    #[pyo3(signature = (handle, field, cancel=None, timeout_ms=None))]
+    fn network_wait(
+        &self,
+        py: Python<'_>,
+        handle: PyRef<'_, PyNetworkHandle>,
+        field: &str,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+        timeout_ms: Option<f64>,
+    ) -> PyResult<String> {
+        let token = cancel.map(|c| c.token.clone());
+        let hop = handle.0.clone();
+        let page = &self.inner;
+        wait_with_signals(
+            py,
+            &page.browser,
+            cancelable(token, hop.wait(page, field, timeout_ms)),
+        )
+    }
+
+    #[pyo3(signature = (handle, field, timeout_ms=None))]
+    fn network_wait_async(
+        &self,
+        py: Python<'_>,
+        handle: PyRef<'_, PyNetworkHandle>,
+        field: String,
+        timeout_ms: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let hop = handle.0.clone();
+        let page = Arc::clone(&self.inner);
+        python_future_on(
+            py,
+            page.browser.runtime.handle().clone(),
+            async move { hop.wait(&page, &field, timeout_ms).await },
+            |py, value| Ok(value.into_pyobject(py)?.unbind().into_any()),
+        )
     }
 
     #[pyo3(signature = (frame_id=None, timeout_ms=None, all_frames=false))]
@@ -48691,7 +48104,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         timeout_ms: Option<f64>,
         referer: Option<&str>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-    ) -> PyResult<String> {
+    ) -> PyResult<PyNavigation> {
         let page = Arc::clone(&self.inner);
         let url = url.to_string();
         let wait_until = wait_until.unwrap_or("load").to_string();
@@ -48707,6 +48120,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 page_goto_async(page, url, wait_until, timeout, referer),
             ),
         )
+        .map(NavigationWaitResult::python)
     }
 
     #[pyo3(signature = (frame_id, url, wait_until=None, timeout_ms=None, referer=None, cancel=None))]
@@ -48719,7 +48133,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         timeout_ms: Option<f64>,
         referer: Option<&str>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-    ) -> PyResult<String> {
+    ) -> PyResult<PyNavigation> {
         let page = Arc::clone(&self.inner);
         let frame_id = frame_id.to_string();
         let url = url.to_string();
@@ -48763,7 +48177,8 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         frame.url.clone_from(address);
                     }
                 }
-                Ok(result.response.unwrap_or(Value::Null).to_string())
+                drop(log);
+                Ok(result.python())
             }),
         )
     }
@@ -49379,24 +48794,28 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-    ) -> PyResult<String> {
+    ) -> PyResult<PyNavigation> {
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
+        let timeout = BrowserInner::command_timeout(timeout_ms);
         wait_with_signals(
             py,
             &browser,
             cancelable(
                 cancel.map(|c| c.token.clone()),
-                page_reload_observed_async(
+                page_reload_wait(
                     Arc::clone(&page),
                     Arc::clone(&browser.client),
                     page.session_id.clone(),
                     wait_until.unwrap_or("load").to_owned(),
-                    BrowserInner::command_timeout(timeout_ms),
-                ),
+                    timeout,
+                )
+                .map_err(|error| {
+                    normalize_navigation_timeout(error, OperationDeadline::new(timeout))
+                }),
             ),
         )
-        .map(|result| result.response_json)
+        .map(NavigationWaitResult::python)
     }
 
     #[pyo3(signature = (wait_until=None, timeout_ms=None, cancel=None))]
@@ -49406,7 +48825,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-    ) -> PyResult<String> {
+    ) -> PyResult<PyNavigation> {
         self.navigate_history(
             py,
             -1,
@@ -49423,7 +48842,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-    ) -> PyResult<String> {
+    ) -> PyResult<PyNavigation> {
         self.navigate_history(
             py,
             1,
@@ -50249,15 +49668,22 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         match kind {
             "request" | "response" | "requestfinished" | "requestfailed" => {
                 let client = Arc::clone(&self.inner.browser.client);
+                let receiver = client.subscribe();
+                let cursor = {
+                    let mut log = client.event_log.lock().unwrap();
+                    let cursor = log.cursor();
+                    log.network
+                        .waiter(&self.inner.session_id, None, Some(cursor));
+                    cursor
+                };
                 Ok(PyNetworkEventWaiter {
                     browser: Arc::clone(&self.inner.browser),
                     page: Arc::clone(&self.inner),
-                    receiver: Mutex::new(Some(client.subscribe())),
+                    receiver: Mutex::new(Some(receiver)),
                     event_log: Arc::clone(&client.event_log),
-                    cursor: Mutex::new(client.event_cursor()),
+                    cursor: Mutex::new(cursor),
                     session_id: self.inner.session_id.clone(),
                     kind: kind.to_string(),
-                    requests: Arc::clone(&self.inner.network_requests),
                 })
             }
             other => Err(PyValueError::new_err(format!(
@@ -50272,7 +49698,11 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let client = Arc::clone(&browser.client);
         let event_log = Arc::clone(&client.event_log);
         let (receiver, cursor) = {
-            let _log = event_log.lock().unwrap();
+            let mut log = event_log.lock().unwrap();
+            log.network
+                .streams
+                .entry(page.session_id.clone())
+                .or_default();
             let receiver = client.subscribe();
             (receiver, page.event_stream_start_cursor)
         };
@@ -50284,7 +49714,6 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             event_log,
             cursor: Arc::new(Mutex::new(cursor)),
             session_id: page.session_id.clone(),
-            requests: Arc::clone(&page.network_requests),
             state: Arc::new(Mutex::new(Some(PageEventStreamState::for_page(&page)))),
             pending_batch: Arc::new(Mutex::new(None)),
             close_tx,
@@ -50909,7 +50338,18 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         request_headers: Vec<(String, String)>,
         timeout_ms: Option<f64>,
     ) -> PyResult<bool> {
-        if !interception::is_preflight(method, &request_headers) {
+        if !interception::is_preflight(method, &request_headers)
+            || !self
+                .inner
+                .browser
+                .client
+                .event_log
+                .lock()
+                .unwrap()
+                .network
+                .routes
+                .contains(&self.inner.session_id)
+        {
             return Ok(false);
         }
         let params = interception::preflight_response(request_id, &request_headers);
@@ -51241,10 +50681,23 @@ fn handle_properties(
 }
 
 #[cfg(feature = "python")]
+impl Drop for PyNetworkEventWaiter {
+    fn drop(&mut self) {
+        let cursor = *self
+            .cursor
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        lock_unpoisoned(&self.event_log)
+            .network
+            .waiter(&self.session_id, Some(cursor), None);
+    }
+}
+
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyNetworkEventWaiter {
     #[pyo3(signature = (timeout_ms=None))]
-    fn wait(&self, py: Python<'_>, timeout_ms: Option<f64>) -> PyResult<String> {
+    fn wait(&self, py: Python<'_>, timeout_ms: Option<f64>) -> PyResult<(String, PyNetworkHandle)> {
         let mut receiver = self
             .receiver
             .lock()
@@ -51255,7 +50708,6 @@ impl PyNetworkEventWaiter {
         let page = Arc::clone(&self.page);
         let session_id = self.session_id.clone();
         let kind = self.kind.clone();
-        let requests = Arc::clone(&self.requests);
         let event_log = Arc::clone(&self.event_log);
         let cursor = *self.cursor.lock().unwrap();
         let timeout = BrowserInner::command_timeout(timeout_ms);
@@ -51266,15 +50718,23 @@ impl PyNetworkEventWaiter {
                 cursor,
                 &session_id,
                 &kind,
-                requests,
                 page,
                 timeout,
             ));
             (result, receiver, cursor)
         });
+        let previous = std::mem::replace(&mut *self.cursor.lock().unwrap(), cursor);
+        if previous != cursor {
+            self.event_log.lock().unwrap().network.waiter(
+                &self.session_id,
+                Some(previous),
+                Some(cursor),
+            );
+        }
         *self.receiver.lock().unwrap() = Some(receiver);
-        *self.cursor.lock().unwrap() = cursor;
-        result.map_err(py_err)
+        result
+            .map(|(payload, hop)| (payload, PyNetworkHandle(hop)))
+            .map_err(py_err)
     }
 }
 
@@ -51320,6 +50780,15 @@ impl PyPageEventStream {
         if let Some(batch) = self.take_pending_batch() {
             batch.acknowledge();
         }
+        if let Some(state) = self.state.lock().unwrap().as_mut() {
+            state.delivering.clear();
+        }
+        let cursor = *self.cursor.lock().unwrap();
+        self.event_log.lock().unwrap().network.acknowledge(
+            &self.session_id,
+            cursor,
+            self.closed.load(Ordering::Acquire),
+        );
     }
     fn cancel_wait(&self) {
         self.cancel_active_wait();
@@ -51408,7 +50877,6 @@ impl PyPageEventStream {
         let event_log = Arc::clone(&self.event_log);
         let mut cursor = *self.cursor.lock().unwrap();
         let session_id = self.session_id.clone();
-        let requests = Arc::clone(&self.requests);
         let page = Arc::clone(&self.page);
         let close_rx = self.close_tx.subscribe();
         let alive_rx = browser.client.alive_tx.subscribe();
@@ -51419,7 +50887,6 @@ impl PyPageEventStream {
                 event_log,
                 &mut cursor,
                 &session_id,
-                requests,
                 &mut state,
                 page.as_ref(),
                 close_rx,
@@ -51471,7 +50938,6 @@ impl PyPageEventStream {
         let close_rx = self.close_tx.subscribe();
         let alive_rx = browser.client.alive_tx.subscribe();
         let timeout = BrowserInner::command_timeout(timeout_ms);
-        let working_requests = Arc::new(Mutex::new(self.requests.lock().unwrap().clone()));
         let wait_state = Arc::new(PageEventStreamWaitState::new());
         *self.active_wait.lock().unwrap() = Some(Arc::clone(&wait_state));
         let cancel_wait_state = Arc::clone(&wait_state);
@@ -51486,8 +50952,6 @@ impl PyPageEventStream {
             receiver_slot: Arc::clone(&self.receiver),
             state_slot: Arc::clone(&self.state),
             cursor_slot: Arc::clone(&self.cursor),
-            requests: Arc::clone(&self.requests),
-            working_requests: Arc::clone(&working_requests),
             page: Some(Arc::clone(&self.page)),
             restored: Some(wait_state.restored.clone()),
         };
@@ -51502,7 +50966,6 @@ impl PyPageEventStream {
                     event_log,
                     &mut lease.cursor,
                     &session_id,
-                    working_requests,
                     lease.state.as_mut().unwrap(),
                     page.as_ref(),
                     close_rx,
@@ -51534,7 +50997,15 @@ impl PyPageEventStream {
 
     fn close(&self) {
         self.rollback_pending_batch();
+        if let Some(state) = self.state.lock().unwrap().as_mut() {
+            state.delivering.clear();
+        }
         self.closed.store(true, Ordering::SeqCst);
+        self.event_log
+            .lock()
+            .unwrap()
+            .network
+            .acknowledge(&self.session_id, u64::MAX, true);
         self.close_tx.send_replace(true);
     }
 }
@@ -52006,25 +51477,33 @@ impl PyPage {
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
         cancel: Option<CancelToken>,
-    ) -> PyResult<String> {
+    ) -> PyResult<PyNavigation> {
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
+        let timeout = BrowserInner::command_timeout(timeout_ms);
         wait_with_signals(
             py,
             &browser,
             cancelable(
                 cancel,
-                page_history_observed_async(
+                page_history_wait(
                     Arc::clone(&page),
                     Arc::clone(&browser.client),
                     page.session_id.clone(),
                     offset,
                     wait_until.unwrap_or("load").to_owned(),
-                    BrowserInner::command_timeout(timeout_ms),
-                ),
+                    timeout,
+                )
+                .map_err(|error| {
+                    normalize_navigation_timeout(error, OperationDeadline::new(timeout))
+                }),
             ),
         )
-        .map(|result| result.navigation.response_json)
+        .map(|result| {
+            result
+                .unwrap_or_else(|| completed_navigation(None, false))
+                .python()
+        })
     }
 
     fn evaluate_expression(&self, expression: &str, timeout_ms: Option<f64>) -> RwResult<String> {
@@ -52608,8 +52087,8 @@ impl RustwrightNavigationHarness {
             navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
             frame_state: Arc::new(Mutex::new(PageFrameState::new("page-session".to_owned()))),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-            network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
             console_records: Mutex::new(ConsoleRecordStore::default()),
+            network_interest: AtomicBool::new(true),
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
@@ -54449,10 +53928,14 @@ impl RustwrightPage {
         let client = Arc::clone(&browser.client);
         let session_id = page.session_id.clone();
         browser.block_on_raw(cancelable_navigation(
-            client,
+            client.clone(),
             session_id,
             cancel.cloned(),
-            page_goto_async(page, url, wait_until, timeout, referer),
+            async move {
+                let deadline = OperationDeadline::new(timeout);
+                let result = page_goto_async(page, url, wait_until, timeout, referer).await?;
+                Ok(observation_from_wait(deadline, result).await.response_json)
+            },
         ))
     }
 
@@ -57203,10 +56686,8 @@ async fn attach_existing_page_unregistered(
         navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
         frame_state: Arc::new(Mutex::new(frames)),
         iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-        network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(
-            event_stream_start_cursor,
-        ))),
         console_records: Mutex::new(ConsoleRecordStore::default()),
+        network_interest: AtomicBool::new(true),
         console_capture: ConsoleCaptureState::default(),
         console_replay_until_event_cursor: Mutex::new(HashMap::new()),
         observation_event_cursor: AtomicU64::new(event_stream_start_cursor),
@@ -57466,6 +56947,16 @@ fn claim_manual_attached_iframe_session(
             child_session_id.into(),
         );
         state.seed_attached_frame_metadata(frame_id, &pin, target_name, target_url);
+        drop(state);
+        let retired = log.retire_requests(&page.session_id);
+        let wake = std::mem::take(&mut log.network.wake);
+        drop(log);
+        if retired {
+            let _ = page.browser.client.events.send(Value::Null);
+        }
+        for notify in wake {
+            notify.notify_waiters();
+        }
         Some(FrameSessionOwnershipClaim::Claimed(pin))
     })
     .flatten()
@@ -58380,7 +57871,18 @@ async fn decide_frame_detach(page: Arc<PageInner>, frame: String, session: Strin
         if !docs.confirm_detach(&frame, &session, cursor) {
             return;
         }
-        page.frame_state.lock().unwrap().remove_frame(&frame)
+        let retired = log.retire_requests(&page.session_id);
+        log.network.close(cursor, &session);
+        let removed = page.frame_state.lock().unwrap().remove_frame(&frame);
+        let wake = std::mem::take(&mut log.network.wake);
+        drop(log);
+        if retired {
+            let _ = client.events.send(Value::Null);
+        }
+        for notify in wake {
+            notify.notify_waiters();
+        }
+        removed
     };
     page.iframe_setup_tasks.abort_generations(removed);
 }
@@ -59009,11 +58511,7 @@ fn reset_page_history_after_unreplayable(page: &PageInner, sequence: u64) {
     });
 }
 
-fn reset_page_history_after_unreplayable_locked(page: &PageInner, sequence: u64) {
-    page.network_requests
-        .lock()
-        .unwrap()
-        .reset_after_overflow(sequence.saturating_add(1));
+fn reset_page_history_after_unreplayable_locked(page: &PageInner, _sequence: u64) {
     page.native_network_records
         .lock()
         .unwrap()
@@ -59463,101 +58961,33 @@ fn record_page_observation_event_with_ownership(
         }
     }
 
-    if !owned_session {
+    if !owned_session || method != "Network.requestWillBeSent" {
         return;
     }
-    let Some(session_id) = event_session_id else {
+    let Some(hop) = event_sequence.and_then(|seq| {
+        page.browser
+            .client
+            .event_log
+            .lock()
+            .unwrap()
+            .network_at(seq)
+    }) else {
         return;
     };
-    let Some(params) = event.get("params") else {
+    if hop.kind.is_none() {
         return;
-    };
-    let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
-        return;
-    };
+    }
     let mut network = page.native_network_records.lock().unwrap();
-    match method {
-        "Network.requestWillBeSent" => {
-            if let Some(response) = params.get("redirectResponse") {
-                network.finish_redirect(session_id, request_id, response);
-            }
-            let Some(request) = params.get("request") else {
-                return;
-            };
-            let index = page
-                .browser
-                .next_native_network_index
-                .fetch_add(1, Ordering::SeqCst);
-            let entry = NativeNetworkEntry {
-                record: RustwrightNetworkRecord {
-                    index,
-                    method: request
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or("GET")
-                        .to_string(),
-                    url: request
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    resource_type: params
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("other")
-                        .to_ascii_lowercase(),
-                    response_status: None,
-                    failure: None,
-                    request_headers: metadata_headers(request.get("headers")),
-                    request_body: request
-                        .get("postData")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                    response_headers: Vec::new(),
-                    navigation_epoch: accepted_document_navigation_epoch
-                        .unwrap_or_else(|| network.epoch_for_observation(event_sequence)),
-                    completed: false,
-                },
-                request_id: request_id.to_string(),
-                session_id: session_id.to_string(),
-                content_type: String::new(),
-                body_unavailable_reason: None,
-            };
-            network.push(entry);
-        }
-        "Network.requestWillBeSentExtraInfo" => {
-            if let Some(entry) = network.active_mut(session_id, request_id) {
-                entry.record.request_headers = metadata_headers(params.get("headers"));
-            }
-        }
-        "Network.responseReceived" => {
-            if let Some(response) = params.get("response") {
-                if let Some(entry) = network.active_mut(session_id, request_id) {
-                    apply_native_network_response(entry, response);
-                }
-            }
-        }
-        "Network.responseReceivedExtraInfo" => {
-            if let Some(entry) = network.active_mut(session_id, request_id) {
-                apply_native_network_response_extra_info(entry, params);
-            }
-        }
-        "Network.loadingFailed" => {
-            if let Some(entry) = network.active_mut(session_id, request_id) {
-                entry.record.failure = params
-                    .get("errorText")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                entry.record.completed = true;
-            }
-        }
-        "Network.loadingFinished" => {
-            if let Some(entry) = network.active_mut(session_id, request_id) {
-                entry.record.completed = true;
-            }
-        }
-        _ => {}
-    }
+    let navigation_epoch = accepted_document_navigation_epoch
+        .unwrap_or_else(|| network.epoch_for_observation(event_sequence));
+    network.push(NativeNetworkEntry {
+        index: page
+            .browser
+            .next_native_network_index
+            .fetch_add(1, Ordering::SeqCst),
+        navigation_epoch,
+        hop: hop.stored(),
+    });
 }
 
 fn frame_location(frame: &Value) -> RustwrightConsoleLocation {
@@ -59793,8 +59223,8 @@ mod native_console_record_tests {
             navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
             frame_state: Arc::new(Mutex::new(PageFrameState::new("root-session".to_string()))),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-            network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
             console_records: Mutex::new(ConsoleRecordStore::default()),
+            network_interest: AtomicBool::new(true),
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
@@ -60225,33 +59655,31 @@ mod native_console_record_tests {
 mod native_network_record_tests {
     use super::*;
 
-    fn entry(index: u64, request_id: impl Into<String>, epoch: u64) -> NativeNetworkEntry {
+    fn entry(
+        log: &mut CdpEventLog,
+        index: u64,
+        request_id: impl Into<String>,
+        epoch: u64,
+    ) -> NativeNetworkEntry {
+        let seq = log.cursor();
+        let request_id: String = request_id.into();
+        log.push(json!({"sessionId":"page-session","method":"Network.requestWillBeSent",
+            "params":{"requestId":request_id,"frameId":"main", "type":"Fetch",
+            "request":{"url":format!("https://example.test/{index}"), "method":"GET","headers":{"accept":"text/plain"}}}}));
         NativeNetworkEntry {
-            record: RustwrightNetworkRecord {
-                index,
-                method: "GET".to_owned(),
-                url: format!("https://example.test/{index}"),
-                resource_type: "fetch".to_owned(),
-                response_status: None,
-                failure: None,
-                request_headers: vec![("accept".to_owned(), "text/plain".to_owned())],
-                request_body: None,
-                response_headers: Vec::new(),
-                navigation_epoch: epoch,
-                completed: false,
-            },
-            request_id: request_id.into(),
-            session_id: "page-session".to_owned(),
-            content_type: String::new(),
-            body_unavailable_reason: None,
+            index,
+            navigation_epoch: epoch,
+            hop: log.network_at(seq).unwrap().stored(),
         }
     }
 
     #[test]
     fn network_ring_is_bounded_epoch_scoped_and_clearable() {
+        let mut log = CdpEventLog::new();
+        log.documents.register("page-session", "main");
         let mut store = NativeNetworkRecordStore::new(1);
         for index in 1..=NATIVE_NETWORK_RECORD_CAPACITY as u64 + 1 {
-            store.push(entry(index, format!("request-{index}"), 0));
+            store.push(entry(&mut log, index, format!("request-{index}"), 0));
         }
 
         let first = store.read(false, false);
@@ -60267,7 +59695,7 @@ mod native_network_record_tests {
         assert_eq!(first.navigation_epoch, 0);
         assert_eq!(first.navigation_start_index, 1);
 
-        store.push(entry(2_000, "current", store.navigation_epoch));
+        store.push(entry(&mut log, 2_000, "current", store.navigation_epoch));
         let current = store.read(false, true);
         assert_eq!(current.records.len(), 1);
         assert_eq!(current.records[0].index, 2_000);
@@ -60288,59 +59716,44 @@ mod native_network_record_tests {
 
     #[test]
     fn network_lifecycle_updates_response_failure_headers_and_redirect_state() {
-        let mut store = NativeNetworkRecordStore::new(1);
-        store.push(entry(1, "redirect", 0));
-        store.finish_redirect(
-            "page-session",
-            "redirect",
-            &json!({
-                "status": 302,
-                "headers": {
-                    "Content-Type": "text/html; charset=utf-8",
-                    "Location": "https://example.test/final"
-                }
-            }),
-        );
-        let redirected = store.active_mut("page-session", "redirect").unwrap();
-        assert_eq!(redirected.record.response_status, Some(302));
-        assert_eq!(redirected.content_type, "text/html");
-        assert!(redirected.record.completed);
-        assert_eq!(
-            redirected.body_unavailable_reason.as_deref(),
-            Some("redirect response body is unavailable")
-        );
-
-        store.push(entry(2, "failed", 0));
-        let failed = store.active_mut("page-session", "failed").unwrap();
-        failed.record.request_headers = metadata_headers(Some(&json!({"X-Request": "captured"})));
-        apply_native_network_response(
-            failed,
-            &json!({
-                "status": 503,
-                "mimeType": "application/problem+json",
-                "headers": {"X-Response": "captured"}
-            }),
-        );
-        apply_native_network_response_extra_info(
-            failed,
-            &json!({
-                "statusCode": 503,
-                "headers": {"X-Extra": "captured"}
-            }),
-        );
-        failed.record.failure = Some("net::ERR_FAILED".to_owned());
-        failed.record.completed = true;
-        assert_eq!(failed.record.response_status, Some(503));
-        assert_eq!(failed.content_type, "application/problem+json");
-        assert_eq!(
-            failed.record.request_headers,
-            vec![("X-Request".to_owned(), "captured".to_owned())]
-        );
-        assert_eq!(
-            failed.record.response_headers,
-            vec![("X-Extra".to_owned(), "captured".to_owned())]
-        );
-        assert_eq!(failed.record.failure.as_deref(), Some("net::ERR_FAILED"));
+        let mut log = CdpEventLog::new();
+        log.documents.register("s", "main");
+        for (method, mut p) in [
+            (
+                "requestWillBeSent",
+                json!({"request":{"url":"https://example.test/a"}}),
+            ),
+            (
+                "requestWillBeSent",
+                json!({"redirectResponse":{"status":302},"request":{"url":"https://example.test/b"}}),
+            ),
+            (
+                "requestWillBeSentExtraInfo",
+                json!({"headers":{"X-Request":"captured"}}),
+            ),
+            (
+                "responseReceived",
+                json!({"hasExtraInfo":true,"response":{"status":200}}),
+            ),
+            (
+                "responseReceivedExtraInfo",
+                json!({"statusCode":304,"headers":{"Content-Type":"text/html"}}),
+            ),
+            ("loadingFailed", json!({"errorText":"net::ERR_FAILED"})),
+        ] {
+            p["requestId"] = json!("r");
+            log.push(json!({"method":format!("Network.{method}"),"sessionId":"s","params":p}));
+        }
+        let first = log.network_at(0).unwrap();
+        assert_eq!(first.native(1, 0).response_status, Some(302));
+        assert!(first.body_ref().unavailable_reason.is_some());
+        let last = log.network_at(1).unwrap();
+        let record = last.native(2, 0);
+        assert!(record.completed);
+        assert_eq!(record.response_status, Some(200));
+        assert_eq!(record.request_headers[0].1, "captured");
+        assert_eq!(last.body_ref().content_type, "text/html");
+        assert_eq!(record.failure.as_deref(), Some("net::ERR_FAILED"));
     }
 
     #[test]
@@ -62881,320 +62294,6 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-#[derive(Clone)]
-struct NetworkObservationState {
-    response_extra_infos: HashMap<String, Value>,
-    pending_responses: HashMap<String, PendingNetworkResponse>,
-}
-
-#[derive(Clone)]
-struct PendingNetworkResponse {
-    seq: u64,
-    response: Value,
-    deadline: tokio::time::Instant,
-}
-
-impl NetworkObservationState {
-    fn new() -> Self {
-        Self {
-            response_extra_infos: HashMap::new(),
-            pending_responses: HashMap::new(),
-        }
-    }
-
-    fn earliest_pending_seq(&self) -> Option<u64> {
-        self.pending_responses
-            .values()
-            .map(|pending| pending.seq)
-            .min()
-    }
-
-    fn next_deadline(&self) -> Option<tokio::time::Instant> {
-        self.pending_responses
-            .values()
-            .map(|pending| pending.deadline)
-            .min()
-    }
-
-    fn take_expired(&mut self) -> Vec<(u64, Value)> {
-        let now = tokio::time::Instant::now();
-        let expired_ids = self
-            .pending_responses
-            .iter()
-            .filter(|(_, pending)| now >= pending.deadline)
-            .map(|(request_id, _)| request_id.clone())
-            .collect::<Vec<_>>();
-        let mut expired = expired_ids
-            .into_iter()
-            .filter_map(|request_id| {
-                self.pending_responses
-                    .remove(&request_id)
-                    .map(|pending| (pending.seq, pending.response))
-            })
-            .collect::<Vec<_>>();
-        expired.sort_by_key(|(seq, _)| *seq);
-        expired
-    }
-}
-
-fn apply_network_request_mutation(
-    seq: u64,
-    event: &Value,
-    session_id: &str,
-    requests: &mut NetworkRequestStore,
-    advance_current: bool,
-) -> Option<Value> {
-    let matches_session = event.get("sessionId").and_then(Value::as_str) == Some(session_id);
-    let method = event.get("method").and_then(Value::as_str).unwrap_or("");
-    if !matches_session || method != "Network.requestWillBeSent" {
-        return None;
-    }
-    let request_id = event
-        .pointer("/params/requestId")
-        .and_then(Value::as_str)?
-        .to_string();
-    if let Some(applied) = requests
-        .requests
-        .get(&request_id)
-        .and_then(|entry| entry.applied_by_seq.get(&seq))
-        .cloned()
-    {
-        return Some(applied.request);
-    }
-    let prior_snapshot = requests.requests.get(&request_id).and_then(|entry| {
-        if advance_current {
-            Some(entry.current.clone())
-        } else {
-            entry
-                .applied_by_seq
-                .range(..seq)
-                .next_back()
-                .map(|(_, request)| request.clone())
-        }
-    });
-    let request = request_from_event(
-        event,
-        prior_snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.request.clone()),
-    )?;
-    let redirect_ancestry = if request.get("redirected_from").is_some() {
-        prior_snapshot
-            .as_ref()
-            .map(|snapshot| {
-                std::iter::once(snapshot.seq)
-                    .chain(snapshot.redirect_ancestry.iter().copied())
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let snapshot = NetworkRequestSnapshot {
-        seq,
-        request: request.clone(),
-        redirect_ancestry,
-    };
-    match requests.requests.get_mut(&request_id) {
-        Some(entry) => {
-            if advance_current {
-                entry.current = snapshot.clone();
-            }
-            entry.applied_by_seq.insert(seq, snapshot.clone());
-        }
-        None => {
-            requests.requests.insert(
-                request_id.clone(),
-                NetworkRequestEntry {
-                    current: snapshot.clone(),
-                    applied_by_seq: BTreeMap::from([(seq, snapshot)]),
-                },
-            );
-        }
-    }
-    requests.record_applied_request(seq, request_id);
-    Some(request)
-}
-
-fn process_network_observation_event(
-    seq: u64,
-    event: &Value,
-    event_log: &Arc<Mutex<CdpEventLog>>,
-    session_id: &str,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
-    track_responses: bool,
-    state: &mut NetworkObservationState,
-) -> Result<Option<(u64, &'static str, Value)>, u64> {
-    let method = event.get("method").and_then(Value::as_str).unwrap_or("");
-    if is_unreplayable_cdp_event(event) {
-        requests
-            .lock()
-            .unwrap()
-            .reset_after_overflow(seq.saturating_add(1));
-        *state = NetworkObservationState::new();
-        return Err(1);
-    }
-    let request_payload = {
-        let mut requests = requests.lock().unwrap();
-        if seq > requests.next_applied_seq {
-            let (oldest_seq, entries) = {
-                let log = event_log.lock().unwrap();
-                (
-                    log.oldest_seq(),
-                    log.entries_since(requests.next_applied_seq),
-                )
-            };
-            if requests.next_applied_seq < oldest_seq {
-                let dropped = oldest_seq - requests.next_applied_seq;
-                requests.reset_after_overflow(seq.saturating_add(1));
-                return Err(dropped);
-            }
-            let mut expected_seq = requests.next_applied_seq;
-            for (missed_seq, missed_event) in entries {
-                if missed_seq >= seq {
-                    break;
-                }
-                if missed_seq != expected_seq {
-                    let dropped = missed_seq.saturating_sub(expected_seq).max(1);
-                    requests.reset_after_overflow(seq.saturating_add(1));
-                    return Err(dropped);
-                }
-                if is_unreplayable_cdp_event(&missed_event) {
-                    requests.reset_after_overflow(seq.saturating_add(1));
-                    *state = NetworkObservationState::new();
-                    return Err(1);
-                }
-                apply_network_request_mutation(
-                    missed_seq,
-                    &missed_event,
-                    session_id,
-                    &mut requests,
-                    true,
-                );
-                expected_seq = missed_seq.saturating_add(1);
-            }
-            if expected_seq != seq {
-                let dropped = seq.saturating_sub(expected_seq).max(1);
-                requests.reset_after_overflow(seq.saturating_add(1));
-                return Err(dropped);
-            }
-            requests.next_applied_seq = seq;
-        }
-
-        let advance_current = seq == requests.next_applied_seq;
-        let request_payload = if method == "Network.requestWillBeSent" {
-            apply_network_request_mutation(seq, event, session_id, &mut requests, advance_current)
-        } else {
-            None
-        };
-        if advance_current {
-            requests.next_applied_seq = seq.saturating_add(1);
-        }
-        request_payload
-    };
-
-    if method == "Network.requestWillBeSent" {
-        return Ok(request_payload.map(|request| (seq, "request", request)));
-    }
-    let matches_session = event
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .map(|value| value == session_id)
-        .unwrap_or(false);
-    if !matches_session {
-        return Ok(None);
-    }
-    if method == "Network.responseReceived" && track_responses {
-        let request_id = event
-            .pointer("/params/requestId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let response_extra = event
-            .pointer("/params/requestId")
-            .and_then(Value::as_str)
-            .and_then(|request_id| state.response_extra_infos.remove(request_id));
-        if let Some(response) = response_from_event(event, requests, response_extra.as_ref()) {
-            if response_needs_extra_info(event, response_extra.as_ref()) {
-                if let Some(request_id) = request_id {
-                    state.pending_responses.insert(
-                        request_id,
-                        PendingNetworkResponse {
-                            seq,
-                            response,
-                            deadline: tokio::time::Instant::now() + Duration::from_millis(100),
-                        },
-                    );
-                    return Ok(None);
-                }
-            }
-            return Ok(Some((seq, "response", response)));
-        }
-        return Ok(None);
-    }
-    if method == "Network.responseReceivedExtraInfo" {
-        if let (Some(request_id), Some(params)) = (
-            event.pointer("/params/requestId").and_then(Value::as_str),
-            event.get("params"),
-        ) {
-            if let Some(mut pending) = state.pending_responses.remove(request_id) {
-                apply_response_extra_info(&mut pending.response, params);
-                return Ok(Some((pending.seq, "response", pending.response)));
-            }
-            state
-                .response_extra_infos
-                .insert(request_id.to_string(), params.clone());
-        }
-        return Ok(None);
-    }
-    if method == "Network.loadingFinished" {
-        if let Some(request) = request_lifecycle_from_event(event, requests, None) {
-            return Ok(Some((seq, "requestfinished", request)));
-        }
-        return Ok(None);
-    }
-    if method == "Network.loadingFailed" {
-        let failure_text = event
-            .pointer("/params/errorText")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .or_else(|| {
-                event
-                    .pointer("/params/blockedReason")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-            });
-        if let Some(request) = request_lifecycle_from_event(event, requests, failure_text) {
-            return Ok(Some((seq, "requestfailed", request)));
-        }
-    }
-    Ok(None)
-}
-
-fn process_network_wait_event(
-    seq: u64,
-    event: &Value,
-    event_log: &Arc<Mutex<CdpEventLog>>,
-    session_id: &str,
-    kind: &str,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
-    state: &mut NetworkObservationState,
-) -> Result<Option<(u64, String)>, u64> {
-    process_network_observation_event(
-        seq,
-        event,
-        event_log,
-        session_id,
-        requests,
-        kind == "response",
-        state,
-    )
-    .map(|matched| {
-        matched.and_then(|(matched_seq, matched_kind, payload)| {
-            (matched_kind == kind).then(|| (matched_seq, payload.to_string()))
-        })
-    })
-}
-
 fn page_event_envelope(seq: u64, kind: &str, payload: Value) -> Value {
     json!({
         "seq": seq,
@@ -63209,20 +62308,30 @@ fn process_page_observation_event(
     event: &Value,
     event_log: &Arc<Mutex<CdpEventLog>>,
     session_id: &str,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
     state: &mut PageEventStreamState,
 ) {
-    process_page_observation_event_with_page(
-        seq, event, event_log, session_id, requests, state, None,
-    );
+    process_page_observation_event_with_page(seq, event, event_log, session_id, state, None);
 }
 
+#[cfg(test)]
 fn process_page_observation_event_with_page(
     seq: u64,
     event: &Value,
     event_log: &Arc<Mutex<CdpEventLog>>,
     session_id: &str,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
+    state: &mut PageEventStreamState,
+    page: Option<&PageInner>,
+) {
+    let hop = event_log.lock().unwrap().network_at(seq);
+    process_page_delivery(seq, event, hop, event_log, session_id, state, page);
+}
+
+fn process_page_delivery(
+    seq: u64,
+    event: &Value,
+    hop: Option<NetworkHandle>,
+    event_log: &Arc<Mutex<CdpEventLog>>,
+    session_id: &str,
     state: &mut PageEventStreamState,
     page: Option<&PageInner>,
 ) {
@@ -63237,12 +62346,10 @@ fn process_page_observation_event_with_page(
         let recovered_dialogs = state.undispatched_active_dialogs(&event_log.lock().unwrap(), 0..0);
         if let Some(page) = page {
             reset_page_history_after_unreplayable_locked(page, seq);
+            let pins = std::mem::take(&mut state.delivering);
             *state = PageEventStreamState::for_page(page);
+            state.delivering = pins;
         } else {
-            requests
-                .lock()
-                .unwrap()
-                .reset_after_overflow(seq.saturating_add(1));
             state.reset_after_overflow();
         }
         state.ready = recovered_dialogs;
@@ -63263,33 +62370,23 @@ fn process_page_observation_event_with_page(
     state.sync_replay_windows_for_event(event, event_log);
     state.apply_target_transition(event, session_id);
     let method = event.get("method").and_then(Value::as_str).unwrap_or("");
-    let matched = match process_network_observation_event(
-        seq,
-        event,
-        event_log,
-        session_id,
-        requests,
-        true,
-        &mut state.network,
-    ) {
-        Ok(matched) => matched,
-        Err(dropped) => {
-            let recovered_dialogs =
-                state.undispatched_active_dialogs(&event_log.lock().unwrap(), 0..0);
-            state.reset_after_overflow();
-            state.ready = recovered_dialogs;
-            state.ready.insert(
-                seq,
-                page_event_envelope(seq, "_overflow", json!({ "dropped": dropped })),
-            );
+    if method.starts_with("Network.") {
+        if page.is_some_and(|p| !p.network_interest.load(Ordering::Acquire)) {
             return;
         }
-    };
-    if method.starts_with("Network.") {
-        if let Some((matched_seq, kind, payload)) = matched {
-            state
-                .ready
-                .insert(matched_seq, page_event_envelope(matched_seq, kind, payload));
+        if let Some(hop) = hop {
+            let Some(kind) = hop.kind else { return };
+            let payload = if page.is_some() {
+                hop.ticket(session_id, seq)
+            } else {
+                hop.event(session_id, seq, kind)
+            };
+            if let Some(payload) = payload {
+                state.delivering.push(hop);
+                state
+                    .ready
+                    .insert(seq, page_event_envelope(seq, kind, payload));
+            }
         }
         return;
     }
@@ -63341,32 +62438,15 @@ fn process_page_observation_event_with_page(
     }
 }
 
-fn expire_page_responses(state: &mut PageEventStreamState) {
-    for (seq, response) in state.network.take_expired() {
-        state
-            .ready
-            .insert(seq, page_event_envelope(seq, "response", response));
-    }
-}
-
 fn append_ready_page_events(
     batch: &mut Vec<Value>,
     state: &mut PageEventStreamState,
     max_events: usize,
 ) {
     while batch.len() < max_events {
-        let Some((&seq, _)) = state.ready.first_key_value() else {
+        let Some((_, envelope)) = state.ready.pop_first() else {
             break;
         };
-        if state
-            .network
-            .earliest_pending_seq()
-            .map(|pending_seq| seq > pending_seq)
-            .unwrap_or(false)
-        {
-            break;
-        }
-        let (_, envelope) = state.ready.pop_first().unwrap();
         batch.push(envelope);
     }
 }
@@ -63378,7 +62458,6 @@ async fn wait_for_page_event_batch(
     event_log: Arc<Mutex<CdpEventLog>>,
     cursor: &mut u64,
     session_id: &str,
-    requests: Arc<Mutex<NetworkRequestStore>>,
     state: &mut PageEventStreamState,
     page: &PageInner,
     mut close_rx: watch::Receiver<bool>,
@@ -63388,6 +62467,10 @@ async fn wait_for_page_event_batch(
 ) -> (Vec<Value>, bool) {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut batch = Vec::with_capacity(max_events);
+    state.delivering.clear();
+    // A callback can subscribe to the very next receipt.
+    let yield_batch =
+        |len| len >= max_events || (len > 0 && !page.network_interest.load(Ordering::Acquire));
     loop {
         if ((page.lifecycle.is_closing_or_closed() || page.target_closed.load(Ordering::SeqCst))
             && !page.lifecycle.allows_events_during_close())
@@ -63405,17 +62488,8 @@ async fn wait_for_page_event_batch(
             return (batch, true);
         }
         let terminal_drained = state.terminal_cursor.is_some_and(|end| *cursor >= end);
-        if terminal_drained {
-            for (_, pending) in state.network.pending_responses.drain() {
-                state.ready.insert(
-                    pending.seq,
-                    page_event_envelope(pending.seq, "response", pending.response),
-                );
-            }
-        }
-        expire_page_responses(state);
         append_ready_page_events(&mut batch, state, max_events);
-        if batch.len() >= max_events {
+        if yield_batch(batch.len()) {
             return (batch, false);
         }
         if terminal_drained {
@@ -63436,7 +62510,7 @@ async fn wait_for_page_event_batch(
             }
             (
                 log.oldest_seq(),
-                log.entries_since_limited(*cursor, raw_limit),
+                log.delivery_entries(*cursor, raw_limit),
                 if *cursor < log.oldest_seq() {
                     state.undispatched_active_dialogs(&log, *cursor..log.oldest_seq())
                 } else {
@@ -63473,10 +62547,11 @@ async fn wait_for_page_event_batch(
                 }
                 *cursor = oldest_seq;
                 let terminal_cursor = state.terminal_cursor;
+                let pins = std::mem::take(&mut state.delivering);
                 *state = PageEventStreamState::for_page(page);
+                state.delivering = pins;
                 state.terminal_cursor = terminal_cursor;
                 state.ready = recovered_dialogs;
-                requests.lock().unwrap().reset_after_overflow(oldest_seq);
             }
             batch.push(page_event_envelope(
                 *cursor,
@@ -63484,11 +62559,11 @@ async fn wait_for_page_event_batch(
                 json!({ "dropped": dropped }),
             ));
             append_ready_page_events(&mut batch, state, max_events);
-            if batch.len() >= max_events {
+            if yield_batch(batch.len()) {
                 return (batch, false);
             }
         }
-        for (seq, event) in entries {
+        for (seq, event, hop) in entries {
             if state.terminal_cursor.is_some_and(|end| seq >= end) {
                 break;
             }
@@ -63505,18 +62580,9 @@ async fn wait_for_page_event_batch(
                 batch.push(page_event_envelope(*cursor, "_closed", Value::Null));
                 return (batch, true);
             };
-            process_page_observation_event_with_page(
-                seq,
-                &event,
-                &event_log,
-                session_id,
-                &requests,
-                state,
-                Some(page),
-            );
-            expire_page_responses(state);
+            process_page_delivery(seq, &event, hop, &event_log, session_id, state, Some(page));
             append_ready_page_events(&mut batch, state, max_events);
-            if batch.len() >= max_events {
+            if yield_batch(batch.len()) {
                 return (batch, false);
             }
         }
@@ -63538,10 +62604,7 @@ async fn wait_for_page_event_batch(
         if now >= deadline {
             return (batch, false);
         }
-        let mut remaining = deadline - now;
-        if let Some(response_deadline) = state.network.next_deadline() {
-            remaining = remaining.min(response_deadline.saturating_duration_since(now));
-        }
+        let remaining = deadline - now;
         tokio::select! {
             changed = close_rx.changed() => {
                 if changed.is_err() || *close_rx.borrow() {
@@ -63563,12 +62626,6 @@ async fn wait_for_page_event_batch(
                         return (batch, true);
                     }
                     Err(_) => {
-                        if state.network.next_deadline()
-                            .map(|pending_deadline| tokio::time::Instant::now() >= pending_deadline)
-                            .unwrap_or(false)
-                        {
-                            continue;
-                        }
                         return (batch, false);
                     }
                 }
@@ -63583,14 +62640,11 @@ async fn wait_for_network_event(
     cursor: u64,
     session_id: &str,
     kind: &str,
-    requests: Arc<Mutex<NetworkRequestStore>>,
     page: Arc<PageInner>,
     timeout: Duration,
-) -> (RwResult<String>, u64) {
+) -> (RwResult<(String, NetworkHandle)>, u64) {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut cursor = cursor;
-    let mut state = NetworkObservationState::new();
-    let mut ready_responses = BTreeMap::<u64, String>::new();
     loop {
         if page.lifecycle.is_closing_or_closed()
             || page.target_closed.load(Ordering::SeqCst)
@@ -63602,35 +62656,15 @@ async fn wait_for_network_event(
         if now >= deadline {
             return (Err(RwError::Timeout(timeout.as_millis() as u64)), cursor);
         }
-        for (seq, response) in state.take_expired() {
-            ready_responses.insert(seq, response.to_string());
-        }
-        if kind == "response" {
-            if let Some((&seq, _)) = ready_responses.first_key_value() {
-                if state
-                    .earliest_pending_seq()
-                    .map(|pending_seq| seq > pending_seq)
-                    .unwrap_or(false)
-                {
-                    // An earlier response is still waiting for its own extra-info deadline.
-                } else {
-                    return (Ok(ready_responses.pop_first().unwrap().1), cursor);
-                }
-            }
-        }
         let (oldest_seq, entries) = {
             let log = event_log.lock().unwrap();
-            (log.oldest_seq(), log.entries_since(cursor))
+            (
+                log.oldest_seq(),
+                log.delivery_entries(cursor, PAGE_EVENT_LOG_SCAN_CHUNK),
+            )
         };
         if cursor < oldest_seq {
             let dropped = oldest_seq - cursor;
-            if with_live_page_retention(&page, || {
-                requests.lock().unwrap().reset_after_overflow(oldest_seq);
-            })
-            .is_none()
-            {
-                return (Err(RwError::TargetClosed(TargetClosedKind::Page)), cursor);
-            }
             return (
                 Err(RwError::Message(format!(
                     "CDP event log overflow: dropped {dropped} event(s)"
@@ -63638,53 +62672,27 @@ async fn wait_for_network_event(
                 oldest_seq,
             );
         }
-        for (seq, event) in entries {
+        let full = entries.len() == PAGE_EVENT_LOG_SCAN_CHUNK;
+        for (seq, event, hop) in entries {
             cursor = seq.saturating_add(1);
-            let Some(processed) = with_live_page_retention(&page, || {
-                process_network_wait_event(
-                    seq, &event, &event_log, session_id, kind, &requests, &mut state,
-                )
-            }) else {
-                return (Err(RwError::TargetClosed(TargetClosedKind::Page)), cursor);
-            };
-            let matched = match processed {
-                Ok(matched) => matched,
-                Err(dropped) => {
-                    return (
-                        Err(RwError::Message(format!(
-                            "CDP event log overflow: dropped {dropped} event(s)"
-                        ))),
-                        cursor,
-                    );
-                }
-            };
-            if let Some((matched_seq, result)) = matched {
-                if kind == "response" {
-                    ready_responses.insert(matched_seq, result);
-                } else {
-                    return (Ok(result), cursor);
-                }
+            if is_unreplayable_cdp_event(&event) {
+                return (
+                    Err(RwError::Message(
+                        "CDP event log overflow: dropped 1 event(s)".into(),
+                    )),
+                    cursor,
+                );
             }
-            for (expired_seq, response) in state.take_expired() {
-                ready_responses.insert(expired_seq, response.to_string());
-            }
-            if kind == "response" {
-                if let Some((&ready_seq, _)) = ready_responses.first_key_value() {
-                    if state
-                        .earliest_pending_seq()
-                        .map(|pending_seq| ready_seq > pending_seq)
-                        .unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    return (Ok(ready_responses.pop_first().unwrap().1), cursor);
+            if let Some(hop) = hop.filter(|h| h.kind == Some(kind)) {
+                if let Some(payload) = hop.event(session_id, seq, kind) {
+                    return (Ok((payload.to_string(), hop)), cursor);
                 }
             }
         }
-        let mut remaining = deadline - now;
-        if let Some(extra_deadline) = state.next_deadline() {
-            remaining = remaining.min(extra_deadline.saturating_duration_since(now));
+        if full {
+            continue;
         }
+        let remaining = deadline - now;
         match tokio::time::timeout(remaining, events.recv()).await {
             Ok(Ok(_)) => continue,
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
@@ -63695,12 +62703,6 @@ async fn wait_for_network_event(
                 );
             }
             Err(_) => {
-                for (seq, response) in state.take_expired() {
-                    ready_responses.insert(seq, response.to_string());
-                }
-                if let Some((_, response)) = ready_responses.pop_first() {
-                    return (Ok(response), cursor);
-                }
                 return (Err(RwError::Timeout(timeout.as_millis() as u64)), cursor);
             }
         }
@@ -65723,173 +64725,30 @@ fn console_value_text(value: &Value, arg: &Value) -> String {
 fn route_from_event(event: &Value) -> Option<Value> {
     let params = event.get("params")?;
     let request = params.get("request")?;
-    Some(json!({
+    let mut payload = json!({
         "route_request_id": params.get("requestId").cloned().unwrap_or(Value::Null),
+        "pause_id": cdp_event_sequence(event).map(|seq| seq + 1),
+        "original_headers": request.get("headers").cloned().unwrap_or_else(|| json!({})),
         "redirected_request_id": params.get("redirectedRequestId").cloned().unwrap_or(Value::Null),
         "network_id": params.get("networkId").cloned().unwrap_or(Value::Null),
         "frame_id": params.get("frameId").cloned().unwrap_or(Value::Null),
         "resource_type": params.get("resourceType").cloned().unwrap_or(Value::Null),
         "url": request.get("url").cloned().unwrap_or(Value::Null),
         "method": request.get("method").cloned().unwrap_or(Value::Null),
-        "headers": request.get("headers").cloned().unwrap_or_else(|| json!({})),
         "post_data": request.get("postData").cloned().unwrap_or(Value::Null),
         "post_data_entries": request.get("postDataEntries").cloned().unwrap_or(Value::Null),
-    }))
+    });
+    HeaderList::project_pause(event, &mut payload);
+    Some(payload)
 }
 
 fn url_without_fragment(url: &str) -> &str {
     url.split_once('#').map_or(url, |(base, _)| base)
 }
 
-fn request_from_event(event: &Value, redirected_from: Option<Value>) -> Option<Value> {
-    let params = event.get("params")?;
-    let request = params.get("request")?;
-    let redirect_hop = redirected_from
-        .as_ref()
-        .and_then(|previous| previous.get("redirect_hop"))
-        .and_then(Value::as_u64)
-        .map(|hop| hop.saturating_add(1))
-        .unwrap_or(0);
-    let mut payload = json!({
-        "request_id": params.get("requestId").cloned().unwrap_or(Value::Null),
-        "loader_id": params.get("loaderId").cloned().unwrap_or(Value::Null),
-        "frame_id": params.get("frameId").cloned().unwrap_or(Value::Null),
-        "timestamp": params.get("timestamp").cloned().unwrap_or(Value::Null),
-        "wall_time": params.get("wallTime").cloned().unwrap_or(Value::Null),
-        "resource_type": params.get("type").cloned().unwrap_or(Value::Null),
-        "is_navigation_request": params.get("documentURL") == request.get("url"),
-        "url": request.get("url").cloned().unwrap_or(Value::Null),
-        "method": request.get("method").cloned().unwrap_or(Value::Null),
-        "headers": request.get("headers").cloned().unwrap_or_else(|| json!({})),
-        "post_data": request.get("postData").cloned().unwrap_or(Value::Null),
-        "post_data_entries": request.get("postDataEntries").cloned().unwrap_or(Value::Null),
-        "redirect_hop": redirect_hop,
-        "timing": Value::Null,
-    });
-    if params.get("redirectResponse").is_some() {
-        if let Some(previous) = redirected_from {
-            payload["redirected_from"] = previous;
-        }
-    }
-    Some(payload)
-}
-
-fn response_from_event(
-    event: &Value,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
-    response_extra: Option<&Value>,
-) -> Option<Value> {
-    let params = event.get("params")?;
-    let response = params.get("response")?;
-    let request_id = params.get("requestId").and_then(Value::as_str);
-    let mut request = request_id
-        .and_then(|id| {
-            requests
-                .lock()
-                .unwrap()
-                .requests
-                .get(id)
-                .map(|entry| entry.current.request.clone())
-        })
-        .unwrap_or_else(|| {
-            json!({
-                "request_id": params.get("requestId").cloned().unwrap_or(Value::Null),
-                "loader_id": params.get("loaderId").cloned().unwrap_or(Value::Null),
-                "frame_id": params.get("frameId").cloned().unwrap_or(Value::Null),
-                "timestamp": Value::Null,
-                "wall_time": Value::Null,
-                "resource_type": params.get("type").cloned().unwrap_or(Value::Null),
-                "url": response.get("url").cloned().unwrap_or(Value::Null),
-                "method": Value::Null,
-                "headers": {},
-                "post_data": Value::Null,
-                "timing": Value::Null,
-            })
-        });
-    request["timing"] = response.get("timing").cloned().unwrap_or(Value::Null);
-    let mut payload = json!({
-        "request_id": params.get("requestId").cloned().unwrap_or(Value::Null),
-        "loader_id": params.get("loaderId").cloned().unwrap_or(Value::Null),
-        "frame_id": params.get("frameId").cloned().unwrap_or(Value::Null),
-        "resource_type": params.get("type").cloned().unwrap_or(Value::Null),
-        "url": response.get("url").cloned().unwrap_or(Value::Null),
-        "status": response.get("status").cloned().unwrap_or(Value::Null),
-        "status_text": response.get("statusText").cloned().unwrap_or(Value::Null),
-        "headers": response.get("headers").cloned().unwrap_or_else(|| json!({})),
-        "encoded_data_length": response.get("encodedDataLength").cloned().unwrap_or(Value::Null),
-        "protocol": response.get("protocol").cloned().unwrap_or(Value::Null),
-        "remote_ip_address": response.get("remoteIPAddress").cloned().unwrap_or(Value::Null),
-        "remote_port": response.get("remotePort").cloned().unwrap_or(Value::Null),
-        "security_details": response.get("securityDetails").cloned().unwrap_or(Value::Null),
-        "from_disk_cache": response.get("fromDiskCache").cloned().unwrap_or(Value::Bool(false)),
-        "from_service_worker": response.get("fromServiceWorker").cloned().unwrap_or(Value::Bool(false)),
-        "request": request,
-    });
-    if let Some(extra) = response_extra {
-        payload["all_headers"] = extra.get("headers").cloned().unwrap_or(Value::Null);
-        payload["headers_text"] = extra.get("headersText").cloned().unwrap_or(Value::Null);
-    }
-    Some(payload)
-}
-
-fn response_needs_extra_info(event: &Value, response_extra: Option<&Value>) -> bool {
-    response_extra.is_none()
-        && event
-            .pointer("/params/hasExtraInfo")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-}
-
-fn apply_response_extra_info(payload: &mut Value, response_extra: &Value) {
-    payload["all_headers"] = response_extra
-        .get("headers")
-        .cloned()
-        .unwrap_or(Value::Null);
-    payload["headers_text"] = response_extra
-        .get("headersText")
-        .cloned()
-        .unwrap_or(Value::Null);
-}
-
-fn request_lifecycle_from_event(
-    event: &Value,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
-    failure_text: Option<String>,
-) -> Option<Value> {
-    let params = event.get("params")?;
-    let request_id = params.get("requestId").and_then(Value::as_str);
-    let mut request = request_id
-        .and_then(|id| {
-            requests
-                .lock()
-                .unwrap()
-                .requests
-                .get(id)
-                .map(|entry| entry.current.request.clone())
-        })
-        .unwrap_or_else(|| {
-            json!({
-                "request_id": params.get("requestId").cloned().unwrap_or(Value::Null),
-                "loader_id": Value::Null,
-                "frame_id": Value::Null,
-                "resource_type": Value::Null,
-                "url": Value::Null,
-                "method": Value::Null,
-                "headers": {},
-                "post_data": Value::Null,
-            })
-        });
-    if let Some(failure_text) = failure_text {
-        request["failure_text"] = Value::String(failure_text);
-    }
-    if let Some(encoded_data_length) = params.get("encodedDataLength") {
-        request["encoded_data_length"] = encoded_data_length.clone();
-    }
-    Some(request)
-}
-
 struct NavigationWaitResult {
-    response: Option<Value>,
+    response: Option<NetworkHandle>,
+    fallback: Value,
     same_document: bool,
 }
 
@@ -65902,22 +64761,40 @@ fn main_response_status(response: Option<&Value>) -> Option<u16> {
     u16::try_from(value).ok()
 }
 
-fn observation_from_wait(
+async fn observation_from_wait(
+    deadline: OperationDeadline,
     result: NavigationWaitResult,
-    fallback: impl FnOnce() -> Value,
 ) -> NavigationObservation {
-    if result.same_document {
-        return NavigationObservation {
-            response_json: result.response.unwrap_or(Value::Null).to_string(),
-            main_status: None,
-            same_document: true,
-        };
+    let mut response = result.response.as_ref().and_then(NetworkHandle::navigation);
+    if let (Some(hop), Some(payload)) = (&result.response, &mut response) {
+        if !result.same_document && !payload["all_headers"].is_object() {
+            hop.native_headers(payload, deadline.at).await;
+        }
     }
-    let main_status = main_response_status(result.response.as_ref());
+    let main_status = if result.same_document {
+        None
+    } else {
+        main_response_status(response.as_ref())
+    };
     NavigationObservation {
-        response_json: result.response.unwrap_or_else(fallback).to_string(),
+        response_json: response.unwrap_or(result.fallback).to_string(),
         main_status,
-        same_document: false,
+        same_document: result.same_document,
+    }
+}
+
+#[cfg(feature = "python")]
+type PyNavigation = (String, Option<PyNetworkHandle>);
+
+#[cfg(feature = "python")]
+impl NavigationWaitResult {
+    fn python(self) -> PyNavigation {
+        let payload = self
+            .response
+            .as_ref()
+            .and_then(NetworkHandle::python_navigation)
+            .unwrap_or(self.fallback);
+        (payload.to_string(), self.response.map(PyNetworkHandle))
     }
 }
 
@@ -65932,9 +64809,13 @@ fn no_history_navigation_observation() -> HistoryNavigationObservation {
     }
 }
 
-fn completed_navigation(response: Option<Value>, same_document: bool) -> NavigationWaitResult {
+fn completed_navigation(
+    response: Option<NetworkHandle>,
+    same_document: bool,
+) -> NavigationWaitResult {
     NavigationWaitResult {
         response,
+        fallback: Value::Null,
         same_document,
     }
 }
@@ -66118,12 +64999,8 @@ fn navigation_terminal_event(
 
 #[derive(Default)]
 struct NavigationEventState {
-    response: Option<Value>,
-    requests: HashMap<String, Value>,
-    response_extra_infos: HashMap<String, Value>,
-    response_extra_request_id: Option<String>,
-    response_extra_deadline: Option<tokio::time::Instant>,
-    state_ready_to_return: bool,
+    saw_response: bool,
+    request: Option<NetworkHandle>,
     state_reached_deadline: Option<tokio::time::Instant>,
     /// True when the document of the navigation committed: the browser sent
     /// `Page.frameNavigated` with the loader that `Page.navigate` returned.
@@ -66134,14 +65011,12 @@ struct NavigationEventState {
 }
 
 impl NavigationEventState {
-    /// True when the browser reported a document request of this navigation: a request of
-    /// type Document for the frame and the loader of the navigation, when they are known.
-    fn saw_document_request(&self, expected_frame_id: Option<&str>, loader_id: &str) -> bool {
-        self.requests.values().any(|request| {
-            request["resource_type"] == "Document"
-                && expected_frame_id.is_none_or(|id| request["frame_id"] == id)
-                && request["loader_id"] == loader_id
-        })
+    fn response(&self) -> Option<NetworkHandle> {
+        if self.saw_response {
+            self.request.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -66149,20 +65024,12 @@ impl NavigationEventState {
 /// it. Then the wait asks the browser for the state of the document.
 const LIFECYCLE_BEFORE_COMMIT_PROBE_DELAY: Duration = Duration::from_millis(250);
 
-/// A response or its headers can arrive after the lifecycle event.
-fn finish_at_lifecycle(
-    matcher: &mut NavigationEventState,
-    expected_frame_id: Option<&str>,
-    loader_id: &str,
-) -> Option<NavigationWaitResult> {
-    if matcher.response.is_some() {
-        if matcher.response_extra_deadline.is_some() {
-            matcher.state_ready_to_return = true;
-            return None;
-        }
-        return Some(completed_navigation(matcher.response.take(), false));
+/// The response can arrive after the lifecycle event.
+fn finish_at_lifecycle(matcher: &mut NavigationEventState) -> Option<NavigationWaitResult> {
+    if matcher.saw_response {
+        return Some(completed_navigation(matcher.response(), false));
     }
-    if matcher.document_committed && !matcher.saw_document_request(expected_frame_id, loader_id) {
+    if matcher.document_committed && matcher.request.is_none() {
         // The browser reports the request of a document before the document commits.
         // This document committed without one, for example `about:blank`, so it has
         // no response.
@@ -66188,6 +65055,7 @@ fn is_commit_of_navigation(
 
 #[allow(clippy::too_many_arguments)]
 fn process_navigation_event(
+    client: &CdpClient,
     event: &Value,
     session_id: &str,
     wait_until: &str,
@@ -66197,7 +65065,6 @@ fn process_navigation_event(
     same_document_url: Option<&str>,
     matcher: &mut NavigationEventState,
 ) -> RwResult<Option<NavigationWaitResult>> {
-    let loader_id = Some(loader);
     if is_unreplayable_cdp_event(event) {
         let sequence = cdp_event_sequence(event).unwrap_or_default();
         return Err(RwError::Message(format!(
@@ -66208,98 +65075,40 @@ fn process_navigation_event(
         return Ok(None);
     }
     let method = event.get("method").and_then(Value::as_str).unwrap_or("");
-    if method == "Network.requestWillBeSent" {
-        let prior_request = event
-            .pointer("/params/requestId")
-            .and_then(Value::as_str)
-            .and_then(|request_id| matcher.requests.get(request_id).cloned());
-        if let Some(request) = request_from_event(event, prior_request) {
-            if let Some(request_id) = request.get("request_id").and_then(Value::as_str) {
-                matcher.requests.insert(request_id.to_string(), request);
-            }
-        }
-        return Ok(None);
-    }
-    if method == "Network.responseReceived" {
-        let request_id = event
-            .pointer("/params/requestId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let response_extra = event
-            .pointer("/params/requestId")
-            .and_then(Value::as_str)
-            .and_then(|request_id| matcher.response_extra_infos.get(request_id));
-        let request = event
-            .pointer("/params/requestId")
-            .and_then(Value::as_str)
-            .and_then(|request_id| matcher.requests.get(request_id).cloned());
-        if let Some(candidate) = navigation_response_from_event(
-            event,
-            expected_frame_id,
-            loader_id,
-            request,
-            expected_url,
-            response_extra,
-        ) {
-            let waiting_for_extra = response_needs_extra_info(event, response_extra);
-            matcher.response = Some(candidate);
-            if waiting_for_extra {
-                matcher.response_extra_request_id = request_id;
-                matcher.response_extra_deadline =
-                    Some(tokio::time::Instant::now() + Duration::from_millis(100));
-            } else {
-                matcher.response_extra_request_id = None;
-                matcher.response_extra_deadline = None;
-            }
-            if wait_until == "commit" {
-                if !matcher.document_committed {
-                    // The response arrives before the document commits. Until the commit,
-                    // the page still has the old document and the old URL. The
-                    // `Page.frameNavigated` of this loader ends the wait.
-                    return Ok(None);
-                }
-                if matcher.response_extra_deadline.is_some() {
-                    matcher.state_ready_to_return = true;
-                    return Ok(None);
-                }
-                return Ok(Some(completed_navigation(matcher.response.take(), false)));
-            }
-        }
-        return Ok(None);
-    }
-    if method == "Network.responseReceivedExtraInfo" {
-        if let (Some(request_id), Some(params)) = (
-            event.pointer("/params/requestId").and_then(Value::as_str),
-            event.get("params"),
-        ) {
-            matcher
-                .response_extra_infos
-                .insert(request_id.to_string(), params.clone());
-            if matcher.response_extra_request_id.as_deref() == Some(request_id) {
-                if let Some(existing_response) = matcher.response.as_mut() {
-                    apply_response_extra_info(existing_response, params);
-                }
-                matcher.response_extra_request_id = None;
-                matcher.response_extra_deadline = None;
-                if matcher.state_ready_to_return {
-                    return Ok(Some(completed_navigation(matcher.response.take(), false)));
-                }
-            }
-        }
-        return Ok(None);
-    }
-    if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
+    if method.starts_with("Network.") {
+        let p = &event["params"];
         if method == "Network.loadingFailed" {
-            if let Some(message) = navigation_failure_message(
-                event,
-                expected_frame_id,
-                loader_id,
-                expected_url,
-                &matcher.requests,
-                matcher.response.as_ref(),
-                "Page.goto",
-            ) {
-                return Err(RwError::Message(message));
+            if let Some(hop) = &matcher.request {
+                if cdp_event_sequence(event)
+                    .and_then(|seq| client.event_log.lock().unwrap().network_at(seq))
+                    .is_some_and(|failed| failed.same(hop))
+                {
+                    if matcher.saw_response && hop.has_attachment_disposition() {
+                        return Err(RwError::Message("Page.goto: Download is starting".into()));
+                    }
+                    let reason = hop.navigation_failure();
+                    if reason == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" && hop.http_error() {
+                        return Ok(Some(completed_navigation(Some(hop.clone()), false)));
+                    }
+                    return Err(RwError::Message(format!(
+                        "Page.goto: {reason} at {}",
+                        hop.url()
+                    )));
+                }
+            }
+        } else if matches!(
+            method,
+            "Network.requestWillBeSent" | "Network.responseReceived"
+        ) && navigation_document(p, expected_frame_id, loader)
+        {
+            if let Some(hop) = cdp_event_sequence(event)
+                .and_then(|seq| client.event_log.lock().unwrap().network_at(seq))
+            {
+                matcher.request = Some(hop);
+                matcher.saw_response = method == "Network.responseReceived";
+                if matcher.saw_response && matcher.document_committed && wait_until == "commit" {
+                    return Ok(Some(completed_navigation(matcher.response(), false)));
+                }
             }
         }
         return Ok(None);
@@ -66332,9 +65141,9 @@ fn process_navigation_event(
             return Ok(None);
         }
         if terminal_event == NavigationTerminalEvent::SameDocument {
-            return Ok(Some(completed_navigation(matcher.response.take(), true)));
+            return Ok(Some(completed_navigation(matcher.response(), true)));
         }
-        return Ok(finish_at_lifecycle(matcher, expected_frame_id, loader));
+        return Ok(finish_at_lifecycle(matcher));
     }
     Ok(None)
 }
@@ -66377,7 +65186,7 @@ async fn wait_for_navigation(
             )
             .await?;
             if reconciled {
-                return Ok(completed_navigation(matcher.response.take(), false));
+                return Ok(completed_navigation(matcher.response(), false));
             }
             continue;
         }
@@ -66396,9 +65205,7 @@ async fn wait_for_navigation(
             )
             .await?;
             if reached {
-                if let Some(completed) =
-                    finish_at_lifecycle(&mut matcher, expected_frame_id, loader_id)
-                {
+                if let Some(completed) = finish_at_lifecycle(&mut matcher) {
                     return Ok(completed);
                 }
             }
@@ -66406,24 +65213,7 @@ async fn wait_for_navigation(
         }
         if let Some(grace_deadline) = matcher.state_reached_deadline {
             if now >= grace_deadline {
-                return Ok(completed_navigation(matcher.response.take(), false));
-            }
-        }
-        if matcher
-            .response_extra_deadline
-            .map(|extra_deadline| now >= extra_deadline)
-            .unwrap_or(false)
-        {
-            matcher.response_extra_request_id = None;
-            matcher.response_extra_deadline = None;
-        }
-        if matcher.state_ready_to_return {
-            if let Some(extra_deadline) = matcher.response_extra_deadline {
-                if now >= extra_deadline {
-                    return Ok(completed_navigation(matcher.response.take(), false));
-                }
-            } else {
-                return Ok(completed_navigation(matcher.response.take(), false));
+                return Ok(completed_navigation(matcher.response(), false));
             }
         }
         let mut remaining = deadline.at - now;
@@ -66436,9 +65226,6 @@ async fn wait_for_navigation(
         if let Some(probe_at) = matcher.lifecycle_before_commit_probe_at {
             remaining = remaining.min(probe_at - now);
         }
-        if let Some(extra_deadline) = matcher.response_extra_deadline {
-            remaining = remaining.min(extra_deadline - now);
-        }
         match tokio::time::timeout(remaining, events.recv()).await {
             Ok(Ok(event)) => {
                 replay_cursor = client
@@ -66447,6 +65234,7 @@ async fn wait_for_navigation(
                     .unwrap()
                     .cursor_after_event(replay_cursor, &event);
                 if let Some(completed) = process_navigation_event(
+                    client,
                     &event,
                     session_id,
                     state,
@@ -66469,6 +65257,7 @@ async fn wait_for_navigation(
                 replay_cursor = replay_end;
                 for (_, event) in replayed_events {
                     if let Some(completed) = process_navigation_event(
+                        client,
                         &event,
                         session_id,
                         state,
@@ -66483,7 +65272,7 @@ async fn wait_for_navigation(
                 }
                 // A positive answer ends the wait with no response. A commit wait does not
                 // end that way: the commit event after the lost events ends it.
-                if matcher.response.is_none()
+                if !matcher.saw_response
                     && state != "commit"
                     && goto_document_reached_state(
                         client,
@@ -66510,109 +65299,12 @@ async fn wait_for_navigation(
                     continue;
                 }
                 if matcher.state_reached_deadline.is_some() {
-                    return Ok(completed_navigation(matcher.response.take(), false));
+                    return Ok(completed_navigation(matcher.response(), false));
                 }
                 return Err(navigation_timeout(deadline));
             }
         }
     }
-}
-fn request_redirect_chain_first_url(request: Option<&Value>) -> Option<&str> {
-    let mut current = request?;
-    while let Some(previous) = current.get("redirected_from") {
-        current = previous;
-    }
-    current.get("url").and_then(Value::as_str)
-}
-
-fn response_matches_failed_request_hop(
-    response: &Value,
-    request_id: &str,
-    request: Option<&Value>,
-) -> bool {
-    let Some(request) = request else {
-        return false;
-    };
-    response.get("request_id").and_then(Value::as_str) == Some(request_id)
-        && response.get("url").and_then(Value::as_str) == request.get("url").and_then(Value::as_str)
-        && response.get("redirect_hop").and_then(Value::as_u64)
-            == request.get("redirect_hop").and_then(Value::as_u64)
-}
-
-fn navigation_failure_message(
-    event: &Value,
-    expected_frame_id: Option<&str>,
-    loader_id: Option<&str>,
-    expected_url: Option<&str>,
-    requests: &HashMap<String, Value>,
-    response: Option<&Value>,
-    method: &str,
-) -> Option<String> {
-    let params = event.get("params")?;
-    let request_id = params.get("requestId").and_then(Value::as_str)?;
-    let request = requests.get(request_id);
-    // Request ids survive redirects. Bind response metadata to the current hop,
-    // so a completed redirect response cannot classify the later failed hop.
-    let response =
-        response.filter(|value| response_matches_failed_request_hop(value, request_id, request));
-    let resource_type = params
-        .get("type")
-        .and_then(Value::as_str)
-        .or_else(|| request?.get("resource_type").and_then(Value::as_str))
-        .or_else(|| response?.get("resource_type").and_then(Value::as_str))?;
-    if resource_type != "Document" {
-        return None;
-    }
-
-    let request_loader = request.and_then(|value| value.get("loader_id").and_then(Value::as_str));
-    let request_frame = request.and_then(|value| value.get("frame_id").and_then(Value::as_str));
-    let response_loader = response.and_then(|value| value.get("loader_id").and_then(Value::as_str));
-    let response_frame = response.and_then(|value| value.get("frame_id").and_then(Value::as_str));
-    let request_url = request.and_then(|value| value.get("url").and_then(Value::as_str));
-    let response_url = response.and_then(|value| value.get("url").and_then(Value::as_str));
-
-    let failed_frame_id = request_frame.or(response_frame);
-    if expected_frame_id.is_some() && failed_frame_id != expected_frame_id {
-        return None;
-    }
-
-    let matches_navigation = if let Some(expected_loader_id) = loader_id {
-        request_loader == Some(expected_loader_id) || response_loader == Some(expected_loader_id)
-    } else if let Some(expected) = expected_url {
-        request_redirect_chain_first_url(request) == Some(url_without_fragment(expected))
-    } else {
-        response.is_some()
-    };
-    if !matches_navigation {
-        return None;
-    }
-    if method == "Page.goto" && response_has_attachment_disposition(response) {
-        return Some(format!("{method}: Download is starting"));
-    }
-
-    let error_text = params
-        .get("errorText")
-        .and_then(Value::as_str)
-        .or_else(|| params.get("blockedReason").and_then(Value::as_str))
-        .unwrap_or("net::ERR_FAILED");
-    let url = request_url.or(response_url).or(expected_url)?;
-    Some(format!("{method}: {error_text} at {url}"))
-}
-
-fn response_has_attachment_disposition(response: Option<&Value>) -> bool {
-    let Some(headers) = response
-        .and_then(|value| value.get("headers"))
-        .and_then(Value::as_object)
-    else {
-        return false;
-    };
-    headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("content-disposition")
-            && value
-                .as_str()
-                .map(|text| text.to_ascii_lowercase().contains("attachment"))
-                .unwrap_or(false)
-    })
 }
 
 #[cfg(test)]
@@ -66691,149 +65383,30 @@ mod navigation_and_action_retry_tests {
     }
 
     #[test]
-    fn navigation_failure_matches_redirect_ancestry_and_failed_request_metadata() {
-        let failed_request = json!({
-            "request_id": "redirect-chain",
-            "loader_id": "",
-            "frame_id": "main",
-            "resource_type": "Document",
-            "url": "https://example.test/blocked",
-            "redirected_from": {
-                "request_id": "redirect-chain",
-                "frame_id": "main",
-                "resource_type": "Document",
-                "url": "https://example.test/saved",
-            },
-        });
-        let requests = HashMap::from([("redirect-chain".to_string(), failed_request)]);
-        let unrelated_response = json!({
-            "request_id": "parent-response",
-            "loader_id": "parent-loader",
-            "frame_id": "main",
-            "resource_type": "Document",
-            "url": "https://example.test/saved",
-            "headers": {
-                "Content-Disposition": "attachment",
-            },
-        });
-        let failed = json!({
-            "params": {
-                "requestId": "redirect-chain",
-                "type": "Document",
-                "errorText": "net::ERR_FAILED",
-            },
-        });
-
-        assert_eq!(
-            navigation_failure_message(
-                &failed,
-                Some("main"),
-                None,
-                Some("https://example.test/saved"),
-                &requests,
-                Some(&unrelated_response),
-                "Page.go_back",
-            ),
-            Some("Page.go_back: net::ERR_FAILED at https://example.test/blocked".to_string())
-        );
-    }
-
-    #[test]
     fn failed_redirect_hop_rejects_stale_attachment_response_metadata() {
-        let failed_request = json!({
-            "request_id": "redirect-chain",
-            "loader_id": "loader",
-            "frame_id": "main",
-            "resource_type": "Document",
-            "url": "https://example.test/final",
-            "redirect_hop": 1,
-            "redirected_from": {
-                "request_id": "redirect-chain",
-                "loader_id": "loader",
-                "frame_id": "main",
-                "resource_type": "Document",
-                "url": "https://example.test/redirect",
-                "redirect_hop": 0,
-            },
-        });
-        let requests = HashMap::from([("redirect-chain".to_string(), failed_request)]);
-        let stale_redirect_response = json!({
-            "request_id": "redirect-chain",
-            "loader_id": "loader",
-            "frame_id": "main",
-            "resource_type": "Document",
-            "url": "https://example.test/redirect",
-            "redirect_hop": 0,
-            "headers": {
-                "Content-Disposition": "attachment",
-            },
-        });
-        let failed = json!({
-            "params": {
-                "requestId": "redirect-chain",
-                "type": "Document",
-                "errorText": "net::ERR_FAILED",
-            },
-        });
-
+        let mut log = CdpEventLog::new();
+        log.documents.register("s", "main");
+        for (i, url) in ["saved", "blocked"].into_iter().enumerate() {
+            let mut p = json!({"frameId":"main","requestId":"r","loaderId":"r","type":"Document",
+                "request":{"url":format!("https://example.test/{url}")}});
+            if i == 1 {
+                p["redirectResponse"] =
+                    json!({"status":302,"headers":{"Content-Disposition":"attachment"}});
+            }
+            log.push(json!({"sessionId":"s","method":"Network.requestWillBeSent","params":p}));
+        }
+        log.push(json!({"sessionId":"s","method":"Network.loadingFailed",
+            "params":{"requestId":"r","errorText":"net::ERR_FAILED"}}));
+        let first = log.network_at(0).unwrap();
+        let failed = log.network_at(2).unwrap();
+        assert!(first.has_attachment_disposition());
+        assert!(!first.same(&failed));
+        assert!(failed.same(&log.network_at(1).unwrap()));
+        assert!(failed.navigation().is_none());
+        assert_eq!(failed.url(), "https://example.test/blocked");
         assert_eq!(
-            navigation_failure_message(
-                &failed,
-                Some("main"),
-                Some("loader"),
-                None,
-                &requests,
-                Some(&stale_redirect_response),
-                "Page.goto",
-            ),
-            Some("Page.goto: net::ERR_FAILED at https://example.test/final".to_string())
-        );
-    }
-
-    #[test]
-    fn history_failure_requires_expected_url_as_redirect_chain_first_hop() {
-        let concurrent_request = json!({
-            "request_id": "concurrent-chain",
-            "loader_id": "",
-            "frame_id": "main",
-            "resource_type": "Document",
-            "url": "https://example.test/blocked",
-            "redirect_hop": 2,
-            "redirected_from": {
-                "request_id": "concurrent-chain",
-                "frame_id": "main",
-                "resource_type": "Document",
-                "url": "https://example.test/saved",
-                "redirect_hop": 1,
-                "redirected_from": {
-                    "request_id": "concurrent-chain",
-                    "frame_id": "main",
-                    "resource_type": "Document",
-                    "url": "https://example.test/other",
-                    "redirect_hop": 0,
-                },
-            },
-        });
-        let requests = HashMap::from([("concurrent-chain".to_string(), concurrent_request)]);
-        let failed = json!({
-            "params": {
-                "requestId": "concurrent-chain",
-                "type": "Document",
-                "errorText": "net::ERR_FAILED",
-            },
-        });
-
-        assert_eq!(
-            navigation_failure_message(
-                &failed,
-                Some("main"),
-                None,
-                Some("https://example.test/saved"),
-                &requests,
-                None,
-                "Page.go_back",
-            ),
-            None
+            failed.native(2, 0).failure.as_deref(),
+            Some("net::ERR_FAILED")
         );
     }
 
@@ -66972,102 +65545,23 @@ mod navigation_and_action_retry_tests {
                 },
             },
         });
-        assert_eq!(
-            navigation_response_from_event(
-                &child_response,
-                Some("main"),
-                Some("shared-loader"),
-                None,
-                None,
-                None,
-            ),
-            None
-        );
-
-        let mut main_response = child_response;
-        main_response["params"]["frameId"] = json!("main");
-        assert!(navigation_response_from_event(
-            &main_response,
+        assert!(!navigation_document(
+            &child_response["params"],
             Some("main"),
-            Some("shared-loader"),
-            None,
-            None,
-            None,
-        )
-        .is_some());
+            "shared-loader"
+        ));
+        assert!(navigation_document(
+            &child_response["params"],
+            Some("child"),
+            "shared-loader"
+        ));
     }
 }
 
-fn navigation_response_from_event(
-    event: &Value,
-    expected_frame_id: Option<&str>,
-    loader_id: Option<&str>,
-    request: Option<Value>,
-    expected_url: Option<&str>,
-    response_extra: Option<&Value>,
-) -> Option<Value> {
-    let params = event.get("params")?;
-    let response_type = params.get("type").and_then(Value::as_str).unwrap_or("");
-    let response = params.get("response")?;
-    if let Some(expected_loader_id) = loader_id {
-        if response_type != "Document" {
-            return None;
-        }
-        if expected_frame_id.is_some()
-            && params.get("frameId").and_then(Value::as_str) != expected_frame_id
-        {
-            return None;
-        }
-        if params.get("loaderId").and_then(Value::as_str) != Some(expected_loader_id) {
-            return None;
-        }
-    } else {
-        if response_type != "Document" {
-            return None;
-        }
-        if expected_frame_id.is_some()
-            && params.get("frameId").and_then(Value::as_str) != expected_frame_id
-        {
-            return None;
-        }
-        if let Some(expected) = expected_url {
-            let actual = request
-                .as_ref()
-                .and_then(|request| request_redirect_chain_first_url(Some(request)))
-                .or_else(|| response.get("url").and_then(Value::as_str));
-            if actual != Some(url_without_fragment(expected)) {
-                return None;
-            }
-        }
-    }
-    let mut payload = json!({
-        "request_id": params.get("requestId").cloned().unwrap_or(Value::Null),
-        "loader_id": params.get("loaderId").cloned().unwrap_or(Value::Null),
-        "frame_id": params.get("frameId").cloned().unwrap_or(Value::Null),
-        "resource_type": response_type,
-        "url": response.get("url").cloned().unwrap_or(Value::Null),
-        "status": response.get("status").cloned().unwrap_or(Value::Null),
-        "status_text": response.get("statusText").cloned().unwrap_or(Value::Null),
-        "headers": response.get("headers").cloned().unwrap_or_else(|| json!({})),
-        "encoded_data_length": response.get("encodedDataLength").cloned().unwrap_or(Value::Null),
-        "protocol": response.get("protocol").cloned().unwrap_or(Value::Null),
-        "remote_ip_address": response.get("remoteIPAddress").cloned().unwrap_or(Value::Null),
-        "remote_port": response.get("remotePort").cloned().unwrap_or(Value::Null),
-        "security_details": response.get("securityDetails").cloned().unwrap_or(Value::Null),
-        "from_disk_cache": response.get("fromDiskCache").cloned().unwrap_or(Value::Bool(false)),
-        "from_service_worker": response.get("fromServiceWorker").cloned().unwrap_or(Value::Bool(false)),
-    });
-    if let Some(request) = request {
-        if let Some(redirect_hop) = request.get("redirect_hop") {
-            payload["redirect_hop"] = redirect_hop.clone();
-        }
-        payload["request"] = request;
-    }
-    if let Some(extra) = response_extra {
-        payload["all_headers"] = extra.get("headers").cloned().unwrap_or(Value::Null);
-        payload["headers_text"] = extra.get("headersText").cloned().unwrap_or(Value::Null);
-    }
-    Some(payload)
+fn navigation_document(params: &Value, frame: Option<&str>, loader: &str) -> bool {
+    params["type"] == "Document"
+        && params["loaderId"] == loader
+        && frame.is_none_or(|id| params["frameId"] == id)
 }
 
 const WIRE_ARRAY_TAG: &str = "__rustwright_cdp_array__";
@@ -70468,6 +68962,12 @@ fn locator_script(locator_json: &str, index: usize, body: &str) -> String {
 }
 
 #[cfg(feature = "python")]
+#[pyfunction]
+fn _fold_headers(pairs: Vec<(String, String)>, response: bool) -> BTreeMap<String, String> {
+    HeaderList::fold(&pairs, response)
+}
+
+#[cfg(feature = "python")]
 #[pymodule]
 fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     PYTHON_SETTLEMENTS_ENABLED.store(true, Ordering::SeqCst);
@@ -70486,6 +68986,8 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyCdpEventWaiter>()?;
     module.add_class::<PyNavigationWaiter>()?;
     module.add_class::<PyWorker>()?;
+    module.add_class::<PyNetworkHandle>()?;
+    module.add_class::<PyRoutePin>()?;
     module.add_class::<PyNetworkEventWaiter>()?;
     module.add_class::<PyPageEventStream>()?;
     module.add_class::<PyRouteEventWaiter>()?;
@@ -70501,6 +69003,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyWorkerCloseEventWaiter>()?;
     module.add_class::<PyServiceWorkerEventWaiter>()?;
     module.add_class::<PyBackgroundPageEventWaiter>()?;
+    module.add_function(wrap_pyfunction!(_fold_headers, module)?)?;
     module.add_function(wrap_pyfunction!(_selector_build, module)?)?;
     module.add_function(wrap_pyfunction!(_selector_register, module)?)?;
     module.add_function(wrap_pyfunction!(_selector_validate, module)?)?;

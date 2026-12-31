@@ -1,5 +1,5 @@
-use super::{FrameDocument, LoadState, PageDocuments, RwError, RwResult};
-use serde_json::Value;
+use super::{Document, FrameDocument, LoadState, PageDocuments, RwError, RwResult};
+use crate::network::record::Handle;
 use std::sync::Arc;
 use tokio::time::Instant;
 
@@ -21,7 +21,7 @@ pub(crate) struct Navigation {
     pub url: Arc<std::sync::OnceLock<String>>,
     pub parent: Option<String>,
     pub name: String,
-    pub loader: Arc<str>,
+    document: Arc<Document>,
     pub sequence: u64,
     counts: [u64; 4],
     fired: [bool; 4],
@@ -44,8 +44,20 @@ fn detached() -> RwError {
     RwError::Message("Frame was detached".into())
 }
 
+impl Navigation {
+    pub fn loader(&self) -> &str {
+        &self.document.loader
+    }
+}
+
 impl FrameDocument {
     fn snapshot(&self, id: &str, kind: NavigationKind, sequence: u64) -> Navigation {
+        let document = match &kind {
+            Failed { loader, .. } => self.pending.as_ref().filter(|d| d.loader == *loader),
+            _ => None,
+        }
+        .unwrap_or(&self.current)
+        .clone();
         Navigation {
             kind,
             sequence,
@@ -53,7 +65,7 @@ impl FrameDocument {
             url: self.url.clone(),
             parent: self.parent.clone(),
             name: self.name.clone(),
-            loader: self.loader.clone(),
+            document,
             counts: self.counts,
             fired: if self.takeover {
                 [false; 4]
@@ -85,14 +97,34 @@ impl PageDocuments {
     }
 
     pub fn unwatch(&mut self, key: u64) {
-        if let Some(watch) = self.watches.remove(&key) {
-            for event in watch.events {
-                // The last watch holding an event releases its document.
-                if let Ok(nav) = Arc::try_unwrap(event) {
-                    self.release(Some(nav.loader));
-                }
-            }
-        }
+        self.watches.remove(&key);
+    }
+
+    pub fn goto_error(
+        &self,
+        key: u64,
+        cursor: u64,
+        loader: Option<&str>,
+        url: &str,
+    ) -> RwResult<Option<Handle>> {
+        let watch = self.get(key)?;
+        let frame = self.frames.get(&watch.frame).ok_or_else(detached)?;
+        Ok(frame
+            .pending
+            .iter()
+            .chain(&frame.committing)
+            .chain([&frame.current])
+            .chain(
+                watch
+                    .events
+                    .iter()
+                    .rev()
+                    .filter(|n| n.sequence >= cursor)
+                    .map(|n| &n.document),
+            )
+            .filter(|doc| loader.is_none_or(|id| id == doc.loader))
+            .filter_map(|doc| doc.selected())
+            .find(|h| h.id > cursor && (loader.is_some() || h.url() == url) && h.http_error()))
     }
 
     pub fn get(&self, key: u64) -> RwResult<&Watch> {
@@ -124,7 +156,9 @@ impl PageDocuments {
             });
             w.events.push(Arc::clone(event));
         }
-        self.changed.notify_waiters();
+        if !self.defer_network_wake {
+            self.changed.notify_waiters();
+        }
     }
 
     pub fn waiting_for_url(&self, nav: &Navigation) -> bool {
@@ -151,7 +185,7 @@ impl PageDocuments {
         index: usize,
         state: LoadState,
         response: bool,
-    ) -> RwResult<Option<Option<Arc<Value>>>> {
+    ) -> RwResult<Option<Option<Handle>>> {
         let watch = self.get(key)?;
         let nav = &watch.events[index];
         let i = state as usize;
@@ -167,12 +201,13 @@ impl PageDocuments {
             if !response || !matches!(nav.kind, NewDocument) {
                 return Ok(Some(None));
             }
-            let Some(doc) = self.record(&nav.loader) else {
-                return Ok(Some(None));
-            };
-            if let Some(value) = &doc.response {
-                return Ok(Some(Some(value.clone())));
-            } else if doc.finished {
+            if let Some(hop) = nav.document.selected() {
+                match hop.has_response() {
+                    Some(true) => return Ok(Some(Some(hop))),
+                    Some(false) if watch.detached.is_none() => return Ok(Some(None)),
+                    _ => {}
+                }
+            } else {
                 return Ok(Some(None));
             }
         }
