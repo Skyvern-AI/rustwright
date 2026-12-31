@@ -369,18 +369,12 @@ def _memory_test_page() -> Page:
     page = Page.__new__(Page)
     page._navigation_responses = []
     page._network_history_lock = threading.RLock()
-    page._request_log = []
-    page._request_log_sequences = []
-    page._next_request_log_sequence = 0
-    page._request_log_keys = set()
-    page._request_log_generation = 0
-    page._request_history_pending_keys = set()
+    page._network_sequence = 0
+    page._network_events = {"request": {}, "response": {}}
     page._requests_by_key = {}
     page._response_log = []
-    page._response_log_sequences = []
-    page._next_response_log_sequence = 0
-    page._response_log_keys = set()
-    page._request_log_condition = threading.Condition(page._network_history_lock)
+    page._context = None
+    page._har_recordings = []
     page._fulfilled_route_bodies = {}
     return page
 
@@ -454,7 +448,7 @@ def test_navigation_response_eviction_releases_page_owned_graph_without_clearing
     assert held_request is not None
     assert held_response not in page._navigation_responses
     assert held_response not in page._response_log
-    assert held_request not in page._request_log
+    assert held_request not in page._network_log_values_since("request", 0)
     assert all(key[0] != "request-0" for key in page._requests_by_key)
     assert "request-0" not in page._fulfilled_route_bodies
     assert held_response.body() == (b"body-0" * body_size)[:body_size]
@@ -545,7 +539,8 @@ def test_network_history_pruning_serializes_event_pump_append() -> None:
     assert not prune_thread.is_alive()
     assert not append_thread.is_alive()
     assert appended in page._navigation_responses
-    assert appended in page._response_log
+    assert appended not in page._response_log
+    assert page._network_log_values_since("response", 0) == []
 
 
 def test_navigation_response_body_cache_prunes_post_hoc() -> None:
@@ -615,15 +610,16 @@ def test_response_waiter_cursor_survives_pruning_during_handler_registration() -
 
         def on(self, event: str, handler) -> None:
             if event == "response":
-                page._remember_navigation_response(
-                    Response(
-                        url="https://example.test/matching",
-                        status=200,
-                        request_id="request-matching",
-                        _page=page,
-                        _body_cache=b"matching",
-                    )
+                response = Response(
+                    url="https://example.test/matching",
+                    status=200,
+                    request_id="request-matching",
+                    _page=page,
+                    _body_cache=b"matching",
                 )
+                page._remember_navigation_response(response)
+                assert page._network_log_cursor("response") == 0
+                page._record_response(response)
             self._handlers[event] = handler
 
         def remove_listener(self, event: str, handler) -> None:

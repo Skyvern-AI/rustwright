@@ -12,6 +12,7 @@ from urllib.request import urlopen
 import asyncio
 import base64
 import gc
+import gzip
 import hashlib
 import importlib
 import inspect
@@ -838,11 +839,24 @@ def http_server():
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if self.path == "/compressed":
+                body = gzip.compress(b"compressed response" * 200)
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/json":
                 body = json.dumps({"ok": True, "path": self.path}).encode("utf-8")
+                self.protocol_version = "HTTP/1.1"
                 self.send_response(201, "Created")
+                self.send_header("Connection", "close")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("X-Rustwright-Test", "yes")
+                if self.headers.get("X-Client-Mixed"):
+                    self.send_header("X-Mixed", "first")
+                    self.send_header("x-mixed", "second")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -1298,6 +1312,10 @@ def http_server():
             if self.path == "/set-cookies":
                 body = b"cookies set"
                 self.send_response(200, "OK")
+                self.send_header("X-Dupe", "one, two")
+                self.send_header("X-Dupe", "three")
+                self.send_header("X-Empty", "")
+                self.send_header("X-Latin", "café")
                 self.send_header("Set-Cookie", "first=one; Path=/")
                 self.send_header("Set-Cookie", "second=two; Path=/")
                 self.send_header("Content-Type", "text/plain")
@@ -1871,7 +1889,9 @@ def https_server(tmp_path: Path):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             body = json.dumps({"secure": True, "path": self.path}).encode("utf-8")
+            self.protocol_version = "HTTP/1.1"
             self.send_response(200, "OK")
+            self.send_header("Connection", "close")
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -6508,7 +6528,9 @@ def test_goto_returns_real_response_status_headers_and_body(page, http_server):
     assert "Content-Type" not in response.headers
     assert {"name": "X-Rustwright-Test", "value": "yes"} in response.headers_array()
     assert response.header_value("x-rustwright-test") == "yes"
-    assert response.http_version().startswith("http/")
+    assert response.http_version() == "HTTP/1.1"
+    for protocol, expected in [(None, "HTTP/1.1"), ("h2", "HTTP/2.0"), ("h3", "h3"), ("other", "other")]:
+        assert Response(url=response.url, protocol=protocol).http_version() == expected
     assert response.security_details() is None
     assert response.server_addr()["port"] > 0
     assert response.request is not None
@@ -6527,7 +6549,7 @@ def test_https_response_metadata_matches_playwright_shape(browser, https_server)
         response = page.goto(f"{https_server}/secure")
         assert response is not None
 
-        assert response.http_version().startswith("http/")
+        assert response.http_version() == "HTTP/1.1"
         security_details = response.security_details()
         assert security_details is not None
         assert set(security_details) == {"issuer", "protocol", "subjectName", "validFrom", "validTo"}
@@ -6549,7 +6571,9 @@ def test_network_header_maps_are_lowercase_and_arrays_preserve_original_case(pag
 
     with page.expect_request("**/json") as request_info:
         with page.expect_response("**/json") as response_info:
-            page.evaluate("() => fetch('/json', { headers: { 'X-Client-Mixed': 'ReqValue' } })")
+            page.evaluate("""() => fetch('/json', {
+                headers: { 'X-Client-Mixed': 'ReqValue', 'X-Comma': 'a, b', 'X-Empty': '' }
+            })""")
 
     request = request_info.value
     response = response_info.value
@@ -6558,12 +6582,22 @@ def test_network_header_maps_are_lowercase_and_arrays_preserve_original_case(pag
     assert "X-Client-Mixed" not in request.headers
     assert {"name": "X-Client-Mixed", "value": "ReqValue"} in request.headers_array()
     assert request.all_headers()["x-client-mixed"] == "ReqValue"
+    assert request.header_value("X-Comma") == "a, b"
+    assert request.header_value("X-EMPTY") == ""
+    history = next(item for item in page.requests() if item.url == request.url)
+    assert history.headers_array() == request.headers_array()
 
     assert response.headers["content-type"] == "application/json"
     assert response.headers["x-rustwright-test"] == "yes"
     assert "X-Rustwright-Test" not in response.headers
     assert {"name": "X-Rustwright-Test", "value": "yes"} in response.headers_array()
     assert response.all_headers()["x-rustwright-test"] == "yes"
+    assert response.headers["x-mixed"] == response.all_headers()["x-mixed"] == "first, second"
+    assert response.header_values("X-MIXED") == ["first", "second"]
+    assert [h for h in response.headers_array() if h["name"].lower() == "x-mixed"] == [
+        {"name": "X-Mixed", "value": "first"},
+        {"name": "x-mixed", "value": "second"},
+    ]
 
 
 def test_navigation_response_body_remains_readable_after_later_navigation(page, http_server):
@@ -6673,6 +6707,13 @@ def test_response_set_cookie_helpers_use_extra_info_headers(page, http_server):
     assert response.header_values("set-cookie") == ["first=one; Path=/", "second=two; Path=/"]
     assert {"name": "Set-Cookie", "value": "first=one; Path=/"} in response.headers_array()
     assert {"name": "Set-Cookie", "value": "second=two; Path=/"} in response.headers_array()
+    assert response.header_values("x-dupe") == ["one, two", "three"]
+    assert response.header_value("X-Dupe") == "one, two, three"
+    assert response.header_values("X-Empty") == [""]
+    assert response.header_values("missing") == []
+    assert response.header_value("missing") is None
+    assert response.all_headers()["x-latin"] == "café"
+    assert {"name": "X-Latin", "value": "café"} in response.headers_array()
 
 
 def test_goto_referer_option_sets_navigation_header(page, http_server):
@@ -8281,14 +8322,25 @@ def test_post_request_body_helpers_and_response_link(page, http_server):
     assert {"name": "Content-Type", "value": "application/json"} in response.headers_array()
     assert response.finished() is None
     assert request.sizes()["responseBodySize"] == len(response.body())
+    assert request.sizes() == request_sizes == response_request_sizes
+
+    with page.expect_response("**/compressed") as compressed:
+        page.evaluate("() => fetch('/compressed').then(r => r.text())")
+    encoded = compressed.value
+    before = encoded.request.sizes()
+    assert before["responseBodySize"] == int(encoded.header_value("content-length"))
+    assert encoded.body() == b"compressed response" * 200
+    assert encoded.request.sizes() == before
 
 
 def test_binary_post_request_preserves_post_data_buffer(page):
     body = b"\x00\xffA"
     routed_buffers = []
+    routed_requests = []
 
     def handler(route):
         routed_buffers.append(route.request.post_data_buffer)
+        routed_requests.append((route.request, route.request.all_headers()))
         route.fulfill(status=200, body="ok")
 
     page.route("**/binary-post", handler)
@@ -8306,6 +8358,9 @@ def test_binary_post_request_preserves_post_data_buffer(page):
 
     request = request_info.value
     assert routed_buffers == [body]
+    routed, pause_headers = routed_requests[0]
+    assert routed.sizes()["requestBodySize"] == len(body)
+    assert routed.all_headers() == pause_headers
     assert request.post_data_buffer == body
     assert request.sizes()["requestBodySize"] == len(body)
     with pytest.raises(UnicodeDecodeError, match="utf-8"):
@@ -9894,6 +9949,9 @@ def test_page_requestfinished_event_captures_completed_request(page, http_server
     assert request_info.value.failure is None
     assert request_info.value.service_worker is None
     assert request_info.value.sizes()["responseBodySize"] >= 0
+    timing = request_info.value.timing
+    assert timing["startTime"] > 0
+    assert timing["responseEnd"] >= timing["responseStart"] >= timing["requestStart"] >= 0
     assert wait_until(lambda: [url for url in seen if url.endswith("/json")])
 
 
@@ -9913,6 +9971,8 @@ def test_page_requestfailed_event_captures_aborted_request(page, http_server):
 
     assert request_info.value.url == f"{http_server}/json"
     assert request_info.value.failure
+    with pytest.raises(Error, match="Unable to fetch sizes for failed request"):
+        request_info.value.sizes()
     assert wait_until(lambda: page.evaluate("document.body.dataset.failed")) == "yes"
     assert wait_until(lambda: failures)[0][0] == f"{http_server}/json"
 
@@ -35952,6 +36012,7 @@ def test_async_cancelled_event_batch_is_replayed_transactionally_without_network
             await asyncio.sleep(0)
 
             stream = page._sync._event_stream
+            page._sync._core.set_network_interest(True)
             while True:
                 drained = json.loads(await stream.wait_batch_async(1.0, 64))
                 stream.ack_batch()
@@ -35971,7 +36032,15 @@ def test_async_cancelled_event_batch_is_replayed_transactionally_without_network
                 await pending_batch
             await navigation
 
-            replayed = json.loads(await stream.wait_batch_async(1_000.0, 64))
+            def snapshots(batch):
+                for envelope in batch:
+                    payload = envelope.get("payload")
+                    if isinstance(payload, dict) and "hop_id" in payload:
+                        handle = page._sync._core.network_handle(payload["hop_id"])
+                        envelope["payload"] = json.loads(handle.snapshot(payload["revision"], envelope["kind"]))
+                return batch
+
+            replayed = snapshots(json.loads(await stream.wait_batch_async(1_000.0, 64)))
             assert any(
                 envelope.get("kind") == "request"
                 and envelope.get("payload", {}).get("url") == marker_url
@@ -35988,7 +36057,7 @@ def test_async_cancelled_event_batch_is_replayed_transactionally_without_network
                     for envelope in envelopes
                 ):
                     break
-                next_batch = json.loads(await stream.wait_batch_async(500.0, 64))
+                next_batch = snapshots(json.loads(await stream.wait_batch_async(500.0, 64)))
                 stream.ack_batch()
                 envelopes.extend(next_batch)
 
@@ -36080,6 +36149,7 @@ def test_async_event_batch_consumer_defers_mid_batch_cancellation_until_ack(http
             pump.cancel()
             await asyncio.gather(pump, return_exceptions=True)
             stream = page._sync._event_stream
+            page._sync._core.set_network_interest(True)
 
             while True:
                 drained = json.loads(await stream.wait_batch_async(1.0, 64))
@@ -43249,7 +43319,7 @@ def test_async_context_expect_event_captures_network_response(http_server):
 
             assert response_info.value.status == 201
             assert response_info.value.url == f"{http_server}/json"
-            assert (await response_info.value.http_version()).startswith("http/")
+            assert await response_info.value.http_version() == "HTTP/1.1"
             assert await response_info.value.security_details() is None
             assert (await response_info.value.server_addr())["port"] > 0
             await browser.close()
@@ -43325,6 +43395,10 @@ def test_async_post_request_body_helpers_and_response_link(http_server):
             assert response.status == 202
             assert response.request is not None
             assert await response.request.response() is response
+            sizes = await request.sizes()
+            assert sizes["requestBodySize"] == len(request.post_data_buffer)
+            assert sizes["responseBodySize"] == len(await response.body())
+            assert await response.request.sizes() == sizes
             await browser.close()
 
     asyncio.run(run())
