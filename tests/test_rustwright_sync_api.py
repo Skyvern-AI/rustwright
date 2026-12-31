@@ -14144,7 +14144,7 @@ def test_expect_locator_extra_assertions_and_explicit_not_methods(page, playwrig
     expect(page.locator("#role-none-button")).not_to_have_role("button")
     expect(page.locator("#role-presentation-button")).to_have_role("presentation")
     expect(page.locator("#role-presentation-button")).not_to_have_role("button")
-    expect(page.locator("#role-uppercase")).not_to_have_role("button")
+    expect(page.locator("#role-uppercase")).to_have_role("button")
     expect(page.locator("#banner")).to_have_role("banner")
     expect(page.locator("#contentinfo")).to_have_role("contentinfo")
     expect(page.locator("#article-header")).not_to_have_role("banner")
@@ -18820,7 +18820,7 @@ def test_get_by_role_supports_common_state_filters(page):
     assert "explicit-none-button" in page.get_by_role("none").evaluate_all("(els) => els.map(el => el.id)")
     assert page.get_by_role("button", name="Presentation Button").count() == 0
     assert "explicit-presentation-button" in page.get_by_role("presentation").evaluate_all("(els) => els.map(el => el.id)")
-    assert page.get_by_role("button", name="Uppercase Role").count() == 0
+    assert page.get_by_role("button", name="Uppercase Role").get_attribute("id") == "explicit-uppercase"
     assert page.get_by_role("checkbox", checked=True).get_attribute("id") == "checked"
     assert page.get_by_role("checkbox", checked=False).get_attribute("id") == "unchecked"
     assert page.get_by_role("option", name="Chosen", selected=True).inner_text() == "Chosen"
@@ -19099,12 +19099,13 @@ def test_aria_snapshot_covers_common_roles_names_and_states(page):
     assert page.locator("#fallback").aria_snapshot() == '- button "Fallback"'
     assert page.locator("#none-button").aria_snapshot() == "- text: None Button"
     assert page.locator("#presentation-button").aria_snapshot() == "- text: Presentation Button"
-    assert page.locator("#upper").aria_snapshot() == "- text: Upper"
+    assert page.locator("#upper").aria_snapshot() == '- button "Upper"'
     assert page.locator("main").aria_snapshot() == (
         "- main:\n"
         '  - button "Multi"\n'
         '  - button "Fallback"\n'
-        "  - text: None Button Presentation Button Upper\n"
+        "  - text: None Button Presentation Button\n"
+        '  - button "Upper"\n'
         '  - button "Native"'
     )
 
@@ -19210,6 +19211,10 @@ def test_native_select_optgroup_snapshots_match_playwright(page):
     from benchmarks.automation_cases import native_select_optgroup_snapshots_match_playwright
 
     native_select_optgroup_snapshots_match_playwright(page)
+    page.locator("#multi-group").evaluate("group => group.label = 'Group B'")
+    group = page.get_by_role("group", name="Group B")
+    assert group.get_attribute("id") == "multi-group"
+    assert group.aria_snapshot().splitlines()[0] == '- group "Group B":'
 
 
 def test_closed_details_hidden_content_snapshots_match_playwright(page):
@@ -46325,7 +46330,8 @@ def test_async_aria_snapshot_covers_common_roles():
                 '  - heading "Order" [level=1]\n'
                 '  - button "Pay now" [disabled]\n'
                 '  - button "Fallback"\n'
-                '  - text: Upper Email\n'
+                '  - button "Upper"\n'
+                '  - text: Email\n'
                 '  - textbox "Email": a@example.com\n'
                 '  - list:\n'
                 '    - listitem: First\n'
@@ -46419,7 +46425,7 @@ def test_async_native_select_optgroup_snapshots_match_playwright():
                 '- main "Optgroup probe":\n'
                 '  - combobox "Single"\n'
                 '  - listbox "Multi":\n'
-                "    - group:\n"
+                '    - group "Group B":\n'
                 '      - option "A" [selected]\n'
                 '      - option "B"\n'
                 '  - combobox "Mixed":\n'
@@ -46431,12 +46437,12 @@ def test_async_native_select_optgroup_snapshots_match_playwright():
             assert await page.locator("#single-b").aria_snapshot() == '- option "B" [selected]'
             assert await page.locator("#multi").aria_snapshot() == (
                 '- listbox "Multi":\n'
-                "  - group:\n"
+                '  - group "Group B":\n'
                 '    - option "A" [selected]\n'
                 '    - option "B"'
             )
             assert await page.locator("#multi-group").aria_snapshot() == (
-                "- group:\n"
+                '- group "Group B":\n'
                 '  - option "A" [selected]\n'
                 '  - option "B"'
             )

@@ -5,7 +5,12 @@ import pytest
 from rustwright import _rustwright
 from rustwright._agent.errors import AgentError
 from rustwright._agent.refs import RefAllocator, RefRegistry, resolve
-from rustwright._agent.snapshot_js import REF_HOOK, assert_hook_unique, build_tagging_expression
+from rustwright._agent.snapshot_js import (
+    REF_HOOK,
+    assert_hook_unique,
+    build_fingerprint_expression,
+    build_tagging_expression,
+)
 from rustwright.sync_api import sync_playwright
 
 
@@ -61,6 +66,20 @@ def test_tagged_snapshot_byte_identical_to_builtin(browser_page):
     actual = browser_page.evaluate(expression)
     assert actual["text"] == expected
     assert actual["truncated"] is False
+
+    browser_page.set_content("<div id=host></div>")
+    browser_page.locator("#host").evaluate(
+        """host => {
+          const nested = host.attachShadow({mode: 'open'}).appendChild(document.createElement('div'));
+          nested.attachShadow({mode: 'open'}).innerHTML = '<button>Shadow</button>';
+        }"""
+    )
+    button = browser_page.locator("button")
+    browser_page.evaluate(expression)
+    assert button.get_attribute("data-rustwright-ref") is not None
+    button.evaluate("el => el.hidden = true")
+    browser_page.evaluate(expression)
+    assert button.get_attribute("data-rustwright-ref") is None
 
 
 def test_round_trip_fill_click(browser_page):
@@ -120,6 +139,24 @@ def test_password_masked(browser_page):
     assert secret not in snapshot["text"]
     assert "\u2022\u2022\u2022\u2022\u2022\u2022" in snapshot["text"]
 
+    browser_page.set_content(
+        '<div id="parent" role="button"><input id="pw" type="password"></div>'
+        '<button id="by" aria-labelledby="pw"></button>'
+    )
+    browser_page.locator("#pw").fill(secret)
+    registry = RefRegistry()
+    masked = registry.snapshot(browser_page)
+    assert secret not in str(masked)
+    assert secret not in str(registry.state.active)
+    for selector in ("#parent", "#by"):
+        fingerprint = browser_page.locator(selector).evaluate(build_fingerprint_expression())
+        assert fingerprint == {"role": "button", "name": "••••••"}
+    ref = _ref_for(masked, "button", "••••••")
+    assert resolve(browser_page, registry, ref).count() == 1
+    unmasked = registry.snapshot(browser_page, mask_password_values=False)
+    ref = _ref_for(unmasked, "button", secret)
+    assert resolve(browser_page, registry, ref).count() == 1
+
 
 def test_truncation_authoritative_refs(browser_page):
     browser_page.goto(
@@ -152,6 +189,13 @@ def test_wide_page_stops_within_snapshot_budget(browser_page):
     assert snapshot["truncated"] is True
     assert len(snapshot["text"]) <= 1000
     assert snapshot["text"].endswith("... [snapshot truncated]")
+
+    for tag in ("p", "button"):
+        browser_page.set_content(f"<{tag}>" + "<span>x</span>" * 10000 + f"tail</{tag}>")
+        result = RefRegistry().snapshot(browser_page)
+        assert result["truncated"]
+        assert "tail" not in result["text"]
+        assert not result["refs"]
 
 
 def test_cleanup_selector_targets_only_tagged_nodes():
