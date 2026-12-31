@@ -1,7 +1,7 @@
 use super::error::SelectorError::{Attribute, Role};
 use super::{json, parse::space, SelectorError, Value};
 
-type AttributePart = (String, String, Value, bool);
+pub(super) type AttributePart = (String, String, Value, bool);
 
 struct Scanner<'a> {
     body: &'a str,
@@ -10,6 +10,23 @@ struct Scanner<'a> {
 
 fn ident(c: char) -> bool {
     !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+}
+
+// The opening slash has already been consumed.
+pub(super) fn regex_end(chars: &mut impl Iterator<Item = (usize, char)>) -> Option<usize> {
+    let mut class = false;
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => return Some(i),
+            _ => (),
+        }
+    }
+    None
 }
 
 impl<'a> Scanner<'a> {
@@ -42,24 +59,22 @@ impl<'a> Scanner<'a> {
 
     fn literal(&mut self) -> Result<String, SelectorError> {
         let quote = self.pop()?;
-        let mut class = false;
+        if quote == '/' {
+            let Some(end) = regex_end(&mut self.rest.char_indices()) else {
+                self.rest = "";
+                return Err(self.error(""));
+            };
+            let value = self.rest[..end].to_owned();
+            self.rest = &self.rest[end + 1..];
+            return Ok(value);
+        }
         let mut value = String::new();
         loop {
             let c = self.pop()?;
-            if c == quote && !class {
+            if c == quote {
                 return Ok(value);
             }
-            if quote == '/' && matches!(c, '[' | ']') {
-                class = c == '[';
-            }
-            if c == '\\' {
-                if quote == '/' {
-                    value.push(c);
-                }
-                value.push(self.pop()?);
-            } else {
-                value.push(c);
-            }
+            value.push(if c == '\\' { self.pop()? } else { c });
         }
     }
 
@@ -129,10 +144,10 @@ impl<'a> Scanner<'a> {
     }
 }
 
-pub(super) fn parse(engine: &str, body: &str) -> Result<Value, SelectorError> {
+pub(super) fn scan(body: &str) -> Result<(&str, Vec<AttributePart>), SelectorError> {
     let mut scanner = Scanner { body, rest: body };
     scanner.skip();
-    let role = scanner.take(ident).to_ascii_lowercase();
+    let role = scanner.take(ident);
     scanner.skip();
     let mut attrs = vec![];
     while scanner.rest.starts_with('[') {
@@ -148,6 +163,27 @@ pub(super) fn parse(engine: &str, body: &str) -> Result<Value, SelectorError> {
             "Error while parsing selector `{body}` - selector cannot be empty"
         )));
     }
+    Ok((role, attrs))
+}
+
+pub(super) fn parse(engine: &str, body: &str) -> Result<Value, SelectorError> {
+    if engine == "internal:role" && body.starts_with('"') {
+        if let Ok(name) = serde_json::from_str::<String>(body) {
+            if name.is_empty() || name.starts_with('[') {
+                scan(&name)?;
+                return Err(Role("Role must not be empty".into()));
+            }
+            let mut scanner = Scanner {
+                body: &name,
+                rest: &name,
+            };
+            scanner.take(super::build::role_char);
+            scanner.skip();
+            return Err(scanner.error(""));
+        }
+    }
+    let (name, attrs) = scan(body)?;
+    let role = name.to_ascii_lowercase();
     // JavaScript validates every regex before role options replace earlier values.
     let patterns: Vec<_> = attrs
         .iter()

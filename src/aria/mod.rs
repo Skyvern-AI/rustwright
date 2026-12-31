@@ -67,7 +67,7 @@ const snapshotRole = node => {
   return tables().presentation(role) ? '' : role;
 };
 const elementText = node => {
-  const seen = new Set();
+  const seen = new WeakSet();
   const read = child => {
     if (seen.has(child) || (child !== node && visited.has(child))) return '';
     seen.add(child);
@@ -169,9 +169,9 @@ const stateSuffix = (node, role) => {
   }
   return parts.length ? ` ${parts.join(' ')}` : '';
 };
-const visited = new Set();
+const visited = new WeakSet();
 const hasSemanticChild = node => {
-  const seen = new Set([node]), pending = [node];
+  const seen = new WeakSet([node]), pending = [node];
   while (pending.length) {
     const parent = pending.pop();
     for (const child of composedChildren(parent)) {

@@ -59,6 +59,8 @@ mod page_state;
 use page_state::{InitialPage, PageCommand, PageState, SessionKind, SessionPhase};
 mod screenshot;
 mod selector;
+pub use selector::build as selector_builder;
+use selector::{Compiled, Fast};
 mod startup_timing;
 mod telemetry;
 #[cfg(any(feature = "python", test))]
@@ -724,9 +726,9 @@ const snapshot = () => {
   const hit = needsReceivesEvents && el && point ? deepElementFromPoint(point.x, point.y) : null;
   const tagName = el ? String(el.tagName || '').toUpperCase() : '';
   const inputType = tagName === 'INPUT' ? String(el.type || 'text').toLowerCase() : '';
-  const nonFillableInputTypes = new Set(['button', 'checkbox', 'file', 'image', 'radio', 'reset', 'submit']);
+  const nonFillableInputTypes = ['button', 'checkbox', 'file', 'image', 'radio', 'reset', 'submit'];
   const fillableForFill = !!el && (
-    (tagName === 'INPUT' && !nonFillableInputTypes.has(inputType)) ||
+    (tagName === 'INPUT' && !nonFillableInputTypes.includes(inputType)) ||
     tagName === 'TEXTAREA' ||
     el.isContentEditable
   );
@@ -745,7 +747,7 @@ const snapshot = () => {
     tag_name: tagName,
     input_type: inputType,
     is_select: tagName === 'SELECT',
-    non_fillable_input: tagName === 'INPUT' && nonFillableInputTypes.has(inputType),
+    non_fillable_input: tagName === 'INPUT' && nonFillableInputTypes.includes(inputType),
     fillable_for_fill: fillableForFill,
     editable_for_fill: fillableForFill && !disabled && !el.readOnly,
     has_layout: hasLayout,
@@ -869,7 +871,7 @@ const assertionJsPropertyEqual = (expected, actual) => {
 const assertionTargetResult = () => {
   let log;
   if (matcher.strict && matches.length > 1) {
-    log = `strict mode violation: locator resolved to ${matches.length} elements while trying to ${matcher.strict_action || 'assert'}`;
+    return { passed: false, terminal: true, strict_count: matches.length, actual: null };
   } else if (!el && matcher.kind !== 'count' && !matcher.array) {
     const { kind, expected, negated } = matcher;
     const state = kind === 'visible' || kind === 'attached';
@@ -954,7 +956,7 @@ if (matcher.kind === 'text') {
   condition = matchesAssertionValue(matcher.expected, actual, false, false);
 } else if (matcher.kind === 'values') {
   const valid = el.tagName === 'SELECT' && !!el.multiple;
-  actual = Array.from(el.selectedOptions || []).map(option => option.value);
+  actual = [...(el.selectedOptions || [])].map(option => option.value);
   condition = valid && actual.length === matcher.expected.length &&
     matcher.expected.every((expected, index) => matchesAssertionValue(expected, actual[index], false, false));
 } else if (matcher.kind === 'attribute') {
@@ -971,8 +973,8 @@ if (matcher.kind === 'text') {
   }
 } else if (matcher.kind === 'contain_class') {
   const containsTokens = (wanted, got) => {
-    const tokens = new Set(String(got ?? '').split(/\s+/).filter(Boolean));
-    return wanted.every(token => tokens.has(token));
+    const tokens = String(got ?? '').split(/\s+/).filter(Boolean);
+    return wanted.every(token => tokens.includes(token));
   };
   if (matcher.array) {
     actual = matches.map(assertionClassFor);
@@ -1020,8 +1022,8 @@ const strict = __STRICT__;
 let value = __VALUE__;
 const fillGuardKey = __FILL_GUARD_KEY__;
 const forced = __FORCED__;
-const nonFillableInputTypes = new Set(['button', 'checkbox', 'file', 'hidden', 'image', 'radio', 'reset', 'submit']);
-const valueLikeInputTypes = new Set(['color', 'date', 'datetime-local', 'month', 'range', 'time', 'week']);
+const nonFillableInputTypes = ['button', 'checkbox', 'file', 'hidden', 'image', 'radio', 'reset', 'submit'];
+const valueLikeInputTypes = ['color', 'date', 'datetime-local', 'month', 'range', 'time', 'week'];
 const editingHost = () => {
   if ('value' in el) return el;
   let node = el;
@@ -1040,7 +1042,7 @@ const fillObservationInfo = target => {
     enabled: !disabled,
     tag_name: tagName,
     input_type: inputType,
-    non_fillable_input: tagName === 'INPUT' && nonFillableInputTypes.has(inputType),
+    non_fillable_input: tagName === 'INPUT' && nonFillableInputTypes.includes(inputType),
     is_select: tagName === 'SELECT',
     fillable_for_fill: fillableForFill,
     editable_for_fill: fillableForFill && !disabled && !target.readOnly,
@@ -1074,7 +1076,7 @@ if (strict && matches.length > 1) {
   return { ok: false, type: 'strict', info };
 }
 if (!el) return { ok: false, type: 'pending', info };
-if (tagName === 'INPUT' && nonFillableInputTypes.has(inputType)) {
+if (tagName === 'INPUT' && nonFillableInputTypes.includes(inputType)) {
   return { ok: false, type: 'input-type', inputType, info };
 }
 if (tagName === 'SELECT') {
@@ -1420,7 +1422,7 @@ if ('value' in el) {
     }
   }
   if (inputType === 'color') value = value.toLowerCase();
-  if (tagName === 'INPUT' && valueLikeInputTypes.has(inputType)) {
+  if (tagName === 'INPUT' && valueLikeInputTypes.includes(inputType)) {
     el.scrollIntoView({ block: 'center', inline: 'center' });
     if (typeof el.focus === 'function') el.focus({ preventScroll: true });
     value = value.trim();
@@ -1486,28 +1488,28 @@ if (!(el instanceof HTMLSelectElement)) throw new Error('Element is not a <selec
 const values = __VALUES__;
 const labels = __LABELS__;
 const indexes = __INDEXES__;
-const options = Array.from(el.options);
-const foundValues = new Set();
-const foundLabels = new Set();
-const foundIndexes = new Set();
+const options = [...el.options];
+const foundValues = { __proto__: null };
+const foundLabels = { __proto__: null };
+const foundIndexes = { __proto__: null };
 const selectedOptions = [];
 for (const option of options) {
   let matched = false;
   for (const value of values) {
     if (option.value === value || option.label === value) {
-      foundValues.add(value);
+      foundValues[value] = true;
       matched = true;
     }
   }
   for (const label of labels) {
     if (option.label === label) {
-      foundLabels.add(label);
+      foundLabels[label] = true;
       matched = true;
     }
   }
   for (const index of indexes) {
     if (option.index === index) {
-      foundIndexes.add(index);
+      foundIndexes[index] = true;
       matched = true;
     }
   }
@@ -1515,9 +1517,9 @@ for (const option of options) {
 }
 const hasRequests = values.length > 0 || labels.length > 0 || indexes.length > 0;
 const allRequestedFound =
-  values.every(value => foundValues.has(value)) &&
-  labels.every(label => foundLabels.has(label)) &&
-  indexes.every(index => foundIndexes.has(index));
+  values.every(value => foundValues[value]) &&
+  labels.every(label => foundLabels[label]) &&
+  indexes.every(index => foundIndexes[index]);
 const ready = !hasRequests || (el.multiple ? allRequestedFound : selectedOptions.length > 0);
 if (!ready) {
   return {
@@ -1525,9 +1527,9 @@ if (!ready) {
     result: {
       ok: false,
       missing: [
-        ...values.filter(value => !foundValues.has(value)).map(value => `value=${value}`),
-        ...labels.filter(label => !foundLabels.has(label)).map(label => `label=${label}`),
-        ...indexes.filter(index => !foundIndexes.has(index)).map(index => `index=${index}`),
+        ...values.filter(value => !foundValues[value]).map(value => `value=${value}`),
+        ...labels.filter(label => !foundLabels[label]).map(label => `label=${label}`),
+        ...indexes.filter(index => !foundIndexes[index]).map(index => `index=${index}`),
       ],
     },
     payload: null,
@@ -1543,31 +1545,32 @@ return {
 
 const LOCATOR_SELECT_DISPATCH_BODY: &str = r#"
 if (!el.isConnected) throw new Error('__rustwright_action_dispatch_not_started__: element detached');
-const values = Array.isArray(prepared.values) ? prepared.values : [];
-const labels = Array.isArray(prepared.labels) ? prepared.labels : [];
-const indexes = Array.isArray(prepared.indexes) ? prepared.indexes : [];
-const options = Array.from(el.options);
-const foundValues = new Set();
-const foundLabels = new Set();
-const foundIndexes = new Set();
+const { isArray } = [].constructor;
+const values = isArray(prepared.values) ? prepared.values : [];
+const labels = isArray(prepared.labels) ? prepared.labels : [];
+const indexes = isArray(prepared.indexes) ? prepared.indexes : [];
+const options = [...el.options];
+const foundValues = { __proto__: null };
+const foundLabels = { __proto__: null };
+const foundIndexes = { __proto__: null };
 const selectedOptions = [];
 for (const option of options) {
   let matched = false;
   for (const value of values) {
     if (option.value === value || option.label === value) {
-      foundValues.add(value);
+      foundValues[value] = true;
       matched = true;
     }
   }
   for (const label of labels) {
     if (option.label === label) {
-      foundLabels.add(label);
+      foundLabels[label] = true;
       matched = true;
     }
   }
   for (const index of indexes) {
     if (option.index === index) {
-      foundIndexes.add(index);
+      foundIndexes[index] = true;
       matched = true;
     }
   }
@@ -1575,19 +1578,19 @@ for (const option of options) {
 }
 const hasRequests = values.length > 0 || labels.length > 0 || indexes.length > 0;
 const allRequestedFound =
-  values.every(value => foundValues.has(value)) &&
-  labels.every(label => foundLabels.has(label)) &&
-  indexes.every(index => foundIndexes.has(index));
+  values.every(value => foundValues[value]) &&
+  labels.every(label => foundLabels[label]) &&
+  indexes.every(index => foundIndexes[index]);
 const ready = !hasRequests || (el.multiple ? allRequestedFound : selectedOptions.length > 0);
 if (!ready) {
   return { optionListChanged: true };
 }
 const committedOptions = el.multiple ? selectedOptions : selectedOptions.slice(0, 1);
-const committedOptionSet = new Set(committedOptions);
+const committedOptionSet = new WeakSet(committedOptions);
 for (const option of options) {
   option.selected = committedOptionSet.has(option);
 }
-const result = { ok: true, selected: Array.from(el.selectedOptions).map(option => option.value) };
+const result = { ok: true, selected: [...el.selectedOptions].map(option => option.value) };
 rustwrightRecordDispatch(result);
 el.dispatchEvent(new Event('input', { bubbles: true }));
 el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1772,44 +1775,10 @@ fn object_field_is_present(spec: &Value, key: &str) -> bool {
     spec.get(key).is_some_and(|value| !value.is_null())
 }
 
-fn simple_css_fast_spec(spec: &Value) -> bool {
-    let css = match spec.get("kind").and_then(Value::as_str) {
-        Some("css") => spec,
-        Some("nth") => match spec.get("base") {
-            Some(base) if base.get("kind").and_then(Value::as_str) == Some("css") => base,
-            _ => return false,
-        },
-        _ => return false,
-    };
-    css.get("selector").and_then(Value::as_str).is_some()
-        && !["visible", "has_text"]
-            .iter()
-            .any(|key| object_field_is_present(css, key))
-}
-
-fn simple_attribute_fast_spec(spec: &Value) -> bool {
-    let attribute = match spec.get("kind").and_then(Value::as_str) {
-        Some("nth") => match spec.get("base") {
-            Some(base) => base,
-            None => return false,
-        },
-        _ => spec,
-    };
-    matches!(
-        attribute.get("kind").and_then(Value::as_str),
-        Some("test_id" | "alt" | "title" | "placeholder")
-    )
-}
-
-fn simple_role_fast_spec(spec: &Value, explicit_index: bool) -> bool {
-    if explicit_index || spec.get("kind").and_then(Value::as_str) != Some("role") {
-        return false;
-    }
-    if [
-        "selected", "expanded", "pressed", "level", "levels", "patterns",
-    ]
-    .iter()
-    .any(|key| object_field_is_present(spec, key))
+fn simple_role_fast_spec(spec: &Value) -> bool {
+    if ["selected", "expanded", "pressed", "levels"]
+        .iter()
+        .any(|key| object_field_is_present(spec, key))
     {
         return false;
     }
@@ -1823,127 +1792,49 @@ fn simple_role_fast_spec(spec: &Value, explicit_index: bool) -> bool {
     }
 }
 
-fn simple_text_fast_spec(spec: &Value) -> bool {
-    match spec.get("kind").and_then(Value::as_str) {
-        Some("text") => true,
-        Some("nth") => {
-            spec.get("base")
-                .and_then(|base| base.get("kind"))
-                .and_then(Value::as_str)
-                == Some("text")
-        }
-        _ => false,
-    }
-}
-
-fn simple_label_fast_spec(spec: &Value, explicit_index: bool) -> bool {
-    if explicit_index {
-        return false;
-    }
-    let label = if spec.get("kind").and_then(Value::as_str) == Some("descendant") {
-        let Some(base) = spec.get("base") else {
-            return false;
-        };
-        if !simple_css_fast_spec(base) {
-            return false;
-        }
-        match spec.get("inner") {
-            Some(inner) => inner,
-            None => return false,
-        }
-    } else {
-        spec
-    };
-    label.get("kind").and_then(Value::as_str) == Some("label")
-        && matches!(
-            label.get("value"),
-            Some(Value::String(_) | Value::Object(_))
-        )
-}
-
 fn locator_fast_path_body(
-    locator_json: &str,
+    compiled: &Compiled,
+    strict: bool,
     operation: &str,
     args_json: &str,
 ) -> RwResult<Option<LocatorFastPathScript>> {
-    let spec: Value = serde_json::from_str(locator_json)?;
-    let args: Value = serde_json::from_str(args_json)?;
-    if args
-        .get("has_handlers")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    let mut args: Value = serde_json::from_str(args_json)?;
+    if args["has_handlers"] == true {
         return Ok(None);
     }
-    let explicit_index = args
-        .get("explicit_index")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let body = match operation {
-        "css_count" if simple_css_fast_spec(&spec) => Some(LOCATOR_FAST_COUNT_BODY.to_string()),
-        "css_text" if simple_css_fast_spec(&spec) => {
-            Some(LOCATOR_FAST_TEXT_BODY.replace("__INNER_TEXT__", LOCATOR_INNER_TEXT))
+    let text;
+    let body: &str = match (compiled.fast, operation) {
+        (Fast::Css, "css_count") | (Fast::Role, "role_count") | (Fast::Label, "label_count") => {
+            LOCATOR_FAST_COUNT_BODY
         }
-        "css_all_texts" if simple_css_fast_spec(&spec) => {
-            Some(LOCATOR_FAST_ALL_TEXTS_BODY.to_string())
+        (Fast::Css, "css_text") | (Fast::Attribute, "attribute_text") => {
+            text = LOCATOR_FAST_TEXT_BODY.replace("__INNER_TEXT__", LOCATOR_INNER_TEXT);
+            &text
         }
-        "css_attribute" if simple_css_fast_spec(&spec) => {
-            Some(LOCATOR_FAST_ATTRIBUTE_BODY.to_string())
+        (Fast::Css, "css_all_texts") => LOCATOR_FAST_ALL_TEXTS_BODY,
+        (Fast::Css, "css_attribute")
+        | (Fast::Role, "role_attribute")
+        | (Fast::Label, "label_attribute") => LOCATOR_FAST_ATTRIBUTE_BODY,
+        (Fast::Css, "css_inner_html") => LOCATOR_FAST_INNER_HTML_BODY,
+        (Fast::Css, "css_visibility")
+        | (Fast::Attribute, "attribute_visibility")
+        | (Fast::Role, "role_visibility")
+        | (Fast::Text, "text_visibility") => LOCATOR_FAST_VISIBILITY_BODY,
+        (Fast::Css, "css_enabled") => LOCATOR_FAST_ENABLED_BODY,
+        (Fast::Css, "css_bounding_box") => LOCATOR_FAST_BOUNDING_BOX_BODY,
+        (Fast::Css, "css_input_value") => LOCATOR_FAST_INPUT_VALUE_BODY,
+        (Fast::Css, "css_immediate_state")
+            if matches!(args["state"].as_str(), Some("hidden" | "detached")) =>
+        {
+            LOCATOR_FAST_IMMEDIATE_STATE_BODY
         }
-        "css_inner_html" if simple_css_fast_spec(&spec) => {
-            Some(LOCATOR_FAST_INNER_HTML_BODY.to_string())
-        }
-        "css_visibility" if simple_css_fast_spec(&spec) => {
-            Some(LOCATOR_FAST_VISIBILITY_BODY.to_string())
-        }
-        "css_enabled" if simple_css_fast_spec(&spec) => Some(LOCATOR_FAST_ENABLED_BODY.to_string()),
-        "css_bounding_box" if simple_css_fast_spec(&spec) => {
-            Some(LOCATOR_FAST_BOUNDING_BOX_BODY.to_string())
-        }
-        "css_input_value" if simple_css_fast_spec(&spec) => {
-            Some(LOCATOR_FAST_INPUT_VALUE_BODY.to_string())
-        }
-        "css_immediate_state" if simple_css_fast_spec(&spec) => {
-            let state = args.get("state").and_then(Value::as_str);
-            matches!(state, Some("hidden" | "detached"))
-                .then(|| LOCATOR_FAST_IMMEDIATE_STATE_BODY.to_string())
-        }
-        "attribute_text" if simple_attribute_fast_spec(&spec) => {
-            Some(LOCATOR_FAST_TEXT_BODY.replace("__INNER_TEXT__", LOCATOR_INNER_TEXT))
-        }
-        "attribute_visibility" if simple_attribute_fast_spec(&spec) => {
-            Some(LOCATOR_FAST_VISIBILITY_BODY.to_string())
-        }
-        "role_count" if simple_role_fast_spec(&spec, explicit_index) => {
-            Some(LOCATOR_FAST_COUNT_BODY.to_string())
-        }
-        "role_attribute" if simple_role_fast_spec(&spec, explicit_index) => {
-            Some(LOCATOR_FAST_ATTRIBUTE_BODY.to_string())
-        }
-        "role_visibility" if simple_role_fast_spec(&spec, explicit_index) => {
-            Some(LOCATOR_FAST_VISIBILITY_BODY.to_string())
-        }
-        "text_visibility" if simple_text_fast_spec(&spec) => {
-            Some(LOCATOR_FAST_VISIBILITY_BODY.to_string())
-        }
-        "label_count" if simple_label_fast_spec(&spec, explicit_index) => {
-            Some(LOCATOR_FAST_COUNT_BODY.to_string())
-        }
-        "label_attribute" if simple_label_fast_spec(&spec, explicit_index) => {
-            Some(LOCATOR_FAST_ATTRIBUTE_BODY.to_string())
-        }
-        _ => None,
+        _ => return Ok(None),
     };
-    let Some(body) = body else {
-        return Ok(None);
-    };
-    let mut effective_args = args;
-    if matches!(
-        operation,
-        "css_count" | "css_all_texts" | "role_count" | "label_count"
-    ) {
-        effective_args["strict"] = Value::Bool(false);
-    }
+    let fields = args
+        .as_object_mut()
+        .ok_or_else(|| RwError::InvalidInput("locator options must be an object".into()))?;
+    fields.remove("has_handlers");
+    args["strict"] = strict.into();
     // Role queries already visit shadow roots in selector order.
     let fallback = if operation.starts_with("role_") {
         ""
@@ -1952,8 +1843,8 @@ fn locator_fast_path_body(
     };
     let body = LOCATOR_FAST_PATH_TEMPLATE
         .replace("__SHADOW_FALLBACK__", fallback)
-        .replace("__ARGS__", &effective_args.to_string())
-        .replace("__BODY__", &body);
+        .replace("__ARGS__", &args.to_string())
+        .replace("__BODY__", body);
     Ok(Some(LocatorFastPathScript { body }))
 }
 
@@ -2556,6 +2447,12 @@ pub enum RwError {
     Message(String),
     #[error("{0}")]
     StrictViolation(String),
+    #[error(
+        "strict mode violation: locator resolved to {count} elements while trying to {action}"
+    )]
+    AmbiguousLocator { count: u64, action: String },
+    #[error("{0}")]
+    InvalidSelector(String),
     #[error("{0}")]
     FrameNotReady(String),
     #[error("{0}")]
@@ -2775,9 +2672,19 @@ fn py_err(error: RwError) -> PyErr {
         }
     }
     match error {
-        RwError::Message(message)
-        | RwError::StrictViolation(message)
-        | RwError::FrameNotReady(message) => PyRuntimeError::new_err(message),
+        RwError::Message(message) | RwError::FrameNotReady(message) => {
+            PyRuntimeError::new_err(message)
+        }
+        RwError::InvalidSelector(message) => PyRuntimeError::new_err(format!(
+            "__rustwright_selector__:{}",
+            json!({"message":message})
+        )),
+        error @ (RwError::StrictViolation(_) | RwError::AmbiguousLocator { .. }) => {
+            PyRuntimeError::new_err(format!(
+                "__rustwright_strict__:{}",
+                json!({"message":error.to_string()})
+            ))
+        }
         RwError::JavaScript(message) => PyRuntimeError::new_err(format!(
             "__rustwright_javascript__:{}",
             json!({"message":message})
@@ -5800,7 +5707,7 @@ multiline-compatible = """4.5.6"""
     #[test]
     fn value_type_fill_checks_the_binding_before_it_sets_the_value() {
         let value_branch = LOCATOR_FILL_TEMPLATE
-            .split("if (tagName === 'INPUT' && valueLikeInputTypes.has(inputType)) {")
+            .split("if (tagName === 'INPUT' && valueLikeInputTypes.includes(inputType)) {")
             .nth(1)
             .expect("the branch of the fill script for inputs with a value type");
         let binding_check = value_branch
@@ -8442,15 +8349,13 @@ multiline-compatible = """4.5.6"""
             "base": { "kind": "css", "selector": "li" },
             "index": 2
         })));
-        assert!(!simple_css_locator_spec(&json!({
-            "kind": "css",
-            "selector": "button",
-            "has_text": "Save"
-        })));
-        assert!(!simple_css_locator_spec(&json!({
-            "kind": "text",
-            "text": { "text": "Save", "exact": false }
-        })));
+        for selector in [
+            r#"button >> internal:has-text="Save"i"#,
+            r#"internal:text="Save"i"#,
+        ] {
+            let wire = selector_to_locator_json(selector).unwrap();
+            assert!(!simple_css_locator_spec(&selector::lowered(&wire).unwrap()));
+        }
         assert!(!body_requires_full_locator_runtime(
             "return !!el && visible(el);"
         ));
@@ -8574,12 +8479,10 @@ multiline-compatible = """4.5.6"""
         assert_eq!(fast.matches("const queryAllDeep =").count(), 1);
         assert!(!fast.contains("createCssEvaluator"));
 
-        let full_json = json!({
-            "kind": "filtered",
-            "base": serde_json::from_str::<Value>(&locator_json).unwrap(),
-            "has_text": "target",
-        })
-        .to_string();
+        let full_json = selector_to_locator_json(&format!(
+            r#"[data-token="{token}"] >> internal:has-text="target"i"#
+        ))
+        .unwrap();
         let full = locator_script(&full_json, 0, "return matches.length;");
         assert!(full.contains(&format!("const spec = {full_json};")));
         assert_eq!(full.matches("const queryAllDeep =").count(), 1);
@@ -8624,30 +8527,34 @@ multiline-compatible = """4.5.6"""
 
     #[test]
     fn native_locator_fast_path_detection_preserves_cheap_sentinel_cases() {
-        let args = r#"{"strict":true,"explicit_index":false,"has_handlers":false}"#;
+        let args = r#"{"has_handlers":false}"#;
         assert!(locator_fast_path_body(
-            r#"{"kind":"css","selector":"button"}"#,
+            &selector::compile("button").unwrap(),
+            true,
             "css_visibility",
             args,
         )
         .unwrap()
         .is_some());
         assert!(locator_fast_path_body(
-            r#"{"kind":"css","selector":"button","has_text":"Save"}"#,
+            &selector::compile(r#"button >> internal:has-text="Save"i"#).unwrap(),
+            true,
             "css_visibility",
             args,
         )
         .unwrap()
         .is_none());
         assert!(locator_fast_path_body(
-            r#"{"kind":"role","role":"button"}"#,
+            &selector::compile("role=button").unwrap(),
+            true,
             "role_count",
-            r#"{"strict":false,"explicit_index":false,"has_handlers":true}"#,
+            r#"{"has_handlers":true}"#,
         )
         .unwrap()
         .is_none());
         assert!(locator_fast_path_body(
-            r#"{"kind":"label","value":"Email","exact":false}"#,
+            &selector::compile(r#"internal:label="Email"i"#).unwrap(),
+            true,
             "label_attribute",
             args,
         )
@@ -9379,23 +9286,15 @@ multiline-compatible = """4.5.6"""
 
     #[test]
     fn native_frame_owner_specs_and_offsets_accumulate_in_order() {
-        let spec = json!({
-            "kind": "frame",
-            "frame_selector": "iframe.outer",
-            "frame_index": 1,
-            "inner": {
-                "kind": "frame",
-                "frame_selector": "iframe.inner",
-                "frame_index": 2,
-                "inner": { "kind": "css", "selector": "button" },
-            },
-        });
-        let owners = frame_owner_specs_for_point_translation(&spec, None);
+        let wire = selector_to_locator_json(
+            "iframe.outer >> nth=1 >> internal:control=enter-frame >> iframe.inner >> nth=2 >> internal:control=enter-frame >> button",
+        ).unwrap();
+        let owners = frame_owner_specs_for_point_translation(&selector::lowered(&wire).unwrap());
         assert_eq!(owners.len(), 2);
-        assert_eq!(owners[0].1, 1);
-        assert_eq!(owners[0].0["selector"], "iframe.outer");
-        assert_eq!(owners[1].1, 2);
-        assert_eq!(owners[1].0["kind"], "frame");
+        assert_eq!(owners[0]["inner"]["steps"][0]["selector"], "iframe.outer");
+        assert_eq!(owners[0]["inner"]["steps"][1]["index"], 1);
+        assert_eq!(owners[1]["kind"], "frame");
+        assert_eq!(owners[1]["inner"]["inner"]["steps"][1]["index"], 2);
 
         let mut offset = (0.0, 0.0);
         assert!(accumulate_frame_offset(
@@ -9478,17 +9377,10 @@ multiline-compatible = """4.5.6"""
     async fn strict_frame_owner_count_reports_the_original_selector() {
         let mut harness = navigation_test_harness(4);
         warm_main_frame_cache(&harness.page);
-        let locator = json!({
-            "kind": "filtered",
-            "base": {
-                "kind": "frame",
-                "frame_selector": r#"iframe[title="quoted"]"#,
-                "frame_strict": true,
-                "inner": {"kind": "css", "selector": "button"}
-            },
-            "visible": true
-        })
-        .to_string();
+        let locator = selector_to_locator_json(
+            r#"iframe[title="quoted"] >> internal:control=enter-frame >> button >> visible=true"#,
+        )
+        .unwrap();
         let mut resolution = Box::pin(resolve_locator_action_session(
             Arc::clone(&harness.page),
             &locator,
@@ -9506,7 +9398,7 @@ multiline-compatible = """4.5.6"""
         assert!(harness.try_next_command_any().is_none());
         assert_eq!(
             error.to_string(),
-            "strict mode violation: locator(\"iframe[title=\"quoted\"]\") resolved to 2 elements"
+            r#"Error: strict mode violation: locator("iframe[title=\"quoted\"]") resolved to 2 elements"#
         );
     }
 
@@ -9655,18 +9547,18 @@ multiline-compatible = """4.5.6"""
 
     #[test]
     fn native_frame_owner_resolution_combines_strict_count_and_selection() {
-        let strict = frame_owner_resolution_body(-1, true);
+        let strict = frame_owner_resolution_body(true);
         let candidates = strict.find("const candidates =").unwrap();
         let strict_check = strict
             .find("if (true && candidates.length > 1) return candidates.length;")
             .unwrap();
-        let selection = strict.find("let frameIndex = -1;").unwrap();
+        let selection = strict.find("return candidates[0]").unwrap();
         assert!(candidates < strict_check);
         let type_check = strict.find("<iframe> was expected").unwrap();
         assert!(strict_check < type_check && type_check < selection);
         assert!(!strict.contains("matches.filter"));
 
-        let non_strict = frame_owner_resolution_body(0, false);
+        let non_strict = frame_owner_resolution_body(false);
         assert!(
             non_strict.contains("if (false && candidates.length > 1) return candidates.length;")
         );
@@ -15304,7 +15196,7 @@ return this.dataset.mainWorldOverride === "observed";
                 "null",
                 EvaluationRequest {
                     kind,
-                    locator: Some(r#"{"kind":"css","selector":"div"}"#.into()),
+                    locator: Some("div".into()),
                     ..Default::default()
                 },
                 deadline,
@@ -16001,7 +15893,6 @@ return this.dataset.mainWorldOverride === "observed";
         let locator_json = json!({
             "kind": "frame",
             "frame_selector": "iframe",
-            "frame_index": 0,
             "inner": {"kind": "css", "selector": "button"}
         })
         .to_string();
@@ -21985,7 +21876,6 @@ return this.dataset.mainWorldOverride === "observed";
         let locator_json = json!({
             "kind": "frame",
             "frame_selector": "#child",
-            "frame_index": 0,
             "frame_strict": true,
             "inner": { "kind": "css", "selector": "#frame-button" },
         })
@@ -21997,7 +21887,10 @@ return this.dataset.mainWorldOverride === "observed";
                 0,
                 Duration::from_secs(1),
                 true,
-                PhysicalPointerAction::Click { click_count: 1 },
+                PhysicalPointerAction::Click {
+                    click_count: 1,
+                    name: "click",
+                },
                 None,
             )
             .await
@@ -22231,7 +22124,6 @@ return this.dataset.mainWorldOverride === "observed";
         let locator_json = json!({
             "kind": "frame",
             "frame_selector": "#child",
-            "frame_index": 0,
             "frame_strict": true,
             "inner": { "kind": "css", "selector": "#field" },
         })
@@ -26926,6 +26818,7 @@ return this.dataset.mainWorldOverride === "observed";
             "1.7.1".into(),
             None,
             r#"{"kind":"css","selector":"div"}"#.into(),
+            false,
             false,
             Duration::from_secs(2),
         ));
@@ -39822,7 +39715,10 @@ struct HitTestedLocatorPoint {
 
 #[derive(Clone, Copy, Debug)]
 enum PhysicalPointerAction {
-    Click { click_count: i64 },
+    Click {
+        click_count: i64,
+        name: &'static str,
+    },
     Drag,
     Hover,
 }
@@ -39830,8 +39726,7 @@ enum PhysicalPointerAction {
 impl PhysicalPointerAction {
     fn name(self) -> &'static str {
         match self {
-            Self::Click { click_count: 2 } => "double click",
-            Self::Click { .. } => "click",
+            Self::Click { name, .. } => name,
             Self::Drag => "drag",
             Self::Hover => "hover",
         }
@@ -40185,25 +40080,31 @@ async fn resolve_locator_point(
     position_y: Option<f64>,
     hit_tested: Option<HitTestedLocatorPoint>,
     strict: bool,
+    action: &str,
     deadline: OperationDeadline,
 ) -> RwResult<ResolvedLocatorPoint> {
-    let strict_guard = if strict {
-        "if (matches.length > 1) throw new Error(`strict mode violation: locator resolved to ${matches.length} elements while trying to click`);"
+    let body = if strict {
+        "return matches.length > 1 ? matches.length : el;"
     } else {
-        ""
+        "return el;"
     };
-    let body = format!("{strict_guard} return el;");
     let (resolution, remote) =
         run_evaluation(&page, EvaluationKind::EngineRead, deadline, || async {
             let resolution =
                 resolve_locator_action_session(Arc::clone(&page), locator_json, deadline).await?;
-            let expression = locator_script(&resolution.locator_json, index, &body);
+            let expression = locator_script(&resolution.locator_json, index, body);
             let remote =
                 evaluate_handle_locator_resolution(&page, &resolution, expression, deadline)
                     .await?;
             Ok((resolution, remote))
         })
         .await?;
+    if let Some(count) = remote["value"].as_u64().filter(|&n| n > 1) {
+        return Err(RwError::AmbiguousLocator {
+            count,
+            action: action.into(),
+        });
+    }
     let object_id = remote
         .get("objectId")
         .and_then(Value::as_str)
@@ -40468,11 +40369,10 @@ async fn wait_for_actionable_locator_point(
         };
 
         if state.strict_violation {
-            return Err(RwError::StrictViolation(format!(
-                "strict mode violation: locator resolved to {} elements while trying to {}",
-                state.count,
-                action.name(),
-            )));
+            return Err(RwError::AmbiguousLocator {
+                count: state.count as u64,
+                action: action.name().into(),
+            });
         }
 
         let hit_tested = match (state.point_x, state.point_y, state.rect_x, state.rect_y) {
@@ -40506,6 +40406,7 @@ async fn wait_for_actionable_locator_point(
                 position_y,
                 hit_tested,
                 strict,
+                action.name(),
                 deadline,
             )
             .await
@@ -40543,7 +40444,7 @@ async fn dispatch_actionable_pointer_action(
 ) -> RwResult<()> {
     let mut events = page.browser.client.subscribe();
     match action {
-        PhysicalPointerAction::Click { click_count } => {
+        PhysicalPointerAction::Click { click_count, .. } => {
             dispatch_mouse_click_sequence_in_session(
                 &page.browser.client,
                 &resolved.session_id,
@@ -40626,17 +40527,19 @@ async fn page_pointer_actionable_async(
 
 async fn page_drag_and_drop_actionable_async(
     page: Arc<PageInner>,
-    start_locator_json: String,
-    end_locator_json: String,
+    start_selector: &str,
+    end_selector: &str,
     timeout: Duration,
     cancel: Option<CancelToken>,
 ) -> RwResult<()> {
+    let start_locator_json = compile_selector(start_selector, &[])?;
+    let end_locator_json = compile_selector(end_selector, &[])?;
     let deadline = OperationDeadline::new(timeout);
     let action = PhysicalPointerAction::Drag;
     let (start, end) = cancelable(cancel.clone(), async {
         let start = wait_for_actionable_locator_point(
             Arc::clone(&page),
-            &start_locator_json,
+            start_locator_json.wire(true),
             0,
             None,
             None,
@@ -40645,10 +40548,11 @@ async fn page_drag_and_drop_actionable_async(
             action,
             deadline,
         )
-        .await?;
+        .await
+        .map_err(|e| named_strict_error(e, start_selector))?;
         let end = wait_for_actionable_locator_point(
             Arc::clone(&page),
-            &end_locator_json,
+            end_locator_json.wire(true),
             0,
             None,
             None,
@@ -40657,7 +40561,8 @@ async fn page_drag_and_drop_actionable_async(
             action,
             deadline,
         )
-        .await?;
+        .await
+        .map_err(|e| named_strict_error(e, end_selector))?;
         if start.session_id != end.session_id {
             return Err(RwError::Message(
                 "drag source and target must belong to the same CDP target".to_string(),
@@ -40698,7 +40603,10 @@ async fn page_set_checked_actionable_async(
     cancel: Option<CancelToken>,
 ) -> RwResult<()> {
     let deadline = OperationDeadline::new(timeout);
-    let action = PhysicalPointerAction::Click { click_count: 1 };
+    let action = PhysicalPointerAction::Click {
+        click_count: 1,
+        name: if checked { "check" } else { "uncheck" },
+    };
     let prepare = || async {
         let resolved = wait_for_actionable_locator_point(
             Arc::clone(&page),
@@ -41140,6 +41048,32 @@ async fn install_runtime_value_serializer(
     Ok(id.into())
 }
 
+// Keep ownership until asyncio actually accepts the result.
+#[cfg(feature = "python")]
+struct PendingWaitHandle {
+    client: Arc<CdpClient>,
+    remote: Value,
+}
+
+#[cfg(feature = "python")]
+impl PendingWaitHandle {
+    fn delivered(mut self) {
+        self.remote = Value::Null;
+    }
+}
+
+#[cfg(feature = "python")]
+impl Drop for PendingWaitHandle {
+    fn drop(&mut self) {
+        if let (Some(session), Some(id)) = (
+            self.remote["__rustwright_session_id"].as_str(),
+            self.remote["objectId"].as_str(),
+        ) {
+            self.client.release_object(session, id.into());
+        }
+    }
+}
+
 struct TemporaryObjects<'a> {
     client: &'a CdpClient,
     session: &'a str,
@@ -41508,8 +41442,10 @@ where
 struct EvaluationRequest {
     kind: EvaluationKind,
     frame: Option<String>,
-    scope: Option<String>,
+    scope: Vec<String>,
     locator: Option<String>,
+    #[serde(skip)]
+    wait_for_handle: Option<String>,
     index: usize,
     all: bool,
     strict: bool,
@@ -41740,7 +41676,15 @@ async fn evaluate_in_world(
     let receiver = request.receiver.as_ref();
     let bound = receiver.and_then(|v| v["objectId"].as_str());
     let declaration = evaluation_declaration(source);
-    let spec = request.locator.as_ref().or(request.scope.as_ref());
+    let compiled = if request.locator.is_some() || !request.scope.is_empty() {
+        Some(compile_selector(
+            request.locator.as_deref().unwrap_or("*"),
+            &request.scope,
+        )?)
+    } else {
+        None
+    };
+    let spec = compiled.as_ref().map(|c| c.wire(request.strict));
     let single = request.locator.is_some() && !request.all;
     let paired = single && request.kind == EvaluationKind::User;
     let mut probe = paired && request.probe;
@@ -41751,14 +41695,14 @@ async fn evaluate_in_world(
             return Err(error);
         }
         let resolution = if let (Some(page), Some(spec)) = (page, spec) {
-            if simple_css_locator_spec(&serde_json::from_str(spec)?) {
+            if compiled.as_ref().is_some_and(|c| c.fast == Fast::Css) {
                 let ownership_generation =
                     page.frame_state.lock().unwrap().frame_ownership_generation;
                 Some(LocatorSessionResolution {
                     frame_scope: None,
                     session_id: session.into(),
                     frame_id: None,
-                    locator_json: spec.clone(),
+                    locator_json: spec.to_owned(),
                     ownership_generation,
                 })
             } else {
@@ -41775,8 +41719,7 @@ async fn evaluate_in_world(
         // A remaining frame boundary means that the owner lookup missed.
         let unresolved = resolution.as_ref().is_some_and(|r| {
             r.locator_json.contains("\"frame\"")
-                && serde_json::from_str::<Value>(&r.locator_json)
-                    .is_ok_and(|s| s["kind"] == "frame")
+                && selector::lowered(&r.locator_json).is_ok_and(|s| s["kind"] == "frame")
         });
         if unresolved && single {
             if request.report_miss {
@@ -41786,19 +41729,35 @@ async fn evaluate_in_world(
             tokio::time::sleep(deadline.remaining_capped(Duration::from_millis(20))?).await;
             continue;
         }
-        let origin = resolution
-            .as_ref()
-            .filter(|_| unresolved && request.all)
-            .and_then(|r| r.frame_scope.as_deref())
-            .and_then(|spec| spec["origin_frame_id"].as_str())
-            .map(str::to_owned);
+        // An empty collection still runs the callback in its starting document.
+        // A frame obtained from a locator may only have an owner path so far.
+        let origin =
+            if unresolved && request.all && request.frame.is_none() && !request.scope.is_empty() {
+                let page = page.ok_or(RwError::ExecutionContextDestroyed)?;
+                let start = compile_selector("*", &request.scope)?;
+                let start = resolve_locator_session_with_frame_mode(
+                    Arc::clone(page),
+                    start.wire(false),
+                    deadline,
+                    true,
+                )
+                .await?;
+                if selector::lowered(&start.locator_json)?["kind"] == "frame"
+                    || start.frame_id.is_none()
+                {
+                    return Err(RwError::Message("Frame was detached".into()));
+                }
+                start.frame_id
+            } else {
+                None
+            };
         let resolution = resolution.filter(|_| !unresolved);
         let frame = resolution
             .as_ref()
             .and_then(|r| r.frame_id.as_deref())
-            .or(origin.as_deref())
-            .or(request.frame.as_deref());
-        if request.scope.is_some() && frame.is_none() {
+            .or(request.frame.as_deref())
+            .or(origin.as_deref());
+        if request.locator.is_none() && !request.scope.is_empty() && frame.is_none() {
             return Err(RwError::Message("Frame was detached".into()));
         }
         let bound_session = receiver.and_then(|v| v["__rustwright_session_id"].as_str());
@@ -41949,19 +41908,29 @@ async fn evaluate_in_world(
         let mut selected;
         let mut runtime = None;
         if let (Some(_), Some(r)) = (&request.locator, &resolution) {
-            let body = if request.all {
+            let wait;
+            let body = if let Some(state) = &request.wait_for_handle {
+                wait = wait_for_selector_body(
+                    state,
+                    request.strict,
+                    deadline.remaining()?,
+                    true,
+                    r.frame_scope.is_some(),
+                );
+                wait.as_str()
+            } else if request.all {
                 "return matches;"
-            } else if paired && request.strict {
-                "return matches.length > 1 ? matches.length : el;"
             } else if request.strict {
-                "if (matches.length>1) throw new Error('strict mode violation: locator resolved to '+matches.length+' elements while trying to evaluate'); return el;"
+                "return matches.length > 1 ? matches.length : el;"
             } else {
                 "return el;"
             };
             let template = locator_template(&r.locator_json, body);
             runtime = Some(template.runtime());
             let query = template.script(&r.locator_json, request.index, body, "document", runtime);
-            if paired {
+            if request.wait_for_handle.is_some() {
+                selected = format!("function(){{return ({query});}}");
+            } else if paired {
                 static NEXT_LOOKUP: AtomicU64 = AtomicU64::new(1);
                 let mut keep = String::new();
                 if !probe {
@@ -41981,6 +41950,13 @@ async fn evaluate_in_world(
                 }
                 selected = format!(
                     "function(){{const e={query};if(!e)return 'missing';if(typeof e==='number')return {{count:e}};{keep}return 'found'}}"
+                );
+            } else if single && request.strict {
+                selected = declaration.clone();
+                selected.insert_str(selected.len() - 2, ",e");
+                selected.insert_str(
+                    "function(){".len(),
+                    &format!("const e={query};if(typeof e==='number')return '!strict:'+e;"),
                 );
             } else {
                 selected = declaration.clone();
@@ -42100,8 +42076,74 @@ async fn evaluate_in_world(
         };
         retried = false;
         check_evaluation_reply(client, &session, &result, ExceptionStack::Codec)?;
+        if request.wait_for_handle.is_some() {
+            let remote = &mut result["result"];
+            if remote["subtype"] == "null" {
+                tokio::time::sleep(deadline.remaining_capped(Duration::from_millis(20))?).await;
+                continue;
+            }
+            let Some(id) = remote["objectId"].as_str() else {
+                wait_for_selector_result(&remote["value"].to_string(), deadline.timeout).map_err(
+                    |e| named_strict_error(e, request.locator.as_deref().unwrap_or_default()),
+                )?;
+                return Err(RwError::LocatorMissing);
+            };
+            let mut pending_node = TemporaryObjects::new(client, &session);
+            pending_node.one_off = Some(id.into());
+            if remote["subtype"] != "node" {
+                let reply = world
+                    .until_retired(client.send(
+                        "Runtime.callFunctionOn",
+                        json!({"objectId":id, "functionDeclaration":"function(){return this.node}",
+                           "awaitPromise":false, "returnByValue":false}),
+                        Some(&session),
+                        deadline.remaining()?,
+                    ))
+                    .await?;
+                *remote =
+                    check_evaluation_reply(client, &session, &reply, ExceptionStack::Raw)?.clone();
+                if let Some(wrapper) = pending_node.one_off.take() {
+                    client.release_object(&session, wrapper);
+                }
+                pending_node.one_off = remote["objectId"].as_str().map(String::from);
+                if remote["subtype"] != "node" || pending_node.one_off.is_none() {
+                    return Err(RwError::Message(
+                        "Selector wait did not return a node".into(),
+                    ));
+                }
+            }
+            if let (Some(page), Some(original), Some(wire)) = (page, &resolution, spec) {
+                if original.frame_scope.is_some() {
+                    let current = resolve_locator_session_with_frame_mode(
+                        Arc::clone(page),
+                        wire,
+                        deadline,
+                        true,
+                    )
+                    .await?;
+                    if current.frame_id != original.frame_id
+                        || current.session_id != original.session_id
+                        || current.locator_json != original.locator_json
+                        || world.state.lock().unwrap().gone
+                        || !locator_resolution_ownership_is_current(page, &current)
+                    {
+                        continue;
+                    }
+                }
+            }
+            pending_node.one_off = None;
+        }
         if single {
             let status = result.pointer("/result/value").and_then(Value::as_str);
+            if let Some(count) = status
+                .and_then(|s| s.strip_prefix("!strict:"))
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                let selector = request.locator.as_deref().unwrap_or_default();
+                return Err(RwError::StrictViolation(format!(
+                    "strict mode violation: {} resolved to {count} elements while trying to evaluate", selector::render(selector)
+                )));
+            }
             if status == Some(if paired { "missing" } else { "!missing" }) {
                 if let Some(pair) = &mut callback {
                     pair.armed = false;
@@ -42121,7 +42163,10 @@ async fn evaluate_in_world(
                     if let Some(pair) = &mut callback {
                         pair.armed = false;
                     }
-                    return Err(error);
+                    return Err(named_strict_error(
+                        error,
+                        request.locator.as_deref().unwrap_or_default(),
+                    ));
                 }
                 return Err(RwError::Message("Invalid locator lookup result".into()));
             }
@@ -42846,18 +42891,18 @@ async fn evaluate_locator_action_with_deadline(
 
 async fn evaluate_locator_read_for_page(
     page: Arc<PageInner>,
-    locator_json: String,
+    locator_json: &str,
     index: usize,
-    body: String,
+    body: &str,
     timeout: Duration,
 ) -> RwResult<String> {
     let deadline = OperationDeadline::new(timeout);
     evaluate_locator_action_with_deadline(
         EvaluationKind::EngineRead,
         &page,
-        &locator_json,
+        locator_json,
         index,
-        &body,
+        body,
         deadline,
     )
     .await
@@ -43400,14 +43445,17 @@ async fn query_selector_for_element_handle(
     session_id: Option<String>,
     locator_json: String,
     all_matches: bool,
+    strict: bool,
     timeout: Duration,
 ) -> RwResult<String> {
     let body = if all_matches {
         "return matches;"
+    } else if strict {
+        "return matches.length > 1 ? matches.length : el;"
     } else {
-        "return matches[0] || null;"
+        "return el;"
     };
-    evaluate_locator_for_element_handle(
+    let remote = evaluate_locator_for_element_handle(
         page,
         object_id,
         session_id,
@@ -43419,7 +43467,16 @@ async fn query_selector_for_element_handle(
         false,
         Duration::ZERO,
     )
-    .await
+    .await?;
+    if strict && !all_matches {
+        if let Some(count) = serde_json::from_str::<Value>(&remote)?["value"].as_u64() {
+            return Err(RwError::AmbiguousLocator {
+                count,
+                action: "query_selector".into(),
+            });
+        }
+    }
+    Ok(remote)
 }
 
 fn fill_guard_cleanup_expression(own_key: &str) -> RwResult<String> {
@@ -44253,14 +44310,14 @@ async fn resolve_locator_session_with_frame_mode(
     deadline: OperationDeadline,
     include_same_origin_frames: bool,
 ) -> RwResult<LocatorSessionResolution> {
-    let original_spec = scoped_locator(locator_json)?;
+    let original_spec = selector::lowered(locator_json)?;
     let framed = original_spec["kind"] == "frame";
     for attempt in 0..=LOCATOR_RESOLUTION_RERESOLVE_LIMIT {
         reconcile_frame_cache_invalidations(&page);
         let mut session_id = page.session_id.clone();
         let mut frame_id = None;
         let mut execution_frame_id = None;
-        let mut spec = original_spec.clone();
+        let mut spec = Arc::clone(&original_spec);
         let mut consumed_any_oopif = false;
         let mut stale_session = None;
 
@@ -44320,7 +44377,7 @@ async fn resolve_locator_session_with_frame_mode(
             } else {
                 next_frame_id
             };
-            spec = remaining_spec;
+            spec = Arc::new(remaining_spec);
             consumed_any_oopif = true;
         }
 
@@ -44389,7 +44446,7 @@ async fn resolve_locator_session_with_frame_mode(
             } else {
                 locator_json.to_string()
             },
-            frame_scope: framed.then(|| Arc::new(original_spec)),
+            frame_scope: framed.then_some(original_spec),
             ownership_generation,
         });
     }
@@ -44411,10 +44468,6 @@ async fn resolve_next_oopif_frame(
 
     for index in 0..frame_chain.len() {
         let owner_spec = frame_owner_spec_for_chain(&frame_chain[..=index]);
-        let frame_index = frame_chain[index]
-            .get("frame_index")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
         let frame_strict = frame_chain[index]
             .get("frame_strict")
             .and_then(Value::as_bool)
@@ -44428,7 +44481,6 @@ async fn resolve_next_oopif_frame(
             current_session_id,
             current_frame_id,
             &owner_spec,
-            frame_index,
             frame_strict,
             selector_label,
             deadline,
@@ -44682,51 +44734,6 @@ async fn iframe_target_info_for_frame(
         .cloned())
 }
 
-// Lift only a shared frame prefix. Filter criteria and descendant selectors
-// without an explicit frame are relative to their base.
-fn scoped_locator(text: &str) -> RwResult<Value> {
-    fn split(mut spec: Value) -> Option<(Vec<Value>, Value)> {
-        let kind = spec["kind"].as_str()?;
-        let (base, others): (&str, &[&str]) = match kind {
-            "frame" => {
-                let (mut chain, inner) = split(spec["inner"].take())?;
-                chain.insert(0, spec);
-                return Some((chain, inner));
-            }
-            "filtered" => ("base", &["has", "has_not"]),
-            "descendant" => ("base", &["inner"]),
-            "nth" => ("base", &[]),
-            "and" | "or" => ("left", &["right"]),
-            _ => return Some((vec![], spec)),
-        };
-        let (chain, inner) = split(spec[base].take())?;
-        spec[base] = inner;
-        for &key in others {
-            if spec[key].is_null() {
-                continue;
-            }
-            let (other, inner) = split(spec[key].take())?;
-            if other != chain && (key == "right" || !other.is_empty()) {
-                return None;
-            }
-            spec[key] = inner;
-        }
-        Some((chain, spec))
-    }
-    let spec: Value = serde_json::from_str(text)?;
-    // The parser puts frame boundaries outside its chain, scoped and layout steps.
-    if text.contains("\"frame\"") {
-        if let Some((chain, mut inner)) = split(spec.clone()) {
-            for mut frame in chain.into_iter().rev() {
-                frame["inner"] = inner;
-                inner = frame;
-            }
-            return Ok(inner);
-        }
-    }
-    Ok(spec)
-}
-
 fn leading_frame_chain(spec: &Value) -> Vec<Value> {
     let mut chain = Vec::new();
     let mut current = spec;
@@ -44772,7 +44779,7 @@ fn frame_owner_selector_spec(frame_spec: &Value) -> Value {
     json!({ "kind": "css", "selector": selector })
 }
 
-fn frame_owner_resolution_body(frame_index: i64, frame_strict: bool) -> String {
+fn frame_owner_resolution_body(frame_strict: bool) -> String {
     format!(
         r#"
 const isFrameElement = el => el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME');
@@ -44780,10 +44787,7 @@ const candidates = matches;
 if ({frame_strict} && candidates.length > 1) return candidates.length;
 const invalid = candidates.find(el => !isFrameElement(el));
 if (invalid) throw new Error(`Selector "${{spec.selector || 'frame'}}" resolved to ${{String(invalid.outerHTML).slice(0, 160)}}, <iframe> was expected`);
-let frameIndex = {frame_index};
-if (frameIndex < 0) frameIndex = candidates.length + frameIndex;
-const frame = candidates[frameIndex] || null;
-return frame;
+return candidates[0] || null;
 "#,
     )
 }
@@ -44793,13 +44797,12 @@ async fn describe_frame_owner(
     session_id: &str,
     current_frame_id: Option<&str>,
     owner_spec: &Value,
-    frame_index: i64,
     frame_strict: bool,
     selector_label: &str,
     deadline: OperationDeadline,
 ) -> RwResult<Option<FrameOwnerResolution>> {
     let client = &page.browser.client;
-    let body = frame_owner_resolution_body(frame_index, frame_strict);
+    let body = frame_owner_resolution_body(frame_strict);
     let owner_json = owner_spec.to_string();
     let expression = locator_script(&owner_json, 0, &body);
     let mut temp = TemporaryObjects::new(client, session_id);
@@ -45969,7 +45972,21 @@ fn locator_wait_timeout(timeout: Duration) -> RwError {
     RwError::Timeout(timeout.as_millis().min(u128::from(u64::MAX)) as u64)
 }
 
-fn wait_for_selector_body(state: &str, strict: bool, timeout: Duration) -> String {
+fn wait_for_selector_body(
+    state: &str,
+    strict: bool,
+    timeout: Duration,
+    handle: bool,
+    poll_once: bool,
+) -> String {
+    // Promise resolution would call a custom element's then method.
+    let result = if handle {
+        "matched && typeof current.then === 'function' ? {__proto__:null, node:current} : current"
+    } else {
+        "attached"
+    };
+    // A child observer cannot see its owner selector change in an ancestor document.
+    let retry = if poll_once { "return null;" } else { "" };
     let state_json = serde_json::to_string(state).unwrap_or_else(|_| "\"visible\"".to_string());
     let strict_json = if strict { "true" } else { "false" };
     let timeout_millis = timeout.as_millis().max(1);
@@ -45996,12 +46013,13 @@ const snapshot = () => {{
       : targetState === 'hidden'
         ? (!attached || !isVisible)
         : isVisible;
-  return {{ attached, matched }};
+  return {{ attached: {result}, matched }};
 }};
 const first = snapshot();
 if (first.rootDetached) throw new Error('Element is not attached to the DOM');
 if (first.strict) return `__rustwright_strict_violation__:${{first.count}}`;
 if (first.matched) return first.attached;
+{retry}
 return new Promise(resolve => {{
   let settled = false;
   let observer = null;
@@ -46041,7 +46059,7 @@ async fn evaluate_wait_for_selector_attempt(
     deadline: OperationDeadline,
 ) -> RwResult<String> {
     let resolution = resolve_locator_session(Arc::clone(page), locator_json, deadline).await?;
-    let body = wait_for_selector_body(state, strict, deadline.remaining()?);
+    let body = wait_for_selector_body(state, strict, deadline.remaining()?, false, false);
     let expression = cached_locator_script(&resolution.locator_json, index, &body);
     evaluate_locator_resolution(
         EvaluationKind::EngineRead,
@@ -46154,6 +46172,8 @@ struct LocatorAssertionResult {
     terminal: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     selector_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strict_count: Option<u64>,
     actual: Value,
     #[serde(default)]
     log: String,
@@ -46334,6 +46354,7 @@ async fn assert_locator_for_page(
         passed: false,
         terminal: true,
         selector_error: false,
+        strict_count: None,
         actual,
         log: error.to_string(),
     })
@@ -46385,6 +46406,7 @@ mod locator_assertion_tests {
                 passed: false,
                 terminal: false,
                 selector_error: false,
+                strict_count: None,
                 actual: json!({"count": 3, "state": "pending"}),
                 log: "last probe".to_string(),
             }
@@ -46459,9 +46481,10 @@ fn wait_for_selector_result(json: &str, timeout: Duration) -> RwResult<bool> {
         .and_then(|text| text.strip_prefix("__rustwright_strict_violation__:"))
         .and_then(|text| text.parse::<u64>().ok())
     {
-        return Err(RwError::StrictViolation(format!(
-            "strict mode violation: locator resolved to {count} elements while trying to wait_for_selector"
-        )));
+        return Err(RwError::AmbiguousLocator {
+            count,
+            action: "wait_for_selector".into(),
+        });
     }
     Ok(value.as_bool().unwrap_or(false))
 }
@@ -46477,7 +46500,7 @@ async fn element_handle_wait_for_selector_async(
     timeout: Duration,
     strict: bool,
 ) -> RwResult<bool> {
-    let body = wait_for_selector_body(&state, strict, timeout);
+    let body = wait_for_selector_body(&state, strict, timeout, false, false);
     let json = evaluate_locator_for_element_handle(
         page,
         object_id,
@@ -46612,9 +46635,28 @@ fn ensure_native_action_owner_available(page: &PageInner, action: &str) -> RwRes
     Ok(())
 }
 
+fn named_strict_error(error: RwError, selector: &str) -> RwError {
+    match error {
+        RwError::AmbiguousLocator { count, action } => RwError::StrictViolation(format!(
+            "strict mode violation: {} resolved to {count} elements while trying to {action}",
+            selector::render(selector)
+        )),
+        other => other,
+    }
+}
+
+#[cfg(feature = "python")]
+async fn selector_result<T>(
+    task: impl Future<Output = RwResult<T>>,
+    selector: String,
+) -> RwResult<T> {
+    task.await.map_err(|e| named_strict_error(e, &selector))
+}
+
 fn frame_strict_violation_error(selector: &str, count: u64) -> RwError {
     RwError::StrictViolation(format!(
-        "strict mode violation: locator(\"{selector}\") resolved to {count} elements"
+        "Error: strict mode violation: {} resolved to {count} elements",
+        selector::render(selector)
     ))
 }
 
@@ -46623,10 +46665,9 @@ fn strict_violation_error(info: &Value, strict: bool, action: &str) -> Option<Rw
         return None;
     }
     let count = info.get("count").and_then(Value::as_u64).unwrap_or(0);
-    (count > 1).then(|| {
-        RwError::StrictViolation(format!(
-            "strict mode violation: locator resolved to {count} elements while trying to {action}"
-        ))
+    (count > 1).then(|| RwError::AmbiguousLocator {
+        count,
+        action: action.into(),
     })
 }
 
@@ -46651,79 +46692,11 @@ fn click_point_from_state(info: &Value) -> Option<(f64, f64)> {
     (width > 0.0 && height > 0.0).then_some((x + width / 2.0, y + height / 2.0))
 }
 
-fn unwrap_nth_locator_spec(mut spec: &Value) -> &Value {
-    while spec.get("kind").and_then(Value::as_str) == Some("nth") {
-        let Some(base) = spec.get("base").filter(|base| base.is_object()) else {
-            break;
-        };
-        spec = base;
-    }
-    spec
-}
-
-fn leading_frame_spec_for_point_translation(spec: &Value) -> Option<Value> {
-    let current = unwrap_nth_locator_spec(spec);
-    match current.get("kind").and_then(Value::as_str) {
-        Some("frame") => Some(current.clone()),
-        Some("descendant" | "filtered") => current
-            .get("base")
-            .and_then(leading_frame_spec_for_point_translation),
-        _ => None,
-    }
-}
-
-fn frame_spec_with_inner(frame_spec: &Value, inner: Value) -> Value {
-    let mut result = frame_spec.clone();
-    let nested = result
-        .get("inner")
-        .filter(|value| value.get("kind").and_then(Value::as_str) == Some("frame"))
-        .cloned();
-    if let Some(object) = result.as_object_mut() {
-        object.insert(
-            "inner".to_string(),
-            nested.map_or(inner.clone(), |nested| {
-                frame_spec_with_inner(&nested, inner)
-            }),
-        );
-    }
-    result
-}
-
-fn frame_owner_specs_for_point_translation(
-    spec: &Value,
-    parent_scope: Option<&Value>,
-) -> Vec<(Value, i64)> {
-    let Some(current) = leading_frame_spec_for_point_translation(spec) else {
-        return Vec::new();
-    };
-    let mut owner_spec = frame_owner_selector_spec(&current);
-    if let Some(parent_scope) = parent_scope {
-        owner_spec = frame_spec_with_inner(parent_scope, owner_spec);
-    }
-    let owner_index = current
-        .get("frame_index")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-
-    let mut current_scope = current.clone();
-    if let Some(object) = current_scope.as_object_mut() {
-        object.insert(
-            "inner".to_string(),
-            json!({ "kind": "css", "selector": "*" }),
-        );
-    }
-    let full_scope = parent_scope.map_or(current_scope.clone(), |parent_scope| {
-        frame_spec_with_inner(parent_scope, current_scope)
-    });
-
-    let mut result = vec![(owner_spec, owner_index)];
-    if let Some(inner) = current.get("inner").filter(|value| value.is_object()) {
-        result.extend(frame_owner_specs_for_point_translation(
-            inner,
-            Some(&full_scope),
-        ));
-    }
-    result
+fn frame_owner_specs_for_point_translation(spec: &Value) -> Vec<Value> {
+    let chain = leading_frame_chain(spec);
+    (1..=chain.len())
+        .map(|end| frame_owner_spec_for_chain(&chain[..end]))
+        .collect()
 }
 
 fn accumulate_frame_offset(offset: &mut (f64, f64), value: &Value) -> bool {
@@ -46743,23 +46716,18 @@ async fn frame_viewport_offset_for_page(
     locator_json: &str,
     deadline: Instant,
 ) -> RwResult<(f64, f64)> {
-    let spec = scoped_locator(locator_json)?;
-    let owner_specs = frame_owner_specs_for_point_translation(&spec, None);
+    let spec = selector::lowered(locator_json)?;
+    let owner_specs = frame_owner_specs_for_point_translation(&spec);
     let mut offset = (0.0, 0.0);
-    for (owner_spec, owner_index) in owner_specs {
+    for owner_spec in owner_specs {
         let timeout = deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
             return Err(RwError::Timeout(0));
         }
-        let scoped_owner_spec = if owner_index == 0 {
-            owner_spec
-        } else {
-            json!({ "kind": "nth", "base": owner_spec, "index": owner_index })
-        };
         let json = evaluate_locator_for_page(
             EvaluationKind::EngineRead,
             Arc::clone(&page),
-            scoped_owner_spec.to_string(),
+            owner_spec.to_string(),
             0,
             r#"
 if (!el) return null;
@@ -47799,26 +47767,30 @@ impl PyPage {
         )
     }
 
-    #[pyo3(signature = (locator_json, index, timeout_ms=None, strict=false))]
+    #[pyo3(signature = (selector, strict, timeout_ms=None))]
     fn click_actionable_wait_async(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
-        timeout_ms: Option<f64>,
+        selector: &str,
         strict: bool,
+        timeout_ms: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
+        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let runtime = page.browser.runtime.handle().clone();
         python_future_on(
             py,
             runtime,
-            page_click_actionable_wait_async(
-                page,
-                locator_json.to_string(),
-                index,
-                timeout_ms,
-                strict,
+            selector_result(
+                page_click_actionable_wait_async(
+                    page,
+                    locator_json.to_string(),
+                    0,
+                    timeout_ms,
+                    strict,
+                ),
+                selector.to_owned(),
             ),
             |py, value| Ok(value.into_pyobject(py)?.unbind().into_any()),
         )
@@ -47854,44 +47826,50 @@ impl PyPage {
         )
     }
 
-    #[pyo3(signature = (locator_json, index, value, timeout_ms=None, strict=false))]
+    #[pyo3(signature = (selector, strict, value, timeout_ms=None))]
     fn fill_actionable_async(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         value: &str,
         timeout_ms: Option<f64>,
-        strict: bool,
     ) -> PyResult<Py<PyAny>> {
+        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let runtime = page.browser.runtime.handle().clone();
         python_future_on(
             py,
             runtime,
-            page_fill_actionable_async(
-                page,
-                locator_json.to_string(),
-                index,
-                value.to_string(),
-                timeout_ms,
-                strict,
-                false,
-                "fill".to_string(),
-                None,
+            selector_result(
+                page_fill_actionable_async(
+                    page,
+                    locator_json.to_string(),
+                    0,
+                    value.to_string(),
+                    timeout_ms,
+                    strict,
+                    false,
+                    "fill".to_string(),
+                    None,
+                ),
+                selector.to_owned(),
             ),
             |py, ()| Ok(py.None()),
         )
     }
 
-    #[pyo3(signature = (locator_json, index, timeout_ms=None))]
+    #[pyo3(signature = (selector, strict, timeout_ms=None))]
     fn inner_text_async(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         timeout_ms: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
+        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let runtime = page.browser.runtime.handle().clone();
         let timeout = BrowserInner::command_timeout(timeout_ms);
@@ -47904,7 +47882,7 @@ impl PyPage {
                     EvaluationKind::EngineRead,
                     page,
                     locator_json,
-                    index,
+                    0,
                     LOCATOR_INNER_TEXT.to_string(),
                     timeout,
                 )
@@ -47917,30 +47895,77 @@ impl PyPage {
         )
     }
 
-    #[pyo3(signature = (locator_json, index, state=None, timeout_ms=None, strict=None))]
+    #[pyo3(signature = (selector, strict, state=None, timeout_ms=None, *, return_handle=false))]
     fn wait_for_selector_async(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         state: Option<&str>,
         timeout_ms: Option<f64>,
-        strict: Option<bool>,
+        return_handle: bool,
     ) -> PyResult<Py<PyAny>> {
         let page = Arc::clone(&self.inner);
         let runtime = page.browser.runtime.handle().clone();
         let timeout = BrowserInner::command_timeout(timeout_ms);
+        let state = state.unwrap_or("visible").to_owned();
+        if return_handle && matches!(state.as_str(), "attached" | "visible") {
+            let selector = selector.to_owned();
+            let task = run_locator_wait_retry(page.clone(), timeout, move |deadline| {
+                let page = page.clone();
+                let request = EvaluationRequest {
+                    kind: EvaluationKind::EngineRead,
+                    locator: Some(selector.clone()),
+                    wait_for_handle: Some(state.clone()),
+                    handle: true,
+                    strict,
+                    ..Default::default()
+                };
+                async move {
+                    let value = evaluate_request(
+                        &page.browser.client,
+                        Some(&page),
+                        &page.session_id,
+                        "",
+                        "null",
+                        request,
+                        deadline,
+                    )
+                    .await?;
+                    let pending = PendingWaitHandle {
+                        client: Arc::clone(&page.browser.client),
+                        remote: serde_json::from_str(&value)?,
+                    };
+                    Ok((value, pending))
+                }
+            });
+            let (future, _) = python_future_on_with_delivery(
+                py,
+                runtime,
+                task,
+                |py, (value, pending)| {
+                    Ok(PythonFutureOutput {
+                        value: value.into_pyobject(py)?.unbind().into_any(),
+                        on_delivered: Some(Box::new(move || pending.delivered())),
+                    })
+                },
+                None,
+            )?;
+            return Ok(future);
+        }
+        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
+        let task = page_wait_for_selector_async(
+            page,
+            compiled.wire(strict).to_owned(),
+            0,
+            state,
+            timeout,
+            strict,
+        );
         python_future_on(
             py,
             runtime,
-            page_wait_for_selector_async(
-                page,
-                locator_json.to_string(),
-                index,
-                state.unwrap_or("visible").to_string(),
-                timeout,
-                strict.unwrap_or(false),
-            ),
+            selector_result(task, selector.to_owned()),
             |py, value| Ok(value.into_pyobject(py)?.to_owned().unbind().into_any()),
         )
     }
@@ -48197,22 +48222,24 @@ impl PyPage {
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (locator_json, locator_index, action_json, timeout_ms=None, cancel=None))]
+    #[pyo3(signature = (selector, strict, action_json, timeout_ms=None, cancel=None, *, frame=None))]
     fn dispatch_locator_pointer_action(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        locator_index: usize,
+        selector: &str,
+        strict: bool,
         action_json: &str,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<()> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let action = serde_json::from_str::<Value>(action_json)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
         let client = Arc::clone(&browser.client);
-        let locator_json = locator_json.to_string();
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let cancel = cancel.map(|cancel| cancel.token.clone());
 
@@ -48234,15 +48261,16 @@ impl PyPage {
                 let position = action.get("position").and_then(Value::as_object);
                 let resolved = cancelable(cancel.clone(), resolve_locator_point(
                     Arc::clone(&page),
-                    &locator_json,
-                    locator_index,
+                    locator_json,
+                    0,
                     position.and_then(|value| value.get("x")).and_then(Value::as_f64),
                     position.and_then(|value| value.get("y")).and_then(Value::as_f64),
                     None,
-                    false,
+                    strict,
+                    kind,
                     deadline,
                 ))
-                .await?;
+                .await.map_err(|e| named_strict_error(e, selector))?;
                 let top_x = number("targetX")?;
                 let top_y = number("targetY")?;
                 let start_x = number("startX")? - (top_x - resolved.x);
@@ -48253,7 +48281,7 @@ impl PyPage {
                 let mut detach_events = client.subscribe();
 
                 match kind {
-                    "click" => {
+                    "click" | "dblclick" | "check" | "uncheck" => {
                         let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
                         let button = action
                             .get("button")
@@ -48328,22 +48356,25 @@ impl PyPage {
                             .await?;
                     }
                     "drag" => {
-                        let target_locator_json = action
+                        let target_selector = action
                             .get("targetLocator")
                             .and_then(Value::as_str)
                             .ok_or_else(|| RwError::Message("drag action is missing target locator".to_string()))?;
+                        let path: Vec<String> = serde_json::from_value(action["targetFrame"].clone())?;
+                        let target_compiled = compile_selector(target_selector, &path)?;
                         let target_position = action.get("targetPosition").and_then(Value::as_object);
                         let target = cancelable(cancel.clone(), resolve_locator_point(
                             Arc::clone(&page),
-                            target_locator_json,
-                            integer("targetIndex", 0).max(0) as usize,
+                            target_compiled.wire(strict),
+                            0,
                             target_position.and_then(|value| value.get("x")).and_then(Value::as_f64),
                             target_position.and_then(|value| value.get("y")).and_then(Value::as_f64),
                             None,
-                            false,
+                            strict,
+                            "drag target",
                             deadline,
                         ))
-                        .await?;
+                        .await.map_err(|e| named_strict_error(e, target_selector))?;
                         if target.session_id != resolved.session_id {
                             return Err(RwError::Message(
                                 "drag source and target must belong to the same CDP target".to_string(),
@@ -49143,43 +49174,48 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .wait_for_evaluation(py, cancelable(cancel.map(|c| c.token.clone()), call))
     }
 
-    #[pyo3(signature = (object_id, locator_json, all_matches=false, timeout_ms=None, session_id=None, cancel=None))]
+    #[pyo3(signature = (object_id, selector, strict, all_matches=false, timeout_ms=None, session_id=None, cancel=None))]
     fn element_handle_query_selector(
         &self,
         object_id: &str,
-        locator_json: &str,
+        selector: &str,
+        strict: bool,
         all_matches: bool,
         timeout_ms: Option<f64>,
         session_id: Option<&str>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
+        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let query = query_selector_for_element_handle(
             self.inner.clone(),
             object_id.into(),
             session_id.map(String::from),
             locator_json.into(),
             all_matches,
+            strict,
             BrowserInner::command_timeout(timeout_ms),
         );
         self.inner
             .browser
             .block_on(cancelable(cancel.map(|c| c.token.clone()), query))
-            .map_err(py_err)
+            .map_err(|e| py_err(named_strict_error(e, selector)))
     }
 
-    #[pyo3(signature = (object_id, locator_json, index, state=None, timeout_ms=None, strict=None, session_id=None))]
+    #[pyo3(signature = (object_id, selector, strict, state=None, timeout_ms=None, session_id=None))]
     #[allow(clippy::too_many_arguments)]
     fn element_handle_wait_for_selector(
         &self,
         py: Python<'_>,
         object_id: &str,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         state: Option<&str>,
         timeout_ms: Option<f64>,
-        strict: Option<bool>,
         session_id: Option<&str>,
     ) -> PyResult<bool> {
+        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let object_id = object_id.to_string();
         let session_id = session_id.map(ToString::to_string);
@@ -49193,13 +49229,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 object_id,
                 session_id,
                 locator_json,
-                index,
+                0,
                 state,
                 timeout,
-                strict.unwrap_or(false),
+                strict,
             ))
         })
-        .map_err(py_err)
+        .map_err(|e| py_err(named_strict_error(e, selector)))
     }
 
     #[pyo3(signature = (object_id, timeout_ms=None, session_id=None, cancel=None))]
@@ -49280,13 +49316,18 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         &self,
         include_shadow: bool,
         frame_id: Option<&str>,
-        frame_path: Option<&str>,
+        frame_path: Option<Vec<String>>,
     ) -> PyResult<String> {
+        let scope = frame_path
+            .as_deref()
+            .map(|path| compile_selector(":root", path))
+            .transpose()
+            .map_err(py_err)?;
         self.inner
             .browser
             .block_on(self.inner.document_content(
                 frame_id,
-                frame_path,
+                scope.as_ref().map(|c| c.wire(false)),
                 include_shadow,
                 DISABLED_ACTION_TIMEOUT,
             ))
@@ -49392,16 +49433,19 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         )
     }
 
-    #[pyo3(signature = (locator_json, index, body, timeout_ms=None, write=false))]
+    #[pyo3(signature = (selector, strict, body, timeout_ms=None, write=false, *, frame=None))]
     fn locator_eval(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         body: &str,
         timeout_ms: Option<f64>,
         write: bool,
+        frame: Option<Vec<String>>,
     ) -> PyResult<String> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let kind = if write {
             EvaluationKind::EngineWrite
         } else {
@@ -49410,18 +49454,23 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         // Release the GIL for the blocking CDP round-trip. `evaluate_locator` detaches inside
         // `block_on`, but an explicit binding-layer detach prevents a future
         // refactor from adding GIL-holding work before `block_on`.
-        py.detach(|| self.evaluate_locator(kind, locator_json, index, body, timeout_ms))
+        py.detach(|| self.evaluate_locator(kind, locator_json, 0, body, timeout_ms))
             .map_err(py_err)
     }
 
+    #[pyo3(signature = (selector, strict, body, timeout_ms, remember_frame, *, frame=None))]
     fn prepare_screenshot(
         &self,
         py: Python<'_>,
-        locator_json: &str,
+        selector: &str,
+        strict: bool,
         body: &str,
         timeout_ms: f64,
         remember_frame: &Bound<'_, PyAny>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<()> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let page = &self.inner;
         let deadline = OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms)));
         let (session, context, result) = py
@@ -49486,20 +49535,23 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         });
     }
 
-    #[pyo3(signature = (locator_json, index, matcher_json, timeout_ms, polling_interval_ms))]
+    #[pyo3(signature = (selector, strict, matcher_json, timeout_ms, polling_interval_ms, *, frame=None))]
     fn assert_locator(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         matcher_json: &str,
         timeout_ms: f64,
         polling_interval_ms: f64,
+        frame: Option<Vec<String>>,
     ) -> PyResult<String> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         py.detach(|| {
             self.assert_locator_sync(
                 locator_json,
-                index,
+                0,
                 matcher_json,
                 timeout_ms,
                 polling_interval_ms,
@@ -49508,19 +49560,21 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (locator_json, index, options_json, timeout_ms=None, cancel=None))]
+    #[pyo3(signature = (selector, strict, options_json, timeout_ms=None, cancel=None, *, frame=None))]
     fn locator_probe_state(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         options_json: &str,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<String> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let script = locator_probe_state_body(options_json).map_err(py_err)?;
         let page = Arc::clone(&self.inner);
-        let locator_json = locator_json.to_string();
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let cancel = cancel.map(|cancel| cancel.token.clone());
         py.detach(move || {
@@ -49529,33 +49583,34 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 if script.project_rect {
                     return screenshot::probe(
                         &page,
-                        &locator_json,
-                        index,
+                        locator_json,
+                        0,
                         &script.body,
                         script.scroll,
                         OperationDeadline::new(timeout),
                     )
                     .await;
                 }
-                evaluate_locator_read_for_page(page, locator_json, index, script.body, timeout)
-                    .await
+                evaluate_locator_read_for_page(page, locator_json, 0, &script.body, timeout).await
             }))
         })
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (locator_json, index, value, strict, forced, timeout_ms=None))]
+    #[pyo3(signature = (selector, strict, value, forced, timeout_ms=None, *, frame=None))]
     #[allow(clippy::too_many_arguments)]
     fn locator_fill_apply(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
-        value: &str,
+        selector: &str,
         strict: bool,
+        value: &str,
         forced: bool,
         timeout_ms: Option<f64>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<String> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let fill_script = locator_fill_apply_body(value, strict, forced).map_err(py_err)?;
         let page = Arc::clone(&self.inner);
         let locator_json = locator_json.to_string();
@@ -49569,7 +49624,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 evaluate_locator_fill_for_page(
                     page,
                     locator_json,
-                    index,
+                    0,
                     fill_script.body,
                     fill_script.guard_key,
                     value,
@@ -49584,24 +49639,27 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (locator_json, index, values_json, labels_json, indexes_json, timeout_ms=None))]
+    #[pyo3(signature = (selector, strict, values_json, labels_json, indexes_json, timeout_ms=None, *, frame=None))]
     #[allow(clippy::too_many_arguments)]
     fn locator_select_apply(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         values_json: &str,
         labels_json: &str,
         indexes_json: &str,
         timeout_ms: Option<f64>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<String> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let script =
             locator_select_apply_script(values_json, labels_json, indexes_json).map_err(py_err)?;
         py.detach(|| {
             self.evaluate_locator_dispatch(
                 locator_json,
-                index,
+                0,
                 &script.prepare_body,
                 &script.dispatch_body,
                 timeout_ms,
@@ -49610,54 +49668,62 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (locator_json, index, timeout_ms=None))]
+    #[pyo3(signature = (selector, strict, timeout_ms=None, *, frame=None))]
     fn locator_check_apply(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         timeout_ms: Option<f64>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<String> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let body = locator_check_state_body();
-        py.detach(|| self.evaluate_locator_read(locator_json, index, &body, timeout_ms))
+        py.detach(|| self.evaluate_locator_read(locator_json, 0, &body, timeout_ms))
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (locator_json, index, timeout_ms=None))]
+    #[pyo3(signature = (selector, strict, timeout_ms=None, *, frame=None))]
     fn locator_frame_index(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         timeout_ms: Option<f64>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<i64> {
-        let body = "return el ? Array.from(el.ownerDocument.querySelectorAll('iframe,frame')).indexOf(el) : -1;";
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
+        let body =
+            "return el ? [...el.ownerDocument.querySelectorAll('iframe,frame')].indexOf(el) : -1;";
         let result = py
-            .detach(|| self.evaluate_locator_read(locator_json, index, body, timeout_ms))
+            .detach(|| self.evaluate_locator_read(locator_json, 0, body, timeout_ms))
             .map_err(py_err)?;
         serde_json::from_str(&result).map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
-    #[pyo3(signature = (locator_json, index, operation, args_json="{}", timeout_ms=None))]
+    #[pyo3(signature = (selector, strict, operation, args_json="{}", timeout_ms=None, *, frame=None))]
     fn locator_fast_path(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         operation: &str,
         args_json: &str,
         timeout_ms: Option<f64>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<String> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let Some(script) =
-            locator_fast_path_body(locator_json, operation, args_json).map_err(py_err)?
+            locator_fast_path_body(&compiled, strict, operation, args_json).map_err(py_err)?
         else {
             return Ok(json!({ "ok": false, "type": "not-applicable" }).to_string());
         };
         if operation == "css_bounding_box" {
             return py
-                .detach(|| {
-                    self.evaluate_locator_read(locator_json, index, &script.body, timeout_ms)
-                })
+                .detach(|| self.evaluate_locator_read(locator_json, 0, &script.body, timeout_ms))
                 .map_err(py_err);
         }
         let page = Arc::clone(&self.inner);
@@ -49666,7 +49732,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let timeout = BrowserInner::command_timeout(timeout_ms);
         py.detach(move || {
             if wait_probe {
-                let expression = cached_locator_script(&locator_json, index, &script.body);
+                let expression = cached_locator_script(&locator_json, 0, &script.body);
                 evaluate_locator_wait_probe_for_page(page, expression, timeout_ms)
             } else {
                 let browser = Arc::clone(&page.browser);
@@ -49675,7 +49741,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         EvaluationKind::EngineRead,
                         page,
                         locator_json,
-                        index,
+                        0,
                         script.body,
                         timeout,
                     )
@@ -49686,31 +49752,23 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (
-        locator_json,
-        index,
-        value,
-        strict,
-        forced,
-        action="fill",
-        timeout_ms=None,
-        on_poll=None,
-        cancel=None
-    ))]
+    #[pyo3(signature = (selector, strict, value, forced, action="fill", timeout_ms=None, on_poll=None, cancel=None, *, frame=None))]
     #[allow(clippy::too_many_arguments)]
     fn locator_fill_actionable(
         &self,
         py: Python<'_>,
-        locator_json: &str,
-        index: usize,
-        value: &str,
+        selector: &str,
         strict: bool,
+        value: &str,
         forced: bool,
         action: &str,
         timeout_ms: Option<f64>,
         on_poll: Option<Py<PyAny>>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<()> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
         let locator_json = locator_json.to_string();
@@ -49723,7 +49781,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 page_fill_actionable_async(
                     page,
                     locator_json,
-                    index,
+                    0,
                     value,
                     timeout_ms,
                     strict,
@@ -49733,18 +49791,19 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 ),
             ))
         })
-        .map_err(py_err)
+        .map_err(|e| py_err(named_strict_error(e, selector)))
     }
 
-    #[pyo3(signature = (locator_json, index, text, timeout_ms=None))]
+    #[pyo3(signature = (selector, strict, text, timeout_ms=None, *, frame=None))]
     fn r#type(
         &self,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         text: &str,
         timeout_ms: Option<f64>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<()> {
-        self.type_text_native(locator_json, index, text, None, timeout_ms, None)
+        self.type_text_native(selector, strict, text, None, timeout_ms, None, frame)
     }
 
     fn keyboard_primary_modifier(&self) -> &'static str {
@@ -49853,19 +49912,21 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         .to_string())
     }
 
-    #[pyo3(signature = (locator_json, index, text, delay_ms=None, timeout_ms=None, cancel=None))]
+    #[pyo3(signature = (selector, strict, text, delay_ms=None, timeout_ms=None, cancel=None, *, frame=None))]
     fn type_text_native(
         &self,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         text: &str,
         delay_ms: Option<f64>,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<()> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
-        let locator_json = locator_json.to_string();
         let text = text.to_string();
         let deadline = OperationDeadline::new(native_input_timeout(timeout_ms));
         let delay = native_input_delay(delay_ms);
@@ -49873,8 +49934,8 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         browser
             .block_on(type_locator_for_native_input(
                 &page,
-                &locator_json,
-                index,
+                locator_json,
+                0,
                 &text,
                 delay,
                 deadline,
@@ -49884,19 +49945,21 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (locator_json, index, key, delay_ms=None, timeout_ms=None, cancel=None))]
+    #[pyo3(signature = (selector, strict, key, delay_ms=None, timeout_ms=None, cancel=None, *, frame=None))]
     fn press_key_native(
         &self,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         key: &str,
         delay_ms: Option<f64>,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<()> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
-        let locator_json = locator_json.to_string();
         let key = key.to_string();
         let deadline = OperationDeadline::new(native_input_timeout(timeout_ms));
         let delay = native_input_delay(delay_ms);
@@ -49904,8 +49967,8 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         browser
             .block_on(press_locator_for_native_input(
                 &page,
-                Some(&locator_json),
-                index,
+                Some(locator_json),
+                0,
                 &key,
                 delay,
                 deadline,
@@ -49915,19 +49978,22 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (locator_json, index, timeout_ms=None))]
+    #[pyo3(signature = (selector, strict, timeout_ms=None, *, frame=None))]
     fn text_content(
         &self,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         timeout_ms: Option<f64>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<Option<String>> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let body = "return el ? el.textContent : null;";
         let json = self
             .evaluate_locator(
                 EvaluationKind::EngineRead,
                 locator_json,
-                index,
+                0,
                 body,
                 timeout_ms,
             )
@@ -49937,19 +50003,22 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .and_then(|value| value.as_str().map(ToString::to_string)))
     }
 
-    #[pyo3(signature = (locator_json, index, timeout_ms=None))]
+    #[pyo3(signature = (selector, strict, timeout_ms=None, *, frame=None))]
     fn inner_text(
         &self,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         timeout_ms: Option<f64>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<Option<String>> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let body = LOCATOR_INNER_TEXT;
         let json = self
             .evaluate_locator(
                 EvaluationKind::EngineRead,
                 locator_json,
-                index,
+                0,
                 body,
                 timeout_ms,
             )
@@ -49959,8 +50028,16 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .and_then(|value| value.as_str().map(ToString::to_string)))
     }
 
-    #[pyo3(signature = (locator_json, timeout_ms=None))]
-    fn count(&self, locator_json: &str, timeout_ms: Option<f64>) -> PyResult<usize> {
+    #[pyo3(signature = (selector, strict, timeout_ms=None, *, frame=None))]
+    fn count(
+        &self,
+        selector: &str,
+        strict: bool,
+        timeout_ms: Option<f64>,
+        frame: Option<Vec<String>>,
+    ) -> PyResult<usize> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let json = self
             .evaluate_locator(
                 EvaluationKind::EngineRead,
@@ -49976,19 +50053,22 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .unwrap_or(0) as usize)
     }
 
-    #[pyo3(signature = (locator_json, index, timeout_ms=None))]
+    #[pyo3(signature = (selector, strict, timeout_ms=None, *, frame=None))]
     fn is_visible(
         &self,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         timeout_ms: Option<f64>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<bool> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let body = "return !!el && visible(el);";
         let json = self
             .evaluate_locator(
                 EvaluationKind::EngineRead,
                 locator_json,
-                index,
+                0,
                 body,
                 timeout_ms,
             )
@@ -49999,15 +50079,17 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .unwrap_or(false))
     }
 
-    #[pyo3(signature = (locator_json, index, state=None, timeout_ms=None, strict=None))]
+    #[pyo3(signature = (selector, strict, state=None, timeout_ms=None, *, frame=None))]
     fn wait_for_selector(
         &self,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
+        strict: bool,
         state: Option<&str>,
         timeout_ms: Option<f64>,
-        strict: Option<bool>,
+        frame: Option<Vec<String>>,
     ) -> PyResult<bool> {
+        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
         let locator_json = locator_json.to_string();
@@ -50017,12 +50099,12 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .block_on(page_wait_for_selector_async(
                 page,
                 locator_json,
-                index,
+                0,
                 state,
                 timeout,
-                strict.unwrap_or(false),
+                strict,
             ))
-            .map_err(py_err)
+            .map_err(|e| py_err(named_strict_error(e, selector)))
     }
 
     #[pyo3(signature = (path=None, full_page=None, clip_json=None, timeout_ms=None, image_type=None, quality=None, omit_background=None, document_cursor=None, scale=None, viewport=None, has_touch=false, element_scroll=None))]
@@ -51986,8 +52068,6 @@ impl PyPage {
         timeout_ms: Option<f64>,
     ) -> RwResult<String> {
         let page = Arc::clone(&self.inner);
-        let locator_json = locator_json.to_string();
-        let body = body.to_string();
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
         browser.block_on(async move {
@@ -54612,35 +54692,34 @@ impl RustwrightPage {
         timeout_ms: Option<f64>,
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
-        let locator_json = selector_to_locator_json(selector)?;
-        self.click_locator_json_with_cancel(&locator_json, 0, timeout_ms, true, cancel)
+        self.click_selector_with_cancel(selector, timeout_ms, true, cancel)
     }
 
-    /// Run the physical click pipeline for an engine locator specification.
-    ///
-    /// This narrow entry point lets higher-level Rust facades compose frame
-    /// locators without exposing the CDP transport.
-    pub fn click_locator_json_with_cancel(
+    pub fn click_selector_with_cancel(
         &self,
-        locator_json: &str,
-        index: usize,
+        selector: &str,
         timeout_ms: Option<f64>,
         strict: bool,
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
         let page = Arc::clone(&self.inner);
-        let locator_json = locator_json.to_string();
+        let locator_json = compile_selector(selector, &[])?.wire(strict).to_owned();
         let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
-        browser.block_on_raw(page_pointer_actionable_async(
-            page,
-            locator_json,
-            index,
-            timeout,
-            strict,
-            PhysicalPointerAction::Click { click_count: 1 },
-            cancel.cloned(),
-        ))
+        browser
+            .block_on_raw(page_pointer_actionable_async(
+                page,
+                locator_json,
+                0,
+                timeout,
+                strict,
+                PhysicalPointerAction::Click {
+                    click_count: 1,
+                    name: "click",
+                },
+                cancel.cloned(),
+            ))
+            .map_err(|e| named_strict_error(e, selector))
     }
 
     /// Strictly resolve and double-click the matching element through physical input.
@@ -54658,15 +54737,20 @@ impl RustwrightPage {
         let page = Arc::clone(&self.inner);
         let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
-        browser.block_on_raw(page_pointer_actionable_async(
-            page,
-            locator_json,
-            0,
-            timeout,
-            true,
-            PhysicalPointerAction::Click { click_count: 2 },
-            cancel.cloned(),
-        ))
+        browser
+            .block_on_raw(page_pointer_actionable_async(
+                page,
+                locator_json,
+                0,
+                timeout,
+                true,
+                PhysicalPointerAction::Click {
+                    click_count: 2,
+                    name: "dblclick",
+                },
+                cancel.cloned(),
+            ))
+            .map_err(|e| named_strict_error(e, selector))
     }
 
     /// Strictly resolve two selectors and physically drag the first to the second.
@@ -54686,15 +54770,13 @@ impl RustwrightPage {
         timeout_ms: Option<f64>,
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
-        let start_locator_json = selector_to_locator_json(start_selector)?;
-        let end_locator_json = selector_to_locator_json(end_selector)?;
         let page = Arc::clone(&self.inner);
         let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
         browser.block_on_raw(page_drag_and_drop_actionable_async(
             page,
-            start_locator_json,
-            end_locator_json,
+            start_selector,
+            end_selector,
             timeout,
             cancel.cloned(),
         ))
@@ -54742,7 +54824,7 @@ impl RustwrightPage {
                 Duration::from_secs(1),
             ));
         }
-        result
+        result.map_err(|e| named_strict_error(e, selector))
     }
 
     /// Type through Chromium's input domain after focusing the matching element.
@@ -54926,10 +55008,9 @@ impl RustwrightPage {
 if (!el) throw new Error('No element matches locator');
 if (!(el instanceof HTMLSelectElement)) throw new Error('Element is not a <select> element');
 const requested = {values_json};
-const options = Array.from(el.options);
+const options = [...el.options];
 const matched = options.filter(option => requested.includes(option.value));
-const found = new Set(matched.map(option => option.value));
-const missing = requested.filter(value => !found.has(value));
+const missing = requested.filter(value => !matched.some(option => option.value === value));
 if (missing.length) throw new Error(`Select option values not found: ${{missing.join(', ')}}`);
 for (const option of options) option.selected = false;
 if (el.multiple) {{
@@ -54939,7 +55020,7 @@ if (el.multiple) {{
 }}
 el.dispatchEvent(new Event('input', {{ bubbles: true }}));
 el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-return JSON.stringify(Array.from(el.selectedOptions).map(option => option.value));
+return JSON.stringify([...el.selectedOptions].map(option => option.value));
 "#
         );
         let json = self.evaluate_locator_json_cancelable(
@@ -54977,7 +55058,7 @@ return JSON.stringify(Array.from(el.selectedOptions).map(option => option.value)
 if (!el) throw new Error('No element matches locator');
 if (!(el instanceof HTMLSelectElement)) throw new Error('Element is not a <select> element');
 const requested = {values_json};
-const options = Array.from(el.options);
+const options = [...el.options];
 const optionRequested = option => requested.some(
   value => option.value === value || option.label === value
 );
@@ -54994,7 +55075,7 @@ if (el.multiple) {{
 }}
 el.dispatchEvent(new Event('input', {{ bubbles: true }}));
 el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-return JSON.stringify(Array.from(el.selectedOptions).map(option => option.value));
+return JSON.stringify([...el.selectedOptions].map(option => option.value));
 "#
         );
         let json = self.evaluate_locator_json_cancelable(
@@ -55029,15 +55110,17 @@ return JSON.stringify(Array.from(el.selectedOptions).map(option => option.value)
         let page = Arc::clone(&self.inner);
         let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
-        browser.block_on_raw(page_pointer_actionable_async(
-            page,
-            locator_json,
-            0,
-            timeout,
-            true,
-            PhysicalPointerAction::Hover,
-            cancel.cloned(),
-        ))
+        browser
+            .block_on_raw(page_pointer_actionable_async(
+                page,
+                locator_json,
+                0,
+                timeout,
+                true,
+                PhysicalPointerAction::Hover,
+                cancel.cloned(),
+            ))
+            .map_err(|e| named_strict_error(e, selector))
     }
 
     /// Check the matching checkbox through a native mouse click.
@@ -55288,14 +55371,16 @@ return waitForScrollSettle();
         let page = Arc::clone(&self.inner);
         let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
-        browser.block_on_raw(page_set_checked_actionable_async(
-            page,
-            locator_json,
-            timeout,
-            true,
-            checked,
-            cancel.cloned(),
-        ))
+        browser
+            .block_on_raw(page_set_checked_actionable_async(
+                page,
+                locator_json,
+                timeout,
+                true,
+                checked,
+                cancel.cloned(),
+            ))
+            .map_err(|e| named_strict_error(e, selector))
     }
 
     fn evaluate_locator_bool(&self, selector: &str, body: &str) -> RwResult<bool> {
@@ -56785,21 +56870,62 @@ fn validate_navigation_wait_state(state: &str) -> RwResult<()> {
     }
 }
 
+fn compile_selector(selector: &str, frame: &[String]) -> RwResult<Arc<Compiled>> {
+    selector::compile_at(selector, frame)
+        .map_err(|error| RwError::InvalidSelector(error.to_string()))
+}
+
 fn selector_to_locator_json(selector: &str) -> RwResult<String> {
-    selector::parse(selector)
-        .and_then(selector::Selector::lower)
-        .map(|spec| spec.to_string())
-        .map_err(|error| RwError::Message(error.to_string()))
+    Ok(compile_selector(selector, &[])?.wire(true).to_owned())
 }
 
 #[cfg(feature = "python")]
 #[pyfunction]
-fn _parse_selector(selector: &str, engines: HashMap<String, String>) -> String {
-    match selector::parse_with(selector, &engines).and_then(selector::Selector::lower) {
-        Ok(spec) => spec,
-        Err(error) => json!({"kind":"invalid_selector","message":error.to_string()}),
+fn _selector_build(operation: &str, base: &str, arguments: &str) -> PyResult<String> {
+    let args = serde_json::from_str(arguments).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    selector_builder::build(operation, base, &args).map_err(PyValueError::new_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _selector_register(name: String, script: String) -> PyResult<()> {
+    selector::register(name, script).map_err(PyValueError::new_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _selector_validate(selector: &str) -> PyResult<()> {
+    compile_selector(selector, &[]).map(|_| ()).map_err(py_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _selector_frames(selector: &str) -> PyResult<Vec<String>> {
+    if !selector.contains("internal:control") {
+        return Ok(Vec::new());
     }
-    .to_string()
+    Ok(compile_selector(selector, &[])
+        .map_err(py_err)?
+        .owners
+        .clone())
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _selector_render(selector: &str) -> String {
+    selector::render(selector)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _selector_description(selector: &str) -> Option<String> {
+    selector::description(selector)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _selector_simple_css(selector: &str) -> bool {
+    selector::compile(selector).is_ok_and(|c| c.fast == Fast::Css)
 }
 
 #[cfg(feature = "python")]
@@ -68092,11 +68218,11 @@ const DISPATCH_EVENT: &str = r#"(el, [type, init]) => {
 
 const RUNTIME_VALUE_SERIALIZER: &str = r#"
 "use strict";
-const { Date: DateClass, URL: URLClass, Error: Failure, Map: Table, Uint8Array: Bytes, atob: decode } = globalThis;
+const { Date: DateClass, URL: URLClass, Error: Failure, WeakMap: Table, Uint8Array: Bytes, atob: decode } = globalThis;
 const { apply, defineProperty: define, ownKeys, getOwnPropertyDescriptor: descriptor } = Reflect;
 const { propertyIsEnumerable: enumerable, toString: tag } = Object.prototype;
 const { get, set, has, delete: remove } = Table.prototype;
-const { isArray } = Array, { isView } = ArrayBuffer, { is } = Object;
+const { isArray } = [].constructor, { isView } = ArrayBuffer, { is } = Object;
 const tagKey = globalThis.Symbol?.toStringTag;
 const { charCodeAt, startsWith, trimStart } = String.prototype;
 let quote = quoteString, parseText;
@@ -68996,9 +69122,7 @@ fn simple_css_locator_spec(value: &Value) -> bool {
     };
     match object.get("kind").and_then(Value::as_str) {
         Some("css") => {
-            (object.len() == 2
-                || (object.len() == 3 && object.get("visible").is_some_and(Value::is_boolean)))
-                && object.get("selector").and_then(Value::as_str).is_some()
+            object.len() == 2 && object.get("selector").and_then(Value::as_str).is_some()
         }
         Some("nth") => {
             object.len() == 3
@@ -69029,7 +69153,7 @@ const parentOf = node => {
 "#;
 
 const LOCATOR_DOM: &str = r#"
-const {Set, Map, WeakMap} = globalThis;
+const {WeakSet, WeakMap} = globalThis;
 const nativeMatch = element.matches, shadow = getter('shadowRoot', element);
 const firstElement = getter('firstElementChild', element), firstShadow = getter('firstElementChild', DocumentFragment.prototype);
 const following = getter('nextElementSibling', element);
@@ -69047,7 +69171,6 @@ const ranges = new WeakMap();
 
 const LOCATOR_TEXT_ACCESS: &str = r#"
 const {RegExp} = globalThis;
-const Array = { from: globalThis.Array.from };
 const nameOf = getter('nodeName'), contains = Function.call.bind(nodeProto.contains);
 "#;
 
@@ -69059,6 +69182,14 @@ const LOCATOR_CACHE: &str = r#"
     return cache.get(node);
   };
   const resetObservation = () => { cache = undefined; };
+  const nodeSet = (nodes = []) => {
+    const seen = new WeakSet(), items = [];
+    const add = node => {
+      if (!seen.has(node)) { seen.add(node); items.push(node); }
+    };
+    for (const node of nodes) add(node);
+    return { add, items, has: node => seen.has(node), [Symbol.iterator]: () => items.values() };
+  };
 "#;
 
 // Both CSS evaluators use the same lexer and compound selectors.
@@ -69071,7 +69202,7 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
     if (root) for (let c = firstShadow(root); c; c = following(c)) yield c;
   };
   const inDOMOrder = elements => {
-    const selected = new Set(elements), branch = new Map(), roots = [], result = [];
+    const selected = nodeSet(elements), branch = new WeakMap(), roots = [], result = [];
     for (let el of selected) {
       let child;
       while (el) {
@@ -69469,11 +69600,10 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
     if (orderedElements.direct) return orderedElements.direct;
     if (nativeOnly) return sort && listOrder(ast) ? inDOMOrder(orderedElements) : orderedElements;
     if (hasScope && rootType === 1 && searchRoot === root) orderedElements.unshift(root);
-    const nativeCaches = new Map();
+    const nativeCaches = { __proto__: null };
     const nativeMatches = (el, css) => {
       if (!css || css === '*') return true;
-      if (!nativeCaches.has(css)) nativeCaches.set(css, new WeakMap());
-      const memo = nativeCaches.get(css);
+      const memo = nativeCaches[css] ??= new WeakMap();
       if (!memo.has(el)) memo.set(el, nativeMatch.call(el, css));
       return memo.get(el);
     };
@@ -69589,8 +69719,7 @@ const CSS_LOCATOR: &str = r#"
   const checkedQuery = (current, root) => {
     root = root || document;
     if (!current || current.kind === 'css') {
-      const elements = queryAllDeep(root, current ? current.selector : '*');
-      return current?.visible == null ? elements : elements.filter(el => visible(el) === current.visible);
+      return queryAllDeep(root, current ? current.selector : '*');
     }
     if (current.kind === 'nth') {
       const elements = current.base ? checkedQuery(current.base, root) : [root];
@@ -69667,39 +69796,20 @@ const FULL_LOCATOR_END: &str = r#"
       throw new Error(`Custom selector engine ${current.engine || ''} must define queryAll() or query()`);
     }
     if (typeof engine.queryAll === 'function') {
-      return [...new Set(Array.from(engine.queryAll(root, current.selector) || []))].filter(node => node && typeOf(node) === 1);
+      const result = engine.queryAll(root, current.selector) || [];
+      const nodes = result[Symbol.iterator] ? [...result] : [].slice.call(result);
+      return nodeSet(nodes.filter(node => node && typeOf(node) === 1)).items;
     }
     const node = engine.query(root, current.selector);
     return node && typeOf(node) === 1 ? [node] : [];
   };
   const roleLevelValue = current => {
-    if (current.levels) {
-      let level;
-      for (const raw of current.levels) {
-        level = Number(raw);
-        if (Number.isNaN(level)) throw new Error('"level" attribute must be compared to a number');
-      }
-      return level;
+    let level = null;
+    for (const raw of current.levels || []) {
+      level = Number(raw);
+      if (Number.isNaN(level)) throw new Error('"level" attribute must be compared to a number');
     }
-    const value = current.level;
-    if (value == null) return null;
-    if (value && typeof value === 'object' && value.kind === 'invalid_role_level') {
-      const selector = String(value.selector || '');
-      const symbol = String(value.symbol || '');
-      const searchFrom = selector.indexOf('[level=') + '[level='.length;
-      const position = selector.indexOf(symbol, searchFrom >= '[level='.length ? searchFrom : 0);
-      throw invalidSelector(`Error while parsing selector \`${selector}\` - unexpected symbol "${symbol}" at position ${position} during parsing attribute value`);
-    }
-    if (typeof value === 'boolean') throw new Error('"level" attribute must be compared to a number');
-    if (typeof value === 'number') {
-      if (Number.isFinite(value)) return value;
-      throw new Error('"level" attribute must be compared to a number');
-    }
-    if (typeof value === 'string' && value.trim() !== '') {
-      const number = Number(value);
-      if (Number.isFinite(number)) return number;
-    }
-    throw new Error('"level" attribute must be compared to a number');
+    return level;
   };
   const skipText = node => ['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(nameOf(node)) ||
     (node.ownerDocument.head && contains(node.ownerDocument.head, node));
@@ -69756,7 +69866,7 @@ const FULL_LOCATOR_END: &str = r#"
   };
   // Contexts and their caches live for one observation, including nested queries.
   const createCssEvaluator = () => {
-    const parsed = new Map();
+    const parsed = { __proto__: null };
     const customPart = ({ name, args = '' }, { lex, cssTrim, readEscape, decodeEscape, parseSelectorList, unexpected }) => {
       if (name === 'visible') return { name };
       if (name === 'light') return { name, selectors: parseSelectorList(args, false) };
@@ -69794,11 +69904,13 @@ const FULL_LOCATOR_END: &str = r#"
     };
     const context = (scope, originalScope, pierceShadow) => {
       const key = pierceShadow ? 'deepContexts' : 'lightContexts';
-      const contexts = data(scope)[key] ??= new Map();
-      if (!contexts.has(originalScope)) contexts.set(originalScope, {
-        scope, originalScope, pierceShadow, results: new Map(), tests: new Map(), parents: new Map(),
+      const contexts = data(scope)[key] ??= new WeakMap();
+      const origin = originalScope || contexts;
+      if (!contexts.has(origin)) contexts.set(origin, {
+        scope, originalScope, pierceShadow, native: { __proto__: null },
+        results: new WeakMap(), tests: new WeakMap(), parents: new WeakMap(),
       });
-      return contexts.get(originalScope);
+      return contexts.get(origin);
     };
     const expanded = (ctx, group) => {
       const parent = group.scoped && typeOf(ctx.scope) === 1 && parentOf(ctx.scope);
@@ -69810,6 +69922,7 @@ const FULL_LOCATOR_END: &str = r#"
     };
     const light = ctx => context(ctx.scope, ctx.originalScope, false);
     const memo = (ctx, key, compute) => {
+      if (typeof key === 'string') return ctx.native[key] ??= compute();
       if (!ctx.results.has(key)) ctx.results.set(key, compute());
       return ctx.results.get(key);
     };
@@ -69849,7 +69962,7 @@ const FULL_LOCATOR_END: &str = r#"
           select(part.selectors, ctx), part.name.replace('-', '_'), part.distance));
         const value = score(el);
         if (value == null) return false;
-        scores.set(el, value);
+        (scores.values ??= new WeakMap()).set(el, value);
         return true;
       },
     };
@@ -69924,11 +70037,11 @@ const FULL_LOCATOR_END: &str = r#"
       return list;
     };
     const selectGroup = (group, ctx) => memo(ctx, group, () => {
-      const local = expanded(ctx, group), scores = new Map();
+      const local = expanded(ctx, group), scores = { __proto__: null };
       const list = candidates(group.compounds.at(-1), local, scores);
       const result = list.filter(el => parents(group, group.compounds.length - 2, local, el, scores));
-      if (scores.size) result.sort((a, b) => {
-        const left = scores.get(a), right = scores.get(b);
+      if (scores.values) result.sort((a, b) => {
+        const left = scores.values.get(a), right = scores.values.get(b);
         return left === right ? 0 : (left ?? Infinity) - (right ?? Infinity);
       });
       return result;
@@ -69936,8 +70049,8 @@ const FULL_LOCATOR_END: &str = r#"
     const select = (groups, ctx) => memo(ctx, groups, () => groups.length === 1
       ? selectGroup(groups[0], ctx) : inDOMOrder(groups.flatMap(group => selectGroup(group, ctx))));
     return (root, source, lightOnly) => {
-      if (!parsed.has(source)) parsed.set(source, parseCss(source, { customPart }).ast);
-      return select(parsed.get(source), context(root, null, !lightOnly));
+      const groups = parsed[source] ??= parseCss(source, { customPart }).ast;
+      return select(groups, context(root, null, !lightOnly));
     };
   };
   const roleMatcher = (spec, key) => {
@@ -69947,8 +70060,8 @@ const FULL_LOCATOR_END: &str = r#"
       const re = regexFor(needle);
       return actual => { re.lastIndex = 0; return re.test(normalize(actual)); };
     }
-    const exact = spec[key + '_exact'] ?? spec.exact;
-    const op = spec[key + '_op'] ?? (exact ? '=' : '*=');
+    const exact = spec[key + '_exact'];
+    const op = spec[key + '_op'];
     const clean = s => exact ? normalize(s) : normalize(s).toUpperCase();
     const expected = clean(needle);
     return actual => {
@@ -69998,7 +70111,7 @@ const FULL_LOCATOR_END: &str = r#"
   };
   const layoutMatcher = (elements, kind, distance) => {
     const limit = distance ?? (kind === 'near' ? 50 : Infinity);
-    const anchors = new Map();
+    const anchors = new WeakMap();
     return el => {
       const box = el.getBoundingClientRect();
       let best = null;
@@ -70011,7 +70124,39 @@ const FULL_LOCATOR_END: &str = r#"
       return best;
     };
   };
+  // Validate nested roles before an empty parent can short-circuit their query.
+  const prepared = new WeakMap();
+  const prepare = current => {
+    if (!current || prepared.has(current)) return;
+    if (current.steps) for (const step of current.steps) prepare(step);
+    for (const part of [current.frame_selector_spec, current.inner, current.base, current.has,
+                        current.has_not, current.right, current.condition?.selector]) {
+      if (part) prepare(part);
+    }
+    if (current.patterns) {
+      try {
+        for (const pattern of current.patterns) {
+          const re = regexFor(pattern);
+          // JSON gives the effective operand and its validation entry different identities.
+          for (const value of [current.name, current.description, current.value]) {
+            if (value?.kind === 'regex' && value.pattern === pattern.pattern && value.flags === pattern.flags)
+              regexCache.set(value, re);
+          }
+        }
+      } catch (error) {
+        throw invalidSelector('Error while parsing selector `' + current.attribute_source + '`: ' + error.message);
+      }
+    }
+    if (current.kind === 'invalid_role') {
+      throw new Error(String(current.message || 'Role must not be empty'));
+    }
+    prepared.set(current, current.kind === 'role' ? {
+      name: roleMatcher(current, 'name'), description: roleMatcher(current, 'description'),
+      expectedLevel: roleLevelValue(current),
+    } : null);
+  };
   const checkedQuery = (current, root) => {
+    prepare(current);
     const matches = allIn(current, root);
     const deprecated = current?.steps?.find(step => step.light && step.light !== 'css:light')?.light ?? current?.light;
     if (matches.length && deprecated && deprecated !== 'css:light')
@@ -70029,29 +70174,14 @@ const FULL_LOCATOR_END: &str = r#"
         if (['and', 'or', 'layout', 'nth'].includes(step.kind)) {
           matches = allIn(step, root, matches);
         } else {
-          const next = new Set();
+          const next = nodeSet();
           for (const parent of matches) for (const el of allIn(step, parent)) next.add(el);
-          matches = [...next];
+          matches = next.items;
         }
       }
       return matches;
     }
     if (current.kind === 'scoped') return allIn(current.inner, root);
-    if (current.patterns && !data(current).validated) {
-      try {
-        for (const pattern of current.patterns) {
-          const re = regexFor(pattern);
-          // JSON gives the effective operand and its validation entry different identities.
-          for (const value of [current.name, current.description, current.value]) {
-            if (value?.kind === 'regex' && value.pattern === pattern.pattern && value.flags === pattern.flags)
-              regexCache.set(value, re);
-          }
-        }
-        data(current).validated = true;
-      } catch (error) {
-        throw invalidSelector('Error while parsing selector `' + current.attribute_source + '`: ' + error.message);
-      }
-    }
     if (current.kind === 'css_ext') {
       const evaluate = data(locatorRoot).cssEvaluator ??= createCssEvaluator();
       return evaluate(root, current.selector, current.light);
@@ -70068,19 +70198,8 @@ const FULL_LOCATOR_END: &str = r#"
       const child = firstElement(root);
       return [current.kind === 'component' && child && !following(child) ? child : root];
     }
-    for (const value of [current.value, current.has_text, current.has_not_text]) {
-      if (value?.kind === 'regex') regexFor(value);
-    }
-    if (current.kind === 'css') {
-      let elements = queryAllDeep(root, current.selector, true, current.light);
-      if (current.has_text != null) {
-        elements = elements.filter(el => !skipText(el) && includesText(selectorText(el), current.has_text, false));
-      }
-      if (current.visible != null) {
-        elements = elements.filter(el => visible(el) === current.visible);
-      }
-      return elements;
-    }
+    if (current.value?.kind === 'regex') regexFor(current.value);
+    if (current.kind === 'css') return queryAllDeep(root, current.selector, true, current.light);
     if (current.kind === 'xpath') {
       return xpathAll(current.selector, root);
     }
@@ -70089,7 +70208,7 @@ const FULL_LOCATOR_END: &str = r#"
     }
     if (current.kind === 'frame') {
       const frames = frameElementsFor(current, root);
-      const frame = frames[current.frame_index || 0] || null;
+      const frame = frames[0] || null;
       if (!frame) return [];
       let frameDocument = null;
       try {
@@ -70100,20 +70219,14 @@ const FULL_LOCATOR_END: &str = r#"
       if (!frameDocument) return [];
       return checkedQuery(current.inner || { kind: 'css', selector: '*' }, frameDocument);
     }
-    if (current.kind === 'text' || current.kind === 'text_selector') {
-      const matches = textFilter({ ...current, internal: current.kind === 'text' || current.internal }, true);
+    if (current.kind === 'text_selector') {
+      const matches = textFilter(current, true);
       const elements = queryAllDeep(root, '*', true, current.light);
       if (typeOf(root) === 1) elements.unshift(root);
       return elements.filter(matches);
     }
-    if (current.kind === 'invalid_role' || current.kind === 'invalid_selector') {
-      throw new Error(String(current.message || 'Role must not be empty'));
-    }
     if (current.kind === 'role') {
-      const { name, description, expectedLevel } = data(current).roleMatchers ??= {
-        name: roleMatcher(current, 'name'), description: roleMatcher(current, 'description'),
-        expectedLevel: roleLevelValue(current),
-      };
+      const { name, description, expectedLevel } = prepared.get(current);
       return queryTrees(root, roleSelector(current.role, root), { forRole: true }).filter(el => {
         if (locatorRoleOf(el) !== current.role) return false;
         if (current.checked != null && checked(el) !== current.checked) return false;
@@ -70145,15 +70258,6 @@ const FULL_LOCATOR_END: &str = r#"
       const n = Number(current.index);
       return n === -1 ? elements.slice(-1) : elements.slice(n, n + 1);
     }
-    if (current.kind === 'placeholder') {
-      return queryAllDeep(root, '[placeholder]').filter(el => includesRawText(el.getAttribute('placeholder'), current.value, current.exact));
-    }
-    if (current.kind === 'alt') {
-      return queryAllDeep(root, '[alt]').filter(el => includesRawText(el.getAttribute('alt'), current.value, current.exact));
-    }
-    if (current.kind === 'title') {
-      return queryAllDeep(root, '[title]').filter(el => includesRawText(el.getAttribute('title'), current.value, current.exact));
-    }
     if (current.kind === 'label') {
       return queryAllDeep(root, '*').filter(el => {
         const refs = labelledBy(el);
@@ -70163,30 +70267,22 @@ const FULL_LOCATOR_END: &str = r#"
         return aria?.trim() ? includesText(aria, current.value, current.exact) : [...labelsOf(el)].some(match);
       });
     }
-    if (current.kind === 'descendant') {
-      const result = new Set();
-      for (const base of allIn(current.base, root))
-        for (const child of allIn(current.inner, base)) result.add(child);
-      return [...result];
-    }
     if (current.kind === 'filtered') {
-      const hasText = (el, m) => includesText(selectorText(el), m.kind === 'matcher' ? m.text : m, !!m.exact);
-      return (current.base ? allIn(current.base, root) : [root]).filter(el => {
-        if (typeOf(el) !== 1) return false;
-        if (current.has != null && checkedQuery(current.has, el).length === 0) return false;
-        if (current.has_not != null && checkedQuery(current.has_not, el).length > 0) return false;
-        if (current.has_text && !hasText(el, current.has_text)) return false;
-        if (current.has_not_text && hasText(el, current.has_not_text)) return false;
-        if (current.visible != null && visible(el) !== current.visible) return false;
-        return true;
-      });
+      if (typeOf(root) !== 1) return [];
+      if (current.has != null && checkedQuery(current.has, root).length === 0) return [];
+      if (current.has_not != null && checkedQuery(current.has_not, root).length > 0) return [];
+      const hasText = m => includesText(selectorText(root), m.text, m.exact);
+      if (current.has_text && !hasText(current.has_text)) return [];
+      if (current.has_not_text && hasText(current.has_not_text)) return [];
+      if (current.visible != null && visible(root) !== current.visible) return [];
+      return [root];
     }
     if (current.kind === 'and') {
-      const left = new Set(prefix || allIn(current.left, root));
+      const left = new WeakSet(prefix || [root]);
       return allIn(current.right, root).filter(el => left.has(el));
     }
     if (current.kind === 'or') {
-      return inDOMOrder([...(prefix || allIn(current.left, root)), ...allIn(current.right, root)]);
+      return inDOMOrder([...(prefix || [root]), ...allIn(current.right, root)]);
     }
     throw new Error(`Unsupported locator kind: ${current.kind}`);
   };
@@ -70194,7 +70290,7 @@ const FULL_LOCATOR_END: &str = r#"
     const selector = current.frame_selector || 'iframe,frame';
     const frames = current.frame_selector_spec ? allIn(current.frame_selector_spec, root) : queryAllDeep(root, selector);
     if (current.frame_strict && frames.length > 1) {
-      const error = new Error(`strict mode violation: locator("${selector}") resolved to ${frames.length} elements`);
+      const error = new Error(`strict mode violation: ${current.frame_display || `locator(${JSON.stringify(selector)})`} resolved to ${frames.length} elements`);
       error.name = 'StrictModeViolationError';
       throw error;
     }
@@ -70213,12 +70309,13 @@ struct LocatorTemplate {
 }
 
 fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
-    let spec = serde_json::from_str::<Value>(locator_json).ok();
+    let spec = selector::lowered(locator_json).ok();
     // One snapshot module per world, shared by CSS and complex selectors.
     let snapshot = body_uses_aria_snapshot(body);
-    let Some(mut css) = spec.as_ref().filter(|s| {
-        !snapshot && simple_css_locator_spec(s) && !body_requires_full_locator_runtime(body)
-    }) else {
+    if snapshot
+        || !spec.as_deref().is_some_and(simple_css_locator_spec)
+        || body_requires_full_locator_runtime(body)
+    {
         let mut helpers = vec![
             LOCATOR_CACHE,
             SHADOW_PIERCING_QUERY_HELPER,
@@ -70238,12 +70335,9 @@ fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
             FULL_LOCATOR_KIND
         };
         return LocatorTemplate { kind, helpers };
-    };
-
-    while let Some(base) = css.get("base") {
-        css = base;
     }
-    let visible = css.get("visible").is_some() || body.contains("visible(");
+
+    let visible = body.contains("visible(");
     let disabled = body.contains("disabledState(") || body.contains("editableState(");
     let role = disabled || body.contains("locatorRoleOf(") || body.contains("checkInfo(");
     let mut helpers = vec![LOCATOR_CACHE, SHADOW_PIERCING_QUERY_HELPER];
@@ -70407,7 +70501,13 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyWorkerCloseEventWaiter>()?;
     module.add_class::<PyServiceWorkerEventWaiter>()?;
     module.add_class::<PyBackgroundPageEventWaiter>()?;
-    module.add_function(wrap_pyfunction!(_parse_selector, module)?)?;
+    module.add_function(wrap_pyfunction!(_selector_build, module)?)?;
+    module.add_function(wrap_pyfunction!(_selector_register, module)?)?;
+    module.add_function(wrap_pyfunction!(_selector_validate, module)?)?;
+    module.add_function(wrap_pyfunction!(_selector_frames, module)?)?;
+    module.add_function(wrap_pyfunction!(_selector_render, module)?)?;
+    module.add_function(wrap_pyfunction!(_selector_description, module)?)?;
+    module.add_function(wrap_pyfunction!(_selector_simple_css, module)?)?;
     module.add_function(wrap_pyfunction!(_decode_wire_value, module)?)?;
     module.add_function(wrap_pyfunction!(_screenshot_options, module)?)?;
     module.add_function(wrap_pyfunction!(clean_evaluation_stack, module)?)?;
@@ -70431,13 +70531,6 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
         LOCATOR_TARGET_STATE_TEMPLATE,
     )?;
     module.add("_LOCATOR_ANCESTORS", LOCATOR_ANCESTORS)?;
-    module.add(
-        "_ROLE_FILTERS",
-        aria::rules::FILTER_ROLES
-            .iter()
-            .copied()
-            .collect::<HashMap<_, _>>(),
-    )?;
     // The agent transforms the same function into a standalone expression.
     module.add(
         "_ARIA_SNAPSHOT",

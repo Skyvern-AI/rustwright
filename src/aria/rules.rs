@@ -561,14 +561,14 @@ pub(crate) const NAMES: &str = r#"
   const nameInfo = (el, includeHidden = false, collect = false) => {
     const entry = data(el), key = includeHidden ? 'hiddenName' : 'name';
     if (entry[key] && (!collect || entry[key].elements)) return entry[key];
-    const walk = { includeHidden, seen: new Set(), elements: collect ? [] : undefined, derivedFromContent: false };
+    const walk = { includeHidden, seen: new WeakSet(), elements: collect ? [] : undefined, derivedFromContent: false };
     const text = tables().prohibited.includes(locatorRoleOf(el)) ? '' : flat(alternative(el, { self: true }, walk));
-    return entry[key] = { text, source: walk.source, elements: collect ? new Set(walk.elements) : undefined, derivedFromContent: walk.derivedFromContent };
+    return entry[key] = { text, source: walk.source, elements: collect ? nodeSet(walk.elements) : undefined, derivedFromContent: walk.derivedFromContent };
   };
   const accessibleName = (el, includeHidden) => nameInfo(el, includeHidden).text;
   const referencedText = (el, attr, includeHidden) => {
     const parts = idRefs(el, attr).map(ref =>
-      alternative(ref, { description: reference(ref) }, { seen: new Set(), includeHidden }));
+      alternative(ref, { description: reference(ref) }, { seen: new WeakSet(), includeHidden }));
     return attr === 'aria-errormessage' ? parts.map(flat).join(' ').trim() : flat(parts.join(' '));
   };
   const accessibleDescription = (el, includeHidden) => data(el)[includeHidden ? 'hiddenDescription' : 'description'] ??=
