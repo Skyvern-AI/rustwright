@@ -13868,7 +13868,7 @@ def test_native_assert_locator_returns_final_actual_at_deadline(page):
     assert page._core.expect_locator(locator._selector, {"kind": "count", "expected": 2}, False, 1.0) is None
     assert page._core.expect_page({"kind": "title", "expected": ""}, False, 1.0) is None
     result = page._core.expect_page({"kind": "title", "expected": "different"}, False, 1.0)
-    assert result["previews"] == []
+    assert result["previews"] == ["<html>…</html>"]
     assert json.loads(result["value"]) == ""
     for invalid in (float("inf"), float("-inf"), float("nan")):
         with pytest.raises(Error, match="Out of range float values"):
