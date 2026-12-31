@@ -58,6 +58,9 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- In Python, timeout errors from `is_enabled()` and `is_disabled()` now show
+  the method you called and the timeout you set, even when the first check
+  times out.
 - Frame navigation, reload and history traversal return `None` for a
   `data:` URL in Python. Timeout messages identify the method that timed out.
 - `networkidle` waits for pending child frame requests until they finish or
