@@ -1,16 +1,25 @@
 mod attribute;
+pub mod build;
+mod compile;
+#[cfg(feature = "python")]
+pub(crate) use compile::register;
+pub(crate) use compile::{compile, compile_at, lowered, Compiled, Fast};
 mod error;
 mod parse;
 
 use error::SelectorError;
-pub(crate) use parse::parse;
 #[cfg(feature = "python")]
-pub(crate) use parse::parse_with;
+pub(crate) use parse::description;
+#[cfg(test)]
+use parse::parse;
+pub(crate) use parse::render;
+
 use serde_json::{json, Value};
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Selector {
     frames: Vec<Vec<Part>>,
+    owners: Vec<String>,
     parts: Vec<Part>,
     capture: Option<usize>,
 }
@@ -44,7 +53,8 @@ impl Selector {
                 ));
             }
             let owner = chain(parts);
-            let mut frame = json!({"kind":"frame","frame_strict":true,"frame_selector":owner["selector"].as_str()});
+            let source = self.owners.pop().unwrap_or_default();
+            let mut frame = json!({"kind":"frame","frame_strict":true,"frame_selector":source,"frame_display":parse::render(&source)});
             frame["frame_selector_spec"] = owner;
             frame["inner"] = spec;
             spec = frame;
@@ -102,6 +112,11 @@ fn selector_grammar() {
         ("attribute", "id=x;id:light=x;data-test=x;data-testid=x;data-test-id:light=x;internal:attr=[title=x]"),
         ("test_id", r#"internal:testid=["data-pw,data-ti"="x"s]"#),
         ("role", r#"role=BUTTON;role=button[name=/[a/b]/i];role=checkbox[checked="mixed"];internal:role=tab[selected]"#),
+        ("role nth", r#"internal:role=button[description=/[\'"]/] >> nth=0;role=button[name= /['"/]>>a\/b/im] >> nth=-1"#),
+        ("attribute css", r#"internal:attr=[title=/["\]/]>>/u] >> a"#),
+        ("test_id nth", r#"internal:testid=[data-testid=/['"]/] >> nth=0"#),
+        ("role css", "role=button[disabled] >> span"),
+        ("css invalid_role", "css=#missing >> internal:role=checkbox[name=/Save/][pressed=true]"),
         ("css css", "a,b >> c;#x >> + div;#x >> :scope ~ div;css = a>>css=b"),
         ("text_selector css", r#"text=lo" >> span;"a >> b" >> i"#),
         ("css nth", "a>>nth=-1;a>>nth=;a>>nth=1.5;a>>nth=abc"),
@@ -111,6 +126,7 @@ fn selector_grammar() {
         ("css and", r#"div >> internal:and=".x""#),
         ("css or", r#"div >> internal:or="span""#),
         ("css layout", r#"a >> near="b",5;a >> left-of="b""#),
+        ("raw", r###"##;css:light=##;row];div >> ## >> nth=0;div >> internal:has="span!";div >> near="##",2"###),
         ("!Unknown engine", "foo=x;Foo=x;*=div;role:light=x"),
         ("!Only one", "*css=a >> *text=x"),
         ("!Can't query n-th", "*css=a >> nth=0;a>>nth=1>>*css=b"),
@@ -127,6 +143,10 @@ fn selector_grammar() {
         ("!must be one of", "role=checkbox[checked=True];role=button[foo]"),
     ] {
         for input in inputs.split(';') {
+            if expected == "raw" {
+                assert_eq!(render(input), input);
+                continue;
+            }
             let parsed = parse(input);
             if let Some(message) = expected.strip_prefix('!') {
                 assert!(parsed.unwrap_err().to_string().contains(message), "{input}");
@@ -266,6 +286,11 @@ fn locator_trees() {
             json!(20),
         ),
         ("role=button[name^='ab'i]", "/name_op", json!("^=")),
+        (
+            "#missing >> internal:role=checkbox[name=/Save/][pressed=true]",
+            "/steps/1/message",
+            json!(r#""pressed" attribute is only supported for roles: "button""#),
+        ),
         ("id:light=x", "/light", json!("id:light")),
         (
             "iframe >> internal:control=enter-frame >> i",
@@ -296,6 +321,16 @@ fn locator_trees() {
     ] {
         let tree = parse(input).unwrap().lower().unwrap();
         assert_eq!(tree.pointer(path), Some(&expected), "{input}");
+    }
+    for (input, kind) in [
+        ("internal:role=button >> nth=0", "nth"),
+        ("role=heading[level=2] >> nth=-1", "nth"),
+        ("role=button >> nth=1.5", "chain"),
+        ("div >> role=button >> nth=0", "chain"),
+    ] {
+        let compiled = compile(input).unwrap();
+        let tree = lowered(compiled.wire(true)).unwrap();
+        assert_eq!(tree["kind"], kind, "{input}");
     }
     let long = "button".to_owned() + &" >> :scope".repeat(199);
     let tree = parse(&long).unwrap().lower().unwrap();

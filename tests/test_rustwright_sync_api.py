@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from collections import Counter
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import urlopen
@@ -13671,8 +13672,7 @@ def test_native_assert_locator_returns_final_actual_at_deadline(page):
 
     result = json.loads(
         page._core.assert_locator(
-            json.dumps(locator._spec, separators=(",", ":")),
-            locator._index,
+            locator._selector, False,
             json.dumps({"kind": "count", "expected": 3, "negated": False}),
             50.0,
             10.0,
@@ -13897,7 +13897,7 @@ def test_expect_native_locator_timeout_classification_requires_structured_marker
                 raise RuntimeError(message)
 
         fake_page = Page(FakeCore(), _start_event_pump=False)
-        return Locator(fake_page, {"kind": "css", "selector": "#status"})
+        return Locator(fake_page, "#status")
 
     with pytest.raises(AssertionError, match="Locator expected to have count '1'"):
         expect(
@@ -14548,7 +14548,7 @@ def test_native_actionability_templates_are_core_owned_and_structured_results_ke
     fill_result = sync_api._decode_json_result(
         json.loads(
             page._core.locator_fill_apply(
-                json.dumps(fill_locator._spec), fill_locator._index, "Ada", True, False, 500
+                fill_locator._selector, True, "Ada", False, 500
             )
         )
     )
@@ -14573,8 +14573,7 @@ def test_native_actionability_templates_are_core_owned_and_structured_results_ke
     select_result = sync_api._decode_json_result(
         json.loads(
             page._core.locator_select_apply(
-                json.dumps(select_locator._spec),
-                select_locator._index,
+                select_locator._selector, True,
                 '["b"]',
                 "[]",
                 "[]",
@@ -14588,7 +14587,7 @@ def test_native_actionability_templates_are_core_owned_and_structured_results_ke
     check_result = sync_api._decode_json_result(
         json.loads(
             page._core.locator_check_apply(
-                json.dumps(check_locator._spec), check_locator._index, 500
+                check_locator._selector, True, 500
             )
         )
     )
@@ -14767,12 +14766,9 @@ def _assert_fill_uses_browser_input_pipeline(page, fill):
 
 def test_locator_fill_apply_reaches_react_value_tracker_through_browser_input(page):
     def core_fill(selector, value):
-        result = page.locator(selector)._fill_apply(
-            value,
-            strict=True,
-            forced=False,
-            timeout=500,
-        )
+        from rustwright.sync_api import _decode_json_result_json
+
+        result = _decode_json_result_json(page._core.locator_fill_apply(selector, True, value, False, 500))
         assert result["ok"] is True
 
     _assert_fill_uses_browser_input_pipeline(page, core_fill)
@@ -17565,7 +17561,7 @@ def test_locator_single_target_actions_are_strict(page):
         """
     )
 
-    with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements"):
+    with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements'):
         page.locator("button").click()
 
     assert page.evaluate("document.body.dataset.clicked || null") is None
@@ -17646,15 +17642,15 @@ def test_page_selector_helpers_default_to_first_match_and_support_strict(page):
     page.click("button")
     assert page.evaluate("document.body.dataset.clicked") == "first"
 
-    with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements"):
+    with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements'):
         page.click("button", strict=True)
 
     assert page.query_selector("button").text_content() == "First"
-    with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements"):
+    with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements'):
         page.query_selector("button", strict=True)
 
     assert page.wait_for_selector("button").text_content() == "First"
-    with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements"):
+    with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements'):
         page.wait_for_selector("button", strict=True)
 
 
@@ -17668,13 +17664,13 @@ def test_context_strict_selectors_sets_page_selector_default(browser):
         """
     )
 
-    with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements"):
+    with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements'):
         page.click("button")
 
-    with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements"):
+    with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements'):
         page.query_selector("button")
 
-    with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements"):
+    with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements'):
         page.wait_for_selector("button")
 
     page.click("button", strict=False)
@@ -17691,11 +17687,11 @@ def test_frame_selector_helpers_honor_strict_option(page):
     frame = wait_until(lambda: page.frames[1:] and page.frames[1])
 
     assert frame.query_selector("button").text_content() == "One"
-    with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements"):
+    with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements'):
         frame.query_selector("button", strict=True)
 
     assert frame.wait_for_selector("button").text_content() == "One"
-    with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements"):
+    with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements'):
         frame.wait_for_selector("button", strict=True)
 
 
@@ -17791,13 +17787,13 @@ def test_select_apply_loop_retries_transient_probe_timeout(page, monkeypatch):
     real_select_apply = Locator._select_apply
     probe = {"calls": 0, "timed_out": 0}
 
-    def flaky_select_apply(self, values, labels, indexes, *, timeout, method):
+    def flaky_select_apply(self, values, labels, indexes, *, timeout, method, **kwargs):
         probe["calls"] += 1
         if probe["timed_out"] == 0:
             probe["timed_out"] += 1
             raise TimeoutError(f"timed out after {int(timeout)} ms")
         return real_select_apply(
-            self, values, labels, indexes, timeout=timeout, method=method
+            self, values, labels, indexes, timeout=timeout, method=method, **kwargs
         )
 
     monkeypatch.setattr(Locator, "_select_apply", flaky_select_apply)
@@ -19080,7 +19076,7 @@ def test_aria_snapshot_covers_common_roles_names_and_states(page):
     assert page.locator("#late").aria_snapshot(timeout=2_000) == '- button "Late"'
 
     page.set_content("<button>One</button><button>Two</button>")
-    with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements while trying to aria snapshot"):
+    with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements while trying to aria snapshot'):
         page.locator("button").aria_snapshot(timeout=1_000)
 
     page.set_content(
@@ -20809,7 +20805,7 @@ def test_locator_filter_has_requires_same_page(browser):
         page.set_content("<div class='card'><span>One</span></div>")
         other.set_content("<span>Two</span>")
 
-        with pytest.raises(Error, match="requires locators from the same page"):
+        with pytest.raises(Error, match='Inner "has" locator must belong to the same frame'):
             page.locator(".card").filter(has=other.locator("span"))
     finally:
         other.close()
@@ -23928,7 +23924,7 @@ def test_native_keyboard_and_locator_routes_marshal_exact_core_calls():
             "_slow_mo": lambda self: None,
         },
     )()
-    locator = Locator(fake_page, {"kind": "css", "selector": "#target"})
+    locator = Locator(fake_page, "#target")
     locator._wait_for_single = lambda *args, **kwargs: None
 
     locator.type("Ada", delay=7.5, timeout=125.0)
@@ -23938,10 +23934,10 @@ def test_native_keyboard_and_locator_routes_marshal_exact_core_calls():
     keyboard.press("Enter", delay=30.0)
 
     assert core.calls[0][0] == "type_text_native"
-    assert core.calls[0][1][:-1] == ('{"kind":"css","selector":"#target"}', 0, "Ada", 7.5)
+    assert core.calls[0][1][:-1] == ("#target", True, "Ada", 7.5)
     assert 0 < core.calls[0][1][-1] <= 125.0
     assert core.calls[1][0] == "press_key_native"
-    assert core.calls[1][1][:-1] == ('{"kind":"css","selector":"#target"}', 0, "Control+A", 8.5)
+    assert core.calls[1][1][:-1] == ("#target", True, "Control+A", 8.5)
     assert 0 < core.calls[1][1][-1] <= 250.0
     assert core.calls[2:] == [
         ("keyboard_type_native", ("ab", 25.0, 10.0)),
@@ -23957,11 +23953,11 @@ def test_locator_native_input_uses_one_default_timeout_budget(action):
         def __init__(self):
             self.timeout = None
 
-        def type_text_native(self, _locator, _index, _text, _delay, timeout):
+        def type_text_native(self, _selector, _strict, _text, _delay, timeout):
             self.timeout = timeout
             time.sleep(timeout / 1000)
 
-        def press_key_native(self, _locator, _index, _key, _delay, timeout):
+        def press_key_native(self, _selector, _strict, _key, _delay, timeout):
             self.timeout = timeout
             time.sleep(timeout / 1000)
 
@@ -23978,7 +23974,7 @@ def test_locator_native_input_uses_one_default_timeout_budget(action):
 
     fake_page = FakePage()
     fake_page.set_default_timeout(200.0)
-    locator = Locator(fake_page, {"kind": "css", "selector": "#target"})
+    locator = Locator(fake_page, "#target")
     locator._wait_for_single = lambda *args, **kwargs: time.sleep(0.15)
 
     started = time.monotonic()
@@ -24046,7 +24042,7 @@ def test_native_invalid_keys_use_public_errors_for_keyboard_and_locator():
         },
     )()
     keyboard = Keyboard(fake_page)
-    locator = Locator(fake_page, {"kind": "css", "selector": "#target"})
+    locator = Locator(fake_page, "#target")
     locator._wait_for_single = lambda *args, **kwargs: None
 
     with pytest.raises(Error, match=re.escape('Keyboard.press: Unknown key: "Esc"')):
@@ -44262,13 +44258,13 @@ def test_async_locator_strictness_and_page_selector_default():
                 """
             )
 
-            with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements"):
+            with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements'):
                 await page.locator("button").click()
 
             await page.click("button")
             assert await page.evaluate("document.body.dataset.clicked") == "first"
 
-            with pytest.raises(Error, match="strict mode violation: locator resolved to 2 elements"):
+            with pytest.raises(Error, match=r'strict mode violation: locator\("button"\) resolved to 2 elements'):
                 await page.click("button", strict=True)
 
             await browser.close()
@@ -44556,9 +44552,7 @@ def test_async_page_click_and_fill_native_eligibility_matches_sync(monkeypatch):
             return lambda: None
 
     class FakeLocator:
-        _spec = {"kind": "css", "selector": "#target"}
-        _index = 0
-        _strict = False
+        _selector = "#target"
 
     sync_page = FakeSyncPage()
     page = object.__new__(async_api.AsyncPage)
@@ -44569,7 +44563,7 @@ def test_async_page_click_and_fill_native_eligibility_matches_sync(monkeypatch):
         sync_calls.append((func.__name__, args, kwargs))
 
     monkeypatch.setattr(async_api, "_native_page_hot_path_supported", lambda _page: True)
-    monkeypatch.setattr(async_api, "_native_selector_locator", lambda *args, **kwargs: FakeLocator())
+    monkeypatch.setattr(async_api, "_native_selector_locator", lambda *args, **kwargs: (FakeLocator(), SimpleNamespace(strict=False)))
     monkeypatch.setattr(async_api, "_run_sync_action", record_sync_dispatch)
 
     async def run() -> None:
@@ -44582,10 +44576,9 @@ def test_async_page_click_and_fill_native_eligibility_matches_sync(monkeypatch):
         ]
         assert sync_calls == []
         assert sync_page._core.calls[0][1] == (
-            '{"kind":"css","selector":"#target"}',
-            0,
-            1_000.0,
+            "#target",
             False,
+            1_000.0,
         )
         assert sync_page._core.calls[1][1] == (12.0, 34.0, 5.0, 6.0, 3, 4, 900.0)
         assert (sync_page.mouse._x, sync_page.mouse._y) == (12.0, 34.0)
@@ -44652,16 +44645,14 @@ def test_async_page_fill_sync_fallback_cancellation_signals_rust_token(monkeypat
             raise AssertionError("cancelled fill must not run slow_mo")
 
     class FakeLocator:
-        _spec = {"kind": "css", "selector": "#target"}
-        _index = 0
-        _strict = False
+        _selector = "#target"
 
     page = object.__new__(async_api.AsyncPage)
     page._sync = FakeSyncPage()
     fake_rustwright = type("FakeRustwright", (), {"_RustCancelToken": FakeCancelToken})
     monkeypatch.setattr(async_api, "_rustwright", fake_rustwright)
     monkeypatch.setattr(async_api, "_native_page_hot_path_supported", lambda _page: False)
-    monkeypatch.setattr(async_api, "_native_selector_locator", lambda *args, **kwargs: FakeLocator())
+    monkeypatch.setattr(async_api, "_native_selector_locator", lambda *args, **kwargs: (FakeLocator(), SimpleNamespace(strict=False)))
 
     async def run() -> None:
         fill = asyncio.create_task(page.fill("#target", "value"))
@@ -44705,16 +44696,14 @@ def test_async_page_click_preserves_sync_mouse_state_on_dispatch_failure(monkeyp
             raise AsyncTimeoutError("Page.click: timed out after 5 ms")
 
     class FakeLocator:
-        _spec = {"kind": "css", "selector": "#target"}
-        _index = 0
-        _strict = False
+        _selector = "#target"
 
     sync_page = Page(FakeCore(), _start_event_pump=False)
     sync_page._default_timeout = 1_000.0
     sync_page.mouse._x, sync_page.mouse._y, sync_page.mouse._buttons = 1.0, 2.0, 1
     sync_page.keyboard._modifiers = {"Shift"}
     page = async_api.AsyncPage(sync_page)
-    monkeypatch.setattr(async_api, "_native_selector_locator", lambda *args, **kwargs: FakeLocator())
+    monkeypatch.setattr(async_api, "_native_selector_locator", lambda *args, **kwargs: (FakeLocator(), SimpleNamespace(strict=False)))
 
     async def run() -> None:
         with pytest.raises(AsyncTimeoutError, match="Page.click: timed out after 5 ms"):

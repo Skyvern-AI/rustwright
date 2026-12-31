@@ -360,15 +360,15 @@ pub(super) async fn probe(
     }
 
     let scope = resolution.frame_scope.as_deref().unwrap_or(&Value::Null);
-    let owners = super::frame_owner_specs_for_point_translation(scope, None);
+    let owners = super::frame_owner_specs_for_point_translation(scope);
     let mut owners = owners.into_iter().rev();
     while let Some(traversed) = rect["traversed"].as_u64() {
-        let (owner, index) = owners.nth(traversed as usize).ok_or_else(|| {
+        let owner = owners.nth(traversed as usize).ok_or_else(|| {
             RwError::Message("Could not locate the main viewport for the element".into())
         })?;
         let body = format!(
             r#"
-const frame = matches.filter(node => node.tagName === 'IFRAME' || node.tagName === 'FRAME').at({index});
+const frame = matches.find(node => node.tagName === 'IFRAME' || node.tagName === 'FRAME');
 if (!frame) return null;
 if ({scroll}) frame.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
 return {PROJECT_RECT}({rect}, null, frame);

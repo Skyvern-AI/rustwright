@@ -93,7 +93,6 @@ from .sync_api import (
     _EVENT_DISPATCH_OWNER,
     _EVENT_DISPATCH_REGISTRATION,
     _EVENT_DISPATCH_SEQUENCE,
-    _json,
     _is_ignorable_close_error,
     _validate_timeout_value,
     _sync_close_wait_deadline,
@@ -137,6 +136,7 @@ from ._async_generated import (
     _AsyncJSHandleGeneratedMixin,
     _AsyncKeyboardGeneratedMixin,
     _AsyncLocatorGeneratedMixin,
+    _AsyncLocatorGetters,
     _AsyncMouseGeneratedMixin,
     _AsyncPageGeneratedMixin,
     _AsyncPlaywrightGeneratedMixin,
@@ -298,11 +298,10 @@ async def _await_native_method(method: str, awaitable: Any) -> Any:
         message = str(exc)
         if message.startswith(f"{method}:"):
             raise
-        if isinstance(exc, TimeoutError):
-            match = re.fullmatch(r"timed out after ([0-9]+(?:\.[0-9]+)?) ms", message)
-            if match:
-                error = TimeoutError(f"{method}: Timeout {match.group(1)}ms exceeded.")
-                raise _copy_wire_error_metadata(exc, error) from None
+        if getattr(exc, "_rustwright_error_kind", None) == "timeout":
+            ms = exc._rustwright_error_payload["ms"]
+            error = TimeoutError(f"{method}: Timeout {ms}ms exceeded.")
+            raise _copy_wire_error_metadata(exc, error) from None
         error_type = TargetClosedError if isinstance(exc, TargetClosedError) else type(exc)
         error = error_type(f"{method}: {message}")
         raise _copy_wire_error_metadata(exc, error) from None
@@ -313,9 +312,9 @@ async def _await_native_action(method: str, awaitable: Any) -> Any:
         return await _await_native(awaitable)
     except Error as exc:
         message = str(exc)
-        if getattr(exc, "_rustwright_error_kind", None) == "action_timeout":
+        if getattr(exc, "_rustwright_error_kind", None) in {"action_timeout", "strict", "page_crashed"}:
             raise
-        if message.startswith(("Locator.", "strict mode violation:", "Page crashed")):
+        if message.startswith("Locator."):
             raise
         if message.startswith(f"{method}:"):
             raise
@@ -1260,17 +1259,13 @@ def _wrap_async_frame(value: Any) -> Any:
             setattr(page, "_rustwright_async_frame_cache", cache)
         is_main = bool(getattr(value, "_is_main", False))
         frame_id = getattr(value, "_frame_id", None)
-        frame_spec = getattr(value, "_frame_spec", None)
-        frame_index = getattr(value, "_frame_index", None)
-        frame_selector = getattr(value, "_frame_selector", None)
+        path = getattr(value, "_path", ())
         if is_main:
             key = ("main",)
         elif frame_id:
             key = ("id", str(frame_id))
-        elif isinstance(frame_spec, dict):
-            key = ("spec", json.dumps(frame_spec, sort_keys=True, default=str, separators=(",", ":")))
-        elif frame_selector is not None or frame_index is not None:
-            key = ("selector-index", frame_selector, frame_index)
+        elif path:
+            key = ("path", path)
         else:
             key = ("named", getattr(value, "_name", ""), getattr(value, "_url", ""))
         existing = cache.get(key)
@@ -2913,7 +2908,7 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
         await _run_sync_call(self._sync.route_web_socket, url, _wrap_async_websocket_route_handler(handler, self))
 
 
-class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
+class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
     async def __aenter__(self) -> "AsyncPage":
         return self
 
@@ -3092,55 +3087,6 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
 
     def frame_locator(self, selector: str) -> "AsyncFrameLocator":
         return AsyncFrameLocator(self._sync.frame_locator(selector))
-
-    def get_by_text(self, text: str, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_text(text, exact=bool(exact) if exact is not None else False))
-
-    def get_by_role(
-        self,
-        role: str,
-        *,
-        checked: Optional[bool] = None,
-        description: Any = None,
-        disabled: Optional[bool] = None,
-        expanded: Optional[bool] = None,
-        include_hidden: Optional[bool] = None,
-        level: Optional[int] = None,
-        name: Any = None,
-        pressed: Optional[bool] = None,
-        selected: Optional[bool] = None,
-        exact: Optional[bool] = None,
-    ) -> "AsyncLocator":
-        return AsyncLocator(
-            self._sync.get_by_role(
-                role,
-                checked=checked,
-                description=description,
-                disabled=disabled,
-                expanded=expanded,
-                include_hidden=include_hidden,
-                level=level,
-                name=name,
-                pressed=pressed,
-                selected=selected,
-                exact=exact,
-            )
-        )
-
-    def get_by_test_id(self, test_id: str) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_test_id(test_id))
-
-    def get_by_placeholder(self, text: str, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_placeholder(text, exact=bool(exact) if exact is not None else False))
-
-    def get_by_label(self, text: str, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_label(text, exact=bool(exact) if exact is not None else False))
-
-    def get_by_alt_text(self, text: str, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_alt_text(text, exact=bool(exact) if exact is not None else False))
-
-    def get_by_title(self, text: str, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_title(text, exact=bool(exact) if exact is not None else False))
 
     async def pause(self) -> None:
         # The pause can wait for a long time, so it gets a thread of its own.
@@ -3351,20 +3297,18 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
             return _wrap_async_element_handle(handle)
         normalized_state = _normalize_wait_for_selector_state(state, method="Page.wait_for_selector")
         timeout_ms = _default_timeout_for_method(self._sync, timeout, method="Page.wait_for_selector")
-        locator = _native_locator(self._sync, selector, strict, method="Page.wait_for_selector")
-        attached = await _await_native_method(
+        locator, lookup = _native_locator(self._sync, selector, strict, method="Page.wait_for_selector")
+        want_handle = normalized_state in {"attached", "visible"}
+        result = await _await_native_method(
             "Page.wait_for_selector",
             self._sync._core.wait_for_selector_async(
-                _json(locator._spec),
-                locator._index,
-                normalized_state,
-                timeout_ms,
-                locator._strict,
+                locator._selector, lookup.strict, normalized_state, timeout_ms, return_handle=want_handle,
             )
         )
-        handle = None
-        if attached and normalized_state in {"attached", "visible"}:
-            handle = SyncElementHandle(locator.nth(0), handle=None)
+        if not want_handle:
+            return None
+        remote = SyncJSHandle(self._sync, json.loads(result), owner_frame=locator._owner_frame())
+        handle = SyncElementHandle(locator, handle=remote)
         return _wrap_async_element_handle(handle)
 
     async def click(
@@ -3408,14 +3352,12 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
             return
         normalized_selector = _native_normalize_selector(selector, method="Page.click")
         timeout_ms = _default_timeout_for_method(self._sync, timeout, method="Page.click")
-        locator = _native_selector_locator(self._sync, normalized_selector, strict, method="Page.click")
+        locator, lookup = _native_selector_locator(self._sync, normalized_selector, strict, method="Page.click")
         point_info = await _await_native_action(
             "Page.click",
             self._sync._core.click_actionable_wait_async(
-                _json(locator._spec),
-                locator._index,
+                locator._selector, lookup.strict,
                 timeout_ms,
-                locator._strict,
             ),
         )
         mouse = self._sync.mouse
@@ -3469,7 +3411,7 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
             missing_type_error="Frame.fill() missing 1 required positional argument: 'value'",
         )
         timeout_ms = _default_timeout_for_method(self._sync, timeout, method="Page.fill")
-        locator = _native_selector_locator(self._sync, normalized_selector, strict, method="Page.fill")
+        locator, lookup = _native_selector_locator(self._sync, normalized_selector, strict, method="Page.fill")
         if sync_fallback:
             # Cancelling an executor Future does not stop its running sync call. Carry
             # cancellation into Rust so the fill future—and its guard owner—is dropped.
@@ -3484,10 +3426,8 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
                     "Page.fill",
                     _run_sync_call(
                         self._sync._core.locator_fill_actionable,
-                        _json(locator._spec),
-                        locator._index,
+                        locator._selector, lookup.strict,
                         normalized_value,
-                        bool(locator._strict),
                         bool(force),
                         "fill",
                         timeout_ms,
@@ -3503,11 +3443,9 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         await _await_native_action(
             "Page.fill",
             self._sync._core.fill_actionable_async(
-                _json(locator._spec),
-                locator._index,
+                locator._selector, lookup.strict,
                 normalized_value,
                 timeout_ms,
-                locator._strict,
             ),
         )
 
@@ -3521,22 +3459,19 @@ class AsyncPage(_AsyncPageGeneratedMixin, _AsyncWrapper):
         if not _native_page_hot_path_supported(self._sync):
             return await _run_sync_call(self._sync.inner_text, selector, strict=strict, timeout=timeout)
         timeout_ms = _default_timeout_for_method(self._sync, timeout, method="Page.inner_text")
-        locator = _native_locator(self._sync, selector, strict, method="Page.inner_text")
+        locator, lookup = _native_locator(self._sync, selector, strict, method="Page.inner_text")
         await _await_native_method(
             "Page.inner_text",
             self._sync._core.wait_for_selector_async(
-                _json(locator._spec),
-                locator._index,
+                locator._selector, lookup.strict,
                 "attached",
                 timeout_ms,
-                locator._strict,
             )
         )
         return await _await_native_method(
             "Page.inner_text",
             self._sync._core.inner_text_async(
-                _json(locator._spec),
-                locator._index,
+                locator._selector, lookup.strict,
                 timeout_ms,
             )
         )
@@ -3857,7 +3792,7 @@ class AsyncJSHandle(_AsyncJSHandleGeneratedMixin, _AsyncWrapper, _AsyncEvaluateH
         return _wrap_async_element_handle(handle)
 
 
-class AsyncFrame(_AsyncFrameGeneratedMixin, _AsyncWrapper):
+class AsyncFrame(_AsyncLocatorGetters, _AsyncFrameGeneratedMixin, _AsyncWrapper):
     @property
     def name(self) -> str:
         return self._sync.name
@@ -3903,55 +3838,6 @@ class AsyncFrame(_AsyncFrameGeneratedMixin, _AsyncWrapper):
     def frame_locator(self, selector: str) -> "AsyncFrameLocator":
         return AsyncFrameLocator(self._sync.frame_locator(selector))
 
-    def get_by_text(self, text: str, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_text(text, exact=bool(exact) if exact is not None else False))
-
-    def get_by_role(
-        self,
-        role: str,
-        *,
-        checked: Optional[bool] = None,
-        description: Any = None,
-        disabled: Optional[bool] = None,
-        expanded: Optional[bool] = None,
-        include_hidden: Optional[bool] = None,
-        level: Optional[int] = None,
-        name: Any = None,
-        pressed: Optional[bool] = None,
-        selected: Optional[bool] = None,
-        exact: Optional[bool] = None,
-    ) -> "AsyncLocator":
-        return AsyncLocator(
-            self._sync.get_by_role(
-                role,
-                checked=checked,
-                description=description,
-                disabled=disabled,
-                expanded=expanded,
-                include_hidden=include_hidden,
-                level=level,
-                name=name,
-                pressed=pressed,
-                selected=selected,
-                exact=exact,
-            )
-        )
-
-    def get_by_test_id(self, test_id: str) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_test_id(test_id))
-
-    def get_by_placeholder(self, text: str, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_placeholder(text, exact=bool(exact) if exact is not None else False))
-
-    def get_by_label(self, text: str, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_label(text, exact=bool(exact) if exact is not None else False))
-
-    def get_by_alt_text(self, text: str, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_alt_text(text, exact=bool(exact) if exact is not None else False))
-
-    def get_by_title(self, text: str, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_title(text, exact=bool(exact) if exact is not None else False))
-
     async def wait_for_load_state(self, state: Optional[str] = None, *, timeout: Optional[float] = None) -> None:
         await _await_document(await _start_document_wait(self._sync, "state", state, timeout))
 
@@ -3974,7 +3860,14 @@ class AsyncFrame(_AsyncFrameGeneratedMixin, _AsyncWrapper):
         )
 
 
-class AsyncFrameLocator(_AsyncWrapper):
+class AsyncFrameLocator(_AsyncLocatorGetters, _AsyncWrapper):
+    @property
+    def _impl_obj(self) -> Any:
+        return self._sync
+
+    def __repr__(self) -> str:
+        return repr(self._sync)
+
     def nth(self, index: Any) -> "AsyncFrameLocator":
         return AsyncFrameLocator(self._sync.nth(index))
 
@@ -4013,57 +3906,15 @@ class AsyncFrameLocator(_AsyncWrapper):
     def owner(self) -> "AsyncLocator":
         return AsyncLocator(self._sync.owner)
 
-    def get_by_text(self, text: Any, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_text(text, exact=bool(exact) if exact is not None else False))
 
-    def get_by_role(
-        self,
-        role: str,
-        *,
-        checked: Optional[bool] = None,
-        description: Any = None,
-        disabled: Optional[bool] = None,
-        expanded: Optional[bool] = None,
-        include_hidden: Optional[bool] = None,
-        level: Optional[int] = None,
-        name: Any = None,
-        pressed: Optional[bool] = None,
-        selected: Optional[bool] = None,
-        exact: Optional[bool] = None,
-    ) -> "AsyncLocator":
-        return AsyncLocator(
-            self._sync.get_by_role(
-                role,
-                checked=checked,
-                description=description,
-                disabled=disabled,
-                expanded=expanded,
-                include_hidden=include_hidden,
-                level=level,
-                name=name,
-                pressed=pressed,
-                selected=selected,
-                exact=exact,
-            )
-        )
+class AsyncLocator(_AsyncLocatorGetters, _AsyncLocatorGeneratedMixin, _AsyncWrapper):
+    @property
+    def _impl_obj(self) -> Any:
+        return self._sync
 
-    def get_by_test_id(self, test_id: str) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_test_id(test_id))
+    def __repr__(self) -> str:
+        return repr(self._sync)
 
-    def get_by_placeholder(self, text: Any, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_placeholder(text, exact=bool(exact) if exact is not None else False))
-
-    def get_by_label(self, text: Any, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_label(text, exact=bool(exact) if exact is not None else False))
-
-    def get_by_alt_text(self, text: Any, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_alt_text(text, exact=bool(exact) if exact is not None else False))
-
-    def get_by_title(self, text: Any, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_title(text, exact=bool(exact) if exact is not None else False))
-
-
-class AsyncLocator(_AsyncLocatorGeneratedMixin, _AsyncWrapper):
     @property
     def page(self) -> AsyncPage:
         return _wrap_async_page(self._sync.page)
@@ -4146,55 +3997,6 @@ class AsyncLocator(_AsyncLocatorGeneratedMixin, _AsyncWrapper):
                 has_not=sync_has_not,
             )
         )
-
-    def get_by_text(self, text: Any, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_text(text, exact=bool(exact)))
-
-    def get_by_role(
-        self,
-        role: str,
-        *,
-        checked: Optional[bool] = None,
-        description: Any = None,
-        disabled: Optional[bool] = None,
-        expanded: Optional[bool] = None,
-        include_hidden: Optional[bool] = None,
-        level: Optional[int] = None,
-        name: Any = None,
-        pressed: Optional[bool] = None,
-        selected: Optional[bool] = None,
-        exact: Optional[bool] = None,
-    ) -> "AsyncLocator":
-        return AsyncLocator(
-            self._sync.get_by_role(
-                role,
-                checked=checked,
-                description=description,
-                disabled=disabled,
-                expanded=expanded,
-                include_hidden=include_hidden,
-                level=level,
-                name=name,
-                pressed=pressed,
-                selected=selected,
-                exact=exact,
-            )
-        )
-
-    def get_by_test_id(self, test_id: str) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_test_id(test_id))
-
-    def get_by_placeholder(self, text: Any, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_placeholder(text, exact=bool(exact)))
-
-    def get_by_label(self, text: Any, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_label(text, exact=bool(exact)))
-
-    def get_by_alt_text(self, text: Any, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_alt_text(text, exact=bool(exact)))
-
-    def get_by_title(self, text: Any, *, exact: Optional[bool] = None) -> "AsyncLocator":
-        return AsyncLocator(self._sync.get_by_title(text, exact=bool(exact)))
 
     async def drag_to(
         self,

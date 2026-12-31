@@ -12,11 +12,11 @@ REQUIRED_PAGE_METHODS = {
 
 REQUIRED_WAIT_FOR_SELECTOR_PARAMETERS = [
     "self",
-    "locator_json",
-    "index",
+    "selector",
+    "strict",
     "state",
     "timeout_ms",
-    "strict",
+    "frame",
 ]
 
 

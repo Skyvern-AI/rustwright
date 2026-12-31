@@ -677,10 +677,26 @@ def hand_method_count() -> int:
     return sum(len(methods) for methods in HAND_METHODS.values())
 
 
+def _locator_getters(methods: dict[str, ast.FunctionDef]) -> str:
+    # Getters construct locators synchronously in both APIs.
+    rendered = ["class _AsyncLocatorGetters:"]
+    for method in methods.values():
+        if not method.name.startswith("get_by_"):
+            continue
+        args = method.args
+        forwarded = [arg.arg for arg in args.args[1:]]
+        forwarded.extend(f"{arg.arg}={arg.arg}" for arg in args.kwonlyargs)
+        call = f"self._sync.{method.name}({', '.join(forwarded)})"
+        rendered.append(f"    def {method.name}({ast.unparse(args)}) -> 'AsyncLocator':")
+        rendered.append(f"        return _generated_call_async_api('AsyncLocator', {call})")
+        rendered.append("")
+    return "\n".join(rendered).rstrip()
+
+
 def generate_async_api(sync_source: str) -> str:
     tree = ast.parse(sync_source)
     methods_by_class = _class_methods(tree)
-    sections: list[str] = []
+    sections = [_locator_getters(methods_by_class["_LocatorGetters"])]
     metadata: list[tuple[str, str, str]] = []
 
     for async_class, method_names in GENERATED_METHODS.items():

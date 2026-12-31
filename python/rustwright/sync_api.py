@@ -80,7 +80,6 @@ def __dir__() -> list[str]:
 
 
 _TEST_ID_ATTRIBUTE = "data-testid"
-_CUSTOM_SELECTOR_ENGINES: dict[str, str] = {}
 _DOWNLOADS_NOT_ACCEPTED = "Pass 'accept_downloads=True' when you are creating your browser context."
 _MISSING = object()
 _UNSET = object()
@@ -960,6 +959,12 @@ def _decode_wire_error(message: str) -> Optional[Error]:
     if message.startswith(_JAVASCRIPT_WIRE_MARKER):
         marker = _JAVASCRIPT_WIRE_MARKER
         marker_kind = "javascript"
+    elif message.startswith("__rustwright_selector__:"):
+        marker = "__rustwright_selector__:"
+        marker_kind = "selector"
+    elif message.startswith("__rustwright_strict__:"):
+        marker = "__rustwright_strict__:"
+        marker_kind = "strict"
     elif message.startswith(_FAILURE_WIRE_MARKER):
         marker = _FAILURE_WIRE_MARKER
         marker_kind = "failure"
@@ -988,7 +993,7 @@ def _decode_wire_error(message: str) -> Optional[Error]:
     if not isinstance(payload, dict):
         return None
 
-    if marker_kind == "javascript":
+    if marker_kind in {"javascript", "selector", "strict"}:
         if set(payload) != {"message"} or type(payload["message"]) is not str:
             return None
         message = payload["message"]
@@ -1209,7 +1214,7 @@ def _call_with_method_prefix(method: Optional[str], fn, *args, **kwargs):
             message = message.removeprefix(f"Locator.{method.split('.')[-1]}: ")
         if javascript:
             error_type = Error
-        elif isinstance(exc, TargetClosedError) or _is_target_closed_message(message):
+        elif isinstance(exc, TargetClosedError):
             error_type = TargetClosedError
         elif isinstance(exc, UnknownOutcomeError):
             error_type = UnknownOutcomeError
@@ -1633,151 +1638,26 @@ def _raise_first_route_handler_error(method: str, registrations: Iterable["_Rout
             _raise_route_handler_error(method, exc)
 
 
-def _role_selector_parse_error(role: Any) -> Optional[str]:
-    text = str(role)
-    if text == "":
-        return "InvalidSelectorError: Error while parsing selector `` - selector cannot be empty"
-    if text == "[]":
-        return 'InvalidSelectorError: Error while parsing selector `[]` - unexpected symbol "]" at position 1 during parsing property path'
-    if text.startswith("["):
-        return "Error: Role must not be empty"
-    for index, char in enumerate(text):
-        if char.isalnum() or char in {"_", "-"}:
-            continue
-        if char.isspace():
-            next_index = index + 1
-            while next_index < len(text) and text[next_index].isspace():
-                next_index += 1
-            symbol = text[next_index] if next_index < len(text) else char
-            return (
-                f'InvalidSelectorError: Error while parsing selector `{text}` - '
-                f'unexpected symbol "{symbol}" at position {next_index}'
-            )
-        return (
-            f'InvalidSelectorError: Error while parsing selector `{text}` - '
-            f'unexpected symbol "{char}" at position {index}'
-        )
-    return None
+def _build_selector(operation: str, base: str = "", **arguments: Any) -> str:
+    return _rustwright._selector_build(operation, base, _json(arguments))
 
 
-def _invalid_role_message(message: str) -> Dict[str, Any]:
-    return {"kind": "invalid_selector", "message": f"Error: {message}"}
+def _frame_at(index: int) -> str:
+    return _build_selector("nth", "iframe,frame", value=str(index))
 
 
-def _role_attribute_unsupported(role: Any, attr: str) -> Optional[str]:
-    roles = _rustwright._ROLE_FILTERS.get(attr)
-    if roles and str(role).lower() not in roles.split():
-        supported = ", ".join(f'"{name}"' for name in roles.split())
-        return f'"{attr}" attribute is only supported for roles: {supported}'
-    return None
+@dataclass(frozen=True)
+class _Lookup:
+    method: Optional[str] = None
+    strict: bool = True
 
 
-class _UnknownEngine(Exception):
-    pass
-
-
-@functools.lru_cache(maxsize=256)
-def _cached_selector_spec(selector: str, generation: int) -> Dict[str, Any]:
-    if not selector.isascii() and re.search(r"[\ud800-\udfff]", selector):
-        return {"kind": "invalid_selector", "message": "Selector contains an unpaired Unicode surrogate"}
-    spec = json.loads(_rustwright._parse_selector(selector, _CUSTOM_SELECTOR_ENGINES))
-    if spec["kind"] == "invalid_selector" and spec["message"].startswith("Unknown engine "):
-        raise _UnknownEngine(spec["message"])
-    return spec
-
-
-def _selector_spec(selector: str) -> Dict[str, Any]:
-    if not isinstance(selector, str):
-        return {"kind": "invalid_selector_argument", "type": _playwright_type_name(selector)}
-    selector = str(selector)
-    # Registration only adds engines. A miss from an older generation cannot replace a new entry.
-    generation = len(_CUSTOM_SELECTOR_ENGINES)
-    try:
-        if len(selector) > 4096:
-            return _cached_selector_spec.__wrapped__(selector, generation)
-        spec = _cached_selector_spec(selector, generation)
-    except _UnknownEngine as exc:
-        return {"kind": "invalid_selector", "message": str(exc), "retry": selector, "generation": generation}
-    return spec.copy() if spec["kind"] == "css" else copy.deepcopy(spec)
-
-
-def _non_strict_frames(spec: Dict[str, Any]) -> Dict[str, Any]:
-    if spec.get("kind") in {"css", "chain"}:
-        return spec
-    result = dict(spec)
-    if result.get("frame_strict"):
-        result["frame_strict"] = False
-    for key in ("base", "inner", "left", "right", "frame_selector_spec"):
-        if isinstance(result.get(key), dict):
-            result[key] = _non_strict_frames(result[key])
-    return result
-
-
-def _invalid_selector_argument_type(spec: Any) -> Optional[str]:
-    if not isinstance(spec, dict):
-        return None
-    if spec.get("kind") == "invalid_selector_argument":
-        return str(spec.get("type") or "object")
-    for key in ("base", "inner", "has", "has_not"):
-        invalid = _invalid_selector_argument_type(spec.get(key))
-        if invalid is not None:
-            return invalid
-    return None
-
-
-def _detached_frame_selector_spec(inner: Dict[str, Any]) -> Dict[str, Any]:
-    return {"kind": "detached_frame", "inner": inner}
-
-
-def _selector_error(spec: Any) -> Optional[str]:
-    if not isinstance(spec, dict):
-        return None
-    if "retry" in spec and spec["generation"] != len(_CUSTOM_SELECTOR_ENGINES):
-        resolved = _selector_spec(spec["retry"])
-        spec.clear()
-        spec.update(resolved)
-    if spec.get("kind") == "invalid_selector":
-        return spec["message"]
-    if spec.get("kind") == "detached_frame":
-        return "Frame was detached"
-    for key in ("base", "inner", "has", "has_not", "left", "right", "selector", "frame_selector_spec"):
-        message = _selector_error(spec.get(key))
-        if message is not None:
-            return message
-    if spec.get("kind") == "nth" and spec.get("base", {}).get("capture"):
-        return "Can't query n-th element in a request with the capture."
-    if spec.get("kind") == "frame" and spec.get("frame_selector_spec", {}).get("capture"):
-        return "Can not capture the selector before diving into the frame. Only use * after the last frame has been selected"
-    return None
-
-
-def _within_spec(base: Dict[str, Any], inner: Dict[str, Any]) -> Dict[str, Any]:
-    if inner.get("kind") in ("nth", "filtered") and "base" not in inner:
-        return {**inner, "base": base}
-    return {"kind": "descendant", "base": base, "inner": inner}
+_LOCATOR_CALL = _Lookup()
+_COLLECTION_CALL = _Lookup(strict=False)
 
 
 def _json(value: Dict[str, Any]) -> str:
     return json.dumps(value, separators=(",", ":"))
-
-
-
-
-def _normalize_nth_index(index: Any) -> Any:
-    if isinstance(index, bool) or index is None:
-        return "NaN"
-    if isinstance(index, (int, float)):
-        if isinstance(index, float) and not math.isfinite(index):
-            return "NaN"
-        return int(index)
-    if isinstance(index, str):
-        if index == "":
-            return 0
-        try:
-            return int(float(index))
-        except ValueError:
-            return index
-    return "NaN"
 
 
 def _decode_wire_leaf(tag: str, payload: Any) -> Any:
@@ -1856,67 +1736,30 @@ def _apply_locator_options(locator: "Locator", options: Dict[str, Any]) -> "Loca
     return locator.filter(has=has, has_not=has_not, has_text=has_text, has_not_text=has_not_text)
 
 
-def _relative_filter_locator_spec(base: Dict[str, Any], locator: "Locator") -> Dict[str, Any]:
-    return _strip_matching_frame_scope(base, locator._spec)
-
-
-def _strip_matching_frame_scope(base: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
-    base_scope = _selector_frame_scope_key(base)
-    if base_scope is None:
-        return spec
-    return _strip_frame_scope_by_key(base_scope, spec)
-
-
-def _strip_frame_scope_by_key(
-    scope: tuple[tuple[str, str, int], ...],
-    spec: Dict[str, Any],
-) -> Dict[str, Any]:
-    if spec.get("kind") == "frame":
-        if _selector_frame_scope_key(spec) == scope and isinstance(spec.get("inner"), dict):
-            inner = spec["inner"]
-            while isinstance(inner, dict) and inner.get("kind") == "frame" and isinstance(inner.get("inner"), dict):
-                inner = inner["inner"]
-            return inner
-        return spec
-    updated: Optional[Dict[str, Any]] = None
-    for key in ("base", "has", "has_not", "left", "right", "selector", "inner"):
-        value = spec.get(key)
-        if isinstance(value, dict):
-            stripped = _strip_frame_scope_by_key(scope, value)
-            if stripped is not value:
-                if updated is None:
-                    updated = dict(spec)
-                updated[key] = stripped
-    return spec if updated is None else updated
-
-
-def _regex_flags(flags: int) -> str:
-    result = ""
-    if flags & re.IGNORECASE:
-        result += "i"
-    if flags & re.MULTILINE:
-        result += "m"
-    if flags & re.DOTALL:
-        result += "s"
-    return result
+def _regex_source_flags(value: Pattern[str]) -> tuple[str, str]:
+    if not isinstance(value.pattern, str):
+        raise Error("Only str patterns are supported.")
+    if value.flags & ~int(re.I | re.M | re.S | re.U):
+        raise Error("Unexpected re.Pattern flag, only MULTILINE, IGNORECASE and DOTALL are supported.")
+    for token in re.finditer(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|\(\?P[<=]|\(\?#|\(\?[aiLmsux]+\)|\{,[0-9]*\}", value.pattern):
+        syntax = token.group()
+        if syntax.startswith(("(", "{")) or syntax in (r"\A", r"\Z", r"\z"):
+            raise Error(f"Unsupported re.Pattern syntax {syntax!r}: Playwright uses JavaScript regular expressions.")
+    flags = "".join(letter for flag, letter in ((re.I, "i"), (re.S, "s"), (re.M, "m")) if value.flags & flag)
+    return value.pattern, flags
 
 
 def _text_matcher(value: Any) -> Any:
-    if hasattr(value, "pattern") and hasattr(value, "flags"):
-        return {
-            "kind": "regex",
-            "pattern": str(value.pattern),
-            "flags": _regex_flags(int(value.flags)),
-        }
+    if isinstance(value, re.Pattern):
+        source, flags = _regex_source_flags(value)
+        return {"kind": "regex", "pattern": source, "flags": flags}
     if not isinstance(value, str):
         return {"kind": "regex", "pattern": "(?!)", "flags": ""}
     return str(value)
 
 
 def _attribute_text_matcher(value: Any) -> Any:
-    if hasattr(value, "pattern") and hasattr(value, "flags"):
-        return _text_matcher(value)
-    if not isinstance(value, str):
+    if not isinstance(value, (str, re.Pattern)):
         getattr(value, "replace")
     return _text_matcher(value)
 
@@ -2104,7 +1947,6 @@ _LOCATOR_ACTION_METHODS = {
     "check": "Locator.check",
     "click": "Locator.click",
     "dispatch event": "Locator.dispatch_event",
-    "double click": "Locator.dblclick",
     "drag": "Locator.drag_to",
     "drag target": "Locator.drag_to",
     "evaluate": "Locator.evaluate",
@@ -2523,10 +2365,6 @@ def _url_origin(value: str) -> str:
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
 
-def _selector_literal(selector: str) -> str:
-    return json.dumps(selector)
-
-
 def _string_headers(headers: Any) -> dict[str, str]:
     if not isinstance(headers, dict):
         return {}
@@ -2708,57 +2546,6 @@ def _clock_ticks_ms(value: Any, *, method: str) -> int:
         hours, minutes, seconds = values
         return ((hours * 60 + minutes) * 60 + seconds) * 1000
     raise Error(f"{method}: Clock only understands numbers, 'mm:ss' and 'hh:mm:ss'")
-
-
-def _role_spec(
-    role: str,
-    *,
-    name: Any = None,
-    exact: bool = False,
-    **options: Any,
-) -> Dict[str, Any]:
-    name_matcher = None if name is None else _attribute_text_matcher(name)
-    role_error = _role_selector_parse_error(role)
-    if role_error is not None:
-        return {"kind": "invalid_selector", "message": role_error}
-    spec: Dict[str, Any] = {
-        "kind": "role",
-        "role": str(role).lower(),
-        "name": name_matcher,
-        "exact": exact,
-    }
-    if options.get("description") is not None:
-        spec["description"] = _attribute_text_matcher(options["description"])
-    for option_name in ("checked", "disabled", "selected", "expanded", "pressed"):
-        if option_name in options and options[option_name] is not None:
-            unsupported = _role_attribute_unsupported(role, option_name)
-            if unsupported is not None:
-                return _invalid_role_message(unsupported)
-            value = options[option_name]
-            spec[option_name] = "mixed" if option_name in ("checked", "pressed") and value == "mixed" else bool(value)
-    include_hidden = _option_value(options, "include_hidden", "includeHidden")
-    if include_hidden is not None:
-        spec["include_hidden"] = bool(include_hidden)
-    level = options.get("level")
-    if level is not None:
-        unsupported = _role_attribute_unsupported(role, "level")
-        if unsupported is not None:
-            return _invalid_role_message(unsupported)
-        if isinstance(level, dict) and level.get("kind") == "invalid_role_level":
-            spec["level"] = level
-        elif isinstance(level, (list, dict)):
-            symbol = "[" if isinstance(level, list) else "{"
-            spec["level"] = _invalid_role_level(role, symbol, value=level)
-        else:
-            spec["level"] = level
-    return spec
-
-
-def _invalid_role_level(role: Any, symbol: str, *, value: Any = None, selector: Optional[str] = None) -> dict[str, Any]:
-    if selector is None:
-        level_text = json.dumps(value, separators=(",", ":"))
-        selector = f"{role}[level={level_text}]"
-    return {"kind": "invalid_role_level", "symbol": symbol, "selector": selector}
 
 
 _EVENT_DISPATCH_SEQUENCE: contextvars.ContextVar[
@@ -3162,192 +2949,6 @@ class WebError(_EventEmitter):
     @property
     def page(self) -> Optional["Page"]:
         return self._page
-
-
-def _frame_spec_with_inner(frame_spec: Dict[str, Any], inner: Dict[str, Any]) -> Dict[str, Any]:
-    spec = dict(frame_spec)
-    existing_inner = spec.get("inner")
-    if isinstance(existing_inner, dict) and existing_inner.get("kind") == "frame":
-        spec["inner"] = _frame_spec_with_inner(existing_inner, inner)
-    else:
-        spec["inner"] = inner
-    return spec
-
-
-def _frame_owner_locator(page: "Page", frame_spec: Dict[str, Any]) -> "Locator":
-    selector_spec = frame_spec.get("frame_selector_spec")
-    if isinstance(selector_spec, dict):
-        return Locator(page, selector_spec)
-    selector = str(frame_spec.get("frame_selector") or "iframe,frame")
-    return page.locator(selector)
-
-
-def _frame_selector_spec(frame_spec: Dict[str, Any]) -> Dict[str, Any]:
-    selector_spec = frame_spec.get("frame_selector_spec")
-    if isinstance(selector_spec, dict):
-        return selector_spec
-    return _selector_spec(str(frame_spec.get("frame_selector") or "iframe,frame"))
-
-
-def _frame_spec_deepest_nth(frame_spec: Dict[str, Any], index: Any) -> Dict[str, Any]:
-    spec = dict(frame_spec)
-    inner = spec.get("inner")
-    if isinstance(inner, dict) and inner.get("kind") == "frame":
-        spec["inner"] = _frame_spec_deepest_nth(inner, index)
-        return spec
-    spec["frame_selector_spec"] = {"kind": "nth", "base": _frame_selector_spec(spec), "index": _normalize_nth_index(index)}
-    spec["frame_index"] = 0
-    spec["frame_strict"] = False
-    return spec
-
-
-def _unwrap_nth_selector_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
-    current = spec
-    while current.get("kind") == "nth" and isinstance(current.get("base"), dict):
-        current = current["base"]
-    return current
-
-
-def _selector_spec_contains_frame(value: Any) -> bool:
-    if isinstance(value, dict):
-        if value.get("kind") == "frame":
-            return True
-        return any(_selector_spec_contains_frame(child) for child in value.values())
-    if isinstance(value, list):
-        return any(_selector_spec_contains_frame(child) for child in value)
-    return False
-
-
-def _selector_frame_scope_key(value: Any) -> Optional[tuple[tuple[str, str, int], ...]]:
-    if not isinstance(value, dict):
-        return None
-    kind = value.get("kind")
-    if kind == "frame":
-        key = (
-            str(value.get("frame_selector") or "iframe,frame"),
-            json.dumps(_frame_selector_spec(value), sort_keys=True),
-            int(value.get("frame_index") or 0),
-        )
-        inner_scope = _selector_frame_scope_key(value.get("inner"))
-        return (key,) if inner_scope is None else (key, *inner_scope)
-    if kind in {"descendant", "filtered", "nth"}:
-        return _selector_frame_scope_key(value.get("base"))
-    if kind in {"and", "or"}:
-        left = _selector_frame_scope_key(value.get("left"))
-        return left if left == _selector_frame_scope_key(value.get("right")) else None
-    return None
-
-
-def _selector_spec_has_frame_in_composite(value: Any) -> bool:
-    if isinstance(value, dict):
-        if value.get("kind") == "filtered":
-            base_scope = _selector_frame_scope_key(value.get("base"))
-            for key in ("has", "has_not"):
-                child = value.get(key)
-                if _selector_spec_contains_frame(child) and _selector_frame_scope_key(child) != base_scope:
-                    return True
-        if value.get("kind") in {"and", "or"}:
-            left = value.get("left")
-            right = value.get("right")
-            if _selector_spec_contains_frame(left) or _selector_spec_contains_frame(right):
-                left_scope = _selector_frame_scope_key(left)
-                right_scope = _selector_frame_scope_key(right)
-                if left_scope is None or left_scope != right_scope:
-                    return True
-        return any(_selector_spec_has_frame_in_composite(child) for child in value.values())
-    if isinstance(value, list):
-        return any(_selector_spec_has_frame_in_composite(child) for child in value)
-    return False
-
-
-def _leading_frame_spec(spec: Any) -> Optional[Dict[str, Any]]:
-    if not isinstance(spec, dict):
-        return None
-    current = _unwrap_nth_selector_spec(spec)
-    if current.get("kind") == "frame":
-        return current
-    if current.get("kind") in {"descendant", "filtered"}:
-        return _leading_frame_spec(current.get("base"))
-    if current.get("kind") in {"and", "or"}:
-        # Selector validation requires both operands to share a frame.
-        return _leading_frame_spec(current.get("left"))
-    return None
-
-
-def _frame_scope_spec_from_element_spec(spec: Any) -> Optional[Dict[str, Any]]:
-    frame = _leading_frame_spec(spec)
-    if frame is None:
-        return None
-    inner = _frame_scope_spec_from_element_spec(frame.get("inner"))
-    return {**frame, "inner": inner or {"kind": "css", "selector": "*"}}
-
-
-def _content_frame_spec_from_element_locator(
-    locator: "Locator",
-    *,
-    canonical_frame_index: Optional[int] = None,
-) -> Optional[Dict[str, Any]]:
-    spec = _unwrap_nth_selector_spec(locator._spec)
-    target: Optional[Dict[str, Any]] = None
-    owner_scope: Optional[Dict[str, Any]] = None
-    frame_index = locator._index if canonical_frame_index is None or canonical_frame_index < 0 else canonical_frame_index
-    if spec.get("kind") == "css":
-        target = {
-            "kind": "frame",
-            "frame_selector": "iframe,frame",
-            "frame_index": frame_index,
-            "inner": {"kind": "css", "selector": "*"},
-        }
-    elif spec.get("kind") == "frame":
-        inner = spec.get("inner")
-        if isinstance(inner, dict) and inner.get("kind") == "css":
-            owner_scope = _frame_scope_spec_from_element_spec(spec)
-            target = {
-                "kind": "frame",
-                "frame_selector": "iframe,frame",
-                "frame_index": frame_index,
-                "inner": {"kind": "css", "selector": "*"},
-            }
-    if target is None:
-        return None
-    return target if owner_scope is None else _frame_spec_with_inner(owner_scope, target)
-
-
-def _parent_frame_spec_from_frame_spec(frame_spec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    if not isinstance(frame_spec, dict) or frame_spec.get("kind") != "frame":
-        return None
-    inner = frame_spec.get("inner")
-    if not isinstance(inner, dict) or inner.get("kind") != "frame":
-        return None
-    parent = dict(frame_spec)
-    parent["inner"] = _parent_frame_spec_from_frame_spec(inner) or {"kind": "css", "selector": "*"}
-    return parent
-
-
-def _frame_owner_specs_for_point_translation(
-    spec: Any,
-    parent_scope: Optional[Dict[str, Any]] = None,
-) -> list[tuple[Dict[str, Any], int]]:
-    current = _leading_frame_spec(spec)
-    if current is None:
-        return []
-
-    owner_spec = _frame_selector_spec(current)
-    if "light" in owner_spec or "steps" in owner_spec:
-        owner_spec = {"kind": "scoped", "inner": owner_spec}
-    if parent_scope is not None:
-        owner_spec = _frame_spec_with_inner(parent_scope, owner_spec)
-    owner_index = int(current.get("frame_index") or 0)
-
-    current_scope = dict(current)
-    current_scope["inner"] = {"kind": "css", "selector": "*"}
-    full_scope = current_scope if parent_scope is None else _frame_spec_with_inner(parent_scope, current_scope)
-
-    result = [(owner_spec, owner_index)]
-    inner = current.get("inner")
-    if isinstance(inner, dict):
-        result.extend(_frame_owner_specs_for_point_translation(inner, full_scope))
-    return result
 
 
 def _binding_install_script(
@@ -10399,13 +10000,9 @@ PlaywrightContextManager = _SyncPlaywrightContextManager
 
 
 class Selectors(_EventEmitter):
-    def __init__(self):
-        self._test_id_attribute = _TEST_ID_ATTRIBUTE
-
     def set_test_id_attribute(self, attribute_name: str) -> None:
         global _TEST_ID_ATTRIBUTE
         _TEST_ID_ATTRIBUTE = str(attribute_name)
-        self._test_id_attribute = attribute_name
 
     def register(
         self,
@@ -10420,19 +10017,17 @@ class Selectors(_EventEmitter):
             raise Error("Selectors.register: Selector engine name may only contain [a-zA-Z0-9_] characters")
         if engine_name in {"css", "xpath", "text", "id", "data-testid", "data-test-id", "data-test", "role", "nth", "visible"}:
             raise Error(f'Selectors.register: "{engine_name}" is a predefined selector engine')
-        if engine_name in _CUSTOM_SELECTOR_ENGINES:
-            raise Error(f'Selectors.register: "{engine_name}" selector engine has been already registered')
         if script is not None and not isinstance(script, str):
             raise Error(
                 "Selectors.register: selectorEngine.source: "
                 f"expected string, got {_playwright_type_name(script)}"
             )
-        _CUSTOM_SELECTOR_ENGINES[engine_name] = _read_script(
+        source = _read_script(
             script=script,
             path=str(path) if path is not None else None,
             missing_message="Either source or path should be specified",
         )
-        _cached_selector_spec.cache_clear()
+        _call(_rustwright._selector_register, engine_name, source)
 
 
 _cdp_owners = threading.RLock()
@@ -10657,12 +10252,7 @@ class Accessibility:
             if not isinstance(root, ElementHandle):
                 raise Error("Accessibility.snapshot: root: expected ElementHandle")
             root._ensure_not_disposed("accessibility.snapshot")
-            handle = root._handle
-            object_id = getattr(handle, "_object_id", None) if handle is not None else None
-            if not object_id:
-                live_locator = root._live_locator("accessibility.snapshot")
-                handle = live_locator.evaluate_handle("(node) => node") if live_locator is not None else None
-                object_id = getattr(handle, "_object_id", None) if handle is not None else None
+            object_id = root._handle._object_id
             if not object_id:
                 raise Error("Accessibility.snapshot: root is not attached to the DOM")
             payload = session.send(
@@ -13668,14 +13258,66 @@ class BrowserContext:
         _listen_for_targets(self, "serviceworker", waiter, self._wait_for_service_worker_event)
 
 
-class Frame(_EventEmitter):
+class _LocatorGetters:
+    def _get_by(self, selector: str) -> "Locator":
+        # A getter on an existing frame needs no attachment probe.
+        if isinstance(self, Frame):
+            return Locator(self, selector)
+        return self.locator(selector)
+
+    def get_by_text(self, text: Any, *, exact: bool = False) -> "Locator":
+        return self._get_by(_build_selector("text", value=_text_matcher(text), exact=exact))
+
+    def get_by_label(self, text: Any, *, exact: bool = False) -> "Locator":
+        return self._get_by(_build_selector("label", value=_text_matcher(text), exact=exact))
+
+    def get_by_test_id(self, test_id: Any) -> "Locator":
+        return self._get_by(_build_selector("test_id", value=_attribute_text_matcher(test_id), attribute=_TEST_ID_ATTRIBUTE))
+
+    def get_by_placeholder(self, text: Any, *, exact: bool = False) -> "Locator":
+        return self._get_by(_build_selector("placeholder", value=_attribute_text_matcher(text), exact=exact))
+
+    def get_by_alt_text(self, text: Any, *, exact: bool = False) -> "Locator":
+        return self._get_by(_build_selector("alt_text", value=_attribute_text_matcher(text), exact=exact))
+
+    def get_by_title(self, text: Any, *, exact: bool = False) -> "Locator":
+        return self._get_by(_build_selector("title", value=_attribute_text_matcher(text), exact=exact))
+
+    def get_by_role(
+        self,
+        role: str,
+        *,
+        checked: Optional[bool] = None,
+        disabled: Optional[bool] = None,
+        expanded: Optional[bool] = None,
+        include_hidden: Optional[bool] = None,
+        level: Optional[int] = None,
+        name: Any = None,
+        pressed: Optional[bool] = None,
+        selected: Optional[bool] = None,
+        exact: Optional[bool] = None,
+        description: Any = None,
+    ) -> "Locator":
+        if isinstance(level, float) and not math.isfinite(level):
+            level = json.dumps(level)
+        return self._get_by(_build_selector(
+            "role", value=str(role), checked=checked, disabled=disabled, expanded=expanded,
+            include_hidden=include_hidden, level=level, pressed=pressed, selected=selected,
+            name=None if name is None else _attribute_text_matcher(name),
+            description=None if description is None else _attribute_text_matcher(description),
+            exact=bool(exact),
+        ))
+
+
+class Frame(_LocatorGetters, _EventEmitter):
+    def __repr__(self) -> str:
+        return f"<Frame name={self.name} url={self.url!r}>"
+
     def __init__(
         self,
         page: "Page",
         *,
-        frame_selector: Optional[str] = None,
-        frame_index: Optional[int] = None,
-        frame_spec: Optional[Dict[str, Any]] = None,
+        path: tuple[str, ...] = (),
         name: str = "",
         url: str = "",
         is_main: bool = False,
@@ -13683,9 +13325,7 @@ class Frame(_EventEmitter):
         detached: bool = False,
     ):
         self._page = page
-        self._frame_selector = frame_selector
-        self._frame_index = frame_index
-        self._frame_spec = frame_spec
+        self._path = path
         self._name = name
         self._url = url
         self._is_main = is_main
@@ -13696,18 +13336,36 @@ class Frame(_EventEmitter):
         self._bound_parent: Optional["Frame"] = None
         self._child_frame_cache: list["Frame"] = []
 
+    @property
+    def _locator_path(self) -> tuple[str, ...]:
+        if self._detached:
+            raise Error("Frame was detached")
+        if self._is_main or self._path:
+            return self._path
+        # An attachment event can precede enumeration of the frame's owner.
+        if self._frame_id:
+            for frame in self._page.frames:
+                if frame._frame_id == self._frame_id and frame._path and not frame._detached:
+                    self._path = frame._path
+                    self._bound_parent = frame._bound_parent
+                    return self._path
+        self._mark_detached()
+        raise Error("Frame was detached")
+
+    def _same_live_frame(self, other: "Frame") -> bool:
+        return self is other or (
+            self._page is other._page and not self._detached and not other._detached
+            and self._frame_id is not None and self._frame_id == other._frame_id
+        )
+
     def _remember_child_frame(self, frame: "Frame") -> None:
-        frame._bound_parent = frame.parent_frame
+        frame._bound_parent = self
         if all(existing is not frame for existing in self._child_frame_cache):
             self._child_frame_cache.append(frame)
 
     def _mark_detached(self) -> None:
         if self._detached:
             return
-        # A new frame can take the position of the parent later. A frame that
-        # the page never listed keeps the parent that its position gives now.
-        if self._bound_parent is None:
-            self._bound_parent = self.parent_frame
         self._detached = True
         for child in list(self._child_frame_cache):
             child._mark_detached()
@@ -13727,7 +13385,7 @@ class Frame(_EventEmitter):
             if entry is not None:
                 self._url = str(entry.get("url") or self._url)
                 return self._url
-        if self._frame_spec is None and self._frame_selector is None and self._frame_index is None:
+        if not self._path:
             try:
                 self._url = str(self.evaluate("() => location.href"))
             except Error:
@@ -13757,14 +13415,11 @@ class Frame(_EventEmitter):
 
     @property
     def parent_frame(self) -> Optional["Frame"]:
-        if self._is_main:
-            return None
-        if self._detached and self._bound_parent is not None:
-            return self._bound_parent
-        parent_spec = _parent_frame_spec_from_frame_spec(self._frame_spec)
-        if parent_spec is None:
-            return self._page.main_frame
-        return self._page._frame_from_spec(parent_spec)
+        if not self._is_main and not self._detached and self._bound_parent is None and self._frame_id:
+            entry = self._page._cdp_frame_entry_for_id(self._frame_id)
+            if entry and entry.get("parentId"):
+                self._bound_parent = self._page._known_frame_for_id(str(entry["parentId"]), None)
+        return self._bound_parent
 
     @property
     def child_frames(self) -> list["Frame"]:
@@ -13779,34 +13434,19 @@ class Frame(_EventEmitter):
         children = []
         for entry in self._child_frame_entries():
             frame_index = int(entry.get("frame_index") or 0)
-            frame = self._page._frame_from_spec(
-                self._wrap_spec(
-                    {
-                        "kind": "frame",
-                        "frame_selector": "iframe,frame",
-                        "frame_index": frame_index,
-                        "inner": {"kind": "css", "selector": "*"},
-                    }
-                ),
-                live=True,
-            )
+            frame = self._page._frame_from_path((*self._path, _frame_at(frame_index)), live=True)
             frame._name = str(entry.get("name") or "")
             frame._url = str(entry.get("url") or "")
             frame_id = entry.get("id")
             if frame_id:
                 frame._frame_id = str(frame_id)
-            frame._bound_parent = frame.parent_frame
+            frame._bound_parent = self
             children.append(frame)
         self._child_frame_cache = children
         return children
 
     def _child_frame_entries(self) -> list[dict[str, Any]]:
-        if self._detached or (
-            not self._is_main
-            and self._frame_spec is None
-            and self._frame_selector is None
-            and self._frame_index is None
-        ):
+        if self._detached or (not self._is_main and not self._path):
             return []
         parent_frame_id = self._frame_id
         if self._is_main and parent_frame_id is None:
@@ -13865,38 +13505,6 @@ class Frame(_EventEmitter):
                     entry["name"] = str(cdp_frame.get("name") or "")
         return entries if isinstance(entries, list) else []
 
-    def _resolve_owner_chain(self) -> None:
-        # Listing live frames can run page script. Defer it until a locator needs a path.
-        if (
-            self._is_main or self._detached or not self._frame_id or self._frame_spec is not None
-            or self._frame_selector is not None or self._frame_index is not None
-        ):
-            return
-        live = self._page._frame_for_id(self._frame_id)
-        # The event lookup falls back to the main frame if the id has disappeared.
-        if live._is_main or live._detached or live._frame_id != self._frame_id or live._frame_spec is None:
-            self._mark_detached()
-            return
-        self._frame_spec = live._frame_spec
-        self._frame_selector = live._frame_selector
-        self._frame_index = live._frame_index
-        self._bound_parent = live._bound_parent
-
-    def _wrap_spec(self, spec: Dict[str, Any]) -> Dict[str, Any]:
-        if self._is_main:
-            return spec
-        self._resolve_owner_chain()
-        if self._detached:
-            return _detached_frame_selector_spec(spec)
-        if self._frame_spec is not None:
-            return _frame_spec_with_inner(self._frame_spec, spec)
-        payload: Dict[str, Any] = {"kind": "frame", "inner": spec}
-        if self._frame_selector is not None:
-            payload["frame_selector"] = self._frame_selector
-        if self._frame_index is not None:
-            payload["frame_index"] = self._frame_index
-        return payload
-
     def locator(
         self,
         selector: str,
@@ -13906,93 +13514,30 @@ class Frame(_EventEmitter):
         has: Optional["Locator"] = None,
         has_not: Optional["Locator"] = None,
     ) -> "Locator":
-        spec = self._wrap_spec(_selector_spec(selector))
-        if not self._is_main and self.is_detached():
-            spec = _detached_frame_selector_spec(spec)
+        if not self._is_main:
+            self.is_detached()
         return _apply_locator_options(
-            Locator(self._page, spec),
+            Locator(self, selector),
             {"has_text": has_text, "has_not_text": has_not_text, "has": has, "has_not": has_not},
         )
 
-    def _selector_locator(self, selector: str, options: Optional[dict[str, Any]] = None) -> "Locator":
+    def _selector_locator(self, selector: str, options: Optional[dict[str, Any]] = None) -> tuple[Locator, _Lookup]:
         locator = self.locator(selector)
         return locator._for_lookup("Frame", options)
 
     def frame_locator(self, selector: str) -> "FrameLocator":
-        frame_spec = {
-            "kind": "frame",
-            "frame_selector": selector,
-            "frame_selector_spec": _selector_spec(selector),
-            "frame_index": 0,
-            "frame_strict": True,
-            "inner": {"kind": "css", "selector": "*"},
-        }
-        scope = self._wrap_spec(frame_spec)
-        if not self._is_main and self._frame_id:
-            scope["origin_frame_id"] = self._frame_id
-        return FrameLocator(self._page, scope)
-
-    def get_by_text(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self._page, self._wrap_spec({"kind": "text", "text": _text_matcher(text), "exact": exact}))
-
-    def get_by_role(
-        self,
-        role: str,
-        *,
-        checked: Optional[bool] = None,
-        description: Any = None,
-        disabled: Optional[bool] = None,
-        expanded: Optional[bool] = None,
-        include_hidden: Optional[bool] = None,
-        level: Optional[int] = None,
-        name: Any = None,
-        pressed: Optional[bool] = None,
-        selected: Optional[bool] = None,
-        exact: Optional[bool] = None,
-    ) -> "Locator":
-        return Locator(
-            self._page,
-            self._wrap_spec(
-                _role_spec(
-                    role,
-                    name=name,
-                    exact=bool(exact) if exact is not None else False,
-                    checked=checked,
-                    description=description,
-                    disabled=disabled,
-                    expanded=expanded,
-                    include_hidden=include_hidden,
-                    level=level,
-                    pressed=pressed,
-                    selected=selected,
-                )
-            ),
-        )
-
-    def get_by_test_id(self, test_id: str) -> "Locator":
-        return Locator(self._page, self._wrap_spec({"kind": "test_id", "value": _attribute_text_matcher(test_id), "attribute": _TEST_ID_ATTRIBUTE}))
-
-    def get_by_placeholder(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self._page, self._wrap_spec({"kind": "placeholder", "value": _attribute_text_matcher(text), "exact": exact}))
-
-    def get_by_label(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self._page, self._wrap_spec({"kind": "label", "value": _text_matcher(text), "exact": exact}))
-
-    def get_by_alt_text(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self._page, self._wrap_spec({"kind": "alt", "value": _attribute_text_matcher(text), "exact": exact}))
-
-    def get_by_title(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self._page, self._wrap_spec({"kind": "title", "value": _attribute_text_matcher(text), "exact": exact}))
+        return FrameLocator(self, selector)
 
     def query_selector(self, selector: str, *, strict: Optional[bool] = None) -> Optional["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="Frame.query_selector")
-        locator = self._selector_locator(selector, {"strict": strict})
-        locator._ensure_single("query_selector")
-        return _element_handle_from_locator(locator.nth(0)) if locator.count() > 0 else None
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._ensure_single("query_selector", lookup=lookup)
+        return _element_handle_from_locator(locator, lookup=lookup) if locator.count() > 0 else None
 
     def query_selector_all(self, selector: str) -> list["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="Frame.query_selector_all")
-        return self._selector_locator(selector, {"strict": False}).element_handles()
+        locator, _ = self._selector_locator(selector, {"strict": False})
+        return locator.element_handles()
 
     def wait_for_selector(
         self,
@@ -14005,22 +13550,20 @@ class Frame(_EventEmitter):
         selector = _normalize_selector_option(selector, method="Frame.wait_for_selector")
         state = _normalize_wait_for_selector_state(state, method="Frame.wait_for_selector")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.wait_for_selector")
-        locator = self._selector_locator(selector, {"strict": strict})
-        locator._validate_selector("Frame.wait_for_selector")
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
         attached = _call_wait_with_playwright_timeout(
             "Frame.wait_for_selector",
             self._page._core.wait_for_selector,
-            _json(locator._spec),
-            locator._index,
+            locator._selector, lookup.strict,
             state,
             timeout,
-            locator._strict,
+            **locator._frame_args(),
         )
         if attached and state in {"attached", "visible"}:
-            locator._ensure_single("wait_for_selector")
+            locator._ensure_single("wait_for_selector", lookup=lookup)
         if state in {"hidden", "detached"}:
             return None
-        return _element_handle_from_locator(locator.nth(0)) if attached else None
+        return _element_handle_from_locator(locator, lookup=lookup) if attached else None
 
     def evaluate(self, expression: str, arg: Any = None) -> Any:
         if self._is_main:
@@ -14039,10 +13582,12 @@ class Frame(_EventEmitter):
 
     def eval_on_selector(self, selector: str, expression: str, arg: Any = None, *, strict: Optional[bool] = None) -> Any:
         selector = _normalize_selector_option(selector, method="Frame.eval_on_selector")
-        return self._selector_locator(selector, {"strict": strict})._evaluate_with_method(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._evaluate_with_method(
             expression,
             arg,
             method="Frame.eval_on_selector", lookup_selector=selector,
+            lookup=lookup,
         )
 
     def eval_on_selector_all(self, selector: str, expression: str, arg: Any = None) -> Any:
@@ -14065,14 +13610,15 @@ class Frame(_EventEmitter):
         selector = _normalize_selector_option(selector, method="Frame.dispatch_event")
         type = _normalize_required_string_argument(type, method="Frame.dispatch_event", name="type")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.dispatch_event")
-        self._selector_locator(selector, {"strict": strict}).dispatch_event(type, event_init, timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._dispatch_event(type, event_init, timeout=timeout, lookup=lookup)
 
     def content(self, *, include_shadow: Optional[bool] = None) -> str:
         """Return the frame HTML, optionally including open shadow roots as templates."""
         shadow = _normalize_action_boolean(include_shadow, method="Frame.content", name="include_shadow")
         if self._detached:
             raise Error("Frame.content: Frame was detached")
-        path = None if self._is_main or self._frame_id else _json(self._wrap_spec(_selector_spec(":root")))
+        path = None if self._is_main or self._frame_id else self._locator_path
         return _call_with_method_prefix(
             "Frame.content", self._page._core.content, bool(shadow),
             None if self._is_main else self._frame_id, path,
@@ -14350,7 +13896,8 @@ class Frame(_EventEmitter):
             missing_type_error="Frame._click() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._click_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._click_impl(
             "Frame.click",
             modifiers=modifiers,
             position=position,
@@ -14361,6 +13908,7 @@ class Frame(_EventEmitter):
             force=force,
             no_wait_after=no_wait_after,
             trial=trial,
+            lookup=lookup,
         )
 
     def dblclick(
@@ -14386,7 +13934,8 @@ class Frame(_EventEmitter):
         trial = _normalize_action_boolean(trial, method=method, name="trial")
         selector = _normalize_selector_option(selector, method=method)
         timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._dblclick_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._dblclick_impl(
             "Frame.dblclick",
             modifiers=modifiers,
             position=position,
@@ -14396,6 +13945,7 @@ class Frame(_EventEmitter):
             force=force,
             no_wait_after=no_wait_after,
             trial=trial,
+            lookup=lookup,
         )
 
     def fill(
@@ -14420,11 +13970,13 @@ class Frame(_EventEmitter):
             missing_type_error="Frame._fill() missing 1 required positional argument: 'value'",
         )
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.fill")
-        self._selector_locator(selector, {"strict": strict}).fill(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._fill_impl(
             value,
             timeout=timeout,
             no_wait_after=no_wait_after,
             force=force,
+            lookup=lookup,
         )
 
     def type(
@@ -14440,11 +13992,13 @@ class Frame(_EventEmitter):
         selector = _normalize_selector_option(selector, method="Frame.type")
         text = _normalize_required_string_argument(text, method="Frame.type", name="text")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.type")
-        self._selector_locator(selector, {"strict": strict}).type(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._type(
             text,
             delay=delay,
             timeout=timeout,
             no_wait_after=no_wait_after,
+            lookup=lookup,
         )
 
     def press(
@@ -14462,11 +14016,13 @@ class Frame(_EventEmitter):
         selector = _normalize_selector_option(selector, method=method)
         key = _normalize_required_string_argument(key, method=method, name="key")
         timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict}).press(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._press(
             key,
             delay=delay,
             timeout=timeout,
             no_wait_after=no_wait_after,
+            lookup=lookup,
         )
 
     def hover(
@@ -14488,7 +14044,8 @@ class Frame(_EventEmitter):
         trial = _normalize_action_boolean(trial, method=method, name="trial")
         selector = _normalize_selector_option(selector, method=method)
         timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._hover_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._hover_impl(
             "Frame.hover",
             modifiers=modifiers,
             position=position,
@@ -14496,6 +14053,7 @@ class Frame(_EventEmitter):
             no_wait_after=no_wait_after,
             force=force,
             trial=trial,
+            lookup=lookup,
         )
 
     def tap(
@@ -14517,7 +14075,8 @@ class Frame(_EventEmitter):
         trial = _normalize_action_boolean(trial, method=method, name="trial")
         selector = _normalize_selector_option(selector, method=method)
         timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._tap_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._tap_impl(
             "Frame.tap",
             modifiers=modifiers,
             position=position,
@@ -14525,12 +14084,14 @@ class Frame(_EventEmitter):
             force=force,
             no_wait_after=no_wait_after,
             trial=trial,
+            lookup=lookup,
         )
 
     def focus(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> None:
         selector = _normalize_selector_option(selector, method="Frame.focus")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.focus")
-        self._selector_locator(selector, {"strict": strict}).focus(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._focus_impl(timeout=timeout, lookup=lookup)
 
     def check(
         self,
@@ -14549,13 +14110,15 @@ class Frame(_EventEmitter):
         trial = _normalize_action_boolean(trial, method=method, name="trial")
         selector = _normalize_selector_option(selector, method=method)
         timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._check_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._check_impl(
             "Frame.check",
             position=position,
             timeout=timeout,
             force=force,
             no_wait_after=no_wait_after,
             trial=trial,
+            lookup=lookup,
         )
 
     def uncheck(
@@ -14575,13 +14138,15 @@ class Frame(_EventEmitter):
         trial = _normalize_action_boolean(trial, method=method, name="trial")
         selector = _normalize_selector_option(selector, method=method)
         timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._uncheck_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._uncheck_impl(
             "Frame.uncheck",
             position=position,
             timeout=timeout,
             force=force,
             no_wait_after=no_wait_after,
             trial=trial,
+            lookup=lookup,
         )
 
     def set_checked(
@@ -14602,7 +14167,8 @@ class Frame(_EventEmitter):
         trial = _normalize_action_boolean(trial, method=method, name="trial")
         selector = _normalize_selector_option(selector, method=method)
         timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._set_checked_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._set_checked_impl(
             "Frame.set_checked",
             checked,
             position=position,
@@ -14610,6 +14176,7 @@ class Frame(_EventEmitter):
             force=force,
             no_wait_after=no_wait_after,
             trial=trial,
+            lookup=lookup,
         )
 
     def select_option(
@@ -14626,7 +14193,8 @@ class Frame(_EventEmitter):
         force: Optional[bool] = None,
     ) -> Any:
         selector = _normalize_selector_option(selector, method="Frame.select_option")
-        return self._selector_locator(selector, {"strict": strict})._select_option_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._select_option_impl(
             "Frame.select_option",
             value,
             index=index,
@@ -14635,6 +14203,7 @@ class Frame(_EventEmitter):
             timeout=timeout,
             no_wait_after=no_wait_after,
             force=force,
+            lookup=lookup,
         )
 
     def set_input_files(
@@ -14648,11 +14217,13 @@ class Frame(_EventEmitter):
     ) -> None:
         selector = _normalize_selector_option(selector, method="Frame.set_input_files")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.set_input_files")
-        self._selector_locator(selector, {"strict": strict})._set_input_files_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._set_input_files_impl(
             "Frame.set_input_files",
             files,
             timeout=timeout,
             no_wait_after=no_wait_after,
+            lookup=lookup,
         )
 
     def drag_and_drop(
@@ -14679,9 +14250,11 @@ class Frame(_EventEmitter):
         target = _normalize_required_string_argument(target, method=method, name="target")
         timeout = _default_timeout_for_method(self._page, timeout, method=method)
         locator_options = {"strict": strict}
-        self._selector_locator(source, locator_options)._drag_to_impl(
+        locator, lookup = self._selector_locator(source, locator_options)
+        target_locator, _ = self._selector_locator(target, locator_options)
+        locator._drag_to_impl(
             "Frame.drag_and_drop",
-            self._selector_locator(target, locator_options),
+            target_locator,
             source_position=source_position,
             target_position=target_position,
             force=force,
@@ -14689,6 +14262,7 @@ class Frame(_EventEmitter):
             timeout=timeout,
             trial=trial,
             steps=steps,
+            lookup=lookup,
         )
 
     def text_content(
@@ -14700,7 +14274,8 @@ class Frame(_EventEmitter):
     ) -> Optional[str]:
         selector = _normalize_selector_option(selector, method="Frame.text_content")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.text_content")
-        return self._selector_locator(selector, {"strict": strict}).text_content(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._text_content(timeout=timeout, lookup=lookup)
 
     def inner_text(
         self,
@@ -14711,7 +14286,8 @@ class Frame(_EventEmitter):
     ) -> Optional[str]:
         selector = _normalize_selector_option(selector, method="Frame.inner_text")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.inner_text")
-        return self._selector_locator(selector, {"strict": strict}).inner_text(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._inner_text(timeout=timeout, lookup=lookup)
 
     def inner_html(
         self,
@@ -14722,7 +14298,8 @@ class Frame(_EventEmitter):
     ) -> Optional[str]:
         selector = _normalize_selector_option(selector, method="Frame.inner_html")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.inner_html")
-        return self._selector_locator(selector, {"strict": strict}).inner_html(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._inner_html(timeout=timeout, lookup=lookup)
 
     def get_attribute(
         self,
@@ -14735,50 +14312,57 @@ class Frame(_EventEmitter):
         selector = _normalize_selector_option(selector, method="Frame.get_attribute")
         name = _normalize_required_string_argument(name, method="Frame.get_attribute", name="name")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.get_attribute")
-        return self._selector_locator(selector, {"strict": strict}).get_attribute(name, timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._get_attribute(name, timeout=timeout, lookup=lookup)
 
     def input_value(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> str:
         selector = _normalize_selector_option(selector, method="Frame.input_value")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.input_value")
-        return self._selector_locator(selector, {"strict": strict}).input_value(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._input_value(timeout=timeout, lookup=lookup)
 
     def is_visible(self, selector: str, *, strict: Optional[bool] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Frame.is_visible")
-        return self._selector_locator(selector, {"strict": strict}).is_visible()
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._is_visible(lookup=lookup)
 
     def is_hidden(self, selector: str, *, strict: Optional[bool] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Frame.is_hidden")
-        return self._selector_locator(selector, {"strict": strict}).is_hidden()
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return not locator._is_visible(lookup=lookup)
 
     def is_enabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Frame.is_enabled")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.is_enabled")
-        return self._selector_locator(selector, {"strict": strict})._is_enabled_with_method("Frame.is_enabled", timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._is_enabled_with_method("Frame.is_enabled", timeout=timeout, lookup=lookup)
 
     def is_disabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Frame.is_disabled")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.is_disabled")
-        return not self._selector_locator(selector, {"strict": strict})._is_enabled_with_method("Frame.is_disabled", timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return not locator._is_enabled_with_method("Frame.is_disabled", timeout=timeout, lookup=lookup)
 
     def is_checked(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Frame.is_checked")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.is_checked")
-        return self._selector_locator(selector, {"strict": strict})._is_checked_with_method("Frame.is_checked", timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._is_checked_with_method("Frame.is_checked", timeout=timeout, lookup=lookup)
 
     def is_editable(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Frame.is_editable")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.is_editable")
-        return self._selector_locator(selector, {"strict": strict})._is_editable_with_method("Frame.is_editable", timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._is_editable_with_method("Frame.is_editable", timeout=timeout, lookup=lookup)
 
     def frame_element(self) -> ElementHandle:
         if self._is_main:
             raise Error("main frame does not have a frame element")
-        self._resolve_owner_chain()
         if self.is_detached():
             raise Error("Frame.frame_element: Frame has been detached.")
-        selector = self._frame_selector or "iframe,frame"
+        selector = self._locator_path[-1]
         parent = self.parent_frame or self._page.main_frame
-        return _element_handle_from_locator(parent.locator(selector).nth(self._frame_index or 0))
+        return _element_handle_from_locator(parent.locator(selector))
 
     def is_detached(self) -> bool:
         if self._detached:
@@ -14788,13 +14372,12 @@ class Frame(_EventEmitter):
         if self._frame_id and self._page._cdp_frame_entry_for_id(self._frame_id) is None:
             self._mark_detached()
             return True
-        selector = self._frame_selector or "iframe,frame"
+        selector = self._locator_path[-1]
         parent = self.parent_frame or self._page.main_frame
         if parent._detached:
             self._mark_detached()
             return True
-        spec = parent._wrap_spec(_selector_spec(selector))
-        locator = Locator(parent._page, spec).nth(self._frame_index or 0)._without_strict()
+        locator = Locator(parent, selector)
         try:
             count_timeout = max(float(getattr(parent._page, "_default_timeout", 30_000.0)), _FRAME_DETACH_CHECK_TIMEOUT_MS)
             missing = (
@@ -14802,8 +14385,8 @@ class Frame(_EventEmitter):
                     _call_with_method_prefix(
                         "Locator.count",
                         parent._page._core.count,
-                        _json(locator._spec),
-                        count_timeout,
+                        locator._selector, False, count_timeout,
+                        **locator._frame_args(),
                     )
                 )
                 == 0
@@ -14829,13 +14412,20 @@ class Frame(_EventEmitter):
         return _NavigationContextManager(self, url, wait_until, timeout)
 
 
-class FrameLocator(_EventEmitter):
-    def __init__(self, page: "Page", frame_spec: Dict[str, Any]):
-        self._page = page
-        self._frame_spec = frame_spec
+class FrameLocator(_LocatorGetters, _EventEmitter):
+    def __init__(self, frame_or_page: "Frame | Page", frame_selector: str):
+        self._frame = getattr(frame_or_page, "_main_frame", frame_or_page)
+        self._frame_selector = frame_selector
+
+    @property
+    def _impl_obj(self) -> "FrameLocator":
+        return self
+
+    def __repr__(self) -> str:
+        return f"<FrameLocator frame={self._frame!r} selector={self._frame_selector!r}>"
 
     def nth(self, index: Any) -> "FrameLocator":
-        return FrameLocator(self._page, _frame_spec_deepest_nth(self._frame_spec, index))
+        return FrameLocator(self._frame, _build_selector("nth", self._frame_selector, value=str(index)))
 
     @property
     def first(self) -> "FrameLocator":
@@ -14855,97 +14445,21 @@ class FrameLocator(_EventEmitter):
         has_not: Optional["Locator"] = None,
     ) -> "Locator":
         if isinstance(selector_or_locator, Locator):
-            if selector_or_locator._page is not self._page:
-                raise Error("FrameLocator.locator() requires locators from the same page")
-            inner = selector_or_locator._spec
+            selector = selector_or_locator._relative_to(self._frame)
         else:
-            inner = _selector_spec(str(selector_or_locator))
+            selector = str(selector_or_locator)
         return _apply_locator_options(
-            Locator(self._page, _frame_spec_with_inner(self._frame_spec, inner)),
-            {
-                "has_text": has_text,
-                "has_not_text": has_not_text,
-                "has": has,
-                "has_not": has_not,
-            },
+            Locator(self._frame, _build_selector("frame", self._frame_selector, value=selector)),
+            {"has_text": has_text, "has_not_text": has_not_text, "has": has, "has_not": has_not},
         )
 
     def frame_locator(self, selector: str) -> "FrameLocator":
-        frame_spec = {
-            "kind": "frame",
-            "frame_selector": selector,
-            "frame_selector_spec": _selector_spec(selector),
-            "frame_index": 0,
-            "frame_strict": True,
-            "inner": {"kind": "css", "selector": "*"},
-        }
-        return FrameLocator(self._page, _frame_spec_with_inner(self._frame_spec, frame_spec))
+        return FrameLocator(self._frame, _build_selector("frame", self._frame_selector, value=selector))
 
     @property
     def owner(self) -> "Locator":
-        locator = _frame_owner_locator(self._page, self._frame_spec)
-        if self._frame_spec.get("frame_strict"):
-            return locator
-        return locator.nth(int(self._frame_spec.get("frame_index") or 0))
+        return Locator(self._frame, self._frame_selector)
 
-    def get_by_text(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self._page, _frame_spec_with_inner(self._frame_spec, {"kind": "text", "text": _text_matcher(text), "exact": exact}))
-
-    def get_by_role(
-        self,
-        role: str,
-        *,
-        checked: Optional[bool] = None,
-        description: Any = None,
-        disabled: Optional[bool] = None,
-        expanded: Optional[bool] = None,
-        include_hidden: Optional[bool] = None,
-        level: Optional[int] = None,
-        name: Any = None,
-        pressed: Optional[bool] = None,
-        selected: Optional[bool] = None,
-        exact: Optional[bool] = None,
-    ) -> "Locator":
-        return Locator(
-            self._page,
-            _frame_spec_with_inner(
-                self._frame_spec,
-                _role_spec(
-                    role,
-                    name=name,
-                    exact=bool(exact) if exact is not None else False,
-                    checked=checked,
-                    description=description,
-                    disabled=disabled,
-                    expanded=expanded,
-                    include_hidden=include_hidden,
-                    level=level,
-                    pressed=pressed,
-                    selected=selected,
-                ),
-            ),
-        )
-
-    def get_by_test_id(self, test_id: str) -> "Locator":
-        return Locator(
-            self._page,
-            _frame_spec_with_inner(
-                self._frame_spec,
-                {"kind": "test_id", "value": _attribute_text_matcher(test_id), "attribute": _TEST_ID_ATTRIBUTE},
-            ),
-        )
-
-    def get_by_placeholder(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self._page, _frame_spec_with_inner(self._frame_spec, {"kind": "placeholder", "value": _attribute_text_matcher(text), "exact": exact}))
-
-    def get_by_label(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self._page, _frame_spec_with_inner(self._frame_spec, {"kind": "label", "value": _text_matcher(text), "exact": exact}))
-
-    def get_by_alt_text(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self._page, _frame_spec_with_inner(self._frame_spec, {"kind": "alt", "value": _attribute_text_matcher(text), "exact": exact}))
-
-    def get_by_title(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self._page, _frame_spec_with_inner(self._frame_spec, {"kind": "title", "value": _attribute_text_matcher(text), "exact": exact}))
 
 _PAGE_OBSERVATION_EVENTS = {
     "request",
@@ -14963,7 +14477,7 @@ _PAGE_OBSERVATION_EVENTS = {
 }
 
 
-class Page(_CDPSessionOwner):
+class Page(_LocatorGetters, _CDPSessionOwner):
     def __init__(
         self,
         core: Any,
@@ -15009,8 +14523,9 @@ class Page(_CDPSessionOwner):
         self._context_pageload_lock = threading.Lock()
         self._context_pageload_pending = False
         self._main_frame = Frame(self, name="", url="", is_main=True)
-        self._frame_object_cache: dict[str, Frame] = {}
+        self._frame_object_cache: dict[tuple[str, ...], Frame] = {}
         self._frame_event_cache: dict[str, Frame] = {}
+        self._recent_detachments: dict[str, Frame] = {}
         self._network_history_lock = threading.RLock()
         self._request_log: list[Request] = []
         self._request_log_sequences: list[int] = []
@@ -15236,11 +14751,12 @@ class Page(_CDPSessionOwner):
     def main_frame(self) -> Frame:
         return self._main_frame
 
-    def _frame_from_spec(
-        self, frame_spec: Dict[str, Any], *, live: bool = False, frame_id: Optional[str] = None,
+    def _frame_from_path(
+        self, path: tuple[str, ...], *, live: bool = False, frame_id: Optional[str] = None,
     ) -> Frame:
-        key = json.dumps(frame_spec, sort_keys=True, separators=(",", ":"))
-        frame = self._frame_object_cache.get(key)
+        if not path:
+            return self.main_frame
+        frame = self._frame_object_cache.get(path)
         # A detached object stays detached. `live` says that the page has a
         # frame at this position now. That frame is a different frame, so it
         # gets an object of its own.
@@ -15249,19 +14765,8 @@ class Page(_CDPSessionOwner):
             or (live and frame._detached)
             or (frame_id is not None and frame._frame_id not in (None, frame_id))
         ):
-            # The parent already scopes the lookup of the frame element.
-            owner = frame_spec
-            while isinstance(owner.get("inner"), dict) and owner["inner"].get("kind") == "frame":
-                owner = owner["inner"]
-            selector = owner.get("frame_selector")
-            index = owner.get("frame_index")
-            frame = Frame(
-                self,
-                frame_selector=None if selector is None else str(selector),
-                frame_index=int(index) if isinstance(index, (int, float)) else None,
-                frame_spec=frame_spec,
-            )
-            self._frame_object_cache[key] = frame
+            frame = Frame(self, path=path)
+            self._frame_object_cache[path] = frame
         if frame_id is not None:
             frame._frame_id = frame_id
         return frame
@@ -15354,8 +14859,8 @@ class Page(_CDPSessionOwner):
             if frame._frame_id == frame_id:
                 return frame
         # A locator can resolve a nested frame before the page has listed its children.
-        if hint is not None and hint._frame_spec is not None:
-            return self._frame_from_spec(hint._frame_spec, live=True, frame_id=frame_id)
+        if hint is not None and hint._path:
+            return self._frame_from_path(hint._path, live=True, frame_id=frame_id)
         return self._frame_event_cache.get(frame_id) or Frame(self, frame_id=frame_id)
 
     def _frame_for_id(self, frame_id: str) -> Frame:
@@ -15478,17 +14983,7 @@ class Page(_CDPSessionOwner):
         return None
 
     def frame_locator(self, selector: str) -> FrameLocator:
-        return FrameLocator(
-            self,
-            {
-                "kind": "frame",
-                "frame_selector": selector,
-                "frame_selector_spec": _selector_spec(selector),
-                "frame_index": 0,
-                "frame_strict": True,
-                "inner": {"kind": "css", "selector": "*"},
-            },
-        )
+        return FrameLocator(self, selector)
 
     def _apply_options(
         self,
@@ -15942,6 +15437,7 @@ class Page(_CDPSessionOwner):
                 self._request_log_condition.notify_all()
         self._frame_object_cache.clear()
         self._frame_event_cache.clear()
+        self._recent_detachments.clear()
         with self._worker_state_lock:
             self._workers.clear()
             self._closed_workers_by_session.clear()
@@ -16758,7 +16254,7 @@ class Page(_CDPSessionOwner):
             frame_id = params.get("frameId")
             if not frame_id:
                 return self.main_frame
-            frame = self._frame_event_cache.get(frame_id) or self._frame_for_id(frame_id)
+            frame = self._known_frame_for_id(str(frame_id), None)
             frame._url = str(params.get("url") or frame._url)
             return frame
         frame_id = None if frame_payload.get("id") is None else str(frame_payload.get("id"))
@@ -16782,31 +16278,23 @@ class Page(_CDPSessionOwner):
                 snapshot = self._snapshot_frame(frame, frame_id=frame_id)
                 self._frame_event_cache[frame_id] = snapshot
                 return snapshot
-            if not frame._is_main and ((url and frame.url == url) or (name and frame.name == name)):
-                frame._frame_id = frame_id or frame._frame_id
+            if not frame_id and not frame._is_main and ((url and frame.url == url) or (name and frame.name == name)):
                 frame._name = name or frame._name
                 frame._url = url or frame._url
-                snapshot = self._snapshot_frame(frame, frame_id=frame_id)
-                if frame_id is not None:
-                    self._frame_event_cache[frame_id] = snapshot
-                return snapshot
+                return self._snapshot_frame(frame)
         frame = Frame(self, name=name, url=url, is_main=False, frame_id=frame_id)
+        frame._bound_parent = self._known_frame_for_id(str(frame_payload["parentId"]), None)
         if frame_id is not None:
             self._frame_event_cache[frame_id] = frame
         return frame
 
-    def _snapshot_frame(self, frame: Frame, *, frame_id: Optional[str] = None, detached: bool = False) -> Frame:
-        return Frame(
-            self,
-            frame_selector=frame._frame_selector,
-            frame_index=frame._frame_index,
-            frame_spec=frame._frame_spec,
-            name=frame.name,
-            url=frame._url,
-            is_main=frame._is_main,
-            frame_id=frame_id or frame._frame_id,
-            detached=detached,
+    def _snapshot_frame(self, frame: Frame, *, frame_id: Optional[str] = None) -> Frame:
+        snapshot = Frame(
+            self, path=frame._path, name=frame.name, url=frame._url,
+            is_main=frame._is_main, frame_id=frame_id or frame._frame_id,
         )
+        snapshot._bound_parent = frame._bound_parent
+        return snapshot
 
     def _frame_from_attached_payload(self, payload: dict[str, Any]) -> Frame:
         params = payload.get("params", payload) if isinstance(payload, dict) else {}
@@ -16821,7 +16309,11 @@ class Page(_CDPSessionOwner):
             frame_id=frame_id,
         )
         snapshot = self._snapshot_frame(frame, frame_id=frame_id)
+        parent_id = params.get("parentFrameId") or (entry or {}).get("parentId")
+        if parent_id:
+            snapshot._bound_parent = self._known_frame_for_id(str(parent_id), None)
         if frame_id is not None:
+            self._recent_detachments.pop(frame_id, None)
             self._frame_event_cache[frame_id] = snapshot
         return snapshot
 
@@ -16829,11 +16321,20 @@ class Page(_CDPSessionOwner):
         params = payload.get("params", payload) if isinstance(payload, dict) else {}
         frame_id = None if not isinstance(params, dict) else params.get("frameId")
         frame_id = None if frame_id is None else str(frame_id)
-        cached = self._frame_event_cache.pop(frame_id, None) if frame_id is not None else None
+        if frame_id is None:
+            return Frame(self, detached=True)
+        # The event stream and an explicit waiter can observe the same detach.
+        cached = self._frame_event_cache.get(frame_id) or self._recent_detachments.get(frame_id)
         if cached is None:
-            return Frame(self, frame_id=frame_id, detached=True)
+            cached = self._known_frame_for_id(frame_id, None)
+            if cached._is_main:
+                return Frame(self, frame_id=frame_id, detached=True)
         cached._mark_detached()
-        return self._snapshot_frame(cached, frame_id=frame_id, detached=True)
+        self._recent_detachments[frame_id] = cached
+        self._frame_event_cache.pop(frame_id, None)
+        if len(self._recent_detachments) > 128:
+            self._recent_detachments.pop(next(iter(self._recent_detachments)), None)
+        return cached
 
     def _wait_for_frame_lifecycle_event(
         self,
@@ -16865,13 +16366,9 @@ class Page(_CDPSessionOwner):
         if frame is None:
             frame = Frame(self, frame_id=frame_id)
         frame._name, frame._url = info["name"], info["url"]
+        frame._bound_parent = self._known_frame_for_id(str(info["parentId"]), None)
         if event["detached"]:
-            parent_id = info["parentId"]
-            if parent_id == (self.main_frame._frame_id or self._core.main_frame_id):
-                frame._bound_parent = self.main_frame
-            elif frame._bound_parent is None:
-                frame._bound_parent = self._frame_event_cache.get(parent_id) or Frame(self, frame_id=parent_id)
-            frame._detached = True
+            frame._mark_detached()
         return frame
 
     def wait_for_event(
@@ -17545,15 +17042,7 @@ class Page(_CDPSessionOwner):
         source_name = str(source.get("name") or "")
         frame_index = source.get("frameIndex")
         if isinstance(frame_index, (int, float)) and int(frame_index) >= 0:
-            frame = self._frame_from_spec(
-                {
-                    "kind": "frame",
-                    "frame_selector": "iframe,frame",
-                    "frame_index": int(frame_index),
-                    "inner": {"kind": "css", "selector": "*"},
-                },
-                live=True,
-            )
+            frame = self._frame_from_path((_frame_at(int(frame_index)),), live=True)
             frame._name = source_name
             frame._url = source_url
             return frame
@@ -17983,20 +17472,22 @@ class Page(_CDPSessionOwner):
         has_not: Optional["Locator"] = None,
     ) -> "Locator":
         return _apply_locator_options(
-            Locator(self, _selector_spec(selector)),
+            Locator(self, selector),
             {"has_text": has_text, "has_not_text": has_not_text, "has": has, "has_not": has_not},
         )
 
-    def _selector_locator(self, selector: str, options: Optional[dict[str, Any]] = None) -> "Locator":
+    def _selector_locator(self, selector: str, options: Optional[dict[str, Any]] = None) -> tuple[Locator, _Lookup]:
         locator = self.locator(selector)
         return locator._for_lookup("Page", options)
 
     def eval_on_selector(self, selector: str, expression: str, arg: Any = None, *, strict: Optional[bool] = None) -> Any:
         selector = _normalize_selector_option(selector, method="Page.eval_on_selector")
-        return self._selector_locator(selector, {"strict": strict})._evaluate_with_method(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._evaluate_with_method(
             expression,
             arg,
             method="Page.eval_on_selector", lookup_selector=selector,
+            lookup=lookup,
         )
 
     def eval_on_selector_all(self, selector: str, expression: str, arg: Any = None) -> Any:
@@ -18028,7 +17519,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.dispatch_event() missing 1 required positional argument: 'type'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.dispatch_event")
-        self._selector_locator(selector, {"strict": strict}).dispatch_event(type, event_init, timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._dispatch_event(type, event_init, timeout=timeout, lookup=lookup)
 
     def get_attribute(
         self,
@@ -18050,7 +17542,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.get_attribute() missing 1 required positional argument: 'name'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.get_attribute")
-        return self._selector_locator(selector, {"strict": strict}).get_attribute(name, timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._get_attribute(name, timeout=timeout, lookup=lookup)
 
     def inner_html(
         self,
@@ -18065,17 +17558,19 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.inner_html() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.inner_html")
-        return self._selector_locator(selector, {"strict": strict}).inner_html(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._inner_html(timeout=timeout, lookup=lookup)
 
     def query_selector(self, selector: str, *, strict: Optional[bool] = None) -> Optional["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="Page.query_selector")
-        locator = self._selector_locator(selector, {"strict": strict})
-        locator._ensure_single("query_selector")
-        return _element_handle_from_locator(locator.nth(0)) if locator.count() > 0 else None
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._ensure_single("query_selector", lookup=lookup)
+        return _element_handle_from_locator(locator, lookup=lookup) if locator.count() > 0 else None
 
     def query_selector_all(self, selector: str) -> list["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="Page.query_selector_all")
-        return self._selector_locator(selector, {"strict": False}).element_handles()
+        locator, _ = self._selector_locator(selector, {"strict": False})
+        return locator.element_handles()
 
     def wait_for_selector(
         self,
@@ -18092,23 +17587,22 @@ class Page(_CDPSessionOwner):
         )
         state = _normalize_wait_for_selector_state(state, method="Page.wait_for_selector")
         timeout = _default_timeout_for_method(self, timeout, method="Page.wait_for_selector")
-        locator = self._selector_locator(selector, {"strict": strict})
-        if locator._try_fast_simple_css_immediate_hidden_or_detached(state, timeout=timeout, method="Page.wait_for_selector") is True:
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        if locator._try_fast_simple_css_immediate_hidden_or_detached(state, timeout=timeout, method="Page.wait_for_selector", lookup=lookup) is True:
             return None
         attached = _call_wait_with_playwright_timeout(
             "Page.wait_for_selector",
             self._core.wait_for_selector,
-            _json(locator._spec),
-            locator._index,
+            locator._selector, lookup.strict,
             state,
             timeout,
-            locator._strict,
+            **locator._frame_args(),
         )
         if attached and state in {"attached", "visible"}:
-            locator._ensure_single("wait_for_selector")
+            locator._ensure_single("wait_for_selector", lookup=lookup)
         if state in {"hidden", "detached"}:
             return None
-        return _element_handle_from_locator(locator.nth(0)) if attached else None
+        return _element_handle_from_locator(locator, lookup=lookup) if attached else None
 
     def click(
         self,
@@ -18159,7 +17653,8 @@ class Page(_CDPSessionOwner):
         )
         dialog_operation_release = self._begin_dialog_operation()
         try:
-            self._selector_locator(selector, {"strict": strict})._click_impl(
+            locator, lookup = self._selector_locator(selector, {"strict": strict})
+            locator._click_impl(
                 "Page.click",
                 modifiers=modifiers,
                 position=position,
@@ -18170,6 +17665,7 @@ class Page(_CDPSessionOwner):
                 force=force,
                 no_wait_after=no_wait_after,
                 trial=trial,
+                lookup=lookup,
             )
         except Exception as exc:
             dialog_operation_release()
@@ -18205,7 +17701,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.dblclick() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._dblclick_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._dblclick_impl(
             "Page.dblclick",
             modifiers=modifiers,
             position=position,
@@ -18215,6 +17712,7 @@ class Page(_CDPSessionOwner):
             force=force,
             no_wait_after=no_wait_after,
             trial=trial,
+            lookup=lookup,
         )
 
     def fill(
@@ -18252,11 +17750,13 @@ class Page(_CDPSessionOwner):
             },
         )
         try:
-            self._selector_locator(selector, {"strict": strict}).fill(
+            locator, lookup = self._selector_locator(selector, {"strict": strict})
+            locator._fill_impl(
                 value,
                 timeout=timeout,
                 no_wait_after=no_wait_after,
                 force=force,
+                lookup=lookup,
             )
         except Exception as exc:
             self._trace_end_action(call_id, error=exc)
@@ -18285,11 +17785,13 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.type() missing 1 required positional argument: 'text'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.type")
-        self._selector_locator(selector, {"strict": strict}).type(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._type(
             text,
             delay=delay,
             timeout=timeout,
             no_wait_after=no_wait_after,
+            lookup=lookup,
         )
 
     def press(
@@ -18316,8 +17818,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.press() missing 1 required positional argument: 'key'",
         )
         timeout = _default_timeout_for_method(self, timeout, method=method)
-        locator = self._selector_locator(selector, {"strict": strict})
-        locator.press(key, delay=delay, timeout=timeout, no_wait_after=no_wait_after)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._press(key, delay=delay, timeout=timeout, no_wait_after=no_wait_after, lookup=lookup)
 
     def hover(
         self,
@@ -18342,7 +17844,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.hover() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._hover_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._hover_impl(
             "Page.hover",
             modifiers=modifiers,
             position=position,
@@ -18350,6 +17853,7 @@ class Page(_CDPSessionOwner):
             no_wait_after=no_wait_after,
             force=force,
             trial=trial,
+            lookup=lookup,
         )
 
     def tap(
@@ -18375,7 +17879,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.tap() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._tap_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._tap_impl(
             "Page.tap",
             modifiers=modifiers,
             position=position,
@@ -18383,6 +17888,7 @@ class Page(_CDPSessionOwner):
             force=force,
             no_wait_after=no_wait_after,
             trial=trial,
+            lookup=lookup,
         )
 
     def drag_and_drop(
@@ -18419,9 +17925,11 @@ class Page(_CDPSessionOwner):
         )
         timeout = _default_timeout_for_method(self, timeout, method=method)
         locator_options = {"strict": strict}
-        self._selector_locator(source, locator_options)._drag_to_impl(
+        locator, lookup = self._selector_locator(source, locator_options)
+        target_locator, _ = self._selector_locator(target, locator_options)
+        locator._drag_to_impl(
             "Page.drag_and_drop",
-            self._selector_locator(target, locator_options),
+            target_locator,
             source_position=source_position,
             target_position=target_position,
             force=force,
@@ -18429,6 +17937,7 @@ class Page(_CDPSessionOwner):
             timeout=timeout,
             trial=trial,
             steps=steps,
+            lookup=lookup,
         )
 
     def focus(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> None:
@@ -18438,7 +17947,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.focus() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.focus")
-        self._selector_locator(selector, {"strict": strict}).focus(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._focus_impl(timeout=timeout, lookup=lookup)
 
     def check(
         self,
@@ -18461,13 +17971,15 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.check() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._check_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._check_impl(
             "Page.check",
             position=position,
             timeout=timeout,
             force=force,
             no_wait_after=no_wait_after,
             trial=trial,
+            lookup=lookup,
         )
 
     def uncheck(
@@ -18491,13 +18003,15 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.uncheck() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._uncheck_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._uncheck_impl(
             "Page.uncheck",
             position=position,
             timeout=timeout,
             force=force,
             no_wait_after=no_wait_after,
             trial=trial,
+            lookup=lookup,
         )
 
     def select_option(
@@ -18518,7 +18032,8 @@ class Page(_CDPSessionOwner):
             method="Page.select_option",
             missing_type_error="Frame.select_option() missing 1 required positional argument: 'selector'",
         )
-        return self._selector_locator(selector, {"strict": strict})._select_option_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._select_option_impl(
             "Page.select_option",
             value,
             index=index,
@@ -18527,6 +18042,7 @@ class Page(_CDPSessionOwner):
             timeout=timeout,
             no_wait_after=no_wait_after,
             force=force,
+            lookup=lookup,
         )
 
     def set_input_files(
@@ -18544,11 +18060,13 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.set_input_files() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.set_input_files")
-        self._selector_locator(selector, {"strict": strict})._set_input_files_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._set_input_files_impl(
             "Page.set_input_files",
             files,
             timeout=timeout,
             no_wait_after=no_wait_after,
+            lookup=lookup,
         )
 
     def text_content(
@@ -18564,7 +18082,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.text_content() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.text_content")
-        return self._selector_locator(selector, {"strict": strict}).text_content(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._text_content(timeout=timeout, lookup=lookup)
 
     def inner_text(
         self,
@@ -18579,15 +18098,18 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.inner_text() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.inner_text")
-        return self._selector_locator(selector, {"strict": strict}).inner_text(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._inner_text(timeout=timeout, lookup=lookup)
 
     def is_visible(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Page.is_visible")
-        return self._selector_locator(selector, {"strict": strict}).is_visible(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._is_visible(timeout=timeout, lookup=lookup)
 
     def is_hidden(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Page.is_hidden")
-        return self._selector_locator(selector, {"strict": strict}).is_hidden(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return not locator._is_visible(timeout=timeout, lookup=lookup)
 
     def is_enabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
         selector = _normalize_selector_option(
@@ -18596,7 +18118,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.is_enabled() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.is_enabled")
-        return self._selector_locator(selector, {"strict": strict})._is_enabled_with_method("Page.is_enabled", timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._is_enabled_with_method("Page.is_enabled", timeout=timeout, lookup=lookup)
 
     def is_disabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
         selector = _normalize_selector_option(
@@ -18605,7 +18128,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.is_disabled() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.is_disabled")
-        return not self._selector_locator(selector, {"strict": strict})._is_enabled_with_method("Page.is_disabled", timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return not locator._is_enabled_with_method("Page.is_disabled", timeout=timeout, lookup=lookup)
 
     def is_checked(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
         selector = _normalize_selector_option(
@@ -18614,7 +18138,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.is_checked() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.is_checked")
-        return self._selector_locator(selector, {"strict": strict})._is_checked_with_method("Page.is_checked", timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._is_checked_with_method("Page.is_checked", timeout=timeout, lookup=lookup)
 
     def set_checked(
         self,
@@ -18638,7 +18163,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.check() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method=method)
-        self._selector_locator(selector, {"strict": strict})._set_checked_impl(
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        locator._set_checked_impl(
             "Page.set_checked",
             checked,
             position=position,
@@ -18646,6 +18172,7 @@ class Page(_CDPSessionOwner):
             force=force,
             no_wait_after=no_wait_after,
             trial=trial,
+            lookup=lookup,
         )
 
     def is_editable(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
@@ -18655,7 +18182,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.is_editable() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.is_editable")
-        return self._selector_locator(selector, {"strict": strict})._is_editable_with_method("Page.is_editable", timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._is_editable_with_method("Page.is_editable", timeout=timeout, lookup=lookup)
 
     def input_value(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> str:
         selector = _normalize_selector_option(
@@ -18664,7 +18192,8 @@ class Page(_CDPSessionOwner):
             missing_type_error="Frame.input_value() missing 1 required positional argument: 'selector'",
         )
         timeout = _default_timeout_for_method(self, timeout, method="Page.input_value")
-        return self._selector_locator(selector, {"strict": strict}).input_value(timeout=timeout)
+        locator, lookup = self._selector_locator(selector, {"strict": strict})
+        return locator._input_value(timeout=timeout, lookup=lookup)
 
     def _normalize_screenshot_clip(
         self,
@@ -18839,7 +18368,7 @@ class Page(_CDPSessionOwner):
                         raise Error("mask must be a sequence of Locator")
                     if item._page is not self:
                         raise Error("mask locator must belong to the same page")
-                    if _selector_error(item._spec) != "Frame was detached":
+                    if not item._frame._detached:
                         prepare(item, _SCREENSHOT_MASK, color=mask_color or "#ff00ff")
             data = _call_with_method_prefix(
                 method,
@@ -19186,7 +18715,7 @@ class Page(_CDPSessionOwner):
     ) -> None:
         if not isinstance(locator, Locator):
             getattr(locator, "_impl_obj")
-        if locator._page is not self or _selector_spec_contains_frame(locator._spec):
+        if locator._frame is not self.main_frame:
             raise Error("Locator must belong to the main frame of this page")
         normalized_no_wait_after = (
             _normalize_boolean_option(
@@ -19222,9 +18751,8 @@ class Page(_CDPSessionOwner):
         return (
             isinstance(left, Locator)
             and isinstance(right, Locator)
-            and left._page is right._page
-            and left._index == right._index
-            and left._spec == right._spec
+            and left._frame is right._frame
+            and left._selector == right._selector
         )
 
     @staticmethod
@@ -19255,11 +18783,7 @@ class Page(_CDPSessionOwner):
                 locator = entry.get("locator")
                 if not isinstance(locator, Locator):
                     continue
-                try:
-                    visible = locator.first._without_strict().is_visible(timeout=100.0)
-                except Error:
-                    visible = False
-                if not visible:
+                if not locator.is_visible(timeout=100.0):
                     continue
                 if remaining is not None:
                     entry["remaining"] = remaining - 1
@@ -19272,7 +18796,7 @@ class Page(_CDPSessionOwner):
                     self._locator_handlers.remove(entry)
                 if not entry.get("no_wait_after"):
                     wait_ms = max((deadline - time.monotonic()) * 1000, 1.0)
-                    locator.first._without_strict().wait_for(state="hidden", timeout=wait_ms)
+                    locator._wait_for(state="hidden", timeout=wait_ms, lookup=_Lookup(strict=_selector_strict(self)))
         finally:
             self._running_locator_handler = False
 
@@ -19644,56 +19168,6 @@ class Page(_CDPSessionOwner):
                         first_error = exc
         if first_error is not None:
             raise first_error
-
-    def get_by_text(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self, {"kind": "text", "text": _text_matcher(text), "exact": exact})
-
-    def get_by_role(
-        self,
-        role: str,
-        *,
-        checked: Optional[bool] = None,
-        description: Any = None,
-        disabled: Optional[bool] = None,
-        expanded: Optional[bool] = None,
-        include_hidden: Optional[bool] = None,
-        level: Optional[int] = None,
-        name: Any = None,
-        pressed: Optional[bool] = None,
-        selected: Optional[bool] = None,
-        exact: Optional[bool] = None,
-    ) -> "Locator":
-        return Locator(
-            self,
-            _role_spec(
-                role,
-                name=name,
-                exact=bool(exact) if exact is not None else False,
-                checked=checked,
-                description=description,
-                disabled=disabled,
-                expanded=expanded,
-                include_hidden=include_hidden,
-                level=level,
-                pressed=pressed,
-                selected=selected,
-            ),
-        )
-
-    def get_by_test_id(self, test_id: str) -> "Locator":
-        return Locator(self, {"kind": "test_id", "value": _attribute_text_matcher(test_id), "attribute": _TEST_ID_ATTRIBUTE})
-
-    def get_by_placeholder(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self, {"kind": "placeholder", "value": _attribute_text_matcher(text), "exact": exact})
-
-    def get_by_label(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self, {"kind": "label", "value": _text_matcher(text), "exact": exact})
-
-    def get_by_alt_text(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self, {"kind": "alt", "value": _attribute_text_matcher(text), "exact": exact})
-
-    def get_by_title(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(self, {"kind": "title", "value": _attribute_text_matcher(text), "exact": exact})
 
     @staticmethod
     def _event_dispatch_owner() -> Any:
@@ -20715,34 +20189,32 @@ class Page(_CDPSessionOwner):
                     self._worker_thread = None
 
 
-class Locator(_EventEmitter):
-    def __init__(
-        self,
-        page: Page,
-        spec: Dict[str, Any],
-        index: int = 0,
-        *,
-        _explicit_index: bool = False,
-        _strict: bool = True,
-    ):
-        self._page = page
-        self._spec = spec
-        self._index = index
-        self._explicit_index = _explicit_index
-        self._strict = _strict
+class Locator(_LocatorGetters, _EventEmitter):
+    def __init__(self, frame_or_page: Frame | Page, selector: str):
+        self._frame = getattr(frame_or_page, "_main_frame", frame_or_page)
+        self._selector = selector
+
+    @property
+    def _impl_obj(self) -> "Locator":
+        return self
+
+    @property
+    def _page(self) -> Page:
+        return self._frame.page if isinstance(self._frame, Frame) else self._frame
 
     @property
     def page(self) -> Page:
         return self._page
 
+    def __repr__(self) -> str:
+        return f"<Locator frame={self._frame!r} selector={self._selector!r}>"
+
+    def _frame_args(self) -> dict[str, Any]:
+        path = getattr(self._frame, "_locator_path", ())
+        return {"frame": path} if path else {}
+
     def nth(self, index: Any) -> "Locator":
-        return Locator(
-            self._page,
-            {"kind": "nth", "base": self._spec, "index": _normalize_nth_index(index)},
-            0,
-            _explicit_index=True,
-            _strict=self._strict,
-        )
+        return Locator(self._frame, _build_selector("nth", self._selector, value=str(index)))
 
     @property
     def first(self) -> "Locator":
@@ -20759,43 +20231,21 @@ class Locator(_EventEmitter):
     def within(self, locator: "Locator") -> "Locator":
         return locator.locator(self)
 
-    _lookup_method: Optional[str] = None
-
-    def _for_lookup(self, owner: str, options: Optional[dict[str, Any]]) -> "Locator":
+    def _for_lookup(self, owner: str, options: Optional[dict[str, Any]]) -> tuple["Locator", _Lookup]:
         method = (options or {}).get("strict_method") or f"{owner}.{sys._getframe(2).f_code.co_name}"
         strict = _selector_strict(self._page, {**(options or {}), "strict_method": method})
-        locator = self if strict else self._without_strict()
-        locator._validate_selector(method)
-        locator._lookup_method = method
-        return locator
+        self._validate_selector(method)
+        return self, _Lookup(method, strict)
 
-    def _without_strict(self) -> "Locator":
-        return Locator(
-            self._page,
-            _non_strict_frames(self._spec),
-            self._index,
-            _explicit_index=self._explicit_index,
-            _strict=False,
-        )
-
-    def _with_strict(self) -> "Locator":
-        return Locator(
-            self._page,
-            self._spec,
-            self._index,
-            _explicit_index=self._explicit_index,
-            _strict=True,
-        )
-
-    def _ensure_single(self, action: str) -> None:
-        if not self._strict or self._explicit_index:
+    def _ensure_single(self, action: str, *, lookup: _Lookup = _LOCATOR_CALL) -> None:
+        if not lookup.strict:
             return
-        method = self._lookup_method or _locator_method_for_action(action)
-        info = self._target_state(method=method)
+        method = lookup.method or _locator_method_for_action(action)
+        info = self._target_state(method=method, lookup=lookup)
         count = int(info.get("count") or 0)
         if count > 1:
             raise Error(
-                f"{method}: strict mode violation: locator resolved to {count} elements while trying to {action}"
+                f"{method}: strict mode violation: {self._render()} resolved to {count} elements while trying to {action}"
             )
 
     def filter(
@@ -20807,50 +20257,32 @@ class Locator(_EventEmitter):
         has_not: Optional["Locator"] = None,
         visible: Optional[bool] = None,
     ) -> "Locator":
-        if has is not None and not isinstance(has, Locator):
-            getattr(has, "_impl_obj")
-        if has_not is not None and not isinstance(has_not, Locator):
-            getattr(has_not, "_impl_obj")
-        if has is not None and has._page is not self._page:
-            raise Error("filter(has=...) requires locators from the same page")
-        if has_not is not None and has_not._page is not self._page:
-            raise Error("filter(has_not=...) requires locators from the same page")
-        normalized_visible = None if visible is None else bool(visible)
-        return Locator(
-            self._page,
-            {
-                "kind": "filtered",
-                "base": self._spec,
-                "has": None if has is None else _relative_filter_locator_spec(self._spec, has),
-                "has_not": None if has_not is None else _relative_filter_locator_spec(self._spec, has_not),
-                "has_text": None if has_text is None else _text_matcher(has_text),
-                "has_not_text": None if has_not_text is None else _text_matcher(has_not_text),
-                "visible": normalized_visible,
-            },
-            _strict=self._strict,
-        )
+        for value, name in ((has, "has"), (has_not, "hasNot")):
+            if value is not None:
+                if not isinstance(value, Locator):
+                    getattr(value, "_impl_obj")
+                if not self._frame._same_live_frame(value._frame):
+                    raise Error(f'Inner "{name}" locator must belong to the same frame.')
+        return Locator(self._frame, _build_selector(
+            "filter", self._selector,
+            **{key: value._selector for key, value in (("has", has), ("has_not", has_not)) if value is not None},
+            has_text=None if has_text is None else _text_matcher(has_text),
+            has_not_text=None if has_not_text is None else _text_matcher(has_not_text),
+            visible=None if visible is None else bool(visible),
+        ))
+
+    def _relative_to(self, frame: Frame) -> str:
+        if not self._frame._same_live_frame(frame):
+            raise Error("Locators must belong to the same frame.")
+        return self._selector
 
     def and_(self, locator: "Locator") -> "Locator":
-        if not isinstance(locator, Locator):
-            getattr(locator, "_impl_obj")
-        if locator._page is not self._page:
-            raise Error("and_() requires locators from the same page")
-        return Locator(
-            self._page,
-            {"kind": "and", "left": self._spec, "right": locator._spec},
-            _strict=self._strict,
-        )
+        other = locator._impl_obj._relative_to(self._frame)
+        return Locator(self._frame, _build_selector("and", self._selector, value=other))
 
     def or_(self, locator: "Locator") -> "Locator":
-        if not isinstance(locator, Locator):
-            getattr(locator, "_impl_obj")
-        if locator._page is not self._page:
-            raise Error("or_() requires locators from the same page")
-        return Locator(
-            self._page,
-            {"kind": "or", "left": self._spec, "right": locator._spec},
-            _strict=self._strict,
-        )
+        other = locator._impl_obj._relative_to(self._frame)
+        return Locator(self._frame, _build_selector("or", self._selector, value=other))
 
     def locator(
         self,
@@ -20861,182 +20293,83 @@ class Locator(_EventEmitter):
         has: Optional["Locator"] = None,
         has_not: Optional["Locator"] = None,
     ) -> "Locator":
-        if isinstance(selector_or_locator, Locator):
-            if selector_or_locator._page is not self._page:
-                raise Error("locator() requires locators from the same page")
-            inner = _strip_matching_frame_scope(self._spec, selector_or_locator._spec)
+        if isinstance(selector_or_locator, str):
+            selector = _build_selector("child", self._selector, value=selector_or_locator)
         else:
-            if not isinstance(selector_or_locator, str):
-                getattr(selector_or_locator, "_frame")
-            inner = _selector_spec(str(selector_or_locator))
+            if not self._frame._same_live_frame(selector_or_locator._frame):
+                raise Error("Locators must belong to the same frame.")
+            selector = _build_selector("chain", self._selector, value=selector_or_locator._selector)
         return _apply_locator_options(
-            Locator(
-                self._page,
-                _within_spec(self._spec, inner),
-                _strict=self._strict,
-            ),
+            Locator(self._frame, selector),
             {"has_text": has_text, "has_not_text": has_not_text, "has": has, "has_not": has_not},
         )
 
     def frame_locator(self, selector: str) -> FrameLocator:
-        frame_selector = str(selector)
-        frame_inner = _selector_spec(frame_selector)
-        frame_spec: Dict[str, Any] = {
-            "kind": "frame",
-            "frame_selector": frame_selector,
-            "frame_index": 0,
-            "frame_strict": True,
-            "inner": {"kind": "css", "selector": "*"},
-        }
-        frame_spec["frame_selector_spec"] = _within_spec(self._spec, frame_inner)
-        return FrameLocator(
-            self._page,
-            frame_spec,
-        )
-
-    def get_by_text(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(
-            self._page,
-            _within_spec(self._spec, {"kind": "text", "text": _text_matcher(text), "exact": exact}),
-            _strict=self._strict,
-        )
-
-    def get_by_role(
-        self,
-        role: str,
-        *,
-        checked: Optional[bool] = None,
-        description: Any = None,
-        disabled: Optional[bool] = None,
-        expanded: Optional[bool] = None,
-        include_hidden: Optional[bool] = None,
-        level: Optional[int] = None,
-        name: Any = None,
-        pressed: Optional[bool] = None,
-        selected: Optional[bool] = None,
-        exact: Optional[bool] = None,
-    ) -> "Locator":
-        return Locator(
-            self._page,
-            _within_spec(
-                self._spec,
-                _role_spec(
-                    role,
-                    name=name,
-                    exact=bool(exact),
-                    checked=checked,
-                    description=description,
-                    disabled=disabled,
-                    expanded=expanded,
-                    include_hidden=include_hidden,
-                    level=level,
-                    pressed=pressed,
-                    selected=selected,
-                ),
-            ),
-            _strict=self._strict,
-        )
-
-    def get_by_test_id(self, test_id: str) -> "Locator":
-        return Locator(
-            self._page,
-            _within_spec(self._spec, {"kind": "test_id", "value": _attribute_text_matcher(test_id), "attribute": _TEST_ID_ATTRIBUTE}),
-            _strict=self._strict,
-        )
-
-    def get_by_placeholder(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(
-            self._page,
-            _within_spec(self._spec, {"kind": "placeholder", "value": _attribute_text_matcher(text), "exact": exact}),
-            _strict=self._strict,
-        )
-
-    def get_by_label(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(
-            self._page,
-            _within_spec(self._spec, {"kind": "label", "value": _text_matcher(text), "exact": exact}),
-            _strict=self._strict,
-        )
-
-    def get_by_alt_text(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(
-            self._page,
-            _within_spec(self._spec, {"kind": "alt", "value": _attribute_text_matcher(text), "exact": exact}),
-            _strict=self._strict,
-        )
-
-    def get_by_title(self, text: str, *, exact: bool = False) -> "Locator":
-        return Locator(
-            self._page,
-            _within_spec(self._spec, {"kind": "title", "value": _attribute_text_matcher(text), "exact": exact}),
-            _strict=self._strict,
-        )
+        return FrameLocator(self._frame, _build_selector("child", self._selector, value=selector))
 
     def describe(self, description: str) -> "Locator":
-        described = Locator(
-            self._page,
-            self._spec,
-            self._index,
-            _explicit_index=self._explicit_index,
-            _strict=self._strict,
-        )
-        described._description = str(description)
-        return described
+        return Locator(self._frame, _build_selector("describe", self._selector, value=str(description)))
 
     @property
     def description(self) -> Optional[str]:
-        return getattr(self, "_description", None)
+        return _rustwright._selector_description(self._selector) or None
 
     def normalize(self) -> "Locator":
         return self
 
-    # Locator operations build new specs. Only a failed lookup can need a retry after registration.
-    _selector_validated = False
+    def _render(self) -> str:
+        try:
+            return _rustwright._selector_render(self._selector)
+        except (TypeError, ValueError, RuntimeError):
+            return f"locator({self._selector!r})"
+
+    def _waiting_log(self) -> str:
+        return f"\nCall log:\n  - waiting for {self._render()}"
 
     def _validate_selector(self, method: str) -> None:
-        if self._selector_validated:
-            return
-        invalid_type = _invalid_selector_argument_type(self._spec)
-        if invalid_type is not None:
-            raise Error(f"{method}: selector: expected string, got {invalid_type}")
-        message = _selector_error(self._spec)
-        if message is not None:
-            raise Error(f"{method}: {message}")
-        if _selector_spec_has_frame_in_composite(self._spec):
-            raise Error(f"{method}: Frame locators are not allowed inside composite locators")
-        self._selector_validated = True
+        self._check_selector_input(method)
+        _call_with_method_prefix(method, _rustwright._selector_validate, self._selector)
 
-    def _eval_write(self, body: str, timeout: Optional[float] = None, *, method: Optional[str] = None) -> Any:
-        return self._eval(body, timeout, method=method, write=True)
+    def _check_selector_input(self, method: str) -> None:
+        if getattr(self._frame, "_detached", False):
+            raise Error(f"{method}: Frame was detached")
+        if not isinstance(self._selector, str):
+            raise Error(f"{method}: selector: expected string, got {_playwright_type_name(self._selector)}")
+        if not self._selector.isascii() and re.search(r"[\ud800-\udfff]", self._selector):
+            raise Error(f"{method}: Selector contains an unpaired Unicode surrogate")
+
+    def _eval_write(self, body: str, timeout: Optional[float] = None, *, method: Optional[str] = None, lookup: _Lookup = _LOCATOR_CALL) -> Any:
+        return self._eval(body, timeout, method=method, write=True, lookup=lookup)
 
     def _eval(
         self, body: str, timeout: Optional[float] = None, *, method: Optional[str] = None, write: bool = False,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> Any:
-        method = self._lookup_method or method
-        self._validate_selector(method or "Locator")
+        method = lookup.method or method
+        self._check_selector_input(method or "Locator")
         args = (
             self._page._core.locator_eval,
-            _json(self._spec),
-            self._index,
+            self._selector, lookup.strict,
             body,
             self._page._default_timeout if timeout is None else timeout,
             write,
         )
-        result = _call_with_method_prefix(method, *args) if method is not None else _call(*args)
+        result = _call_with_method_prefix(method, *args, **self._frame_args())
         return _decode_json_result_json(result)
 
     def _try_immediate_aria_snapshot(self, body: str, timeout: Optional[float]) -> Any:
-        if self._simple_css_indexed_read_payload() is None:
+        if self._frame_args() or self._page._locator_handlers or not _rustwright._selector_simple_css(self._selector):
             return _MISSING
-        strict_single = "true" if self._strict and not self._explicit_index else "false"
         guarded_body = f"""
-if ({strict_single} && matches.length > 1) {{
-  throw new Error(`strict mode violation: locator resolved to ${{matches.length}} elements while trying to aria snapshot`);
+if (matches.length > 1) {{
+  return {{ strictCount: matches.length }};
 }}
 if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
 {body}
 """
         value = self._eval(guarded_body, timeout)
+        if isinstance(value, dict) and value.get("strictCount"):
+            raise Error(f"strict mode violation: {self._render()} resolved to {value['strictCount']} elements while trying to aria snapshot")
         if isinstance(value, dict) and value.get("__rustwright_aria_snapshot_missing_target") is True:
             return _MISSING
         return "" if value is None else str(value)
@@ -21048,54 +20381,24 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         timeout: Optional[float],
         method: str,
         args: Optional[dict[str, Any]] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> Any:
-        method = self._lookup_method or method
-        if not self._selector_validated and self._spec.get("kind") != "css":
-            self._validate_selector(method)
+        method = lookup.method or method
+        self._check_selector_input(method)
         payload = {
-            "strict": bool(self._strict and not self._explicit_index),
-            "explicit_index": bool(self._explicit_index),
             "has_handlers": bool(getattr(self._page, "_locator_handlers", None)),
             **(args or {}),
         }
         result = _call_with_method_prefix(
             method,
             self._page._core.locator_fast_path,
-            _json(self._spec),
-            self._index,
+            self._selector, lookup.strict,
             operation,
             _json(payload),
             self._page._default_timeout if timeout is None else timeout,
+            **self._frame_args(),
         )
         return _decode_json_result_json(result)
-
-    def _simple_css_indexed_read_payload(self) -> Optional[dict[str, Any]]:
-        if getattr(self._page, "_locator_handlers", None):
-            return None
-        spec = self._spec
-        selector: Any = None
-        index: Any = self._index
-        explicit_index = self._explicit_index
-        if spec.get("kind") == "css":
-            if len(spec) != 2:
-                return None
-            selector = spec.get("selector")
-        elif spec.get("kind") == "nth":
-            base = spec.get("base")
-            if isinstance(base, dict) and base.get("kind") == "css":
-                if len(base) != 2:
-                    return None
-                selector = base.get("selector")
-                index = spec.get("index")
-                explicit_index = True
-        if not isinstance(selector, str) or not isinstance(index, int):
-            return None
-        return {
-            "selector": selector,
-            "index": index,
-            "explicit_index": bool(explicit_index),
-            "strict": bool(self._strict and not explicit_index),
-        }
 
     def _try_fast_simple_attribute_text_read(
         self,
@@ -21104,12 +20407,14 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         timeout: Optional[float],
         method: str,
         action: str,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> Any:
         result = self._native_locator_fast_path(
             "attribute_text",
             timeout=timeout,
             method=method,
             args={"property": property_name},
+            lookup=lookup,
         )
         if not isinstance(result, dict):
             return _MISSING
@@ -21117,14 +20422,15 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             return result.get("value")
         if result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to {action}")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to {action}")
         return _MISSING
 
-    def _try_fast_simple_attribute_visibility(self, *, timeout: Optional[float]) -> Any:
+    def _try_fast_simple_attribute_visibility(self, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> Any:
         result = self._native_locator_fast_path(
             "attribute_visibility",
             timeout=timeout,
             method="Locator.is_visible",
+            lookup=lookup,
         )
         if not isinstance(result, dict):
             return _MISSING
@@ -21132,7 +20438,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             return bool(result.get("value"))
         if result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to check visibility")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to check visibility")
         return _MISSING
 
     def _try_fast_simple_css_count(self, *, timeout: Optional[float]) -> Any:
@@ -21140,6 +20446,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             "css_count",
             timeout=timeout,
             method="Locator.count",
+            lookup=_COLLECTION_CALL,
         )
         if isinstance(result, dict) and result.get("ok"):
             return int(result.get("count") or 0)
@@ -21152,12 +20459,14 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         timeout: Optional[float],
         method: str,
         action: str,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> Any:
         result = self._native_locator_fast_path(
             "css_text",
             timeout=timeout,
             method=method,
             args={"property": property_name},
+            lookup=lookup,
         )
         if not isinstance(result, dict):
             return _MISSING
@@ -21165,7 +20474,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             return result.get("value")
         if result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to {action}")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to {action}")
         return _MISSING
 
     def _try_fast_simple_css_all_texts(
@@ -21177,6 +20486,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
     ) -> Any:
         result = self._native_locator_fast_path(
             "css_all_texts",
+            lookup=_COLLECTION_CALL,
             timeout=timeout,
             method=method,
             args={"property": property_name},
@@ -21186,12 +20496,13 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             return values if isinstance(values, list) else []
         return _MISSING
 
-    def _try_fast_simple_css_attribute(self, name: str, *, timeout: Optional[float]) -> Any:
+    def _try_fast_simple_css_attribute(self, name: str, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> Any:
         result = self._native_locator_fast_path(
             "css_attribute",
             timeout=timeout,
             method="Locator.get_attribute",
             args={"name": name},
+            lookup=lookup,
         )
         if not isinstance(result, dict):
             return _MISSING
@@ -21200,14 +20511,15 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             return None if value is None else str(value)
         if result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to get attribute")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to get attribute")
         return _MISSING
 
-    def _try_fast_simple_css_inner_html(self, *, timeout: Optional[float]) -> Any:
+    def _try_fast_simple_css_inner_html(self, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> Any:
         result = self._native_locator_fast_path(
             "css_inner_html",
             timeout=timeout,
             method="Locator.inner_html",
+            lookup=lookup,
         )
         if not isinstance(result, dict):
             return _MISSING
@@ -21216,14 +20528,15 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             return "" if value is None else str(value)
         if result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to read inner HTML")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to read inner HTML")
         return _MISSING
 
-    def _try_fast_simple_css_visibility(self) -> Any:
+    def _try_fast_simple_css_visibility(self, *, lookup: _Lookup = _LOCATOR_CALL) -> Any:
         result = self._native_locator_fast_path(
             "css_visibility",
             timeout=None,
             method="Locator.is_visible",
+            lookup=lookup,
         )
         if not isinstance(result, dict):
             return _MISSING
@@ -21231,14 +20544,15 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             return bool(result.get("value"))
         if result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to check visibility")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to check visibility")
         return _MISSING
 
-    def _try_fast_simple_css_enabled_state(self, *, timeout: Optional[float]) -> Any:
+    def _try_fast_simple_css_enabled_state(self, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> Any:
         result = self._native_locator_fast_path(
             "css_enabled",
             timeout=timeout,
             method="Locator.is_enabled",
+            lookup=lookup,
         )
         if not isinstance(result, dict):
             return _MISSING
@@ -21246,14 +20560,15 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             return bool(result.get("value"))
         if result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to check enabled state")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to check enabled state")
         return _MISSING
 
-    def _try_fast_simple_css_bounding_box(self, *, timeout: Optional[float]) -> Any:
+    def _try_fast_simple_css_bounding_box(self, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> Any:
         result = self._native_locator_fast_path(
             "css_bounding_box",
             timeout=timeout,
             method="Locator.bounding_box",
+            lookup=lookup,
         )
         if isinstance(result, dict) and result.get("ok"):
             box = result.get("box")
@@ -21268,7 +20583,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                 }
         if isinstance(result, dict) and result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to read bounding box")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to read bounding box")
         return _MISSING
 
     def _try_fast_simple_role_count(self, *, timeout: Optional[float]) -> Any:
@@ -21276,17 +20591,19 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             "role_count",
             timeout=timeout,
             method="Locator.count",
+            lookup=_COLLECTION_CALL,
         )
         if isinstance(result, dict) and result.get("ok"):
             return int(result.get("count") or 0)
         return _MISSING
 
-    def _try_fast_simple_role_attribute(self, name: str, *, timeout: Optional[float]) -> Any:
+    def _try_fast_simple_role_attribute(self, name: str, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> Any:
         result = self._native_locator_fast_path(
             "role_attribute",
             timeout=timeout,
             method="Locator.get_attribute",
             args={"name": name},
+            lookup=lookup,
         )
         if not isinstance(result, dict):
             return _MISSING
@@ -21294,37 +20611,39 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             return result.get("value")
         if result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to get attribute")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to get attribute")
         return _MISSING
 
-    def _try_fast_simple_role_visibility(self, *, timeout: Optional[float]) -> Any:
+    def _try_fast_simple_role_visibility(self, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> Any:
         result = self._native_locator_fast_path(
             "role_visibility",
             timeout=timeout,
             method="Locator.is_visible",
+            lookup=lookup,
         )
         if isinstance(result, dict) and result.get("ok"):
             return bool(result.get("value"))
         if isinstance(result, dict) and result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to check visibility")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to check visibility")
         return _MISSING
 
-    def _try_fast_simple_text_visibility(self, *, timeout: Optional[float]) -> Any:
+    def _try_fast_simple_text_visibility(self, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> Any:
         result = self._native_locator_fast_path(
             "text_visibility",
             timeout=timeout,
             method="Locator.is_visible",
+            lookup=lookup,
         )
         if isinstance(result, dict) and result.get("ok"):
             return bool(result.get("value"))
         if isinstance(result, dict) and result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to check visibility")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to check visibility")
         return _MISSING
 
-    def _try_fast_simple_css_immediate_hidden_or_detached(self, state: str, *, timeout: Optional[float], method: str) -> Any:
-        self._validate_selector(method)
+    def _try_fast_simple_css_immediate_hidden_or_detached(self, state: str, *, timeout: Optional[float], method: str, lookup: _Lookup = _LOCATOR_CALL) -> Any:
+        self._check_selector_input(method)
         if state not in {"hidden", "detached"}:
             return _MISSING
         result = self._native_locator_fast_path(
@@ -21332,12 +20651,13 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             timeout=timeout,
             method=method,
             args={"state": state},
+            lookup=lookup,
         )
         if isinstance(result, dict) and result.get("ok"):
             return True if result.get("satisfied") else _MISSING
         if isinstance(result, dict) and result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while waiting for selector")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while waiting for selector")
         return _MISSING
 
     def _target_state(
@@ -21351,9 +20671,10 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         project_rect: bool = False,
         stable_position_required: bool = True,
         action_position: Optional[dict[str, Any]] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> dict[str, Any]:
-        method = self._lookup_method or method
-        self._validate_selector(method or "Locator")
+        method = lookup.method or method
+        self._check_selector_input(method or "Locator")
         options = {
             "scroll": bool(scroll),
             "stable": bool(stable),
@@ -21371,24 +20692,11 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         result = _call_with_method_prefix(
             method,
             self._page._core.locator_probe_state,
-            _json(self._spec),
-            self._index,
+            self._selector, lookup.strict,
             _json(options),
             self._page._default_timeout if timeout is None else timeout,
             **_action_cancel_kwargs(),
-        )
-        return _decode_json_result_json(result)
-
-    def _fill_apply(self, value: str, *, strict: bool, forced: bool, timeout: float) -> dict[str, Any]:
-        result = _call_action(
-            _call,
-            self._page._core.locator_fill_apply,
-            _json(self._spec),
-            self._index,
-            value,
-            strict,
-            forced,
-            timeout,
+            **self._frame_args(),
         )
         return _decode_json_result_json(result)
 
@@ -21400,17 +20708,18 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         *,
         timeout: float,
         method: str,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> dict[str, Any]:
         result = _call_action(
             _call_with_method_prefix,
             method,
             self._page._core.locator_select_apply,
-            _json(self._spec),
-            self._index,
+            self._selector, lookup.strict,
             _json(values),
             _json(labels),
             _json(indexes),
             timeout,
+            **self._frame_args(),
         )
         return _decode_json_result_json(result)
 
@@ -21457,10 +20766,12 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         require_stable: bool = False,
         stable_position_required: bool = True,
         action_position: Optional[dict[str, Any]] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> dict[str, Any]:
         _check_action_cancelled()
-        method = self._lookup_method or _locator_method_for_action(action)
-        self._validate_selector(method)
+        method = lookup.method or _locator_method_for_action(action)
+        if self._page._locator_handlers:
+            self._validate_selector(method)
         _raise_if_owner_unavailable(self._page, method=method)
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
         timeout_disabled = timeout_ms <= 0
@@ -21484,6 +20795,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                     receives_events=state == "actionable",
                     stable_position_required=stable_position_required,
                     action_position=action_position,
+                    lookup=lookup,
                 )
             except TimeoutError:
                 # A single actionability probe that exceeds its own budget is transient,
@@ -21501,9 +20813,9 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                 continue
             _check_action_cancelled()
             count = int(last_info.get("count") or 0)
-            if self._strict and not self._explicit_index and count > 1:
+            if lookup.strict and count > 1:
                 raise Error(
-                    f"{method}: strict mode violation: locator resolved to {count} elements while trying to {action}"
+                    f"{method}: strict mode violation: {self._render()} resolved to {count} elements while trying to {action}"
                 )
             if self._state_matches(last_info, state) and (not requires_stable or bool(last_info.get("stable"))):
                 if action != "screenshot" or self._screenshot_box(last_info):
@@ -21520,7 +20832,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             raise TimeoutError(f"{_method_timeout_error(method, timeout_ms)}\nCall log:\n  - {reason}")
         detail = "no element matched" if count == 0 else f"last state was {dict(sorted(last_info.items()))}"
         raise TimeoutError(
-            f"timed out waiting for locator to be {state} while trying to {action}; {detail}"
+            f"timed out waiting for locator to be {state} while trying to {action}; {detail}{self._waiting_log()}"
         )
 
     def _wait_for_forced_visible_pointer_action(
@@ -21530,6 +20842,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         method: str,
         timeout: Optional[float],
         action_position: Optional[dict[str, Any]] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> dict[str, Any]:
         info = self._wait_for_single(
             action,
@@ -21537,78 +20850,22 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             timeout=timeout,
             check_stable=False,
             action_position=action_position,
+            lookup=lookup,
         )
         if not bool(info.get("visible")):
             raise Error(f"{method}: Element is not visible")
         return info
 
-    @staticmethod
-    def _fill_type_error(action: str, info: dict[str, Any], *, force: bool = False) -> Error:
-        method = f"Locator.{action}"
-        if info.get("non_fillable_input"):
-            input_type = str(info.get("input_type") or "")
-            return Error(f'{method}: Error: Input of type "{input_type}" cannot be filled')
-        if force or info.get("is_select"):
-            return Error(f"{method}: Error: Element is not an <input>, <textarea> or [contenteditable] element")
-        return Error(
-            f"{method}: Error: Element is not an <input>, <textarea>, <select> or [contenteditable] "
-            "and does not have a role allowing [aria-readonly]"
-        )
-
-    def _wait_for_fill_ready(self, action: str, *, timeout: Optional[float] = None) -> None:
-        method = self._lookup_method or _locator_method_for_action(action)
-        self._validate_selector(method)
-        _raise_if_owner_unavailable(self._page, method=method)
-        timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
-        deadline = time.monotonic() + max(timeout_ms, 0.0) / 1000
-        last_info: dict[str, Any] = {}
-
-        while True:
-            _raise_if_owner_unavailable(self._page, method=method)
-            remaining_ms = max((deadline - time.monotonic()) * 1000, 1.0)
-            command_timeout = _actionability_probe_timeout(remaining_ms)
-            self._page._run_locator_handlers(deadline)
-            try:
-                last_info = self._target_state(command_timeout)
-            except TimeoutError:
-                # A single fill-readiness probe timing out is transient over a slow
-                # remote-CDP transport: surface owner unavailability immediately, otherwise
-                # keep polling until the outer deadline (matches the fill/select-apply
-                # loops). Checking the owner before the deadline break means a closed
-                # page/context/browser raises the precise owner error rather than a generic
-                # timeout when the deadline coincides.
-                _raise_if_owner_unavailable(self._page, method=method)
-                if time.monotonic() >= deadline:
-                    break
-                _sleep_until_next_poll(deadline)
-                continue
-            count = int(last_info.get("count") or 0)
-            if self._strict and not self._explicit_index and count > 1:
-                raise Error(
-                    f"{method}: strict mode violation: locator resolved to {count} elements while trying to {action}"
-                )
-            if last_info.get("attached") and last_info.get("visible") and last_info.get("enabled"):
-                if last_info.get("non_fillable_input") or last_info.get("is_select"):
-                    raise self._fill_type_error(action, last_info)
-                if last_info.get("fillable_for_fill") and last_info.get("editable_for_fill"):
-                    return
-                if not last_info.get("fillable_for_fill"):
-                    raise self._fill_type_error(action, last_info)
-            if time.monotonic() >= deadline:
-                break
-            _sleep_until_next_poll(deadline)
-
-        count = int(last_info.get("count") or 0)
-        detail = "no element matched" if count == 0 else f"last state was {dict(sorted(last_info.items()))}"
-        raise TimeoutError(
-            f"timed out waiting for locator to be editable while trying to {action}; {detail}"
-        )
-
     def _owner_frame(self) -> Frame:
-        frame_spec = _frame_scope_spec_from_element_spec(self._spec)
-        if frame_spec is None:
-            return self._page.main_frame
-        return self._page._frame_from_spec(frame_spec)
+        owners = _call(_rustwright._selector_frames, self._selector)
+        if not owners:
+            return self._frame
+        parent = self._frame
+        for owner in owners:
+            frame = self._page._frame_from_path((*parent._locator_path, owner))
+            frame._bound_parent = parent
+            parent = frame
+        return parent
 
     def _evaluate_with_method(
         self,
@@ -21620,13 +20877,14 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         kind: str = "user",
         lookup_selector: Optional[str] = None,
         report_miss: bool = False,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> Any:
         expression = _normalize_string_option(expression, method=method, name="expression")
         self._page._mark_request_cookie_sync_required()
         self._validate_selector(method)
         return _evaluate_value(
             self._page, self._owner_frame(), expression, arg, method, locator=self, by_value=True, kind=kind,
-            lookup_selector=lookup_selector, report_miss=report_miss,
+            lookup_selector=lookup_selector, report_miss=report_miss, strict=lookup.strict,
             timeout=self._page._default_timeout if timeout is None else timeout,
         )
 
@@ -21678,9 +20936,9 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         self, expression: str, arg: Any, *, method: str, timeout: float,
         remember_frame: Callable[[tuple[str, int]], None],
     ) -> None:
-        self._validate_selector(method)
+        self._check_selector_input(method)
         body = f"return ({expression}\n)(matches, {json.dumps(arg)});"
-        _call(self._page._core.prepare_screenshot, _json(_non_strict_frames(self._spec)), body, timeout, remember_frame)
+        _call_with_method_prefix(method, self._page._core.prepare_screenshot, self._selector, False, body, timeout, remember_frame, **self._frame_args())
 
     def evaluate_all(self, expression: str, arg: Any = None) -> Any:
         return self._evaluate_all_with_method(
@@ -21691,7 +20949,6 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         )
 
     def count(self) -> int:
-        self._validate_selector("Locator.count")
         fast_count = self._try_fast_simple_css_count(timeout=self._page._default_timeout)
         if fast_count is not _MISSING:
             return int(fast_count)
@@ -21702,8 +20959,9 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         if fast_count is not _MISSING:
             return int(fast_count)
         return int(_call_with_method_prefix(
-            self._lookup_method or "Locator.count", self._page._core.count,
-            _json(_non_strict_frames(self._spec)), self._page._default_timeout,
+            "Locator.count", self._page._core.count,
+            self._selector, False, self._page._default_timeout,
+            **self._frame_args(),
         ))
 
     def click(
@@ -21748,6 +21006,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
         steps: Optional[int] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         modifiers = _normalize_action_modifiers(modifiers, method=method)
         position = _normalize_action_position(position, method=method)
@@ -21773,6 +21032,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                 method=method,
                 timeout=timeout,
                 action_position=position,
+                lookup=lookup,
             )
         else:
             target_info = self._wait_for_single(
@@ -21781,6 +21041,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                 timeout=timeout,
                 check_stable=not bool(trial),
                 action_position=position,
+                lookup=lookup,
             )
         if trial and not forced:
             return
@@ -21795,6 +21056,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                     button=button,
                     click_count=click_count,
                     steps=steps,
+                    lookup=lookup,
                 )
             else:
                 self._mouse_click_at_point(
@@ -21807,6 +21069,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                     click_count=click_count,
                     steps=steps,
                     position=position,
+                    lookup=lookup,
                 )
             run_post_action_locator_handlers()
             self._page._slow_mo()
@@ -21822,6 +21085,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                     button=None,
                     click_count=None,
                     steps=None,
+                    lookup=lookup,
                 )
             else:
                 self._mouse_click_at_point(
@@ -21833,6 +21097,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                     button=None,
                     click_count=None,
                     steps=None,
+                    lookup=lookup,
                 )
             run_post_action_locator_handlers()
             self._page._slow_mo()
@@ -21847,6 +21112,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                 button=None,
                 click_count=None,
                 steps=None,
+                lookup=lookup,
             )
         else:
             self._mouse_click_at_point(
@@ -21858,6 +21124,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                 button=None,
                 click_count=None,
                 steps=None,
+                lookup=lookup,
             )
         run_post_action_locator_handlers()
         self._page._slow_mo()
@@ -21869,6 +21136,16 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         *,
         timeout: Optional[float] = None,
     ) -> None:
+        return self._dispatch_event(type, event_init, timeout=timeout)
+
+    def _dispatch_event(
+        self,
+        type: str,
+        event_init: Optional[dict[str, Any]] = None,
+        *,
+        timeout: Optional[float] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
+    ) -> None:
         type = _normalize_required_string_argument(
             type,
             method="Locator.dispatch_event",
@@ -21878,6 +21155,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         self._evaluate_with_method(
             _rustwright._DISPATCH_EVENT, [type, event_init or {}], timeout=timeout,
             method="Locator.dispatch_event", kind="engine_write",
+            lookup=lookup,
         )
         self._page._slow_mo()
 
@@ -21920,6 +21198,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
         steps: Optional[int] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         modifiers = _normalize_action_modifiers(modifiers, method=method)
         position = _normalize_action_position(position, method=method)
@@ -21930,18 +21209,20 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         forced = bool(force)
         if forced:
             self._wait_for_forced_visible_pointer_action(
-                "double click",
+                "dblclick",
                 method=method,
                 timeout=timeout,
                 action_position=position,
+                lookup=lookup,
             )
         else:
             self._wait_for_single(
-                "double click",
+                "dblclick",
                 state="actionable",
                 timeout=timeout,
                 check_stable=not bool(trial),
                 action_position=position,
+                lookup=lookup,
             )
         if trial and not forced:
             return
@@ -21953,6 +21234,7 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                 delay=delay,
                 button=button,
                 steps=steps,
+                lookup=lookup,
             )
             self._page._slow_mo()
             return
@@ -21963,11 +21245,12 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
             delay=None,
             button=None,
             steps=None,
+            lookup=lookup,
         )
         self._page._slow_mo()
 
-    def _mouse_point(self, *, position: Optional[dict[str, Any]], timeout: Optional[float]) -> tuple[float, float]:
-        box = self.bounding_box(timeout=timeout)
+    def _mouse_point(self, *, position: Optional[dict[str, Any]], timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> tuple[float, float]:
+        box = self._bounding_box(timeout=timeout, lookup=lookup)
         if box is None:
             raise Error("No element matches locator")
         if position is None:
@@ -22003,16 +21286,11 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         return point_x + offset_x, point_y + offset_y
 
     def _frame_viewport_offset(self, *, timeout: Optional[float]) -> tuple[float, float]:
-        owner_specs = _frame_owner_specs_for_point_translation(self._spec)
-        if not owner_specs:
-            return 0.0, 0.0
+        owners = self._owner_frame()._locator_path
         offset_x = 0.0
         offset_y = 0.0
-        for owner_spec, owner_index in owner_specs:
-            scoped_owner_spec = owner_spec
-            if owner_index != 0:
-                scoped_owner_spec = {"kind": "nth", "base": scoped_owner_spec, "index": owner_index}
-            owner = Locator(self._page, scoped_owner_spec, _strict=False)
+        for i, selector in enumerate(owners):
+            owner = Locator(self._page._frame_from_path(owners[:i]), selector)
             owner_offset = owner._eval(
                 """
 if (!el) return null;
@@ -22024,6 +21302,7 @@ return {
 };
 """,
                 timeout,
+                lookup=_COLLECTION_CALL,
             )
             if not isinstance(owner_offset, dict):
                 return offset_x, offset_y
@@ -22076,8 +21355,9 @@ return {
         button: Optional[str],
         click_count: Optional[int],
         steps: Optional[int],
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
-        x, y = self._mouse_point(position=position, timeout=timeout)
+        x, y = self._mouse_point(position=position, timeout=timeout, lookup=lookup)
         self._mouse_click_at_point(
             x,
             y,
@@ -22088,6 +21368,7 @@ return {
             click_count=click_count,
             steps=steps,
             position=position,
+            lookup=lookup,
         )
 
     def _mouse_click_at_point(
@@ -22102,6 +21383,8 @@ return {
         click_count: Optional[int],
         steps: Optional[int],
         position: Optional[dict[str, Any]] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
+        kind: str = "click",
     ) -> None:
         mouse = self._page.mouse
         target_x, target_y = mouse._normalize_point("Locator.click", x, y)
@@ -22117,7 +21400,7 @@ return {
 
         def dispatch() -> None:
             self._dispatch_locator_pointer_action(
-                "click",
+                kind,
                 target_x,
                 target_y,
                 position=position,
@@ -22128,6 +21411,7 @@ return {
                 click_count=normalized_click_count,
                 delay_ms=normalized_delay,
                 initial_buttons=initial_buttons,
+                lookup=lookup,
             )
 
         self._with_mouse_modifiers(modifiers, dispatch)
@@ -22152,6 +21436,7 @@ return {
         initial_buttons: Optional[int] = None,
         target: Optional["Locator"] = None,
         target_position: Optional[dict[str, Any]] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         mouse = self._page.mouse
         action: dict[str, Any] = {
@@ -22172,8 +21457,8 @@ return {
             action["position"] = {"x": float(position.get("x", 0)), "y": float(position.get("y", 0))}
         if target is not None:
             action.update(
-                targetLocator=_json(target._spec),
-                targetIndex=target._index,
+                targetLocator=target._selector,
+                targetFrame=target._frame._locator_path,
             )
             if target_position is not None:
                 action["targetPosition"] = {
@@ -22182,11 +21467,11 @@ return {
                 }
         _call(
             self._page._core.dispatch_locator_pointer_action,
-            _json(self._spec),
-            self._index,
+            self._selector, lookup.strict,
             json.dumps(action),
             self._page._default_timeout if timeout is None else timeout,
             **_action_cancel_kwargs(),
+            **self._frame_args(),
         )
 
     def _mouse_dblclick(
@@ -22198,8 +21483,9 @@ return {
         delay: Optional[float],
         button: Optional[str],
         steps: Optional[int],
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
-        x, y = self._mouse_point(position=position, timeout=timeout)
+        x, y = self._mouse_point(position=position, timeout=timeout, lookup=lookup)
         self._mouse_click_at_point(
             x,
             y,
@@ -22208,49 +21494,30 @@ return {
             delay=delay,
             button=button,
             click_count=2,
+            kind="dblclick",
             steps=steps,
             position=position,
+            lookup=lookup,
         )
-
-
-
-
-
-
-    def _placeholder_fast_path_payload(self) -> Optional[dict[str, Any]]:
-        spec = self._spec
-        if (
-            self._explicit_index
-            or spec.get("kind") != "placeholder"
-            or getattr(self._page, "_locator_handlers", None)
-        ):
-            return None
-        value = spec.get("value")
-        if not isinstance(value, str):
-            return None
-        return {
-            "placeholder": value,
-            "exact": bool(spec.get("exact")),
-            "strict": bool(self._strict),
-            "index": int(self._index),
-        }
 
     def _try_fast_simple_label_count(self, *, timeout: Optional[float]) -> Any:
         result = self._native_locator_fast_path(
             "label_count",
             timeout=timeout,
             method="Locator.count",
+            lookup=_COLLECTION_CALL,
         )
         if isinstance(result, dict) and result.get("ok"):
             return int(result.get("count") or 0)
         return _MISSING
 
-    def _try_fast_simple_label_attribute(self, name: str, *, timeout: Optional[float]) -> Any:
+    def _try_fast_simple_label_attribute(self, name: str, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> Any:
         result = self._native_locator_fast_path(
             "label_attribute",
             timeout=timeout,
             method="Locator.get_attribute",
             args={"name": name},
+            lookup=lookup,
         )
         if not isinstance(result, dict):
             return _MISSING
@@ -22259,29 +21526,29 @@ return {
             return None if value is None else str(value)
         if result.get("type") == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to get attribute")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to get attribute")
         return _MISSING
 
-    def _fill(self, value: str, *, action: str, timeout: Optional[float] = None, force: Optional[bool] = None) -> None:
-        self._validate_selector(f"Locator.{action}")
-        timeout_ms = _default_timeout_for_method(self._page, timeout, method=_locator_method_for_action(action))
+    def _fill(self, value: str, *, action: str, timeout: Optional[float] = None, force: Optional[bool] = None, lookup: _Lookup = _LOCATOR_CALL) -> None:
+        method = lookup.method or _locator_method_for_action(action)
+        self._check_selector_input(method)
+        timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
         on_poll = (
             self._page._run_locator_handlers_for_remaining
             if getattr(self._page, "_locator_handlers", None)
             else None
         )
         _call_with_method_prefix(
-            self._lookup_method,
+            method,
             self._page._core.locator_fill_actionable,
-            _json(self._spec),
-            self._index,
+            self._selector, lookup.strict,
             str(value),
-            bool(self._strict and not self._explicit_index),
             bool(force),
             action,
             timeout_ms,
             on_poll,
             **_action_cancel_kwargs(),
+            **self._frame_args(),
         )
         self._page._slow_mo()
 
@@ -22293,13 +21560,24 @@ return {
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
     ) -> None:
+        return self._fill_impl(value, timeout=timeout, no_wait_after=no_wait_after, force=force)
+
+    def _fill_impl(
+        self,
+        value: str,
+        *,
+        timeout: Optional[float] = None,
+        no_wait_after: Optional[bool] = None,
+        force: Optional[bool] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
+    ) -> None:
         value = _normalize_required_string_argument(
             value,
             method="Locator.fill",
             name="value",
             missing_type_error="Frame.fill() missing 1 required positional argument: 'value'",
         )
-        self._fill(value, action="fill", timeout=timeout, force=force)
+        self._fill(value, action="fill", timeout=timeout, force=force, lookup=lookup)
 
     def type(
         self,
@@ -22308,6 +21586,17 @@ return {
         delay: Optional[float] = None,
         timeout: Optional[float] = None,
         no_wait_after: Optional[bool] = None,
+    ) -> None:
+        return self._type(text, delay=delay, timeout=timeout, no_wait_after=no_wait_after)
+
+    def _type(
+        self,
+        text: str,
+        *,
+        delay: Optional[float] = None,
+        timeout: Optional[float] = None,
+        no_wait_after: Optional[bool] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         text = _normalize_required_string_argument(
             text,
@@ -22322,19 +21611,19 @@ return {
         # Native typing does not know which keys the page keyboard holds.
         keyboard = getattr(self._page, "_keyboard", None)
         if keyboard is not None and (keyboard._modifiers or keyboard._pressed_keys):
-            self.press_sequentially(text, delay=delay_value, timeout=timeout, no_wait_after=no_wait_after)
+            self._press_sequentially(text, delay=delay_value, timeout=timeout, no_wait_after=no_wait_after, lookup=lookup)
             return
         deadline = None if timeout_ms <= 0 else time.monotonic() + (timeout_ms / 1000)
-        self._wait_for_single("type", state="attached", timeout=timeout_ms)
+        self._wait_for_single("type", state="attached", timeout=timeout_ms, lookup=lookup)
         remaining_ms = 0.0 if deadline is None else max((deadline - time.monotonic()) * 1000, 1.0)
         _call(
             self._page._core.type_text_native,
-            _json(self._spec),
-            self._index,
+            self._selector, lookup.strict,
             text,
             delay_value,
             remaining_ms,
             **_action_cancel_kwargs(),
+            **self._frame_args(),
         )
         self._page._slow_mo()
 
@@ -22345,6 +21634,17 @@ return {
         delay: Optional[float] = None,
         timeout: Optional[float] = None,
         no_wait_after: Optional[bool] = None,
+    ) -> None:
+        return self._press(key, delay=delay, timeout=timeout, no_wait_after=no_wait_after)
+
+    def _press(
+        self,
+        key: str,
+        *,
+        delay: Optional[float] = None,
+        timeout: Optional[float] = None,
+        no_wait_after: Optional[bool] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         key = _normalize_required_string_argument(
             key,
@@ -22358,18 +21658,18 @@ return {
         )
         timeout_ms = _default_timeout_for_method(self._page, timeout, method="Locator.press")
         deadline = None if timeout_ms <= 0 else time.monotonic() + (timeout_ms / 1000)
-        self._wait_for_single("press", state="attached", timeout=timeout_ms)
+        self._wait_for_single("press", state="attached", timeout=timeout_ms, lookup=lookup)
         remaining_ms = 0.0 if deadline is None else max((deadline - time.monotonic()) * 1000, 1.0)
         _call_native_key(
             "Locator.press",
             key,
             self._page._core.press_key_native,
-            _json(self._spec),
-            self._index,
+            self._selector, lookup.strict,
             key,
             delay_value,
             remaining_ms,
             **_action_cancel_kwargs(),
+            **self._frame_args(),
         )
         self._page._slow_mo()
 
@@ -22403,6 +21703,7 @@ return {
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
         trial: Optional[bool] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         modifiers = _normalize_action_modifiers(modifiers, method=method)
         position = _normalize_action_position(position, method=method)
@@ -22415,6 +21716,7 @@ return {
                 method=method,
                 timeout=timeout,
                 action_position=position,
+                lookup=lookup,
             )
         else:
             self._wait_for_single(
@@ -22422,10 +21724,11 @@ return {
                 state="actionable",
                 timeout=timeout,
                 action_position=position,
+                lookup=lookup,
             )
         if trial and not forced:
             return
-        x, y = self._mouse_point(position=position, timeout=timeout)
+        x, y = self._mouse_point(position=position, timeout=timeout, lookup=lookup)
         self._with_mouse_modifiers(
             modifiers,
             lambda: self._dispatch_locator_pointer_action(
@@ -22434,6 +21737,7 @@ return {
                 y,
                 position=position,
                 timeout=timeout,
+                lookup=lookup,
             ),
         )
         self._page.mouse._x = x
@@ -22472,6 +21776,7 @@ return {
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
         require_has_touch: bool = True,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         modifiers = _normalize_action_modifiers(modifiers, method=method)
         position = _normalize_action_position(position, method=method)
@@ -22486,6 +21791,7 @@ return {
                 method=method,
                 timeout=timeout,
                 action_position=position,
+                lookup=lookup,
             )
         else:
             self._wait_for_single(
@@ -22494,6 +21800,7 @@ return {
                 timeout=timeout,
                 check_stable=not bool(trial),
                 action_position=position,
+                lookup=lookup,
             )
         if trial and not forced:
             return
@@ -22501,9 +21808,10 @@ return {
             modifiers,
             lambda: self._dispatch_locator_pointer_action(
                 "tap",
-                *self._mouse_point(position=position, timeout=timeout),
+                *self._mouse_point(position=position, timeout=timeout, lookup=lookup),
                 position=position,
                 timeout=timeout,
+                lookup=lookup,
             ),
         )
         self._page._slow_mo()
@@ -22544,6 +21852,7 @@ return {
         target_position: Optional[dict[str, Any]] = None,
         no_wait_after: Optional[bool] = None,
         steps: Optional[int] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         if not isinstance(target, Locator):
             getattr(target, "_impl_obj")
@@ -22561,12 +21870,14 @@ return {
                 method=method,
                 timeout=timeout,
                 action_position=source_position,
+                lookup=lookup,
             )
             target._wait_for_forced_visible_pointer_action(
                 "drag target",
                 method=method,
                 timeout=timeout,
                 action_position=target_position,
+                lookup=lookup,
             )
         else:
             self._wait_for_single(
@@ -22575,6 +21886,7 @@ return {
                 timeout=timeout,
                 check_stable=not bool(trial),
                 action_position=source_position,
+                lookup=lookup,
             )
             target._wait_for_single(
                 "drag target",
@@ -22582,23 +21894,12 @@ return {
                 timeout=timeout,
                 check_stable=not bool(trial),
                 action_position=target_position,
+                lookup=lookup,
             )
         if trial:
             return
-        self._native_drag_to(target, source_position=source_position, target_position=target_position, timeout=timeout, steps=steps)
-        self._page._slow_mo()
-
-    def _native_drag_to(
-        self,
-        target: "Locator",
-        *,
-        source_position: Optional[dict[str, Any]],
-        target_position: Optional[dict[str, Any]],
-        timeout: Optional[float],
-        steps: Optional[int],
-    ) -> None:
-        source_x, source_y = self._mouse_point(position=source_position, timeout=timeout)
-        target_x, target_y = target._mouse_point(position=target_position, timeout=timeout)
+        source_x, source_y = self._mouse_point(position=source_position, timeout=timeout, lookup=lookup)
+        target_x, target_y = target._mouse_point(position=target_position, timeout=timeout, lookup=lookup)
         self._dispatch_locator_pointer_action(
             "drag",
             source_x,
@@ -22608,16 +21909,21 @@ return {
             steps=max(1, int(steps or 1)),
             target=target,
             target_position=target_position,
+            lookup=lookup,
         )
         self._page.mouse._x = target_x
         self._page.mouse._y = target_y
         self._page.mouse._buttons = 0
+        self._page._slow_mo()
 
     def focus(self, *, timeout: Optional[float] = None) -> None:
-        self._wait_for_single("focus", state="attached", timeout=timeout)
-        _call_action(self._focus, timeout=timeout)
+        return self._focus_impl(timeout=timeout)
 
-    def _focus(self, *, timeout: Optional[float]) -> None:
+    def _focus_impl(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> None:
+        self._wait_for_single("focus", state="attached", timeout=timeout, lookup=lookup)
+        _call_action(self._focus, timeout=timeout, lookup=lookup)
+
+    def _focus(self, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> None:
         self._eval_write(
             """
 	if (!el) throw new Error('No element matches locator');
@@ -22625,12 +21931,13 @@ if (typeof el.focus === 'function') el.focus();
 return true;
 """,
             timeout,
+            lookup=lookup,
         )
         self._page._slow_mo()
 
-    def _focus_for_keyboard_action(self, *, timeout: Optional[float] = None) -> bool:
+    def _focus_for_keyboard_action(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> bool:
         # The caller waits before committing the focus/type/cleanup sequence.
-        self._focus(timeout=timeout)
+        self._focus(timeout=timeout, lookup=lookup)
         return bool(
             self._eval_write(
                 """
@@ -22650,10 +21957,11 @@ fallback.focus();
 return doc.activeElement === fallback;
 """,
                 timeout,
+                lookup=lookup,
             )
         )
 
-    def _cleanup_keyboard_fallback_focus(self) -> None:
+    def _cleanup_keyboard_fallback_focus(self, *, lookup: _Lookup = _LOCATOR_CALL) -> None:
         try:
             self._eval_write(
                 """
@@ -22665,6 +21973,7 @@ for (const fallback of Array.from(doc.querySelectorAll('[data-rustwright-keyboar
 return true;
 """,
                 1_000,
+                lookup=lookup,
             )
         except Exception:
             pass
@@ -22691,14 +22000,14 @@ return true;
     ) -> None:
         self._fill("", action="clear", timeout=timeout, force=force)
 
-    def _checked_state_now(self, method: str, *, timeout: Optional[float]) -> dict[str, Any]:
+    def _checked_state_now(self, method: str, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> dict[str, Any]:
         state = _decode_json_result_json(
             _call_with_method_prefix(
                 method,
                 self._page._core.locator_check_apply,
-                _json(self._spec),
-                self._index,
+                self._selector, lookup.strict,
                 self._page._default_timeout if timeout is None else timeout,
+                **self._frame_args(),
             )
         )
         if not isinstance(state, dict) or state.get("valid") is False:
@@ -22720,22 +22029,15 @@ return true;
     def _check_mouse_click_from_target_state(
         self,
         info: dict[str, Any],
+        action: str,
         *,
         position: Optional[dict[str, Any]],
         timeout: Optional[float],
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         point = self._mouse_point_from_target_state(info, position=position, timeout=timeout)
         if point is None:
-            self._mouse_click(
-                timeout=timeout,
-                modifiers=None,
-                position=position,
-                delay=None,
-                button=None,
-                click_count=None,
-                steps=None,
-            )
-            return
+            point = self._mouse_point(position=position, timeout=timeout, lookup=lookup)
         self._mouse_click_at_point(
             point[0],
             point[1],
@@ -22746,6 +22048,8 @@ return true;
             click_count=None,
             steps=None,
             position=position,
+            kind=action,
+            lookup=lookup,
         )
 
     def check(
@@ -22775,6 +22079,7 @@ return true;
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         position = _normalize_action_position(position, method=method)
         force = _normalize_action_boolean(force, method=method, name="force")
@@ -22786,6 +22091,7 @@ return true;
             timeout=timeout,
             check_stable=not bool(trial) and not forced,
             action_position=position,
+            lookup=lookup,
         )
         state = self._checked_state_from_target_state(method, target_info)
         if forced:
@@ -22795,8 +22101,8 @@ return true;
                 raise Error(f"{method}: Element is not visible")
             if trial:
                 return
-            self._check_mouse_click_from_target_state(target_info, position=position, timeout=timeout)
-            if not bool(self._checked_state_now(method, timeout=timeout).get("checked")):
+            self._check_mouse_click_from_target_state(target_info, "check", position=position, timeout=timeout, lookup=lookup)
+            if not bool(self._checked_state_now(method, timeout=timeout, lookup=lookup).get("checked")):
                 raise Error(f"{method}: Clicking the checkbox did not change its state")
             self._page._slow_mo()
             return
@@ -22804,8 +22110,8 @@ return true;
             return
         if bool(state.get("checked")):
             return
-        self._check_mouse_click_from_target_state(target_info, position=position, timeout=timeout)
-        if not bool(self._checked_state_now(method, timeout=timeout).get("checked")):
+        self._check_mouse_click_from_target_state(target_info, "check", position=position, timeout=timeout, lookup=lookup)
+        if not bool(self._checked_state_now(method, timeout=timeout, lookup=lookup).get("checked")):
             raise Error(f"{method}: Clicking the checkbox did not change its state")
         self._page._slow_mo()
 
@@ -22836,6 +22142,7 @@ return true;
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         position = _normalize_action_position(position, method=method)
         force = _normalize_action_boolean(force, method=method, name="force")
@@ -22847,6 +22154,7 @@ return true;
             timeout=timeout,
             check_stable=not bool(trial) and not forced,
             action_position=position,
+            lookup=lookup,
         )
         state = self._checked_state_from_target_state(method, target_info)
         if not bool(state.get("checked")):
@@ -22861,15 +22169,15 @@ return true;
                 raise Error(f"{method}: Element is not visible")
             if trial:
                 return
-            self._check_mouse_click_from_target_state(target_info, position=position, timeout=timeout)
-            if bool(self._checked_state_now(method, timeout=timeout).get("checked")):
+            self._check_mouse_click_from_target_state(target_info, "uncheck", position=position, timeout=timeout, lookup=lookup)
+            if bool(self._checked_state_now(method, timeout=timeout, lookup=lookup).get("checked")):
                 raise Error(f"{method}: Clicking the checkbox did not change its state")
             self._page._slow_mo()
             return
         if trial:
             return
-        self._check_mouse_click_from_target_state(target_info, position=position, timeout=timeout)
-        if bool(self._checked_state_now(method, timeout=timeout).get("checked")):
+        self._check_mouse_click_from_target_state(target_info, "uncheck", position=position, timeout=timeout, lookup=lookup)
+        if bool(self._checked_state_now(method, timeout=timeout, lookup=lookup).get("checked")):
             raise Error(f"{method}: Clicking the checkbox did not change its state")
         self._page._slow_mo()
 
@@ -22903,14 +22211,15 @@ return true;
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
         position = _normalize_action_position(position, method=method)
         force = _normalize_action_boolean(force, method=method, name="force")
         trial = _normalize_action_boolean(trial, method=method, name="trial")
         if checked:
-            self._check_impl(method, position=position, timeout=timeout, force=force, no_wait_after=no_wait_after, trial=trial)
+            self._check_impl(method, position=position, timeout=timeout, force=force, no_wait_after=no_wait_after, trial=trial, lookup=lookup)
         else:
-            self._uncheck_impl(method, position=position, timeout=timeout, force=force, no_wait_after=no_wait_after, trial=trial)
+            self._uncheck_impl(method, position=position, timeout=timeout, force=force, no_wait_after=no_wait_after, trial=trial, lookup=lookup)
 
     def select_option(
         self,
@@ -22945,6 +22254,7 @@ return true;
         timeout: Optional[float] = None,
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> list[str]:
         started = time.monotonic()
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
@@ -22953,7 +22263,7 @@ return true;
         raw_labels = _normalize_select_string_options(label, method=method, field="label")
         raw_indexes = _normalize_select_index_options(index, method=method)
         try:
-            self._wait_for_single("select option", state="enabled" if forced else "selectable", timeout=timeout_ms)
+            self._wait_for_single("select option", state="enabled" if forced else "selectable", timeout=timeout_ms, lookup=lookup)
         except TimeoutError:
             raise _method_timeout_error(method, timeout_ms) from None
         if element is not None:
@@ -22972,6 +22282,7 @@ return true;
                     raw_indexes,
                     timeout=command_timeout,
                     method=method,
+                    lookup=lookup,
                 )
             except TimeoutError:
                 # A transient select-apply probe timeout is retried until the outer deadline
@@ -22997,8 +22308,9 @@ return true;
         *,
         timeout: Optional[float] = None,
         no_wait_after: Optional[bool] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
-        self._wait_for_single("set input files", state="attached", timeout=timeout)
+        self._wait_for_single("set input files", state="attached", timeout=timeout, lookup=lookup)
         payloads = _file_payloads(files)
         _call_action(
             self._eval_write,
@@ -23021,6 +22333,7 @@ return true;
 """,
             timeout,
             method=method,
+            lookup=lookup,
         )
         self._page._slow_mo()
 
@@ -23039,12 +22352,16 @@ return true;
         )
 
     def text_content(self, *, timeout: Optional[float] = None) -> Optional[str]:
+        return self._text_content(timeout=timeout)
+
+    def _text_content(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> Optional[str]:
         timeout_ms = _default_timeout_for_method(self._page, timeout, method="Locator.text_content")
         fast_value = self._try_fast_simple_css_text_read(
             property_name="textContent",
             timeout=timeout_ms,
             method="Locator.text_content",
             action="read text content",
+            lookup=lookup,
         )
         if fast_value is not _MISSING:
             return None if fast_value is None else str(fast_value)
@@ -23053,19 +22370,23 @@ return true;
             timeout=timeout_ms,
             method="Locator.text_content",
             action="read text content",
+            lookup=lookup,
         )
         if fast_value is not _MISSING:
             return None if fast_value is None else str(fast_value)
-        self._ensure_single("read text content")
-        self.wait_for(state="attached", timeout=timeout_ms)
+        self._ensure_single("read text content", lookup=lookup)
+        self._wait_for(state="attached", timeout=timeout_ms, lookup=lookup)
         return _call(
             self._page._core.text_content,
-            _json(self._spec),
-            self._index,
+            self._selector, lookup.strict,
             timeout_ms,
+            **self._frame_args(),
         )
 
     def get_attribute(self, name: str, *, timeout: Optional[float] = None) -> Optional[str]:
+        return self._get_attribute(name, timeout=timeout)
+
+    def _get_attribute(self, name: str, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> Optional[str]:
         name = _normalize_required_string_argument(
             name,
             method="Locator.get_attribute",
@@ -23074,33 +22395,35 @@ return true;
         )
         timeout_ms = _default_timeout_for_method(self._page, timeout, method="Locator.get_attribute")
         if not getattr(self._page, "_locator_handlers", None):
-            fast_attribute = self._try_fast_simple_css_attribute(name, timeout=timeout_ms)
+            fast_attribute = self._try_fast_simple_css_attribute(name, timeout=timeout_ms, lookup=lookup)
             if fast_attribute is not _MISSING:
                 return fast_attribute
-            fast_attribute = self._try_fast_simple_role_attribute(name, timeout=timeout_ms)
+            fast_attribute = self._try_fast_simple_role_attribute(name, timeout=timeout_ms, lookup=lookup)
             if fast_attribute is not _MISSING:
                 return fast_attribute
-            fast_attribute = self._try_fast_simple_label_attribute(name, timeout=timeout_ms)
+            fast_attribute = self._try_fast_simple_label_attribute(name, timeout=timeout_ms, lookup=lookup)
             if fast_attribute is not _MISSING:
                 return fast_attribute
-            strict_single = "true" if self._strict and not self._explicit_index else "false"
+            strict_single = "true" if lookup.strict else "false"
             missing_marker = "__RUSTWRIGHT_MISSING_LOCATOR_FOR_ATTRIBUTE__"
             try:
-                return self._eval(
+                value = self._eval(
                     f"""
-if ({strict_single} && matches.length > 1) {{
-  throw new Error(`strict mode violation: locator resolved to ${{matches.length}} elements while trying to get attribute`);
-}}
+if ({strict_single} && matches.length > 1) return matches.length;
 if (!el) throw new Error({json.dumps(missing_marker)});
 return el.getAttribute({json.dumps(str(name))});
 """,
                     timeout_ms,
                     method="Locator.get_attribute",
+                    lookup=lookup,
                 )
+                if isinstance(value, int):
+                    raise Error(f"strict mode violation: {self._render()} resolved to {value} elements while trying to get attribute")
+                return value
             except Error as exc:
                 if missing_marker not in str(exc):
                     raise
-        self._wait_for_single("get attribute", state="attached", timeout=timeout_ms)
+        self._wait_for_single("get attribute", state="attached", timeout=timeout_ms, lookup=lookup)
         return self._eval(
             f"""
 if (!el) throw new Error('No element matches locator');
@@ -23108,29 +22431,38 @@ return el.getAttribute({json.dumps(str(name))});
 """,
             timeout_ms,
             method="Locator.get_attribute",
+            lookup=lookup,
         )
 
     def inner_html(self, *, timeout: Optional[float] = None) -> Optional[str]:
+        return self._inner_html(timeout=timeout)
+
+    def _inner_html(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> Optional[str]:
         timeout_ms = _default_timeout_for_method(self._page, timeout, method="Locator.inner_html")
-        fast_value = self._try_fast_simple_css_inner_html(timeout=timeout_ms)
+        fast_value = self._try_fast_simple_css_inner_html(timeout=timeout_ms, lookup=lookup)
         if fast_value is not _MISSING:
             return None if fast_value is None else str(fast_value)
-        self._wait_for_single("read inner HTML", state="attached", timeout=timeout_ms)
+        self._wait_for_single("read inner HTML", state="attached", timeout=timeout_ms, lookup=lookup)
         return self._eval(
             """
 	if (!el) throw new Error('No element matches locator');
 	return el.innerHTML;
 	""",
             timeout_ms,
+            lookup=lookup,
         )
 
     def inner_text(self, *, timeout: Optional[float] = None) -> Optional[str]:
+        return self._inner_text(timeout=timeout)
+
+    def _inner_text(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> Optional[str]:
         timeout_ms = _default_timeout_for_method(self._page, timeout, method="Locator.inner_text")
         fast_value = self._try_fast_simple_css_text_read(
             property_name="innerText",
             timeout=timeout_ms,
             method="Locator.inner_text",
             action="read inner text",
+            lookup=lookup,
         )
         if fast_value is not _MISSING:
             return None if fast_value is None else str(fast_value)
@@ -23139,64 +22471,66 @@ return el.getAttribute({json.dumps(str(name))});
             timeout=timeout_ms,
             method="Locator.inner_text",
             action="read inner text",
+            lookup=lookup,
         )
         if fast_value is not _MISSING:
             return None if fast_value is None else str(fast_value)
-        self._ensure_single("read inner text")
-        self.wait_for(state="attached", timeout=timeout_ms)
+        self._ensure_single("read inner text", lookup=lookup)
+        self._wait_for(state="attached", timeout=timeout_ms, lookup=lookup)
         return _call(
             self._page._core.inner_text,
-            _json(self._spec),
-            self._index,
+            self._selector, lookup.strict,
             timeout_ms,
+            **self._frame_args(),
         )
 
     def is_visible(self, *, timeout: Optional[float] = None) -> bool:
-        fast_value = self._try_fast_simple_css_visibility()
+        return self._is_visible(timeout=timeout)
+
+    def _is_visible(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> bool:
+        fast_value = self._try_fast_simple_css_visibility(lookup=lookup)
         if fast_value is not _MISSING:
             return bool(fast_value)
-        fast_value = self._try_fast_simple_attribute_visibility(timeout=timeout)
+        fast_value = self._try_fast_simple_attribute_visibility(timeout=timeout, lookup=lookup)
         if fast_value is not _MISSING:
             return bool(fast_value)
-        fast_value = self._try_fast_simple_role_visibility(timeout=timeout)
+        fast_value = self._try_fast_simple_role_visibility(timeout=timeout, lookup=lookup)
         if fast_value is not _MISSING:
             return bool(fast_value)
-        fast_value = self._try_fast_simple_text_visibility(timeout=timeout)
+        fast_value = self._try_fast_simple_text_visibility(timeout=timeout, lookup=lookup)
         if fast_value is not _MISSING:
             return bool(fast_value)
-        self._ensure_single("check visibility")
+        self._ensure_single("check visibility", lookup=lookup)
         return bool(
             _call_with_method_prefix(
-                self._lookup_method or "Locator.is_visible",
+                lookup.method or "Locator.is_visible",
                 self._page._core.is_visible,
-                _json(self._spec),
-                self._index,
+                self._selector, lookup.strict,
                 self._page._default_timeout,
+                **self._frame_args(),
             )
         )
 
     def is_hidden(self, *, timeout: Optional[float] = None) -> bool:
-        lookup = copy.copy(self)
-        lookup._lookup_method = self._lookup_method or "Locator.is_hidden"
-        return not lookup.is_visible(timeout=timeout)
+        return not self._is_visible(timeout=timeout, lookup=_Lookup("Locator.is_hidden"))
 
-    def _wait_for_attached_with_method(self, method: str, timeout_ms: float) -> None:
+    def _wait_for_attached_with_method(self, method: str, timeout_ms: float, *, lookup: _Lookup = _LOCATOR_CALL) -> None:
         try:
-            self.wait_for(state="attached", timeout=timeout_ms)
+            self._wait_for(state="attached", timeout=timeout_ms, lookup=lookup)
         except TimeoutError:
             raise _method_timeout_error(method, timeout_ms) from None
 
-    def _is_enabled_with_method(self, method: str, *, timeout: Optional[float] = None) -> bool:
+    def _is_enabled_with_method(self, method: str, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> bool:
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
         try:
-            fast_value = self._try_fast_simple_css_enabled_state(timeout=timeout_ms)
+            fast_value = self._try_fast_simple_css_enabled_state(timeout=timeout_ms, lookup=lookup)
         except TimeoutError as exc:
             raise _copy_wire_error_metadata(exc, _method_timeout_error(method, timeout_ms)) from None
         if fast_value is not _MISSING:
             return bool(fast_value)
-        self._ensure_single("check enabled state")
-        self._wait_for_attached_with_method(method, timeout_ms)
-        return bool(self._eval("return !!el && !disabledState(stateTarget(el));", timeout_ms, method=method))
+        self._ensure_single("check enabled state", lookup=lookup)
+        self._wait_for_attached_with_method(method, timeout_ms, lookup=lookup)
+        return bool(self._eval("return !!el && !disabledState(stateTarget(el));", timeout_ms, method=method, lookup=lookup))
 
     def is_enabled(self, *, timeout: Optional[float] = None) -> bool:
         return self._is_enabled_with_method("Locator.is_enabled", timeout=timeout)
@@ -23204,24 +22538,25 @@ return el.getAttribute({json.dumps(str(name))});
     def is_disabled(self, *, timeout: Optional[float] = None) -> bool:
         return not self._is_enabled_with_method("Locator.is_disabled", timeout=timeout)
 
-    def _is_checked_with_method(self, method: str, *, timeout: Optional[float] = None) -> bool:
+    def _is_checked_with_method(self, method: str, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> bool:
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
-        self._ensure_single("check checked state")
-        self._wait_for_attached_with_method(method, timeout_ms)
-        state = self._checked_state_now(method, timeout=timeout_ms)
+        self._ensure_single("check checked state", lookup=lookup)
+        self._wait_for_attached_with_method(method, timeout_ms, lookup=lookup)
+        state = self._checked_state_now(method, timeout=timeout_ms, lookup=lookup)
         return bool(state.get("checked"))
 
     def is_checked(self, *, timeout: Optional[float] = None) -> bool:
         return self._is_checked_with_method("Locator.is_checked", timeout=timeout)
 
-    def _is_editable_with_method(self, method: str, *, timeout: Optional[float] = None) -> bool:
+    def _is_editable_with_method(self, method: str, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> bool:
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
-        self._ensure_single("check editable state")
-        self._wait_for_attached_with_method(method, timeout_ms)
+        self._ensure_single("check editable state", lookup=lookup)
+        self._wait_for_attached_with_method(method, timeout_ms, lookup=lookup)
         result = self._eval(
             "if (!el) throw new Error('No element matches locator'); return editableState(el);",
             timeout_ms,
             method=method,
+            lookup=lookup,
         )
         if isinstance(result, bool):
             return result
@@ -23234,12 +22569,15 @@ return el.getAttribute({json.dumps(str(name))});
         return self._is_editable_with_method("Locator.is_editable", timeout=timeout)
 
     def input_value(self, *, timeout: Optional[float] = None) -> str:
+        return self._input_value(timeout=timeout)
+
+    def _input_value(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> str:
         timeout_ms = _default_timeout_for_method(self._page, timeout, method="Locator.input_value")
-        fast_value = self._try_fast_simple_css_input_value(timeout=timeout_ms)
+        fast_value = self._try_fast_simple_css_input_value(timeout=timeout_ms, lookup=lookup)
         if fast_value is not _MISSING:
             return fast_value
-        self._ensure_single("read input value")
-        self.wait_for(state="attached", timeout=timeout_ms)
+        self._ensure_single("read input value", lookup=lookup)
+        self._wait_for(state="attached", timeout=timeout_ms, lookup=lookup)
         result = self._eval(
             """
 if (!el) throw new Error('No element matches locator');
@@ -23250,17 +22588,19 @@ if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
 return { ok: false };
 """,
             timeout_ms,
+            lookup=lookup,
         )
         if isinstance(result, dict) and result.get("ok"):
             value = result.get("value")
             return "" if value is None else str(value)
         raise Error("Locator.input_value: Error: Node is not an <input>, <textarea> or <select> element")
 
-    def _try_fast_simple_css_input_value(self, *, timeout: Optional[float]) -> Any:
+    def _try_fast_simple_css_input_value(self, *, timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> Any:
         result = self._native_locator_fast_path(
             "css_input_value",
             timeout=timeout,
             method="Locator.input_value",
+            lookup=lookup,
         )
         if not isinstance(result, dict):
             return _MISSING
@@ -23272,7 +22612,7 @@ return { ok: false };
             return _MISSING
         if result_type == "strict":
             count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: locator resolved to {count} elements while trying to read input value")
+            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to read input value")
         raise Error("Locator.input_value: Error: Node is not an <input>, <textarea> or <select> element")
 
     def all_inner_texts(self) -> list[Optional[str]]:
@@ -23303,13 +22643,16 @@ return { ok: false };
         return [self.nth(index) for index in range(self.count())]
 
     def element_handles(self) -> list["ElementHandle"]:
-        return [_element_handle_from_locator(locator._without_strict()) for locator in self.all()]
+        return [_element_handle_from_locator(self, index, lookup=_COLLECTION_CALL) for index in range(self.count())]
 
     def bounding_box(self, *, timeout: Optional[float] = None) -> Optional[dict[str, float]]:
-        fast_box = self._try_fast_simple_css_bounding_box(timeout=timeout)
+        return self._bounding_box(timeout=timeout)
+
+    def _bounding_box(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> Optional[dict[str, float]]:
+        fast_box = self._try_fast_simple_css_bounding_box(timeout=timeout, lookup=lookup)
         if fast_box is not _MISSING:
             return fast_box
-        state = self._wait_for_single("read bounding box", state="attached", timeout=timeout)
+        state = self._wait_for_single("read bounding box", state="attached", timeout=timeout, lookup=lookup)
         rect = state.get("rect")
         if not state.get("has_layout") or not isinstance(rect, dict):
             return None
@@ -23348,6 +22691,17 @@ return true;
         timeout: Optional[float] = None,
         no_wait_after: Optional[bool] = None,
     ) -> None:
+        return self._press_sequentially(text, delay=delay, timeout=timeout, no_wait_after=no_wait_after)
+
+    def _press_sequentially(
+        self,
+        text: str,
+        *,
+        delay: Optional[float] = None,
+        timeout: Optional[float] = None,
+        no_wait_after: Optional[bool] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
+    ) -> None:
         text = _normalize_required_string_argument(
             text,
             method="Locator.press_sequentially",
@@ -23359,10 +22713,10 @@ return true;
             method="Locator.press_sequentially",
             name="delay",
         )
-        self._wait_for_single("press sequentially", state="attached", timeout=timeout)
+        self._wait_for_single("press sequentially", state="attached", timeout=timeout, lookup=lookup)
 
         def dispatch() -> None:
-            fallback_focused = self._focus_for_keyboard_action(timeout=timeout)
+            fallback_focused = self._focus_for_keyboard_action(timeout=timeout, lookup=lookup)
             try:
                 if fallback_focused:
                     self._page.keyboard._type_without_text(text, delay=delay_value)
@@ -23371,7 +22725,7 @@ return true;
                 self._page._slow_mo()
             finally:
                 if fallback_focused:
-                    self._cleanup_keyboard_fallback_focus()
+                    self._cleanup_keyboard_fallback_focus(lookup=lookup)
 
         _call_action(dispatch)
 
@@ -23406,24 +22760,11 @@ return true;
         )
 
     def highlight(self) -> None:
-        self._eval("return true;", timeout=1_000)
+        self._eval("return true;", timeout=1_000, lookup=_COLLECTION_CALL)
 
     @property
-    def content_frame(self) -> Optional[FrameLocator]:
-        frame_spec: Dict[str, Any] = {
-            "kind": "frame",
-            "frame_index": self._index,
-            "inner": {"kind": "css", "selector": "*"},
-        }
-        if self._spec.get("kind") == "css" and len(self._spec) == 2:
-            frame_spec["frame_selector"] = str(self._spec["selector"])
-        else:
-            frame_spec["frame_selector"] = "iframe,frame"
-            frame_spec["frame_selector_spec"] = self._spec
-        return FrameLocator(
-            self._page,
-            frame_spec,
-        )
+    def content_frame(self) -> FrameLocator:
+        return FrameLocator(self._frame, self._selector)
 
     def aria_snapshot(
         self,
@@ -23463,57 +22804,67 @@ return true;
         state: str = "visible",
         timeout: Optional[float] = None,
     ) -> None:
+        return self._wait_for(state=state, timeout=timeout)
+
+    def _wait_for(
+        self,
+        *,
+        state: str = "visible",
+        timeout: Optional[float] = None,
+        lookup: _Lookup = _LOCATOR_CALL,
+    ) -> None:
         state = _normalize_wait_for_selector_state(state, method="Locator.wait_for")
         timeout_ms = _default_timeout_for_method(self._page, timeout, method="Locator.wait_for")
-        if self._try_fast_simple_css_immediate_hidden_or_detached(state, timeout=timeout_ms, method="Locator.wait_for") is True:
+        if self._try_fast_simple_css_immediate_hidden_or_detached(state, timeout=timeout_ms, method="Locator.wait_for", lookup=lookup) is True:
             return None
-        _call_wait_with_playwright_timeout(
-            self._lookup_method or "Locator.wait_for",
-            self._page._core.wait_for_selector,
-            _json(self._spec),
-            self._index,
-            state,
-            timeout_ms,
-            self._strict,
-        )
+        try:
+            _call_wait_with_playwright_timeout(
+                lookup.method or "Locator.wait_for",
+                self._page._core.wait_for_selector,
+                self._selector, lookup.strict,
+                state,
+                timeout_ms,
+                **self._frame_args(),
+            )
+        except TimeoutError as exc:
+            raise _copy_wire_error_metadata(exc, TimeoutError(f"{exc}{self._waiting_log()}")) from None
 
     def element_handle(self, *, timeout: Optional[float] = None) -> Optional["ElementHandle"]:
         self._wait_for_single("resolve element handle", state="attached", timeout=timeout)
         self.wait_for(state="attached", timeout=timeout)
-        return _element_handle_from_locator(self.nth(self._index))
+        return _element_handle_from_locator(self)
 
 
-def _element_handle_from_locator(locator: Locator) -> "ElementHandle":
-    # Handle enumeration indexes the results after the captured query completes.
-    spec = locator._spec
-    if spec.get("kind") == "nth" and spec["base"].get("capture"):
-        locator = Locator(locator._page, spec["base"], spec["index"], _explicit_index=True)
-    return ElementHandle(locator, handle=locator.evaluate_handle("(element) => element"))
+def _element_handle_from_locator(
+    locator: Locator, index: int = 0, *, lookup: _Lookup = _LOCATOR_CALL,
+) -> "ElementHandle":
+    # Index the completed query. Appending nth to a capture would change the selector.
+    locator._page._mark_request_cookie_sync_required()
+    handle = _evaluate_value(
+        locator._page, locator._owner_frame(), "(element) => element", None, lookup.method or "Locator.evaluate_handle",
+        locator=locator, by_value=False, strict=lookup.strict, match_index=index, timeout=locator._page._default_timeout,
+    )
+    return ElementHandle(locator, handle=handle)
 
 
 class ElementHandle(_EventEmitter):
-    def __init__(self, locator: Locator, handle: Optional[JSHandle] = None):
+    def __init__(self, locator: Locator, handle: JSHandle):
         self._locator = locator
         self._handle = handle
         self._disposed = False
 
     def __str__(self) -> str:
-        return str(self._handle) if self._handle is not None else "JSHandle@node"
+        return str(self._handle)
 
     def __repr__(self) -> str:
-        preview = str(self._handle) if self._handle is not None else "JSHandle@node"
-        return f"<JSHandle preview={preview}>"
+        return f"<JSHandle preview={self._handle}>"
 
     def _ensure_not_disposed(self, method: str) -> None:
-        if self._disposed or (self._handle is not None and self._handle._disposed):
+        if self._disposed or self._handle._disposed:
             raise TargetClosedError(f"ElementHandle.{method}: {_TARGET_CLOSED_MESSAGE}")
 
-    def _remote_element_snapshot(self, method: str, timeout: Optional[float]) -> Optional[dict[str, Any]]:
+    def _remote_element_snapshot(self, method: str, timeout: Optional[float]) -> dict[str, Any]:
         self._ensure_not_disposed(method)
-        if self._handle is None:
-            return None
-        if self._handle._disposed:
-            raise TargetClosedError(f"ElementHandle.{method}: {_TARGET_CLOSED_MESSAGE}")
         snapshot = self._handle._evaluate_with_method(
             "(node) => {" + _rustwright._LOCATOR_ANCESTORS + """
             const isElement = !!node && typeOf(node) === 1 && typeof node.tagName === 'string';
@@ -23546,8 +22897,6 @@ class ElementHandle(_EventEmitter):
         self, method: str, *, require_attached: bool = True, timeout: Optional[float] = None,
     ) -> Optional[Locator]:
         snapshot = self._remote_element_snapshot(method, timeout)
-        if snapshot is None:
-            return self._locator
         if not snapshot.get("attached"):
             if require_attached:
                 raise Error(f"ElementHandle.{method}: Element is not attached to the DOM")
@@ -23557,7 +22906,7 @@ class ElementHandle(_EventEmitter):
             raise Error(f"ElementHandle.{method}: Element is not attached to the DOM")
         owner = self.owner_frame()
         # The snapshot already checked attachment in the element's own document.
-        return Locator(owner.page, owner._wrap_spec(_selector_spec(str(selector))))
+        return Locator(owner, str(selector))
 
     def as_element(self) -> "ElementHandle":
         return self
@@ -23761,51 +23110,22 @@ class ElementHandle(_EventEmitter):
         kind: str = "user",
     ) -> Any:
         self._ensure_not_disposed("evaluate")
-        if self._handle is not None and not self._handle._disposed:
-            return self._handle._evaluate_with_method(
-                expression,
-                arg,
-                method=method, kind=kind,
-                timeout_ms=timeout_ms,
-            )
-        return self._locator._evaluate_with_method(
-            expression,
-            arg,
-            timeout=timeout_ms,
-            method=method, kind=kind,
+        return self._handle._evaluate_with_method(
+            expression, arg, method=method, kind=kind, timeout_ms=timeout_ms,
         )
 
     def evaluate(self, expression: str, arg: Any = None) -> Any:
         self._ensure_not_disposed("evaluate")
-        if self._handle is not None and not self._handle._disposed:
-            return self._handle._evaluate_with_method(expression, arg, method="ElementHandle.evaluate")
-        return self._locator._evaluate_with_method(expression, arg, method="ElementHandle.evaluate")
+        return self._handle._evaluate_with_method(expression, arg, method="ElementHandle.evaluate")
 
     def evaluate_handle(self, expression: str, arg: Any = None) -> JSHandle:
         self._ensure_not_disposed("evaluate_handle")
-        if self._handle is not None and not self._handle._disposed:
-            return self._handle._evaluate_handle_with_method(expression, arg, method="ElementHandle.evaluate_handle")
-        return self._locator._evaluate_handle_with_method(expression, arg, method="ElementHandle.evaluate_handle")
+        return self._handle._evaluate_handle_with_method(expression, arg, method="ElementHandle.evaluate_handle")
 
-    def _selector_locator(self, selector: str, options: Optional[dict[str, Any]] = None) -> Locator:
-        root = self._live_locator("eval_on_selector") if self._handle is not None else self._locator
-        assert root is not None
-        locator = root.locator(selector)
-        return locator._for_lookup("ElementHandle", options)
-
-    def _relative_locator(self, method: str, selector: str) -> Locator:
-        if self._handle is None:
-            return self._locator.locator(selector)
-        root = self._live_locator(method)
-        assert root is not None
-        return root.locator(selector)
-
-    def _query_selector_handle(self, method: str, selector: str, *, all_matches: bool) -> Optional[JSHandle]:
+    def _query_selector_handle(
+        self, method: str, selector: str, *, all_matches: bool, strict: bool = False,
+    ) -> JSHandle:
         self._ensure_not_disposed(method)
-        if self._handle is None:
-            return None
-        if self._handle._disposed:
-            raise TargetClosedError(f"ElementHandle.{method}: {_TARGET_CLOSED_MESSAGE}")
         object_id = self._handle._object_id
         if not object_id:
             raise Error(f"ElementHandle.{method}: JSHandle is not an Element")
@@ -23814,7 +23134,7 @@ class ElementHandle(_EventEmitter):
                 f"ElementHandle.{method}",
                 self._locator._page._core.element_handle_query_selector,
                 object_id,
-                _json(_non_strict_frames(_selector_spec(selector))),
+                selector, strict,
                 all_matches,
                 self._locator._page._default_timeout,
                 *self._handle._session_args(),
@@ -23838,10 +23158,9 @@ class ElementHandle(_EventEmitter):
             return None
         return ElementHandle(self._locator.locator(selector).nth(index), handle=handle)
 
-    def _query_selector_handles(self, method: str, selector: str) -> Optional[list["ElementHandle"]]:
-        array_handle = self._query_selector_handle(method, selector, all_matches=True)
-        if array_handle is None:
-            return None
+    def query_selector_all(self, selector: str) -> list["ElementHandle"]:
+        selector = _normalize_selector_option(selector, method="ElementHandle.query_selector_all")
+        array_handle = self._query_selector_handle("query_selector_all", selector, all_matches=True)
         try:
             properties = array_handle.get_properties()
         finally:
@@ -23863,26 +23182,15 @@ class ElementHandle(_EventEmitter):
             method="ElementHandle.eval_on_selector",
             name="expression",
         )
-        handle = self._query_selector_handle("eval_on_selector", selector, all_matches=False)
-        if handle is not None:
-            if not handle._object_id:
-                handle.dispose()
-                raise Error(f'ElementHandle.eval_on_selector: Failed to find element matching selector "{selector}"')
-            try:
-                return handle._evaluate_with_method(
-                    expression,
-                    arg,
-                    method="ElementHandle.eval_on_selector",
-                )
-            finally:
-                handle.dispose()
-        if self._handle is not None:
-            raise Error(f'ElementHandle.eval_on_selector: Failed to find element matching selector "{selector}"')
-        return self._selector_locator(selector)._evaluate_with_method(
-            expression,
-            arg,
-            method="ElementHandle.eval_on_selector", lookup_selector=selector,
+        handle = self._query_selector_handle(
+            "eval_on_selector", selector, all_matches=False, strict=_selector_strict(self._locator._page),
         )
+        try:
+            if not handle._object_id:
+                raise Error(f'ElementHandle.eval_on_selector: Failed to find element matching selector "{selector}"')
+            return handle._evaluate_with_method(expression, arg, method="ElementHandle.eval_on_selector")
+        finally:
+            handle.dispose()
 
     def eval_on_selector_all(self, selector: str, expression: str, arg: Any = None) -> Any:
         selector = _normalize_selector_option(selector, method="ElementHandle.eval_on_selector_all")
@@ -23892,36 +23200,18 @@ class ElementHandle(_EventEmitter):
             name="expression",
         )
         handle = self._query_selector_handle("eval_on_selector_all", selector, all_matches=True)
-        if handle is not None:
-            try:
-                return handle._evaluate_with_method(
-                    expression,
-                    arg,
-                    method="ElementHandle.eval_on_selector_all",
-                )
-            finally:
-                handle.dispose()
-        return self._relative_locator("eval_on_selector_all", selector)._evaluate_all_with_method(
-            expression,
-            arg,
-            method="ElementHandle.eval_on_selector_all",
-        )
+        try:
+            return handle._evaluate_with_method(expression, arg, method="ElementHandle.eval_on_selector_all")
+        finally:
+            handle.dispose()
 
     def query_selector(self, selector: str) -> Optional["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="ElementHandle.query_selector")
-        handle = self._query_selector_handle("query_selector", selector, all_matches=False)
-        if handle is not None:
-            return self._element_handle_from_remote(selector, 0, handle)
-        locator = self._relative_locator("query_selector", selector)
-        return _element_handle_from_locator(locator.nth(0)) if locator.count() > 0 else None
+        return self._query_one("query_selector", selector, _selector_strict(self._locator._page))
 
-    def query_selector_all(self, selector: str) -> list["ElementHandle"]:
-        selector = _normalize_selector_option(selector, method="ElementHandle.query_selector_all")
-        handles = self._query_selector_handles("query_selector_all", selector)
-        if handles is not None:
-            return handles
-        locator = self._relative_locator("query_selector_all", selector)
-        return [_element_handle_from_locator(locator.nth(index)) for index in range(locator.count())]
+    def _query_one(self, method: str, selector: str, strict: bool) -> Optional["ElementHandle"]:
+        handle = self._query_selector_handle(method, selector, all_matches=False, strict=strict)
+        return self._element_handle_from_remote(selector, 0, handle)
 
     def wait_for_selector(
         self,
@@ -23933,47 +23223,22 @@ class ElementHandle(_EventEmitter):
     ) -> Optional["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="ElementHandle.wait_for_selector")
         normalized_state = _normalize_wait_for_selector_state(state, method="ElementHandle.wait_for_selector")
-        strict = _normalize_action_boolean(strict, method="ElementHandle.wait_for_selector", name="strict")
+        strict = _selector_strict(self._locator._page, {"strict": strict, "strict_method": "ElementHandle.wait_for_selector"})
         timeout = self._timeout_for_method(timeout, "ElementHandle.wait_for_selector")
-        if self._handle is not None:
-            self._ensure_not_disposed("wait_for_selector")
-            object_id = self._handle._object_id
-            if not object_id:
-                raise Error("ElementHandle.wait_for_selector: JSHandle is not an Element")
-            try:
-                _call_wait_with_playwright_timeout(
-                    "ElementHandle.wait_for_selector",
-                    self._locator._page._core.element_handle_wait_for_selector,
-                    object_id,
-                    _json(_selector_spec(selector) if strict else _non_strict_frames(_selector_spec(selector))),
-                    0,
-                    normalized_state,
-                    timeout,
-                    strict,
-                    *self._handle._session_args(),
-                )
-            except (TimeoutError, TargetClosedError):
-                raise
-            except Error as exc:
-                message = str(exc)
-                if message.startswith("ElementHandle.wait_for_selector:"):
-                    raise
-                raise Error(f"ElementHandle.wait_for_selector: {message}") from None
-        else:
-            locator = self._locator.locator(selector)
-            locator = locator._with_strict() if strict is True else locator._without_strict()
-            try:
-                locator.wait_for(state=normalized_state, timeout=timeout)
-            except TimeoutError as exc:
-                message = str(exc)
-                if message.startswith("Locator.wait_for: "):
-                    message = message.removeprefix("Locator.wait_for: ")
-                if message.startswith("ElementHandle.wait_for_selector:"):
-                    raise
-                raise TimeoutError(f"ElementHandle.wait_for_selector: {message}") from None
+        self._ensure_not_disposed("wait_for_selector")
+        object_id = self._handle._object_id
+        if not object_id:
+            raise Error("ElementHandle.wait_for_selector: JSHandle is not an Element")
+        _call_wait_with_playwright_timeout(
+            "ElementHandle.wait_for_selector",
+            self._locator._page._core.element_handle_wait_for_selector,
+            object_id,
+            selector, strict, normalized_state, timeout,
+            *self._handle._session_args(),
+        )
         if normalized_state in {"hidden", "detached"}:
             return None
-        return self.query_selector(selector)
+        return self._query_one("wait_for_selector", selector, strict)
 
     def focus(self) -> None:
         locator = self._live_locator("focus")
@@ -24140,23 +23405,19 @@ class ElementHandle(_EventEmitter):
 
     def input_value(self, *, timeout: Optional[float] = None) -> str:
         self._ensure_not_disposed("input_value")
-        if self._handle is not None and not self._handle._disposed:
-            result = self._handle.evaluate(
-                """(el) => {
-                const tagName = String((el && el.tagName) || '').toUpperCase();
-                if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
-                    return { ok: true, value: el.value };
-                }
-                return { ok: false };
-                }"""
-            )
-            if isinstance(result, dict) and result.get("ok"):
-                value = result.get("value")
-                return "" if value is None else str(value)
-            raise Error("ElementHandle.input_value: Error: Node is not an <input>, <textarea> or <select> element")
-        if self._handle is not None and self._handle._disposed:
-            raise TargetClosedError(f"ElementHandle.input_value: {_TARGET_CLOSED_MESSAGE}")
-        return self._locator.input_value(timeout=timeout)
+        result = self._handle.evaluate(
+            """(el) => {
+            const tagName = String((el && el.tagName) || '').toUpperCase();
+            if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
+                return { ok: true, value: el.value };
+            }
+            return { ok: false };
+            }"""
+        )
+        if isinstance(result, dict) and result.get("ok"):
+            value = result.get("value")
+            return "" if value is None else str(value)
+        raise Error("ElementHandle.input_value: Error: Node is not an <input>, <textarea> or <select> element")
 
     def is_checked(self) -> bool:
         locator = self._live_locator("is_checked")
@@ -24250,13 +23511,7 @@ class ElementHandle(_EventEmitter):
     def get_property(self, property_name: str) -> JSHandle:
         self._ensure_not_disposed("get_property")
         property_name = _normalize_string_option(property_name, method="ElementHandle.get_property", name="name")
-        if self._handle is not None:
-            return self._handle.get_property(property_name)
-        handle = self.evaluate_handle("el => el")
-        try:
-            return handle.get_property(property_name)
-        finally:
-            handle.dispose()
+        return self._handle.get_property(property_name)
 
     def get_properties(self) -> dict[str, JSHandle]:
         self._ensure_not_disposed("get_properties")
@@ -24265,10 +23520,7 @@ class ElementHandle(_EventEmitter):
 
     def json_value(self) -> Any:
         self._ensure_not_disposed("json_value")
-        if self._handle is not None:
-            return self._handle.json_value()
-        return _evaluate_value(self._locator._page, self._locator._owner_frame(), "", None,
-                               "ElementHandle.json_value", locator=self._locator, snapshot=True, kind="engine_read")
+        return self._handle.json_value()
 
     def content_frame(self) -> Optional[Frame]:
         # A handle returned by evaluate_handle can have a wildcard locator.
@@ -24278,17 +23530,13 @@ class ElementHandle(_EventEmitter):
         frame_index = _call_with_method_prefix(
             "ElementHandle.content_frame",
             locator._page._core.locator_frame_index,
-            _json(locator._spec),
-            locator._index,
-            locator._page._default_timeout,
+            locator._selector, True, locator._page._default_timeout,
+            **locator._frame_args(),
         )
         if frame_index < 0:
             return None
-        frame_spec = _content_frame_spec_from_element_locator(locator, canonical_frame_index=frame_index)
-        if frame_spec is None:
-            return None
-        frame = self._locator._page._frame_from_spec(frame_spec, live=True)
         owner_frame = self.owner_frame()
+        frame = self._locator._page._frame_from_path((*owner_frame._locator_path, _frame_at(frame_index)), live=True)
         if owner_frame._frame_id is None:
             if owner_frame._is_main:
                 owner_frame._frame_id = self._locator._page._main_frame_id_from_cdp()
@@ -24306,13 +23554,10 @@ class ElementHandle(_EventEmitter):
         return frame
 
     def owner_frame(self) -> Frame:
-        if self._handle is not None and self._handle._owner_frame is not None:
-            return self._handle._owner_frame
-        return self._locator._owner_frame()
+        return self._handle._owner_frame or self._locator._owner_frame()
 
     def _dispose_with_timeout(self, timeout_ms: Optional[float]) -> None:
-        if self._handle is not None:
-            self._handle._dispose_with_timeout(timeout_ms)
+        self._handle._dispose_with_timeout(timeout_ms)
         self._disposed = True
 
     def dispose(self) -> None:
@@ -24378,15 +23623,8 @@ class _PreparedEvaluateArgument:
         if isinstance(value, url_parse.ParseResult):
             return {"__rustwright_cdp_url__": value.geturl()}
         if isinstance(value, re.Pattern):
-            if not isinstance(value.pattern, str):
-                raise Error("Only str patterns are supported.")
-            if value.flags & ~int(re.I | re.M | re.S | re.U):
-                raise Error("Unexpected re.Pattern flag, only MULTILINE, IGNORECASE and DOTALL are supported.")
-            for token in re.finditer(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|\(\?P[<=]|\(\?#|\(\?[aiLmsux]+\)|\{,\d*\}", value.pattern):
-                syntax = token.group()
-                if syntax.startswith(("(", "{")) or syntax in (r"\A", r"\Z", r"\z"):
-                    raise Error(f"Unsupported re.Pattern syntax {syntax!r}: Playwright uses JavaScript regular expressions.")
-            return {"__rustwright_cdp_regexp__": {"p": value.pattern, "f": _regex_flags(value.flags)}}
+            source, flags = _regex_source_flags(value)
+            return {"__rustwright_cdp_regexp__": {"p": source, "f": flags}}
         if isinstance(value, (bytes, bytearray, memoryview)):
             return {"__rustwright_cdp_bytes__": base64.b64encode(bytes(value)).decode()}
         if isinstance(value, Exception):
@@ -24450,7 +23688,7 @@ def _decode_evaluation(text: str) -> Any:
 
 def _evaluation_options(page, prepared, method, frame=None, receiver=None, locator=None,
                         all_matches=False, by_value=True, snapshot=False, kind="user", report_miss=False,
-                        polling=None, property_read=False):
+                        polling=None, property_read=False, strict=True, match_index=0):
     options = {"wire": prepared.wire, "handle": not by_value, "snapshot": snapshot}
     if kind != "user":
         options["kind"] = kind
@@ -24461,16 +23699,17 @@ def _evaluation_options(page, prepared, method, frame=None, receiver=None, locat
     if receiver is not None:
         options["receiver"] = receiver._payload
     if locator is not None:
-        spec = _non_strict_frames(locator._spec) if all_matches else locator._spec
-        options.update(locator=_json(spec), index=locator._index, all=all_matches, report_miss=report_miss,
-                       strict=locator._strict and not locator._explicit_index)
+        if all_matches and isinstance(locator._frame, Frame) and not locator._frame._is_main:
+            options["frame"] = locator._frame._frame_id
+        options.update(locator=locator._selector, index=match_index, all=all_matches, report_miss=report_miss,
+                       strict=strict and not all_matches, scope=getattr(locator._frame, "_locator_path", ()))
     elif frame is not None and not frame._is_main and receiver is None:
         if frame._detached:
             raise Error(f"{method}: Frame was detached")
         if frame._frame_id:
             options["frame"] = frame._frame_id
-        elif frame._frame_spec or frame._frame_selector is not None or frame._frame_index is not None:
-            options["scope"] = _json(frame._wrap_spec(_selector_spec("*")))
+        elif frame._path:
+            options["scope"] = frame._path
         else:
             raise Error(f"{method}: Frame was detached")
     handles = []
@@ -24479,7 +23718,7 @@ def _evaluation_options(page, prepared, method, frame=None, receiver=None, locat
             raise Error(f"{type(handle).__name__} is disposed: no object with guid")
         if isinstance(handle, ElementHandle):
             handle = handle._handle
-        if handle is None or handle._disposed:
+        if handle._disposed:
             raise Error("ElementHandle is disposed: no object with guid")
         if handle._object_id and handle._page is not page:
             raise Error(f"{method}: JSHandles can be evaluated only in the context they were created!")
@@ -24493,13 +23732,13 @@ def _evaluate_value(
     by_value: bool = True, timeout: Optional[float] = None, receiver: Optional[JSHandle] = None,
     locator: Optional[Locator] = None, all_matches: bool = False, snapshot: bool = False, kind: str = "user",
     lookup_selector: Optional[str] = None, polling: Optional[float] = None, property_read: bool = False,
-    report_miss: bool = False,
+    report_miss: bool = False, strict: bool = True, match_index: int = 0,
 ) -> Any:
     prepared = _PreparedEvaluateArgument(arg)
     handlers = locator is not None and not all_matches and bool(page._locator_handlers)
     options = _evaluation_options(page, prepared, method, frame, receiver, locator, all_matches,
                                   by_value, snapshot, kind, report_miss or handlers or lookup_selector is not None,
-                                  polling, property_read)
+                                  polling, property_read, strict, match_index)
     if handlers:
         deadline = time.monotonic() + (timeout or 86_400_000) / 1000
     while True:
@@ -26190,11 +25429,11 @@ class _Expectation:
             result_json = _call_with_method_prefix(
                 api_method,
                 self.actual._page._core.assert_locator,
-                _json(self.actual._spec if matcher.get("strict") else _non_strict_frames(self.actual._spec)),
-                self.actual._index,
+                self.actual._selector, bool(matcher.get("strict")),
                 json.dumps(payload, separators=(",", ":")),
                 timeout_ms,
                 50.0,
+                **self.actual._frame_args(),
             )
         except TimeoutError as exc:
             # Assertion probe timeouts are retry-budget exhaustion only when the native
@@ -26214,7 +25453,7 @@ class _Expectation:
             name = api_method.split(".")[-1]
             raise AssertionError(
                 f"Locator expected {name.replace('_', ' ')}\nActual value: None\nError: {detail} \n"
-                f'Call log:\n  - Expect "{name}" {self.actual._spec.get("selector", "")}'
+                f'Call log:\n  - Expect "{name}" {self.actual._render()}'
             ) from None
         if bool(result.get("passed")):
             return
@@ -26223,6 +25462,9 @@ class _Expectation:
         else:
             prefix = "expected not: " if self._negate else "expected: "
             log = result.get("log")
+            if count := result.get("strict_count"):
+                action = matcher.get("strict_action", "assert")
+                log = f"strict mode violation: {self.actual._render()} resolved to {count} elements while trying to {action}"
             actual = result.get("actual")
             if log and actual is not None:
                 last_detail = f"{detail_for_actual(actual)}; {log}"
@@ -26237,7 +25479,7 @@ class _Expectation:
     def _native_matcher_base(self, kind: str, *, strict: bool = True, strict_action: str = "assert") -> dict[str, Any]:
         return {
             "kind": kind,
-            "strict": strict and self.actual._strict and not self.actual._explicit_index,
+            "strict": strict,
             "strict_action": strict_action,
         }
 

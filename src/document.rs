@@ -11,7 +11,7 @@ impl PageInner {
         if let Some(path) = frame_path {
             let target = resolve_locator_action_session(Arc::clone(self), path, deadline).await?;
             let remaining: Value = serde_json::from_str(&target.locator_json)?;
-            if leading_frame_spec_for_point_translation(&remaining).is_some() {
+            if remaining["kind"] == "frame" {
                 return Err(RwError::Message("Frame was detached".into()));
             }
             return Ok(target);
