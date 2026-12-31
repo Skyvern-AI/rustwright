@@ -5,8 +5,8 @@
 //! history lock before taking another lock or awaiting a reply.
 
 use super::{
-    console_from_event, offline_params, page_error_event_text, CdpClient, CdpOutgoing,
-    CdpRuntimeState, ConsoleArgs, PageInner,
+    console_from_event, page_error_event_text, CdpClient, CdpOutgoing, CdpRuntimeState,
+    ConsoleArgs, PageInner,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -150,8 +150,7 @@ struct Store {
     page_replay: Vec<Record>,
     attaching: bool,
     reader: Option<String>,
-    media: String,
-    offline: bool,
+    frames: Weak<Mutex<super::PageFrameState>>,
     enabled_read: Option<u64>,
     bursts: usize,
     reader_replay: Vec<Record>,
@@ -250,7 +249,9 @@ pub(super) fn register(page: &PageInner) {
     let mut runtime = page.browser.client.runtime_state.lock().unwrap();
     let sessions = &mut runtime.history_readers;
     sessions.client = Arc::downgrade(&page.browser.client);
-    let owner = Arc::downgrade(&page.console_capture.history);
+    let history = &page.console_capture.history;
+    history.state.lock().unwrap().frames = Arc::downgrade(&page.frame_state);
+    let owner = Arc::downgrade(history);
     sessions.pages.insert(page.session_id.clone(), owner);
 }
 
@@ -261,41 +262,6 @@ pub(super) fn attach(page: &PageInner) {
         return;
     };
     let _ = client.runtime_state.lock().unwrap().attach_reader(page);
-}
-
-// Chrome restores each session when navigation replaces the frame host.
-// The reader can overwrite the page's media type and clear the renderer's
-// offline state. Mirror both settings so Chrome restores them for the reader too.
-pub(super) fn set_media(page: &PageInner, media: &str) {
-    set_overrides(&page.browser.client, &page.session_id, Some(media), None);
-}
-
-pub(super) fn set_offline(client: &CdpClient, session: &str, offline: bool) {
-    set_overrides(client, session, None, Some(offline));
-}
-
-fn set_overrides(client: &CdpClient, session: &str, media: Option<&str>, offline: Option<bool>) {
-    let gate = client.retention_gate();
-    let Some(_guard) = gate.lock_for_write() else {
-        return;
-    };
-    let runtime = client.runtime_state.lock().unwrap();
-    let sessions = &runtime.history_readers;
-    let Some(history) = sessions.pages.get(session).and_then(Weak::upgrade) else {
-        return;
-    };
-    let mut state = history.state.lock().unwrap();
-    if let Some(media) = media {
-        state.media = media.to_owned();
-    }
-    if let Some(offline) = offline {
-        state.offline = offline;
-    }
-    let reader = state.reader.clone();
-    drop(state);
-    if let Some(reader) = reader {
-        sessions.send_overrides(&reader, media, offline);
-    }
 }
 
 pub(super) fn register_worker(page: &PageInner, session: &str, target: &str) {
@@ -337,7 +303,12 @@ pub(super) fn release(page: &PageInner) {
 
 // Like serializer releases, these commands have no caller waiting on a CDP
 // receiver. The dispatcher owns their ids even if the Python call has ended.
-fn send(client: &CdpClient, session: Option<&str>, method: &str, params: Value) -> Option<u64> {
+pub(super) fn send(
+    client: &CdpClient,
+    session: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Option<u64> {
     let id = super::next_private_command_id(&client.next_id);
     let mut payload = json!({"id": id, "method": method, "params": params});
     if let Some(session) = session {
@@ -364,19 +335,6 @@ impl HistoryReaders {
 
     pub(super) fn is_reader(&self, session: &str) -> bool {
         self.readers.contains_key(session)
-    }
-
-    fn send_overrides(&self, reader: &str, media: Option<&str>, offline: Option<bool>) {
-        let Some(client) = self.client.upgrade() else {
-            return;
-        };
-        let send_to_reader = |method, params| send(&client, Some(reader), method, params);
-        if let Some(media) = media {
-            send_to_reader("Emulation.setEmulatedMedia", json!({"media": media}));
-        }
-        if let Some(offline) = offline {
-            send_to_reader("Network.overrideNetworkState", offline_params(offline));
-        }
     }
 
     fn queue(&mut self, client: &CdpClient, session: &str, number: u64) -> Option<()> {
@@ -438,12 +396,18 @@ impl HistoryReaders {
         let owner = self.readers.remove(session);
         if let Some(history) = owner.and_then(|owner| owner.upgrade()) {
             let mut state = history.state.lock().unwrap();
+            let frames = state.frames.upgrade();
             state.reader = None;
             state.enabled_read = None;
             state.bursts = 0;
             state.reader_replay.clear();
             state.finished = state.issued;
             drop(state);
+            if let Some(frames) = frames {
+                let mut state = frames.lock().unwrap();
+                state.page.sessions.remove(session);
+                state.notify_session_update();
+            }
             history.changed.notify_waiters();
         }
     }
@@ -469,11 +433,13 @@ impl HistoryReaders {
                         .insert(reader.to_owned(), Arc::downgrade(&history));
                     state.reader = Some(reader.to_owned());
                 }
-                let media = (!state.media.is_empty()).then(|| state.media.clone());
-                let offline = state.offline.then_some(true);
+                let frames = state.frames.upgrade();
                 drop(state);
-                if let Some(reader) = reader {
-                    self.send_overrides(reader, media.as_deref(), offline);
+                if let (Some(id), Some(frames), Some(client)) =
+                    (reader, frames, self.client.upgrade())
+                {
+                    let mut frames = frames.lock().unwrap();
+                    frames.page.attach_private(&client, id, &session);
                 }
                 history.changed.notify_waiters();
             }
@@ -1346,9 +1312,13 @@ mod tests {
         page.browser.block_on_raw(async {
             let mut read = Box::pin(read(&page, Kind::Console, true));
             assert!(futures_util::poll!(&mut read).is_pending());
-            let client = &page.browser.client;
-            set_media(&page, "print");
-            set_offline(client, PAGE, true);
+            {
+                let mut state = page.frame_state.lock().unwrap();
+                state.page.remember(crate::PageCommand::offline(true));
+                state
+                    .page
+                    .remember(crate::PageCommand::media(Some("print"), json!([])));
+            }
             browser.attach();
             let media = browser.0.next_command("Emulation.setEmulatedMedia");
             assert_eq!(media["sessionId"], READER);
@@ -1360,11 +1330,19 @@ mod tests {
             });
             assert_eq!(network["params"], expected);
             browser.dispatch(json!({"id":network["id"],"error":{"code":-32601}}));
+            let client = &page.browser.client;
             assert!(client.traffic_log.lock().unwrap().entries.is_empty());
-            set_offline(client, PAGE, false);
+            let mut clear =
+                Box::pin(page.apply_setting(crate::PageCommand::offline(false), READ_TIMEOUT));
+            assert!(futures_util::poll!(&mut clear).is_pending());
             let online = browser.0.next_command("Network.overrideNetworkState");
             assert_eq!(online["sessionId"], READER);
             assert_eq!(online["params"]["offline"], false);
+            let main = browser.0.next_command("Network.emulateNetworkConditions");
+            assert_eq!(main["sessionId"], PAGE);
+            assert_eq!(main["params"], online["params"]);
+            browser.reply(&main);
+            clear.await.unwrap();
             assert!(futures_util::poll!(&mut read).is_pending());
             let retry = browser.batch();
             browser.message(READER, 1);

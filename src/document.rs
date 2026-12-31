@@ -17,62 +17,78 @@ impl PageInner {
             return Ok(target);
         }
 
-        reconcile_frame_cache_invalidations(self);
-        let cached_target = || {
+        let force = !std::mem::replace(refreshed, true);
+        self.resolve_frame(frame_id, deadline, force).await
+    }
+
+    pub(super) async fn resolve_frame(
+        self: &Arc<Self>,
+        frame_id: Option<&str>,
+        deadline: OperationDeadline,
+        force_refresh_on_miss: bool,
+    ) -> RwResult<LocatorSessionResolution> {
+        let mut refreshed = false;
+        loop {
+            deadline.remaining()?;
+            if self.frame_cache_is_behind_received_events() {
+                reconcile_frame_cache_invalidations(self);
+            }
             let id = frame_id
                 .map(str::to_owned)
-                .or_else(|| self.main_frame_id.lock().unwrap().clone())?;
-            let state = self.frame_state.lock().unwrap();
-            let session = state.frame_sessions.get(&id)?;
-            let pending = if session == &state.main_session_id
-                || state.iframe_sessions_routable.contains(session)
-            {
-                None
-            } else {
-                Some(state.session_frames.get(session)?.clone())
-            };
-            let target = LocatorSessionResolution {
-                frame_scope: None,
-                session_id: session.clone(),
-                frame_id: Some(id),
-                ownership_generation: state.frame_ownership_generation,
-                locator_json: String::new(),
-            };
-            Some((target, pending))
-        };
-        let mut resolved = cached_target();
-        // Initial attachment tolerates a failed frame-tree read. Recover once on a miss.
-        if resolved.is_none() && !*refreshed {
-            *refreshed = true;
-            self.frame_state
-                .lock()
-                .unwrap()
-                .mark_frame_cache_dirty(&self.session_id);
-            ensure_frame_tree_session_after_reconcile(
-                self,
-                &self.session_id,
-                deadline,
-                deadline.remaining()?,
-            )
-            .await?;
-            resolved = cached_target();
-        }
-        let Some((target, pending)) = resolved else {
-            if let Some(id) = frame_id {
+                .or_else(|| self.main_frame_id.lock().unwrap().clone());
+            let pending = {
                 let state = self.frame_state.lock().unwrap();
-                if !state.frames.contains_key(id) && !state.frame_swaps.contains_key(id) {
-                    return Err(RwError::Message("Frame was detached".into()));
+                match id.as_ref() {
+                    Some(id)
+                        if state.frame_swaps.contains_key(id)
+                            && !state.frame_attachment_generations.contains_key(id) =>
+                    {
+                        Some(id.clone())
+                    }
+                    Some(id) if state.frame_sessions.contains_key(id) => {
+                        let session = &state.frame_sessions[id];
+                        if session == &self.session_id || state.page.routable(session) {
+                            return Ok(LocatorSessionResolution {
+                                frame_scope: None,
+                                session_id: session.clone(),
+                                frame_id: Some(id.clone()),
+                                ownership_generation: state.frame_ownership_generation,
+                                locator_json: String::new(),
+                            });
+                        }
+                        Some(
+                            state
+                                .page
+                                .root(session)
+                                .cloned()
+                                .ok_or(RwError::FrameOwnershipChanged)?,
+                        )
+                    }
+                    _ => None,
                 }
-            }
-            return Err(RwError::FrameOwnershipChanged);
-        };
-        if let Some(root) = pending {
-            let owner = wait_for_frame_session(self, &root, None, None, deadline).await?;
-            if owner.as_deref() != Some(target.session_id.as_str()) {
-                return Err(RwError::FrameOwnershipChanged);
+            };
+            if let Some(root) = pending {
+                // Local descendants wait on the session's root. Re-read ownership after a swap.
+                wait_for_frame_session(self, &root, None, None, deadline).await?;
+            } else if !refreshed {
+                refreshed = true;
+                if force_refresh_on_miss {
+                    self.frame_state
+                        .lock()
+                        .unwrap()
+                        .mark_frame_cache_dirty(&self.session_id);
+                }
+                ensure_frame_tree_session_after_reconcile(
+                    self,
+                    &self.session_id,
+                    deadline,
+                    deadline.remaining()?,
+                )
+                .await?;
+            } else {
+                return Err(RwError::Message("Frame was detached".into()));
             }
         }
-        Ok(target)
     }
 
     async fn evaluate_in_document(
