@@ -599,6 +599,13 @@ impl PageDocuments {
         self.frames.get(id).is_some_and(|f| f.owner == session)
     }
 
+    pub(super) fn local_frame_revision(&self, id: &str, session: &str) -> Option<u64> {
+        self.frames
+            .get(id)
+            .filter(|f| f.owner == session && !f.swapping)
+            .map(|f| f.changed_at)
+    }
+
     fn frame(&mut self, id: &str, parent: Option<&str>, owner: &str) -> bool {
         if id.is_empty() {
             return false;
@@ -656,8 +663,8 @@ impl PageDocuments {
             f.takeover = true;
             f.swapping = false;
             self.recalculate();
-            self.changed.notify_waiters();
         }
+        self.changed.notify_waiters();
         true
     }
 
