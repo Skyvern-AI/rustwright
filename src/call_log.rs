@@ -1,5 +1,8 @@
 use std::fmt::Write;
 
+pub(crate) mod navigation;
+const MAX_EVENTS: usize = 2048;
+
 #[cfg(any(feature = "python", test))]
 pub(crate) mod assertion;
 
@@ -8,6 +11,7 @@ pub(crate) enum Event<'a> {
     Waiting(&'a str),
     Resolved(String),
     Detached,
+    Navigation(navigation::Detail),
     #[cfg(any(feature = "python", test))]
     Assertion(assertion::Detail),
     Attempt(&'static str, bool, bool),
@@ -42,6 +46,7 @@ impl<'a> CallLog<'a> {
         }
         // Keep a full minute of ordinary retries and cap variable-length previews.
         let size = |e: &Event<'_>| match e {
+            Event::Navigation(detail) => detail.bytes(),
             Event::Resolved(s) | Event::Blocked(s) => s.len(),
             #[cfg(any(feature = "python", test))]
             Event::Assertion(detail) => detail.bytes(),
@@ -51,8 +56,14 @@ impl<'a> CallLog<'a> {
         if bytes > 1024 * 1024 {
             return;
         }
-        while self.0.len() >= 2048 || self.1 + bytes > 1024 * 1024 {
-            let start = usize::from(matches!(self.0.first(), Some(Event::Waiting(_))));
+        while self.0.len() >= MAX_EVENTS || self.1 + bytes > 1024 * 1024 {
+            let start = usize::from(matches!(
+                self.0.first(),
+                Some(Event::Waiting(_) | Event::Navigation(navigation::Detail::Start(_)))
+            ));
+            if start == self.0.len() {
+                return;
+            }
             let end = self
                 .0
                 .iter()
@@ -77,7 +88,10 @@ impl<'a> CallLog<'a> {
             for (index, event) in rest[..width].iter().enumerate() {
                 let outer = matches!(
                     event,
-                    Event::Waiting(_) | Event::Attempt(..) | Event::Detached
+                    Event::Waiting(_)
+                        | Event::Attempt(..)
+                        | Event::Detached
+                        | Event::Navigation(navigation::Detail::Start(_))
                 );
                 #[cfg(any(feature = "python", test))]
                 let outer =
@@ -92,6 +106,9 @@ impl<'a> CallLog<'a> {
                     out.push_str("- ");
                 }
                 match event {
+                    Event::Navigation(detail) => {
+                        let _ = write!(out, "{detail}");
+                    }
                     Event::Waiting(selector) => {
                         let _ = write!(out, "waiting for {}", crate::selector::render(selector));
                     }

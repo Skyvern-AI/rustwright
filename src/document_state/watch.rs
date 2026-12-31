@@ -8,6 +8,7 @@ pub(super) const WATCH_LIMIT: usize = 10_000;
 pub(crate) struct Watch {
     pub(super) frame: String,
     all_frames: bool,
+    pub(super) progress: Option<crate::navigation::SharedProgress>,
     // Entry zero is the document at registration. Later entries are events.
     pub events: Vec<Arc<Navigation>>,
     pub(crate) detached: Option<[u64; 4]>,
@@ -41,7 +42,7 @@ pub(crate) enum NavigationKind {
 use NavigationKind::*;
 
 fn detached() -> RwError {
-    RwError::Message("Frame was detached".into())
+    RwError::FrameDetached
 }
 
 impl Navigation {
@@ -87,6 +88,7 @@ impl PageDocuments {
             Watch {
                 frame: id.into(),
                 all_frames,
+                progress: None,
                 events: vec![Arc::new(doc.snapshot(id, Initial, doc.changed_at))],
                 detached: None,
                 overflow: false,
@@ -94,6 +96,12 @@ impl PageDocuments {
             },
         );
         Ok(self.next_watch)
+    }
+
+    pub fn log_states(&mut self, key: u64, progress: &crate::navigation::SharedProgress) {
+        let watch = self.watches.get_mut(&key).unwrap();
+        progress.lock().unwrap().initial = watch.events[0].fired;
+        watch.progress = Some(progress.clone());
     }
 
     pub fn unwatch(&mut self, key: u64) {

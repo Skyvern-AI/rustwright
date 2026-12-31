@@ -327,7 +327,7 @@ async fn ordered_headers_over_websocket_and_pipe() {
     let (reader, writer) = tokio::io::duplex(8192);
     let socket = WebSocketStream::from_raw_socket(reader, Role::Client, None).await;
     let mut sender = WebSocketStream::from_raw_socket(writer, Role::Server, None).await;
-    let ws = CdpClient::from_websocket_stream(socket, false)
+    let ws = CdpClient::from_websocket_stream(socket, false, None)
         .await
         .unwrap();
     let mut ws_events = ws.subscribe();

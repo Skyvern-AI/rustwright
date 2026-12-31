@@ -99,19 +99,7 @@ pub(crate) fn proxy_parts(
             return Ok(None);
         }
     }
-    let server = server.trim();
-    let supplied = server.split_once("://").is_some_and(|(scheme, _)| {
-        !scheme.is_empty()
-            && scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    });
-    let proxy = if supplied {
-        Url::parse(server)
-    } else {
-        Url::parse(&format!("http://{server}"))
-    }
-    .map_err(|_| RwError::Message("Invalid URL".into()))?;
+    let proxy = crate::endpoint::proxy_url(server)?;
     let host = proxy
         .host_str()
         .ok_or_else(|| RwError::Message("Invalid URL".into()))?;

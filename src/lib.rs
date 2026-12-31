@@ -51,6 +51,7 @@ mod actions;
 mod api_request;
 mod aria;
 mod call_log;
+use call_log::navigation::{self, Budget as NavigationBudget};
 mod cookies;
 use cookies::{
     cdp_cookie_params, cookie_for_clear, cookie_matches_urls, playwright_cookie_from_cdp,
@@ -58,7 +59,9 @@ use cookies::{
 mod delivery;
 mod document;
 mod document_state;
+mod endpoint;
 use document_state::{Documents, LoadState, NavigationKind, PageDocuments};
+pub use endpoint::{ConnectionError, ConnectionStep};
 #[cfg(any(feature = "python", test))]
 mod expect;
 #[cfg(any(feature = "python", test))]
@@ -72,6 +75,7 @@ mod new_targets;
 mod page_history;
 mod page_state;
 use page_state::{InitialPage, PageCommand, PageState, SessionKind, SessionPhase};
+mod recording;
 mod screenshot;
 mod selector;
 pub use selector::build as selector_builder;
@@ -86,7 +90,8 @@ mod user_session;
 use user_session::{UserCommand, UserSession, UserSessions};
 
 pub use aria::AriaSnapshotOptions;
-pub use screenshot::ScreenshotOptions;
+use screenshot::page_screenshot_async;
+pub use screenshot::{ScreenshotLocator, ScreenshotOptions};
 
 pub type RwResult<T> = Result<T, RwError>;
 type CdpPending = (oneshot::Sender<RwResult<Value>>, Option<UserCommand>);
@@ -2139,7 +2144,7 @@ impl ActionTimeoutError {
 
 impl std::fmt::Display for ActionTimeoutError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.state == "pointer" {
+        if matches!(self.state.as_str(), "pointer" | "screenshot") {
             if let Ok(info) = serde_json::from_str::<Value>(&self.last_info_json) {
                 if let Some(message) = info["message"].as_str() {
                     return formatter.write_str(message);
@@ -2269,10 +2274,8 @@ pub enum RwError {
     UnsupportedRemoteProtocol(RemoteProtocolEvidence),
     #[error("{0}")]
     RemoteProtocolSuspected(RemoteProtocolSuspicion),
-    #[error(
-        "Remote browser discovery failed. The endpoint exposed neither raw CDP at /json/version nor Playwright discovery at /json. See https://github.com/Skyvern-AI/rustwright/blob/main/docs/REMOTE_BROWSERS.md"
-    )]
-    RemoteDiscoveryFailed,
+    #[error(transparent)]
+    Connection(#[from] ConnectionError),
     #[error("Protocol error ({method}): {message}")]
     Cdp { method: String, message: String },
     /// The JavaScript realm of an evaluation was torn down around the call,
@@ -2290,6 +2293,13 @@ pub enum RwError {
     EvaluationNotDispatched,
     #[error("No element matches locator")]
     LocatorMissing,
+    #[error("{method}: {message}")]
+    Navigation {
+        method: String,
+        message: String,
+        #[source]
+        cause: Box<RwError>,
+    },
     #[error("timed out after {0} ms")]
     Timeout(u64),
     #[error("operation cancelled")]
@@ -2325,6 +2335,7 @@ pub enum RwError {
 impl RwError {
     pub fn failure_metadata(&self) -> FailureMetadata {
         match self {
+            Self::Navigation { cause, .. } => cause.failure_metadata(),
             Self::ActionFailure(error) => *error.metadata(),
             Self::ActionTimeout(error) => *error.metadata(),
             Self::Actionability(_) => FailureMetadata {
@@ -2334,10 +2345,12 @@ impl RwError {
                 command_written: Some(CommandWritten::No),
                 retryable: Some(true),
             },
-            Self::Timeout(_) => FailureMetadata {
-                kind: Some(FailureKind::Timeout),
-                ..FailureMetadata::default()
-            },
+            Self::Timeout(_) | Self::Connection(ConnectionError::Timeout { .. }) => {
+                FailureMetadata {
+                    kind: Some(FailureKind::Timeout),
+                    ..FailureMetadata::default()
+                }
+            }
             Self::TargetClosed(kind) => FailureMetadata {
                 kind: Some(FailureKind::TargetClosed),
                 target_kind: Some(match kind {
@@ -2417,14 +2430,16 @@ fn ffi_error_message(error: RwError) -> String {
             })
             .wire_message(),
             RwError::ActionTimeout(error) => error.wire_message(),
-            RwError::Timeout(ms) => FfiWireError::Timeout(TimeoutWirePayload {
-                ms,
-                phase: metadata.phase,
-                target_kind: metadata.target_kind,
-                command_written: metadata.command_written,
-                retryable: metadata.retryable,
-            })
-            .wire_message(),
+            RwError::Timeout(ms) | RwError::Connection(ConnectionError::Timeout { ms, .. }) => {
+                FfiWireError::Timeout(TimeoutWirePayload {
+                    ms,
+                    phase: metadata.phase,
+                    target_kind: metadata.target_kind,
+                    command_written: metadata.command_written,
+                    retryable: metadata.retryable,
+                })
+                .wire_message()
+            }
             RwError::TargetClosed(kind) => FfiWireError::TargetClosed(TargetClosedWirePayload {
                 kind,
                 phase: metadata.phase,
@@ -2478,6 +2493,14 @@ fn py_err(error: RwError) -> PyErr {
         }
     }
     match error {
+        ref error @ RwError::Navigation { ref cause, .. } => {
+            let mut payload = json!(cause.failure_metadata());
+            payload["message"] = Value::String(error.to_string());
+            if let RwError::Timeout(ms) = cause.as_ref() {
+                payload["ms"] = json!(ms);
+            }
+            PyRuntimeError::new_err(format!("__rustwright_navigation__:{payload}"))
+        }
         RwError::Message(message) | RwError::FrameNotReady(message) => {
             PyRuntimeError::new_err(message)
         }
@@ -2528,6 +2551,7 @@ impl PyPauseGate {
 #[pyclass(name = "_RustCancelToken")]
 struct PyRustCancelToken {
     token: CancelToken,
+    connecting: Mutex<Weak<CdpClient>>,
 }
 
 #[cfg(feature = "python")]
@@ -2537,11 +2561,15 @@ impl PyRustCancelToken {
     fn new() -> Self {
         Self {
             token: CancelToken::new(),
+            connecting: Mutex::default(),
         }
     }
 
     fn cancel(&self) {
         self.token.cancel();
+        if let Some(client) = self.connecting.lock().unwrap().upgrade() {
+            client.close();
+        }
     }
 
     fn is_cancelled(&self) -> bool {
@@ -10227,6 +10255,67 @@ multiline-compatible = """4.5.6"""
     }
 
     #[tokio::test]
+    async fn screenshot_keeps_the_queue_until_restore_after_failure_and_cancellation() {
+        let mut harness = navigation_test_harness(16);
+        let page = Arc::clone(&harness.page);
+        let take = |timeout| {
+            page_screenshot_async(
+                page.clone(),
+                ScreenshotOptions {
+                    style: Some("body { color: red }".into()),
+                    timeout: Some(timeout),
+                    ..ScreenshotOptions::default()
+                },
+                screenshot::Context::default(),
+            )
+        };
+
+        for cancel in [false, true] {
+            let task = tokio::spawn(take(5000.0));
+            if !cancel {
+                let world = harness.next_command("Page.createIsolatedWorld").await;
+                assert_eq!(world["params"]["frameId"], "main");
+                harness.reply(&world, json!({"executionContextId":7}));
+                harness
+                    .reply_serializer_install("page-session", Some(7), "1.7.1")
+                    .await;
+            }
+            let prepare = harness.next_command("Runtime.callFunctionOn").await;
+            assert_eq!(prepare["params"]["objectId"], "1.7.1");
+            assert_eq!(
+                prepare["params"]["arguments"][0]["value"]["hideCaret"],
+                true
+            );
+            harness.reply(&prepare, json!({"result":{"value":{"changed":true}}}));
+            let capture = harness.next_command("Page.captureScreenshot").await;
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                harness.reply_error(&capture, "capture failed");
+                assert!(task
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("capture failed"));
+            }
+            let restore = harness.next_command("Runtime.callFunctionOn").await;
+            assert_eq!(restore["params"]["objectId"], "1.7.1");
+            assert!(restore["params"]["functionDeclaration"]
+                .as_str()
+                .unwrap()
+                .contains("delete this.restoreScreenshot"));
+            assert!(matches!(take(10.0).await, Err(RwError::Timeout(10))));
+            assert!(harness.try_next_command_any().is_none());
+            harness.reply(&restore, json!({"result":{}}));
+        }
+        let _lock = tokio::time::timeout(Duration::from_secs(1), page.screenshot_lock.lock())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn screenshot_restores_background_and_touch_after_a_late_reply_or_failed_capture() {
         let mut harness = navigation_test_harness(16);
         let page = Arc::clone(&harness.page);
@@ -10243,12 +10332,16 @@ multiline-compatible = """4.5.6"""
                 element_scroll: Some((0.0, 0.0)),
                 has_touch: true,
             };
-            let task = tokio::spawn(page_screenshot_async(
-                Arc::clone(&page),
-                options,
-                context,
-                None,
-            ));
+            let task = tokio::spawn(page_screenshot_async(Arc::clone(&page), options, context));
+            if !fail {
+                let world = harness.next_command("Page.createIsolatedWorld").await;
+                harness.reply(&world, json!({"executionContextId":7}));
+                harness
+                    .reply_serializer_install("page-session", Some(7), "1.7.1")
+                    .await;
+            }
+            let prepare = harness.next_command("Runtime.callFunctionOn").await;
+            harness.reply(&prepare, json!({"result":{"value":{"changed":false}}}));
             let setup = harness.next_command(background).await;
             harness.reply(&setup, json!({}));
             let capture = harness.next_command("Page.captureScreenshot").await;
@@ -23413,10 +23506,17 @@ return this.dataset.mainWorldOverride === "observed";
             Err(RwError::Cancelled)
         ));
         harness.page.target_closed.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            page.wait_for_load_state("commit", Duration::from_secs(1)),
-            Err(RwError::TargetClosed(_))
-        ));
+        let error = page
+            .wait_for_load_state("commit", Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(
+            error.failure_metadata().kind,
+            Some(FailureKind::TargetClosed)
+        );
+        assert_eq!(
+            error.to_string(),
+            "Page.wait_for_load_state: Target page, context or browser has been closed"
+        );
         assert!(harness.try_next_command_any().is_none());
     }
 
@@ -23996,11 +24096,14 @@ return this.dataset.mainWorldOverride === "observed";
                     .map(|_| ())
                 };
                 if malformed {
-                    assert!(
-                        matches!(result, Err(RwError::Message(message)) if message.contains("main frame id"))
-                    );
+                    assert!(result.unwrap_err().to_string().contains("main frame id"));
                 } else {
-                    assert!(matches!(result, Err(RwError::TargetClosed(_))));
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.failure_metadata().kind,
+                        Some(FailureKind::TargetClosed)
+                    );
+                    assert!(!error.to_string().contains("Call log:"));
                 }
                 if malformed {
                     let watch = navigation_watch(&harness, None);
@@ -26268,7 +26371,7 @@ return this.dataset.mainWorldOverride === "observed";
                 goto_frame_navigated("saved", GOTO_TEST_URL)
             };
             restore["params"]["type"] = json!("BackForwardCacheRestore");
-            let operation = page_history_observed_impl(
+            let operation = page_history_observed_async(
                 page.clone(),
                 page.browser.client.clone(),
                 page.session_id.clone(),
@@ -26316,7 +26419,7 @@ return this.dataset.mainWorldOverride === "observed";
         let mut h = navigation_test_harness(8);
         let target = "https://example.test/saved";
         let page = &h.page;
-        let op = page_history_observed_impl(
+        let op = page_history_observed_async(
             page.clone(),
             page.browser.client.clone(),
             page.session_id.clone(),
@@ -26397,7 +26500,7 @@ return this.dataset.mainWorldOverride === "observed";
         }).await;
         assert!(matches!(race, Err(RwError::PageCrashed)));
         h.emit(goto_frame_navigated("first-recovery", GOTO_TEST_URL));
-        let reload = page_reload_observed_impl(
+        let reload = page_reload_observed_async(
             h.page.clone(),
             client.clone(),
             "page-session".into(),
@@ -26409,7 +26512,7 @@ return this.dataset.mainWorldOverride === "observed";
         h.emit(json!({"sessionId":"page-session","method":"Inspector.targetCrashed","params":{}}));
         h.emit(goto_frame_navigated("recovered", GOTO_TEST_URL));
         assert!(matches!(reload.await, Err(RwError::PageCrashed)));
-        let history = page_history_observed_impl(
+        let history = page_history_observed_async(
             h.page.clone(),
             client.clone(),
             "page-session".into(),
@@ -26421,7 +26524,14 @@ return this.dataset.mainWorldOverride === "observed";
         let command = command_during_wait(&mut h, &mut history, "Page.getNavigationHistory").await;
         h.emit(json!({"sessionId":"page-session","method":"Inspector.detached","params":{}}));
         h.reply(&command, json!({"currentIndex":0,"entries":[]}));
-        assert!(matches!(history.await, Err(RwError::TargetClosed(_))));
+        let error = history.await.unwrap_err();
+        assert_eq!(
+            error.failure_metadata().kind,
+            Some(FailureKind::TargetClosed)
+        );
+        assert!(error
+            .to_string()
+            .contains("waiting for navigation until \"load\""));
     }
 
     #[tokio::test]
@@ -26582,7 +26692,7 @@ return this.dataset.mainWorldOverride === "observed";
     #[tokio::test]
     async fn traversal_ignores_unowned_responses_and_uncommitted_loads() {
         let mut h = navigation_test_harness(2);
-        let op = page_history_observed_impl(
+        let op = page_history_observed_async(
             h.page.clone(),
             h.page.browser.client.clone(),
             h.page.session_id.clone(),
@@ -26706,7 +26816,7 @@ return this.dataset.mainWorldOverride === "observed";
         let watches = [
             SelectNavigation::Next,
             SelectNavigation::Reload,
-            SelectNavigation::History("Page.go_back"),
+            SelectNavigation::History,
             SelectNavigation::Goto(Some("no-content"), GOTO_TEST_URL),
         ]
         .map(|kind| (navigation_watch(&h, None), kind));
@@ -26724,10 +26834,9 @@ return this.dataset.mainWorldOverride === "observed";
                 SelectNavigation::Next => {
                     assert_eq!(error, "net::ERR_ABORTED; maybe frame was detached?")
                 }
-                SelectNavigation::Goto(..) => assert_eq!(
-                    error,
-                    format!("Frame.goto: net::ERR_ABORTED at {GOTO_TEST_URL}")
-                ),
+                SelectNavigation::Goto(..) => {
+                    assert_eq!(error, format!("net::ERR_ABORTED at {GOTO_TEST_URL}"))
+                }
                 _ => assert!(error.contains("net::ERR_ABORTED")),
             }
         }
@@ -26759,9 +26868,7 @@ return this.dataset.mainWorldOverride === "observed";
             h.emit(goto_frame_navigated("c", "about:blank"));
             match op.await {
                 Ok(result) => assert!(answered && result.response.is_some()),
-                Err(RwError::Message(error)) if !answered => {
-                    assert_eq!(error, "Frame was detached")
-                }
+                Err(RwError::FrameDetached) if !answered => {}
                 _ => panic!("wrong result after removal"),
             }
         }
@@ -27953,26 +28060,28 @@ return this.dataset.mainWorldOverride === "observed";
 
         // No `errorText`: the navigation started.
         let started = json!({ "frameId": "frame", "loaderId": "loader" });
-        assert!(check_navigate_answer(&client, "Page.goto", &started, url).is_ok());
+        assert!(check_navigate_answer(&client, &started, url).is_ok());
         assert!(!names_download(&client));
 
         // A browser without the `isDownload` field: the error of an aborted navigation, and
         // the engine does not know yet that the answer can name a download.
         let aborted = json!({ "errorText": "net::ERR_ABORTED" });
-        let error = check_navigate_answer(&client, "Page.goto", &aborted, url).unwrap_err();
+        let error = check_navigate_answer(&client, &aborted, url).unwrap_err();
+        let error = navigation::command_error(error, "Page.goto", "load", Some(url), 100.0, None);
         assert_eq!(
             error.to_string(),
-            "Page.goto: net::ERR_ABORTED at http://example.test/file"
+            "Page.goto: net::ERR_ABORTED at http://example.test/file\nCall log:\n  - navigating to \"http://example.test/file\", waiting until \"load\""
         );
         assert!(!names_download(&client));
 
         // `isDownload: false`: an aborted navigation that is not a download, for example a
         // response with status 204.
         let no_content = json!({ "errorText": "net::ERR_ABORTED", "isDownload": false });
-        let error = check_navigate_answer(&client, "Frame.goto", &no_content, url).unwrap_err();
+        let error = check_navigate_answer(&client, &no_content, url).unwrap_err();
+        let error = navigation::command_error(error, "Frame.goto", "load", Some(url), 100.0, None);
         assert_eq!(
-            error.to_string(),
-            "Frame.goto: net::ERR_ABORTED at http://example.test/file"
+            error.to_string().lines().next(),
+            Some("Frame.goto: net::ERR_ABORTED at http://example.test/file")
         );
         assert!(names_download(&client));
 
@@ -27980,18 +28089,41 @@ return this.dataset.mainWorldOverride === "observed";
         let harness = navigation_test_harness(4);
         let client = Arc::clone(&harness.page.browser.client);
         let download = json!({ "errorText": "net::ERR_ABORTED", "isDownload": true });
-        let error = check_navigate_answer(&client, "Page.goto", &download, url).unwrap_err();
-        assert_eq!(error.to_string(), "Page.goto: Download is starting");
+        let error = check_navigate_answer(&client, &download, url).unwrap_err();
+        let error = navigation::command_error(error, "Page.goto", "load", Some(url), 100.0, None);
+        assert_eq!(
+            error.to_string().lines().next(),
+            Some("Page.goto: Download is starting")
+        );
         assert!(names_download(&client));
     }
 
     #[test]
     fn goto_timeout_reports_configured_budget_after_suboperation_timeout() {
-        let deadline = OperationDeadline::new(Duration::from_millis(50));
-        assert!(matches!(
-            normalize_navigation_timeout(RwError::Timeout(49), deadline),
-            RwError::Timeout(50)
-        ));
+        let expired = NavigationBudget::new(Some(0.0), Some(1.0));
+        assert_eq!(expired.timeout, Duration::ZERO);
+        assert_eq!(expired.limit, 1.0);
+        let error = navigation::command_error(
+            RwError::Timeout(49),
+            "Page.goto",
+            "load",
+            Some("localhost:8000"),
+            50.0,
+            None,
+        );
+        assert_eq!(error.to_string(), "Page.goto: Timeout 50ms exceeded.\nCall log:\n  - navigating to \"localhost:8000\", waiting until \"load\"");
+        assert_eq!(
+            navigation::complete_user_url("localhost:8000"),
+            "http://localhost:8000"
+        );
+        assert_eq!(
+            navigation::complete_user_url("127.0.0.1/x"),
+            "http://127.0.0.1/x"
+        );
+        assert_eq!(
+            navigation::complete_user_url("example.test"),
+            "example.test"
+        );
     }
 
     #[tokio::test]
@@ -28029,7 +28161,7 @@ return this.dataset.mainWorldOverride === "observed";
         .await
         .expect("observed goto timeout should remain bounded");
         assert!(
-            matches!(result, Err(RwError::Timeout(150))),
+            matches!(&result, Err(RwError::Navigation { message, cause, .. }) if matches!(cause.as_ref(), RwError::Timeout(150)) && message.starts_with("Timeout 150ms exceeded.\nCall log:")),
             "observed goto timeout: {result:?}"
         );
     }
@@ -28058,7 +28190,7 @@ return this.dataset.mainWorldOverride === "observed";
         .await
         .expect("reload timeout should remain bounded");
         assert!(
-            matches!(result, Err(RwError::Timeout(150))),
+            matches!(&result, Err(RwError::Navigation { message, cause, .. }) if matches!(cause.as_ref(), RwError::Timeout(150)) && message.starts_with("Timeout 150ms exceeded.\nCall log:")),
             "reload timeout: {result:?}"
         );
     }
@@ -28098,7 +28230,7 @@ return this.dataset.mainWorldOverride === "observed";
             .await
             .expect("history timeout should remain bounded");
             assert!(
-                matches!(result, Err(RwError::Timeout(150))),
+                matches!(&result, Err(RwError::Navigation { message, cause, .. }) if matches!(cause.as_ref(), RwError::Timeout(150)) && message.starts_with("Timeout 150ms exceeded.\nCall log:")),
                 "history offset {offset} timeout: {result:?}"
             );
         }
@@ -28120,7 +28252,7 @@ return this.dataset.mainWorldOverride === "observed";
         });
         let reload_result = reload_page.reload(Some("load"), timeout);
         assert!(
-            matches!(reload_result, Err(RwError::Timeout(150))),
+            matches!(&reload_result, Err(RwError::Navigation { message, cause, .. }) if matches!(cause.as_ref(), RwError::Timeout(150)) && message.starts_with("Timeout 150ms exceeded.\nCall log:")),
             "reload timeout: {reload_result:?}"
         );
 
@@ -28155,7 +28287,7 @@ return this.dataset.mainWorldOverride === "observed";
                 history_page.go_forward(Some("commit"), timeout)
             };
             assert!(
-                matches!(result, Err(RwError::Timeout(150))),
+                matches!(&result, Err(RwError::Navigation { message, cause, .. }) if matches!(cause.as_ref(), RwError::Timeout(150)) && message.starts_with("Timeout 150ms exceeded.\nCall log:")),
                 "history offset {offset} timeout: {result:?}"
             );
         }
@@ -28450,7 +28582,7 @@ return this.dataset.mainWorldOverride === "observed";
     #[tokio::test]
     async fn observed_goto_with_commit_ends_at_the_commit_and_sends_no_other_command() {
         let mut harness = navigation_test_harness(16);
-        let navigation = page_goto_observed_impl(
+        let navigation = page_goto_observed_async(
             Arc::clone(&harness.page),
             GOTO_TEST_URL.to_string(),
             "commit".to_string(),
@@ -28611,7 +28743,7 @@ return this.dataset.mainWorldOverride === "observed";
         *harness.page.main_frame_id.lock().unwrap() = Some("main".to_owned());
         let page = Arc::clone(&harness.page);
         let client = Arc::clone(&page.browser.client);
-        let reload = page_reload_observed_impl(
+        let reload = page_reload_observed_async(
             page,
             client,
             "page-session".to_string(),
@@ -28726,7 +28858,9 @@ return this.dataset.mainWorldOverride === "observed";
         })
         .await
         .expect("navigation must not start a second full timeout after Page.navigate");
-        assert!(matches!(result, Err(RwError::Timeout(150))));
+        assert!(
+            matches!(result, Err(RwError::Navigation { message, .. }) if message.starts_with("Timeout 150ms exceeded.\nCall log:"))
+        );
         assert!(
             started.elapsed() >= Duration::from_millis(125),
             "the navigation failed before using its caller-supplied budget"
@@ -28855,7 +28989,9 @@ return this.dataset.mainWorldOverride === "observed";
         })
         .await
         .expect("interactive load-state rejection should stay bounded");
-        assert!(matches!(result, Err(RwError::Timeout(80))));
+        assert!(
+            matches!(result, Err(RwError::Navigation { message, .. }) if message.starts_with("Timeout 80ms exceeded.\nCall log:"))
+        );
         assert!(
             evaluate_count > 0,
             "the test must exercise readyState probing"
@@ -29040,47 +29176,6 @@ return this.dataset.mainWorldOverride === "observed";
         });
     }
     #[test]
-    fn remote_discovery_url_derivation_preserves_query_and_removes_known_suffix() {
-        for endpoint in [
-            "http://example.test/tenant/root?token=secret",
-            "http://example.test/tenant/root/json/version?token=secret",
-            "http://example.test/tenant/root/json?token=secret",
-        ] {
-            let (version, json) = remote_discovery_urls(endpoint).unwrap();
-            assert_eq!(
-                version.as_str(),
-                "http://example.test/tenant/root/json/version?token=secret"
-            );
-            assert_eq!(
-                json.as_str(),
-                "http://example.test/tenant/root/json?token=secret"
-            );
-        }
-    }
-
-    #[test]
-    fn direct_websocket_endpoint_resolution_performs_no_http_discovery() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        for endpoint in [
-            "ws://127.0.0.1:1/devtools/browser/test",
-            "wss://example.test/devtools/browser/test",
-        ] {
-            let resolved = runtime
-                .block_on(resolve_ws_endpoint(
-                    endpoint,
-                    tokio::time::Instant::now() + Duration::from_secs(1),
-                    Duration::from_secs(1),
-                    &[],
-                ))
-                .unwrap();
-            assert_eq!(resolved, endpoint);
-        }
-    }
-
-    #[test]
     fn nested_first_reply_constructs_only_the_suspected_protocol_variant() {
         let pending: CdpPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (sender, receiver) = oneshot::channel();
@@ -29187,10 +29282,6 @@ return this.dataset.mainWorldOverride === "observed";
             .to_string(),
             "The endpoint's first response resembles the Playwright wire protocol, not CDP. Rustwright cannot determine the protocol conclusively for a direct WebSocket URL. Use an HTTP discovery URL or a raw Chromium CDP endpoint. See https://github.com/Skyvern-AI/rustwright/blob/main/docs/REMOTE_BROWSERS.md"
         );
-        assert_eq!(
-            RwError::RemoteDiscoveryFailed.to_string(),
-            "Remote browser discovery failed. The endpoint exposed neither raw CDP at /json/version nor Playwright discovery at /json. See https://github.com/Skyvern-AI/rustwright/blob/main/docs/REMOTE_BROWSERS.md"
-        );
     }
 
     #[test]
@@ -29233,7 +29324,9 @@ return this.dataset.mainWorldOverride === "observed";
             Ok(_) => panic!("upgrade rejection unexpectedly connected"),
         };
         server.join().unwrap();
-        assert!(matches!(&error, RwError::ConnectFailed));
+        assert!(
+            matches!(&error, RwError::Connection(ConnectionError::Upgrade { status, .. }) if status.as_u16() == 502)
+        );
         let message = error.to_string();
         for secret in [
             endpoint.as_str(),
@@ -29297,7 +29390,9 @@ return this.dataset.mainWorldOverride === "observed";
             Ok(_) => panic!("upgrade rejection unexpectedly connected"),
         };
         server.join().unwrap();
-        assert!(matches!(&error, RwError::ConnectFailed));
+        assert!(
+            matches!(&error, RwError::Connection(ConnectionError::Upgrade { status, .. }) if status.as_u16() == 502)
+        );
         assert!(!error
             .to_string()
             .contains("native-fallback-secret-sentinel"));
@@ -30312,6 +30407,8 @@ struct DialogInterest {
 }
 
 struct CdpRuntimeState {
+    #[cfg(feature = "python")]
+    performance: Option<recording::performance::Performance>,
     users: UserSessions,
     worlds: Arc<Mutex<WorldRegistry>>,
     pending_popup_openers: PendingPopupOpeners,
@@ -30363,6 +30460,8 @@ impl CdpRuntimeState {
     fn new(release_tx: Option<mpsc::UnboundedSender<SerializerRelease>>) -> Self {
         let (owner, owner_gone) = watch::channel(());
         Self {
+            #[cfg(feature = "python")]
+            performance: None,
             users: UserSessions::default(),
             browser: Weak::new(),
             contexts: HashMap::from([(None, ContextState::default())]),
@@ -30390,6 +30489,8 @@ impl CdpRuntimeState {
     /// consumer can see the event. Returns false for an event that no consumer
     /// may see.
     fn ingest_event(&mut self, event: &mut Value) -> bool {
+        #[cfg(feature = "python")]
+        recording::performance::Performance::observe(&mut self.performance, event);
         // Live history and event handlers must see the same handle owner.
         if event["method"] == "Runtime.consoleAPICalled" {
             if let (Some(session), Some(id)) = (
@@ -32274,132 +32375,21 @@ impl CdpClient {
     }
 
     async fn connect(ws_endpoint: &str) -> RwResult<Arc<Self>> {
-        Self::connect_with_headers_and_protocol_detection(ws_endpoint, &[], false).await
-    }
-
-    async fn connect_with_headers_and_protocol_detection(
-        ws_endpoint: &str,
-        headers: &[(String, String)],
-        detect_playwright_like_first_reply: bool,
-    ) -> RwResult<Arc<Self>> {
-        #[cfg(feature = "test-support")]
-        {
-            return Self::connect_with_headers_protocol_detection_inner(
-                ws_endpoint,
-                headers,
-                detect_playwright_like_first_reply,
-                None,
-            )
-            .await;
-        }
-        #[cfg(not(feature = "test-support"))]
-        Self::connect_with_headers_protocol_detection_inner(
-            ws_endpoint,
-            headers,
-            detect_playwright_like_first_reply,
-        )
-        .await
-    }
-
-    #[cfg(feature = "test-support")]
-    async fn connect_with_headers_protocol_detection_and_test_ca(
-        ws_endpoint: &str,
-        headers: &[(String, String)],
-        detect_playwright_like_first_reply: bool,
-        test_ca_pem: Option<&str>,
-    ) -> RwResult<Arc<Self>> {
-        Self::connect_with_headers_protocol_detection_inner(
-            ws_endpoint,
-            headers,
-            detect_playwright_like_first_reply,
-            test_ca_pem,
-        )
-        .await
-    }
-
-    async fn connect_with_headers_protocol_detection_inner(
-        ws_endpoint: &str,
-        headers: &[(String, String)],
-        detect_playwright_like_first_reply: bool,
-        #[cfg(feature = "test-support")] test_ca_pem: Option<&str>,
-    ) -> RwResult<Arc<Self>> {
         let mut request = ws_endpoint.into_client_request()?;
         ensure_ws_request_path(&mut request);
-        for (name, value) in headers {
-            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
-                RwError::Message(format!("invalid CDP header name {name:?}: {error}"))
-            })?;
-            let header_value = HeaderValue::from_str(value).map_err(|error| {
-                RwError::Message(format!("invalid CDP header value for {name:?}: {error}"))
-            })?;
-            request.headers_mut().insert(header_name, header_value);
-        }
-
-        #[cfg(feature = "test-support")]
-        {
-            CONNECT_WEBSOCKET_CONNECTOR_COUNT.fetch_add(1, Ordering::SeqCst);
-            CONNECT_DNS_RESOLUTION_COUNT.fetch_add(1, Ordering::SeqCst);
-        }
-
-        #[cfg(feature = "test-support")]
-        if request.uri().scheme_str() == Some("wss") {
-            if let Some(test_ca_pem) = test_ca_pem {
-                use rustls_pki_types::pem::PemObject as _;
-
-                let host = request
-                    .uri()
-                    .host()
-                    .ok_or(RwError::ConnectFailed)?
-                    .to_string();
-                let port = request.uri().port_u16().unwrap_or(443);
-                let tcp_stream = tokio::net::TcpStream::connect((host.as_str(), port))
-                    .await
-                    .map_err(|_| RwError::ConnectFailed)?;
-                let _ = tcp_stream.set_nodelay(true);
-
-                let certificates =
-                    rustls_pki_types::CertificateDer::pem_slice_iter(test_ca_pem.as_bytes())
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|_| RwError::ConnectFailed)?;
-                if certificates.is_empty() {
-                    return Err(RwError::ConnectFailed);
-                }
-                let mut root_store = rustls::RootCertStore::empty();
-                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                for certificate in certificates {
-                    root_store
-                        .add(certificate)
-                        .map_err(|_| RwError::ConnectFailed)?;
-                }
-                let tls_config = rustls::ClientConfig::builder()
-                    .with_root_certificates(root_store)
-                    .with_no_client_auth();
-                let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls_config));
-                let (stream, _) = tokio_tungstenite::client_async_tls_with_config(
-                    request,
-                    tcp_stream,
-                    Some(websocket_config()),
-                    Some(connector),
-                )
-                .await
-                .map_err(|_| RwError::ConnectFailed)?;
-                return Self::from_websocket_stream(stream, detect_playwright_like_first_reply)
-                    .await;
-            }
-        }
-
         let (mut stream, _) = connect_async_with_config(request, Some(websocket_config()), true)
             .await
             .map_err(|_| RwError::ConnectFailed)?;
         if let MaybeTlsStream::Plain(tcp_stream) = stream.get_mut() {
             let _ = tcp_stream.set_nodelay(true);
         }
-        Self::from_websocket_stream(stream, detect_playwright_like_first_reply).await
+        Self::from_websocket_stream(stream, false, None).await
     }
 
     async fn from_websocket_stream<S>(
         stream: tokio_tungstenite::WebSocketStream<S>,
         detect_playwright_like_first_reply: bool,
+        close_reason: Option<(oneshot::Sender<String>, bool)>,
     ) -> RwResult<Arc<Self>>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -32508,6 +32498,16 @@ impl CdpClient {
                 let Ok(message) = next else {
                     break;
                 };
+                if let Message::Close(frame) = message {
+                    if let Some((sender, allow_text)) = close_reason {
+                        let reason = frame
+                            .filter(|_| allow_text)
+                            .map(|frame| frame.reason.to_string())
+                            .unwrap_or_default();
+                        let _ = sender.send(reason);
+                    }
+                    break;
+                }
                 let Ok(text) = message.into_text() else {
                     continue;
                 };
@@ -32792,6 +32792,10 @@ impl CdpClient {
             state.attached_target_tx = None;
             state.held.clear();
             state.users.disconnect();
+            #[cfg(feature = "python")]
+            {
+                state.performance = None;
+            }
         }
         let pending_commands = {
             let mut pending = lock_unpoisoned(&self.pending);
@@ -33802,7 +33806,10 @@ fn diagnostic_error_kind(error: &RwError) -> &'static str {
         RwError::Timeout(_) => "timeout",
         RwError::Disconnected | RwError::Closed | RwError::TargetClosed(_) => "disconnected",
         RwError::Cdp { .. } => "protocol-error",
-        RwError::Io(_) | RwError::WebSocket(_) | RwError::ConnectFailed => "transport-error",
+        RwError::Io(_)
+        | RwError::WebSocket(_)
+        | RwError::ConnectFailed
+        | RwError::Connection(_) => "transport-error",
         RwError::Cancelled => "cancelled",
         _ => "unavailable",
     }
@@ -37794,6 +37801,36 @@ impl PyBrowser {
         self.inner.ws_endpoint.clone()
     }
 
+    #[pyo3(signature = (page=None, path=None, screenshots=false, categories=None, context=None))]
+    fn start_tracing(
+        &self,
+        page: Option<PyRef<'_, PyPage>>,
+        path: Option<PathBuf>,
+        screenshots: bool,
+        categories: Option<Vec<String>>,
+        context: Option<String>,
+    ) -> PyResult<()> {
+        let page = page.map(|p| p.inner.clone());
+        self.inner
+            .block_on(self.inner.start_tracing(
+                page.as_deref(),
+                path,
+                screenshots,
+                categories,
+                context,
+            ))
+            .map_err(py_err)
+    }
+
+    #[pyo3(signature = (context=None))]
+    fn stop_tracing(&self, py: Python<'_>, context: Option<&str>) -> PyResult<Py<PyBytes>> {
+        let bytes = self
+            .inner
+            .block_on(self.inner.stop_tracing(context))
+            .map_err(py_err)?;
+        Ok(PyBytes::new(py, &bytes).unbind())
+    }
+
     fn browser_cdp_session(&self) -> PyResult<PyCdpSession> {
         PyCdpSession::attach(&self.inner, None, None)
     }
@@ -38486,6 +38523,12 @@ impl PyNavigationWaiter {
 #[cfg(feature = "python")]
 impl RustwrightDocumentWatch {
     async fn step(&self, op: &str, state: &str) -> RwResult<PyNavigation> {
+        self.step_inner(op, state)
+            .await
+            .map_err(|error| self.wait_error(error, matches!(op, "next" | "current")))
+    }
+
+    async fn step_inner(&self, op: &str, state: &str) -> RwResult<PyNavigation> {
         match op {
             "next" => {
                 return self
@@ -43993,12 +44036,7 @@ fn parse_navigation_request_ids(request_ids_json: Option<&str>) -> RwResult<Vec<
 /// aborts a navigation that becomes a download, and also one that gets a response with no
 /// content (status 204). The `isDownload` field of the answer tells the two apart. A browser
 /// without that field gives `net::ERR_ABORTED` for both.
-fn check_navigate_answer(
-    client: &CdpClient,
-    method_label: &str,
-    answer: &Value,
-    target_url: &str,
-) -> RwResult<()> {
+fn check_navigate_answer(client: &CdpClient, answer: &Value, target_url: &str) -> RwResult<()> {
     let Some(error_text) = answer.get("errorText").and_then(Value::as_str) else {
         return Ok(());
     };
@@ -44009,18 +44047,14 @@ fn check_navigate_answer(
             .unwrap()
             .navigate_answer_names_download = true;
         if is_download {
-            return Err(RwError::Message(format!(
-                "{method_label}: Download is starting"
-            )));
+            return Err(RwError::Message("Download is starting".into()));
         }
     }
     let failed_url = answer
         .get("url")
         .and_then(Value::as_str)
         .unwrap_or(target_url);
-    Err(RwError::Message(format!(
-        "{method_label}: {error_text} at {failed_url}"
-    )))
+    Err(RwError::Message(format!("{error_text} at {failed_url}")))
 }
 
 fn goto_response_fallback(target_url: &str, loader_id: Option<&str>) -> Value {
@@ -44034,17 +44068,45 @@ async fn page_goto_async(
     page: Arc<PageInner>,
     url: String,
     wait_until: String,
-    timeout: Duration,
+    timeout: impl Into<NavigationBudget>,
     referer: Option<String>,
 ) -> RwResult<NavigationWaitResult> {
-    let deadline = OperationDeadline::new(timeout);
+    page_goto_with_budget(page, url, wait_until, timeout.into(), referer, "Page.goto").await
+}
+
+async fn page_goto_with_budget(
+    page: Arc<PageInner>,
+    url: String,
+    wait_until: String,
+    budget: NavigationBudget,
+    referer: Option<String>,
+    method: &str,
+) -> RwResult<NavigationWaitResult> {
+    let deadline = OperationDeadline::new(budget.timeout);
+    let report = |error, watch| {
+        navigation::command_error(error, method, &wait_until, Some(&url), budget.limit, watch)
+    };
+    let watch = RustwrightDocumentWatch::new(&page, None, false, deadline)
+        .map_err(|error| report(error, None))?;
+    page_goto_impl(&watch, &url, &wait_until, referer)
+        .await
+        .map_err(|error| report(error, Some(&watch)))
+}
+
+async fn page_goto_impl(
+    watch: &RustwrightDocumentWatch,
+    url: &str,
+    wait_until: &str,
+    referer: Option<String>,
+) -> RwResult<NavigationWaitResult> {
+    let page = &watch.page;
+    let deadline = watch.deadline;
     let started_at = Instant::now();
     let client = Arc::clone(&page.browser.client);
     let session_id = page.session_id.clone();
-    let watch = RustwrightDocumentWatch::new(&page, None, false, deadline)?;
     let (mut events, event_cursor) = client.subscribe_with_cursor();
-    let target_url = url.clone();
-    let mut params = json!({ "url": url });
+    let target_url = navigation::complete_user_url(url);
+    let mut params = json!({ "url": target_url });
     if let Some(referer) = referer {
         params["referrer"] = Value::String(referer);
         params["referrerPolicy"] = Value::String("unsafeUrl".to_string());
@@ -44067,7 +44129,7 @@ async fn page_goto_async(
                 started_at,
             )
             .await;
-            return Err(normalize_navigation_timeout(error, deadline));
+            return Err(error);
         }
         Err(error) => return Err(error),
     };
@@ -44092,7 +44154,7 @@ async fn page_goto_async(
             return Ok(completed_navigation(Some(hop), false));
         }
     }
-    check_navigate_answer(&client, "Page.goto", &result, &target_url)?;
+    check_navigate_answer(&client, &result, &target_url)?;
     let navigation_frame_id = result
         .get("frameId")
         .and_then(Value::as_str)
@@ -44101,37 +44163,38 @@ async fn page_goto_async(
         watch
             .select(SelectNavigation::Goto(None, &target_url), event_cursor)
             .await?;
-        watch.finish(LoadState::parse(&wait_until)?, false).await?;
+        watch.finish(LoadState::parse(wait_until)?, false).await?;
         return Ok(completed_navigation(None, true));
     };
     let navigation_frame_id = match navigation_frame_id {
         Some(frame_id) => frame_id,
-        None => page
-            .main_frame_id(&client, &session_id, deadline.remaining()?)
-            .await
-            .map_err(|error| normalize_navigation_timeout(error, deadline))?,
+        None => {
+            page.main_frame_id(&client, &session_id, deadline.remaining()?)
+                .await?
+        }
     };
-    let response = match wait_for_navigation(
-        &client,
-        &mut events,
-        event_cursor,
-        &session_id,
-        if wait_until == "networkidle" {
-            "commit"
-        } else {
-            &wait_until
-        },
-        Some(&navigation_frame_id),
-        loader,
-        None,
-        None,
-        deadline,
-    )
-    .await
+    let response = match watch
+        .command(wait_for_navigation(
+            &client,
+            &mut events,
+            event_cursor,
+            &session_id,
+            if wait_until == "networkidle" {
+                "commit"
+            } else {
+                wait_until
+            },
+            Some(&navigation_frame_id),
+            loader,
+            None,
+            None,
+            deadline,
+        ))
+        .await
     {
         Ok(response) => response,
         Err(error @ RwError::Timeout(_)) => {
-            let lifecycle = match wait_until.as_str() {
+            let lifecycle = match wait_until {
                 "commit" => "commit",
                 "domcontentloaded" => "domcontentloaded",
                 "networkidle" => "networkidle",
@@ -44144,7 +44207,7 @@ async fn page_goto_async(
                 started_at,
             )
             .await;
-            return Err(normalize_navigation_timeout(error, deadline));
+            return Err(error);
         }
         Err(error) => return Err(error),
     };
@@ -44188,34 +44251,47 @@ async fn page_goto_observed_async(
     page: Arc<PageInner>,
     url: String,
     wait_until: String,
-    timeout: Duration,
+    timeout: impl Into<NavigationBudget>,
     referer: Option<String>,
 ) -> RwResult<NavigationObservation> {
-    page_goto_observed_impl(page, url, wait_until, timeout, referer)
+    let budget = timeout.into();
+    let deadline = OperationDeadline::new(budget.timeout);
+    let report = |error, watch| {
+        navigation::command_error(
+            error,
+            "Page.goto",
+            &wait_until,
+            Some(&url),
+            budget.limit,
+            watch,
+        )
+    };
+    let watch = RustwrightDocumentWatch::new(&page, None, false, deadline)
+        .map_err(|error| report(error, None))?;
+    page_goto_observed_impl(&watch, &url, &wait_until, referer)
         .await
-        .map_err(|error| normalize_navigation_timeout(error, OperationDeadline::new(timeout)))
+        .map_err(|error| report(error, Some(&watch)))
 }
 
 async fn page_goto_observed_impl(
-    page: Arc<PageInner>,
-    url: String,
-    wait_until: String,
-    timeout: Duration,
+    watch: &RustwrightDocumentWatch,
+    url: &str,
+    wait_until: &str,
     referer: Option<String>,
 ) -> RwResult<NavigationObservation> {
-    let deadline = OperationDeadline::new(timeout);
+    let page = &watch.page;
+    let deadline = watch.deadline;
     let started_at = Instant::now();
     let client = Arc::clone(&page.browser.client);
     let session_id = page.session_id.clone();
-    let watch = RustwrightDocumentWatch::new(&page, None, false, deadline)?;
     let (mut events, event_cursor) = client.subscribe_with_cursor();
     // Observation may finish at the matching main-frame navigation so it can
     // retain the response status. Keep a second, pre-dispatch subscription for
     // the legacy goto completion point: with no expected URL, Page.frameNavigated
     // cannot stand in for the requested load state.
     let (mut completion_events, completion_event_cursor) = client.subscribe_with_cursor();
-    let target_url = url.clone();
-    let mut params = json!({ "url": url });
+    let target_url = navigation::complete_user_url(url);
+    let mut params = json!({ "url": target_url });
     if let Some(referer) = referer {
         params["referrer"] = Value::String(referer);
         params["referrerPolicy"] = Value::String("unsafeUrl".to_string());
@@ -44242,7 +44318,7 @@ async fn page_goto_observed_impl(
         }
         Err(error) => return Err(error),
     };
-    check_navigate_answer(&client, "Page.goto", &result, &target_url)?;
+    check_navigate_answer(&client, &result, &target_url)?;
     let frame_id = result
         .get("frameId")
         .and_then(Value::as_str)
@@ -44251,34 +44327,35 @@ async fn page_goto_observed_impl(
         watch
             .select(SelectNavigation::Goto(None, &target_url), event_cursor)
             .await?;
-        watch.finish(LoadState::parse(&wait_until)?, false).await?;
+        watch.finish(LoadState::parse(wait_until)?, false).await?;
         return Ok(NavigationObservation {
             response_json: Value::Null.to_string(),
             main_status: None,
             same_document: true,
         });
     };
-    let response = match wait_for_navigation(
-        &client,
-        &mut events,
-        event_cursor,
-        &session_id,
-        if wait_until == "networkidle" {
-            "commit"
-        } else {
-            &wait_until
-        },
-        frame_id.as_deref(),
-        loader,
-        None,
-        Some(target_url.as_str()),
-        deadline,
-    )
-    .await
+    let response = match watch
+        .command(wait_for_navigation(
+            &client,
+            &mut events,
+            event_cursor,
+            &session_id,
+            if wait_until == "networkidle" {
+                "commit"
+            } else {
+                wait_until
+            },
+            frame_id.as_deref(),
+            loader,
+            None,
+            Some(target_url.as_ref()),
+            deadline,
+        ))
+        .await
     {
         Ok(response) => response,
         Err(error @ RwError::Timeout(_)) => {
-            let lifecycle = match wait_until.as_str() {
+            let lifecycle = match wait_until {
                 "commit" => "commit",
                 "domcontentloaded" => "domcontentloaded",
                 "networkidle" => "networkidle",
@@ -44299,7 +44376,7 @@ async fn page_goto_observed_impl(
         watch
             .select(SelectNavigation::Goto(None, &target_url), event_cursor)
             .await?;
-        watch.finish(LoadState::parse(&wait_until)?, false).await?;
+        watch.finish(LoadState::parse(wait_until)?, false).await?;
     } else if wait_until == "networkidle" {
         watch
             .select(
@@ -44309,19 +44386,20 @@ async fn page_goto_observed_impl(
             .await?;
         watch.finish(LoadState::NetworkIdle, false).await?;
     } else if wait_until != "commit" {
-        wait_for_navigation(
-            &client,
-            &mut completion_events,
-            completion_event_cursor,
-            &session_id,
-            &wait_until,
-            frame_id.as_deref(),
-            loader,
-            None,
-            None,
-            deadline,
-        )
-        .await?;
+        watch
+            .command(wait_for_navigation(
+                &client,
+                &mut completion_events,
+                completion_event_cursor,
+                &session_id,
+                wait_until,
+                frame_id.as_deref(),
+                loader,
+                None,
+                None,
+                deadline,
+            ))
+            .await?;
     }
     let mut response = response;
     if response.response.is_none() && !response.same_document {
@@ -44338,6 +44416,8 @@ pub struct RustwrightDocumentWatch {
     deadline: OperationDeadline,
     index: AtomicUsize,
     initial_url: Arc<std::sync::OnceLock<String>>,
+    selected_url: std::sync::OnceLock<Arc<std::sync::OnceLock<String>>>,
+    wait: Option<navigation::Wait>,
 }
 
 impl Drop for RustwrightDocumentWatch {
@@ -44352,7 +44432,7 @@ enum SelectNavigation<'a> {
     Next,
     Event,
     Reload,
-    History(&'a str),
+    History,
     Goto(Option<&'a str>, &'a str),
 }
 
@@ -44363,20 +44443,48 @@ impl RustwrightDocumentWatch {
         all: bool,
         deadline: OperationDeadline,
     ) -> RwResult<Self> {
-        if let Some(error) = page_wait_owner_error(page) {
-            return Err(error);
-        }
-        let mut log = page.browser.client.event_log.lock().unwrap();
-        let docs = log.documents.page(&page.session_id)?;
-        let key = docs.watch(frame, all)?;
-        let initial_url = docs.get(key)?.events[0].url.clone();
+        Self::register(page, frame, all, deadline, None)
+    }
+
+    fn register(
+        page: &Arc<PageInner>,
+        frame: Option<&str>,
+        all: bool,
+        deadline: OperationDeadline,
+        wait: Option<navigation::Wait>,
+    ) -> RwResult<Self> {
+        let registration = (|| {
+            if let Some(error) = page_wait_owner_error(page) {
+                return Err(error);
+            }
+            let mut log = page.browser.client.event_log.lock().unwrap();
+            let docs = log.documents.page(&page.session_id)?;
+            let key = docs.watch(frame, all)?;
+            if let Some(wait) = &wait {
+                docs.log_states(key, &wait.progress);
+            }
+            Ok((key, docs.get(key)?.events[0].url.clone()))
+        })();
+        let (key, initial_url) = registration.map_err(|error| match &wait {
+            Some(wait) => wait.error(error, 0, true),
+            None => error,
+        })?;
         Ok(Self {
             page: page.clone(),
             key,
             deadline,
             index: AtomicUsize::new(0),
             initial_url,
+            selected_url: Default::default(),
+            wait,
         })
+    }
+
+    fn wait_error(&self, error: RwError, matching: bool) -> RwError {
+        match &self.wait {
+            Some(wait) => wait.error(error, self.index.load(Ordering::Relaxed), matching),
+            None => error,
+        }
     }
 
     fn traversal(page: &Arc<PageInner>, deadline: OperationDeadline) -> RwResult<Self> {
@@ -44427,7 +44535,7 @@ impl RustwrightDocumentWatch {
     async fn command<T>(&self, command: impl Future<Output = RwResult<T>>) -> RwResult<T> {
         let check = |docs: &PageDocuments| {
             if docs.get(self.key)?.detached.is_some() {
-                return Err(RwError::Message("Frame was detached".into()));
+                return Err(RwError::FrameDetached);
             }
             Ok(())
         };
@@ -44472,12 +44580,13 @@ impl RustwrightDocumentWatch {
                 matches!(nav.kind, NavigationKind::Opened) && (start..end).contains(&nav.sequence)
             })
             .ok_or_else(|| {
-                RwError::Message(if watch.detached.is_some() {
-                    "Frame was detached".into()
+                if watch.detached.is_some() {
+                    RwError::FrameDetached
                 } else {
-                    "set_content: browser did not report Page.documentOpened during the write"
-                        .into()
-                })
+                    RwError::Message(
+                        "browser did not report Page.documentOpened during the write".into(),
+                    )
+                }
             })?;
         self.index.store(index, Ordering::Relaxed);
         Ok(())
@@ -44500,18 +44609,16 @@ impl RustwrightDocumentWatch {
             }
             let address = nav.url.get().map(String::as_str).unwrap_or_default();
             if let Failed { loader, message, url } = &nav.kind {
-                let method = match selection {
+                let reason = match selection {
                     Event | Goto(None, _) => continue,
                     Goto(Some(expected), _) if expected != loader.as_str() => continue,
-                    Goto(Some(_), _) => "Frame.goto",
-                    Reload => "Page.reload",
-                    History(method) => method,
-                    Next => return Err(RwError::Message(if message == "net::ERR_ABORTED" {
+                    Goto(Some(_), _) if !url.is_empty() => format!("{message} at {url}"),
+                    Next | Reload | History if message == "net::ERR_ABORTED" => {
                         format!("{message}; maybe frame was detached?")
-                    } else { message.clone() })),
+                    }
+                    _ => message.clone(),
                 };
-                let suffix = if url.is_empty() { String::new() } else { format!(" at {url}") };
-                return Err(RwError::Message(format!("{method}: {message}{suffix}")));
+                return Err(RwError::Message(reason));
             }
             let selected = match selection {
                 Reload => matches!(nav.kind, NewDocument),
@@ -44527,6 +44634,11 @@ impl RustwrightDocumentWatch {
                 _ => matches!(nav.kind, SameDocument | NewDocument),
             };
             if selected {
+                if let Some(wait) = &self.wait {
+                    wait.progress.lock().unwrap().navigated(&nav.url);
+                } else if matches!(selection, Reload | History) && nav.url.get().is_some() {
+                    let _ = self.selected_url.set(nav.url.clone());
+                }
                 let value = if matches!(selection, Event) {
                     json!({
                         "detached": docs.detached(&nav.frame),
@@ -44574,12 +44686,14 @@ impl RustwrightDocumentWatch {
         self.page
             .browser
             .block_on_raw(self.select(SelectNavigation::Next, 0))
+            .map_err(|error| self.wait_error(error, true))
     }
 
     pub fn wait_for_state(&self, state: &str) -> RwResult<()> {
         self.page
             .browser
             .block_on_raw(self.finish(LoadState::parse(state)?, false))
+            .map_err(|error| self.wait_error(error, false))
             .map(|_| ())
     }
 }
@@ -44603,20 +44717,8 @@ async fn page_reload_observed_async(
     wait_until: String,
     timeout: Duration,
 ) -> RwResult<NavigationObservation> {
-    page_reload_observed_impl(page, client, session_id, wait_until, timeout)
-        .await
-        .map_err(|error| normalize_navigation_timeout(error, OperationDeadline::new(timeout)))
-}
-
-async fn page_reload_observed_impl(
-    page: Arc<PageInner>,
-    client: Arc<CdpClient>,
-    session_id: String,
-    wait_until: String,
-    timeout: Duration,
-) -> RwResult<NavigationObservation> {
     let deadline = OperationDeadline::new(timeout);
-    let result = page_reload_wait(page, client, session_id, wait_until, timeout).await?;
+    let result = page_reload_wait(page, client, session_id, wait_until, timeout.into()).await?;
     Ok(observation_from_wait(deadline, result).await)
 }
 
@@ -44625,10 +44727,27 @@ async fn page_reload_wait(
     client: Arc<CdpClient>,
     session_id: String,
     wait_until: String,
-    timeout: Duration,
+    budget: NavigationBudget,
 ) -> RwResult<NavigationWaitResult> {
-    let deadline = OperationDeadline::new(timeout);
-    let watch = RustwrightDocumentWatch::traversal(&page, deadline)?;
+    let deadline = OperationDeadline::new(budget.timeout);
+    let method = "Page.reload";
+    let report = |error, watch| {
+        navigation::command_error(error, method, &wait_until, None, budget.limit, watch)
+    };
+    let watch =
+        RustwrightDocumentWatch::traversal(&page, deadline).map_err(|error| report(error, None))?;
+    page_reload_impl(&watch, client, session_id, &wait_until)
+        .await
+        .map_err(|error| report(error, Some(&watch)))
+}
+
+async fn page_reload_impl(
+    watch: &RustwrightDocumentWatch,
+    client: Arc<CdpClient>,
+    session_id: String,
+    wait_until: &str,
+) -> RwResult<NavigationWaitResult> {
+    let deadline = watch.deadline;
     let mut events = client.subscribe();
     let cursor = loop {
         match watch
@@ -44654,7 +44773,7 @@ async fn page_reload_wait(
         }
     };
     watch
-        .navigate(SelectNavigation::Reload, cursor, &wait_until)
+        .navigate(SelectNavigation::Reload, cursor, wait_until)
         .await
 }
 
@@ -44666,22 +44785,9 @@ async fn page_history_observed_async(
     wait_until: String,
     timeout: Duration,
 ) -> RwResult<HistoryNavigationObservation> {
-    page_history_observed_impl(page, client, session_id, offset, wait_until, timeout)
-        .await
-        .map_err(|error| normalize_navigation_timeout(error, OperationDeadline::new(timeout)))
-}
-
-async fn page_history_observed_impl(
-    page: Arc<PageInner>,
-    client: Arc<CdpClient>,
-    session_id: String,
-    offset: i64,
-    wait_until: String,
-    timeout: Duration,
-) -> RwResult<HistoryNavigationObservation> {
     let deadline = OperationDeadline::new(timeout);
     let Some(result) =
-        page_history_wait(page, client, session_id, offset, wait_until, timeout).await?
+        page_history_wait(page, client, session_id, offset, wait_until, timeout.into()).await?
     else {
         return Ok(no_history_navigation_observation());
     };
@@ -44697,10 +44803,32 @@ async fn page_history_wait(
     session_id: String,
     offset: i64,
     wait_until: String,
-    timeout: Duration,
+    budget: NavigationBudget,
 ) -> RwResult<Option<NavigationWaitResult>> {
-    let deadline = OperationDeadline::new(timeout);
-    let watch = RustwrightDocumentWatch::traversal(&page, deadline)?;
+    let deadline = OperationDeadline::new(budget.timeout);
+    let method = if offset < 0 {
+        "Page.go_back"
+    } else {
+        "Page.go_forward"
+    };
+    let report = |error, watch| {
+        navigation::command_error(error, method, &wait_until, None, budget.limit, watch)
+    };
+    let watch =
+        RustwrightDocumentWatch::traversal(&page, deadline).map_err(|error| report(error, None))?;
+    page_history_impl(&watch, client, session_id, &wait_until, offset)
+        .await
+        .map_err(|error| report(error, Some(&watch)))
+}
+
+async fn page_history_impl(
+    watch: &RustwrightDocumentWatch,
+    client: Arc<CdpClient>,
+    session_id: String,
+    wait_until: &str,
+    offset: i64,
+) -> RwResult<Option<NavigationWaitResult>> {
+    let deadline = watch.deadline;
     let history = watch
         .command(client.send(
             "Page.getNavigationHistory",
@@ -44743,13 +44871,8 @@ async fn page_history_wait(
             deadline.remaining()?,
         ))
         .await?;
-    let method = if offset < 0 {
-        "Page.go_back"
-    } else {
-        "Page.go_forward"
-    };
     let result = watch
-        .navigate(SelectNavigation::History(method), cursor, &wait_until)
+        .navigate(SelectNavigation::History, cursor, wait_until)
         .await?;
     Ok(Some(result))
 }
@@ -45277,7 +45400,6 @@ fn strict_violation_error(info: &Value, strict: bool, action: &str) -> Option<Rw
     })
 }
 
-#[cfg(any(feature = "python", test))]
 fn frame_owner_specs_for_point_translation(spec: &Value) -> Vec<Value> {
     let chain = leading_frame_chain(spec);
     (1..=chain.len())
@@ -45608,48 +45730,6 @@ async fn page_fill_actionable_with_script_async(
     }
 }
 
-struct ScreenshotRestoreGuard {
-    page: Arc<PageInner>,
-    lock: Option<tokio::sync::OwnedMutexGuard<()>>,
-    commands: Vec<(&'static str, &'static str)>,
-}
-
-impl ScreenshotRestoreGuard {
-    fn start(&mut self) -> Option<oneshot::Receiver<RwResult<()>>> {
-        if self.commands.is_empty() {
-            return None;
-        }
-        let lock = self.lock.take()?;
-        let commands = std::mem::take(&mut self.commands);
-        let page = Arc::clone(&self.page);
-        let (mut done, reply) = oneshot::channel();
-        self.page.browser.runtime.spawn(async move {
-            let restores = futures_util::future::join_all(commands.into_iter().map(|(method, params)| {
-                page.browser.client.send_raw_params_json(
-                    method, params, Some(&page.session_id), DISABLED_ACTION_TIMEOUT,
-                )
-            }));
-            tokio::pin!(restores);
-            let results = tokio::select! {
-                results = &mut restores => Some(results),
-                _ = done.closed() => tokio::time::timeout(Duration::from_secs(5), restores).await.ok(),
-            };
-            page.background_override_active.store(false, Ordering::SeqCst);
-            drop(lock);
-            if let Some(results) = results {
-                let _ = done.send(results.into_iter().try_for_each(|result| result.map(drop)));
-            }
-        });
-        Some(reply)
-    }
-}
-
-impl Drop for ScreenshotRestoreGuard {
-    fn drop(&mut self) {
-        drop(self.start());
-    }
-}
-
 /// How many times a capture is sent again after the browser had no frame of the page to
 /// copy. A page that the browser does not draw, for example a tab in the background of a
 /// headed window, gives the same answer for as long as it is hidden, so the tries have a
@@ -45746,83 +45826,6 @@ fn write_output_file(path: &str, bytes: &[u8]) -> RwResult<()> {
             },
         ))
     })
-}
-
-async fn page_screenshot_async(
-    page: Arc<PageInner>,
-    options: ScreenshotOptions,
-    context: screenshot::Context,
-    document_cursor: Option<u64>,
-) -> RwResult<Vec<u8>> {
-    let deadline = OperationDeadline::new(BrowserInner::command_timeout(options.timeout));
-    let image_type = options.image_type.as_deref().unwrap_or("png");
-    let request = screenshot::Request::new(&options)?;
-    let client = Arc::clone(&page.browser.client);
-    let session_id = page.session_id.clone();
-    // A caller that prepared the page for this capture gives the position of the event log
-    // from before its preparation. For each other caller the preparation starts here.
-    let document_cursor = document_cursor.unwrap_or_else(|| client.event_cursor());
-    let transparent_background = options.omit_background.unwrap_or(false) && image_type != "jpeg";
-    let lock = tokio::time::timeout_at(deadline.at, Arc::clone(&page.screenshot_lock).lock_owned())
-        .await
-        .map_err(|_| RwError::Timeout(duration_millis_u64(deadline.timeout)))?;
-    let mut restore = ScreenshotRestoreGuard {
-        page: Arc::clone(&page),
-        lock: Some(lock),
-        commands: Vec::new(),
-    };
-    let capture_result = async {
-        if transparent_background {
-            let method = "Emulation.setDefaultBackgroundColorOverride";
-            page.background_override_active
-                .store(true, Ordering::SeqCst);
-            restore.commands.push((method, "{}"));
-            client
-                .send_raw_params_json(
-                    method,
-                    "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}",
-                    Some(&session_id),
-                    deadline.remaining()?,
-                )
-                .await?;
-        }
-        let capture = request.measure(&page, &context, deadline).await?;
-        let params = screenshot_capture_params_json(
-            image_type,
-            capture.beyond_viewport,
-            options.quality,
-            capture.clip.as_ref(),
-        )?;
-        if capture.beyond_viewport && context.has_touch {
-            restore
-                .commands
-                .push(("Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#));
-        }
-        capture_screenshot_when_ready(&client, &session_id, &params, deadline, document_cursor)
-            .await
-    }
-    .await;
-    let result = capture_result.map_err(|error| match error {
-        RwError::Timeout(_) => RwError::Timeout(duration_millis_u64(deadline.timeout)),
-        other => other,
-    })?;
-    if let Some(reply) = restore.start() {
-        // A late restore keeps the lock but does not cost the caller a successful picture.
-        if let Ok(Ok(restored)) = tokio::time::timeout_at(deadline.at, reply).await {
-            restored?;
-        }
-    }
-    let base64_data = result.get("data").and_then(Value::as_str).unwrap_or("");
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64_data)
-        .map_err(|error| RwError::Message(error.to_string()))?;
-    if let Some(path) = options.path {
-        let path_bytes = bytes.clone();
-        tokio::task::spawn_blocking(move || write_output_file(&path, &path_bytes))
-            .await
-            .map_err(|error| RwError::Message(error.to_string()))??;
-    }
-    Ok(bytes)
 }
 
 /// Reports if the reply to a command says that its target or its session is gone.
@@ -45980,6 +45983,7 @@ impl PyPage {
             .navigate_answer_names_download
     }
 
+    #[pyo3(signature = (url, wait_until=None, timeout_ms=None, referer=None, limit=None))]
     fn goto_async(
         &self,
         py: Python<'_>,
@@ -45987,17 +45991,18 @@ impl PyPage {
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
         referer: Option<&str>,
+        limit: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
         let page = Arc::clone(&self.inner);
         let runtime = page.browser.runtime.handle().clone();
         let url = url.to_string();
         let wait_until = wait_until.unwrap_or("load").to_string();
         let referer = referer.map(ToString::to_string);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let budget = NavigationBudget::new(timeout_ms, limit);
         python_future_on(
             py,
             runtime,
-            page_goto_async(page, url, wait_until, timeout, referer),
+            page_goto_with_budget(page, url, wait_until, budget, referer, "Page.goto"),
             |py, value| Ok(value.python().into_pyobject(py)?.unbind().into_any()),
         )
     }
@@ -46231,30 +46236,15 @@ impl PyPage {
         )
     }
 
-    #[pyo3(signature = (path=None, full_page=None, clip_json=None, timeout_ms=None, image_type=None, quality=None, omit_background=None, viewport=None, has_touch=false))]
+    #[pyo3(signature = (options_json, viewport=None, has_touch=false))]
     fn screenshot_async(
         &self,
         py: Python<'_>,
-        path: Option<&str>,
-        full_page: Option<bool>,
-        clip_json: Option<&str>,
-        timeout_ms: Option<f64>,
-        image_type: Option<&str>,
-        quality: Option<u32>,
-        omit_background: Option<bool>,
+        options_json: &str,
         viewport: Option<(f64, f64, f64)>,
         has_touch: bool,
     ) -> PyResult<Py<PyAny>> {
-        let options = ScreenshotOptions::from_args(
-            path,
-            full_page,
-            clip_json,
-            timeout_ms,
-            image_type,
-            quality,
-            omit_background,
-        )
-        .map_err(py_err)?;
+        let options = serde_json::from_str(options_json).map_err(|e| py_err(e.into()))?;
         let context = screenshot::Context {
             viewport,
             has_touch,
@@ -46265,7 +46255,7 @@ impl PyPage {
         python_future_on(
             py,
             runtime,
-            page_screenshot_async(page, options, context, None),
+            page_screenshot_async(page, options, context),
             |py, bytes| Ok(PyBytes::new(py, &bytes).unbind().into_any()),
         )
     }
@@ -46448,16 +46438,24 @@ impl PyPage {
         )
     }
 
-    #[pyo3(signature = (frame_id=None, timeout_ms=None, all_frames=false))]
+    #[pyo3(signature = (frame_id=None, timeout_ms=None, all_frames=false, method=None, state="load", pattern=None))]
     fn navigation_waiter(
         &self,
         frame_id: Option<&str>,
         timeout_ms: Option<f64>,
         all_frames: bool,
+        method: Option<&str>,
+        state: &str,
+        pattern: Option<String>,
     ) -> PyResult<PyNavigationWaiter> {
         let deadline = OperationDeadline::new(BrowserInner::command_timeout(timeout_ms));
-        let watch = RustwrightDocumentWatch::new(&self.inner, frame_id, all_frames, deadline)
-            .map_err(py_err)?;
+        let state = LoadState::parse(state).map_err(py_err)?;
+        let wait = method.map(|name| {
+            navigation::Wait::new(name, state, pattern, timeout_ms.unwrap_or(30_000.0))
+        });
+        let watch =
+            RustwrightDocumentWatch::register(&self.inner, frame_id, all_frames, deadline, wait)
+                .map_err(py_err)?;
         Ok(PyNavigationWaiter {
             inner: Mutex::new(Some(Arc::new(watch))),
         })
@@ -46877,7 +46875,32 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (url, wait_until=None, timeout_ms=None, referer=None, cancel=None))]
+    // Python handles JavaScript URLs in child frames and downloads on older browsers.
+    fn goto_error(
+        &self,
+        method: &str,
+        url: &str,
+        state: &str,
+        limit: f64,
+        reason: &str,
+    ) -> PyResult<()> {
+        let error = match reason {
+            "timeout" => RwError::Timeout(0),
+            "aborted" => RwError::Message(format!("net::ERR_ABORTED at {url}")),
+            "download" => RwError::Message("Download is starting".into()),
+            _ => RwError::Message(reason.into()),
+        };
+        Err(py_err(navigation::command_error(
+            error,
+            method,
+            state,
+            Some(url),
+            limit,
+            None,
+        )))
+    }
+
+    #[pyo3(signature = (url, wait_until=None, timeout_ms=None, referer=None, limit=None, method="Page.goto", cancel=None))]
     fn goto(
         &self,
         py: Python<'_>,
@@ -46885,13 +46908,15 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
         referer: Option<&str>,
+        limit: Option<f64>,
+        method: &str,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<PyNavigation> {
         let page = Arc::clone(&self.inner);
         let url = url.to_string();
         let wait_until = wait_until.unwrap_or("load").to_string();
         let referer = referer.map(ToString::to_string);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let budget = NavigationBudget::new(timeout_ms, limit);
         let browser = Arc::clone(&page.browser);
         let cancel = cancel.map(|c| c.token.clone());
         wait_with_signals(
@@ -46899,13 +46924,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             &browser,
             cancelable(
                 cancel,
-                page_goto_async(page, url, wait_until, timeout, referer),
+                page_goto_with_budget(page, url, wait_until, budget, referer, method),
             ),
         )
         .map(NavigationWaitResult::python)
     }
 
-    #[pyo3(signature = (frame_id, url, wait_until=None, timeout_ms=None, referer=None, cancel=None))]
+    #[pyo3(signature = (frame_id, url, wait_until=None, timeout_ms=None, referer=None, limit=None, cancel=None))]
     fn goto_frame(
         &self,
         py: Python<'_>,
@@ -46914,58 +46939,73 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
         referer: Option<&str>,
+        limit: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<PyNavigation> {
-        let page = Arc::clone(&self.inner);
-        let frame_id = frame_id.to_string();
-        let url = url.to_string();
-        let wait_until = wait_until.unwrap_or("load").to_string();
-        let referer = referer.map(ToString::to_string);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
+        let page = &self.inner;
+        let wait_until = wait_until.unwrap_or("load");
+        let budget = NavigationBudget::new(timeout_ms, limit);
+        let deadline = OperationDeadline::new(budget.timeout);
+        let report = |error, watch| {
+            navigation::command_error(
+                error,
+                "Frame.goto",
+                wait_until,
+                Some(url),
+                budget.limit,
+                watch,
+            )
+        };
+        let watch = RustwrightDocumentWatch::new(page, Some(frame_id), false, deadline)
+            .map_err(|error| py_err(report(error, None)))?;
+        let client = &page.browser.client;
         let cancel = cancel.map(|c| c.token.clone());
         wait_with_signals(
             py,
-            &browser,
-            cancelable(cancel, async move {
-                let deadline = OperationDeadline::new(timeout);
-                let watch = RustwrightDocumentWatch::new(&page, Some(&frame_id), false, deadline)?;
-                let session_id = page
-                    .resolve_frame(Some(&frame_id), deadline, false)
-                    .await?
-                    .session_id;
-                let mut params = json!({"url":url, "frameId":frame_id});
-                if let Some(referer) = referer {
-                    params["referrer"] = Value::String(referer);
-                    params["referrerPolicy"] = Value::String("unsafeUrl".to_string());
-                }
-                let (answer, cursor) = watch
-                    .command(client.send_with_event_cursor(
-                        "Page.navigate",
-                        params,
-                        Some(&session_id),
-                        deadline.remaining()?,
-                    ))
-                    .await?;
-                check_navigate_answer(&client, "Frame.goto", &answer, &url)?;
-                let kind = SelectNavigation::Goto(answer["loaderId"].as_str(), &url);
-                let result = watch.navigate(kind, cursor, &wait_until).await?;
-                // The listener can still have the previous document when the watch wakes.
-                let mut log = client.event_log.lock().unwrap();
-                if let Some(address) = log.documents.page(&page.session_id)?.frame_url(&frame_id) {
-                    if let Some(frame) = page.frame_state.lock().unwrap().frames.get_mut(&frame_id)
-                    {
-                        frame.url.clone_from(address);
+            &page.browser,
+            cancelable(
+                cancel,
+                async {
+                    let url = navigation::complete_user_url(url);
+                    let session_id = page
+                        .resolve_frame(Some(frame_id), deadline, false)
+                        .await?
+                        .session_id;
+                    let mut params = json!({"url":url, "frameId":frame_id});
+                    if let Some(referer) = referer {
+                        params["referrer"] = Value::String(referer.to_owned());
+                        params["referrerPolicy"] = Value::String("unsafeUrl".to_string());
                     }
+                    let (answer, cursor) = watch
+                        .command(client.send_with_event_cursor(
+                            "Page.navigate",
+                            params,
+                            Some(&session_id),
+                            deadline.remaining()?,
+                        ))
+                        .await?;
+                    check_navigate_answer(client, &answer, &url)?;
+                    let kind = SelectNavigation::Goto(answer["loaderId"].as_str(), &url);
+                    let result = watch.navigate(kind, cursor, wait_until).await?;
+                    // The listener can still have the previous document when the watch wakes.
+                    let mut log = client.event_log.lock().unwrap();
+                    if let Some(address) = log.documents.page(&page.session_id)?.frame_url(frame_id)
+                    {
+                        if let Some(frame) =
+                            page.frame_state.lock().unwrap().frames.get_mut(frame_id)
+                        {
+                            frame.url.clone_from(address);
+                        }
+                    }
+                    drop(log);
+                    Ok(result.python())
                 }
-                drop(log);
-                Ok(result.python())
-            }),
+                .map_err(|error| report(error, Some(&watch))),
+            ),
         )
     }
 
-    #[pyo3(signature = (html, state, timeout_ms, frame_id=None, cancel=None))]
+    #[pyo3(signature = (html, state, timeout_ms, frame_id=None, method="Page.set_content", limit=None, cancel=None))]
     fn set_content(
         &self,
         py: Python<'_>,
@@ -46973,12 +47013,18 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         state: &str,
         timeout_ms: f64,
         frame_id: Option<&str>,
+        method: &str,
+        limit: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<()> {
         let page = &self.inner;
-        let deadline = OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms)));
-        let watch =
-            RustwrightDocumentWatch::new(page, frame_id, false, deadline).map_err(py_err)?;
+        let budget = NavigationBudget::new(Some(timeout_ms), limit);
+        let deadline = OperationDeadline::new(budget.timeout);
+        let report = |error, watch| {
+            navigation::command_error(error, method, state, None, budget.limit, watch)
+        };
+        let watch = RustwrightDocumentWatch::new(page, frame_id, false, deadline)
+            .map_err(|error| py_err(report(error, None)))?;
         let client = &page.browser.client;
         let cancel = cancel.map(|c| c.token.clone());
         wait_with_signals(
@@ -47033,7 +47079,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         .await?;
                     let context = world
                         .get("executionContextId")
-                        .ok_or_else(|| RwError::Message("Frame was detached".into()))?;
+                        .ok_or(RwError::FrameDetached)?;
                     let params = json!({
                         "expression": format!("(() => {{ document.open(); document.write({html}); document.close(); }})()"),
                         "contextId": context,
@@ -47050,7 +47096,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 }
                 watch.finish(LoadState::parse(state)?, false).await?;
                 Ok(())
-            }),
+            }.map_err(|error| report(error, Some(&watch)))),
         )
     }
 
@@ -47581,17 +47627,17 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .unwrap_or_default())
     }
 
-    #[pyo3(signature = (wait_until=None, timeout_ms=None, cancel=None))]
+    #[pyo3(signature = (wait_until=None, timeout_ms=None, limit=None, cancel=None))]
     fn reload(
         &self,
         py: Python<'_>,
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
+        limit: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<PyNavigation> {
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
         wait_with_signals(
             py,
             &browser,
@@ -47602,46 +47648,45 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                     Arc::clone(&browser.client),
                     page.session_id.clone(),
                     wait_until.unwrap_or("load").to_owned(),
-                    timeout,
-                )
-                .map_err(|error| {
-                    normalize_navigation_timeout(error, OperationDeadline::new(timeout))
-                }),
+                    NavigationBudget::new(timeout_ms, limit),
+                ),
             ),
         )
         .map(NavigationWaitResult::python)
     }
 
-    #[pyo3(signature = (wait_until=None, timeout_ms=None, cancel=None))]
+    #[pyo3(signature = (wait_until=None, timeout_ms=None, limit=None, cancel=None))]
     fn go_back(
         &self,
         py: Python<'_>,
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
+        limit: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<PyNavigation> {
         self.navigate_history(
             py,
             -1,
             wait_until,
-            timeout_ms,
+            NavigationBudget::new(timeout_ms, limit),
             cancel.map(|c| c.token.clone()),
         )
     }
 
-    #[pyo3(signature = (wait_until=None, timeout_ms=None, cancel=None))]
+    #[pyo3(signature = (wait_until=None, timeout_ms=None, limit=None, cancel=None))]
     fn go_forward(
         &self,
         py: Python<'_>,
         wait_until: Option<&str>,
         timeout_ms: Option<f64>,
+        limit: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<PyNavigation> {
         self.navigate_history(
             py,
             1,
             wait_until,
-            timeout_ms,
+            NavigationBudget::new(timeout_ms, limit),
             cancel.map(|c| c.token.clone()),
         )
     }
@@ -47729,83 +47774,6 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         // refactor from adding GIL-holding work before `block_on`.
         py.detach(|| self.evaluate_locator(kind, locator_json, 0, body, timeout_ms))
             .map_err(py_err)
-    }
-
-    #[pyo3(signature = (selector, strict, body, timeout_ms, remember_frame, *, frame=None))]
-    fn prepare_screenshot(
-        &self,
-        py: Python<'_>,
-        selector: &str,
-        strict: bool,
-        body: &str,
-        timeout_ms: f64,
-        remember_frame: &Bound<'_, PyAny>,
-        frame: Option<Vec<String>>,
-    ) -> PyResult<()> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
-        let locator_json = compiled.wire(strict);
-        let page = &self.inner;
-        let deadline = OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms)));
-        let (session, context, result) = py
-            .detach(|| {
-                page.browser.block_on(async {
-                    let resolution =
-                        resolve_locator_action_session(Arc::clone(page), locator_json, deadline)
-                            .await?;
-                    let expression = utility_locator_script(&resolution.locator_json, 0, body);
-                    let (world, context) =
-                        execution_context_for_locator_resolution(page, &resolution, deadline)
-                            .await?;
-                    let result = evaluate_serialized_expression_before(
-                        &page.browser.client,
-                        &world,
-                        Some(&context),
-                        expression,
-                        deadline,
-                        Some((page, &resolution)),
-                    )
-                    .await;
-                    Ok((resolution.session_id, context, result))
-                })
-            })
-            .map_err(py_err)?;
-        // Even a timed-out write may need cleanup in this exact utility world.
-        if result.as_deref().map_or(true, |value| value == "true") {
-            if let Some(id) = context.as_i64() {
-                remember_frame.call1(((session, id),))?;
-            }
-        }
-        result.map(drop).map_err(py_err)
-    }
-
-    fn clear_screenshot(
-        &self,
-        py: Python<'_>,
-        worlds: Vec<(String, i64)>,
-        expression: &str,
-        wait_ms: f64,
-    ) {
-        let page = &self.inner;
-        py.detach(|| {
-            // Queue every removal even when the caller has no time left to wait.
-            let pending = worlds.iter().filter_map(|(session, context)| {
-                page.browser.client.enqueue(
-                    "Runtime.evaluate",
-                    json!({"contextId": context, "expression": expression, "returnByValue": true}),
-                    Some(session),
-                    Duration::from_secs(5),
-                ).ok()
-            });
-            let replies = futures_util::future::join_all(pending.map(QueuedCdpCommand::wait));
-            let task = page.browser.runtime.spawn(replies);
-            if wait_ms > 0.0 {
-                page.browser.block_on_raw(async {
-                    let _ =
-                        tokio::time::timeout(BrowserInner::command_timeout(Some(wait_ms)), task)
-                            .await;
-                });
-            }
-        });
     }
 
     #[pyo3(signature = (selector, matcher, negated, timeout_ms, *, frame=None, frame_id=None, cancel=None))]
@@ -48458,48 +48426,29 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(|e| py_err(named_strict_error(e, selector)))
     }
 
-    #[pyo3(signature = (path=None, full_page=None, clip_json=None, timeout_ms=None, image_type=None, quality=None, omit_background=None, document_cursor=None, scale=None, viewport=None, has_touch=false, element_scroll=None))]
+    #[pyo3(signature = (options_json, viewport=None, has_touch=false, cancel=None))]
     fn screenshot(
         &self,
         py: Python<'_>,
-        path: Option<&str>,
-        full_page: Option<bool>,
-        clip_json: Option<&str>,
-        timeout_ms: Option<f64>,
-        image_type: Option<&str>,
-        quality: Option<u32>,
-        omit_background: Option<bool>,
-        document_cursor: Option<u64>,
-        scale: Option<String>,
+        options_json: &str,
         viewport: Option<(f64, f64, f64)>,
         has_touch: bool,
-        element_scroll: Option<(f64, f64)>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<Py<PyBytes>> {
-        let mut options = ScreenshotOptions::from_args(
-            path,
-            full_page,
-            clip_json,
-            timeout_ms,
-            image_type,
-            quality,
-            omit_background,
-        )
-        .map_err(py_err)?;
-        options.scale = scale;
+        let options = serde_json::from_str(options_json).map_err(|e| py_err(e.into()))?;
         let context = screenshot::Context {
             viewport,
             has_touch,
-            element_scroll,
+            element_scroll: None,
         };
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
+        let cancel = cancel.map(|cancel| cancel.token.clone());
         let bytes = py
             .detach(move || {
-                browser.block_on(page_screenshot_async(
-                    page,
-                    options,
-                    context,
-                    document_cursor,
+                browser.block_on(cancelable(
+                    cancel,
+                    page_screenshot_async(page, options, context),
                 ))
             })
             .map_err(py_err)?;
@@ -50411,12 +50360,11 @@ impl PyPage {
         py: Python<'_>,
         offset: i64,
         wait_until: Option<&str>,
-        timeout_ms: Option<f64>,
+        budget: NavigationBudget,
         cancel: Option<CancelToken>,
     ) -> PyResult<PyNavigation> {
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
         wait_with_signals(
             py,
             &browser,
@@ -50428,11 +50376,8 @@ impl PyPage {
                     page.session_id.clone(),
                     offset,
                     wait_until.unwrap_or("load").to_owned(),
-                    timeout,
-                )
-                .map_err(|error| {
-                    normalize_navigation_timeout(error, OperationDeadline::new(timeout))
-                }),
+                    budget,
+                ),
             ),
         )
         .map(|result| {
@@ -50752,22 +50697,35 @@ fn connect_stage_observer(observer: Option<Py<PyAny>>) -> Option<ConnectStageObs
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (endpoint, timeout_ms=None, headers_json=None))]
+#[pyo3(signature = (endpoint, timeout_ms=None, headers_json=None, environment=None, cancel=None))]
 fn connect_over_cdp(
     endpoint: &str,
     timeout_ms: Option<f64>,
     headers_json: Option<&str>,
+    environment: Option<PyRef<'_, endpoint::Environment>>,
+    cancel: Option<PyRef<'_, PyRustCancelToken>>,
 ) -> PyResult<PyBrowser> {
     #[cfg(feature = "test-support")]
     CONNECT_NATIVE_BINDING_COUNT.fetch_add(1, Ordering::SeqCst);
-    let timeout = BrowserInner::command_timeout(timeout_ms);
+    let timeout = endpoint::budget(timeout_ms);
     let headers = parse_header_pairs(headers_json).map_err(py_err)?;
-    let endpoint = endpoint.to_string();
+    let env = environment
+        .map(|e| (*e).clone())
+        .unwrap_or_else(endpoint::Environment::capture);
+    let token = cancel.as_ref().map(|c| c.token.clone());
     let inner = run_detached(move || {
         delivery::hand_over(None);
-        connect_browser_over_cdp_sanitized(endpoint, headers, timeout, None)
+        connect_browser_over_cdp(endpoint, headers, timeout, token, env)
     })
     .map_err(py_err)?;
+    // Cancellation can also arrive while Python adopts the existing pages.
+    if let Some(cancel) = cancel {
+        *cancel.connecting.lock().unwrap() = Arc::downgrade(&inner.client);
+        if cancel.is_cancelled() {
+            inner.client.close();
+            return Err(py_err(RwError::Cancelled));
+        }
+    }
     Ok(PyBrowser::from_inner(inner))
 }
 
@@ -50792,7 +50750,7 @@ fn test_connect_over_cdp(
     headers_json: Option<&str>,
     ca_pem: Option<&str>,
 ) -> PyResult<PyBrowser> {
-    let timeout = BrowserInner::command_timeout(timeout_ms);
+    let timeout = endpoint::budget(timeout_ms);
     let headers = parse_header_pairs(headers_json).map_err(py_err)?;
     let endpoint = endpoint.to_string();
     let options = ConnectTestOptions {
@@ -50802,7 +50760,13 @@ fn test_connect_over_cdp(
     let inner = py
         .detach(move || {
             install_connect_test_options(options);
-            connect_browser_over_cdp_sanitized(endpoint, headers, timeout, None)
+            connect_browser_over_cdp(
+                &endpoint,
+                headers,
+                timeout,
+                None,
+                endpoint::Environment::capture(),
+            )
         })
         .map_err(py_err)?;
     Ok(PyBrowser::from_inner(inner))
@@ -50828,72 +50792,74 @@ fn test_connect_boundary_counters() -> (u64, u64, u64, u64) {
     )
 }
 
-fn connect_browser_over_cdp_cancelable(
-    endpoint: String,
+fn connect_browser_over_cdp(
+    endpoint: &str,
     headers: Vec<(String, String)>,
     timeout: Duration,
     cancel: Option<CancelToken>,
-    started: Instant,
-    #[cfg(feature = "test-support")] test_options: Option<&ConnectTestOptions>,
+    env: endpoint::Environment,
 ) -> RwResult<Arc<BrowserInner>> {
+    let deadline =
+        (!timeout.is_zero() && timeout != Duration::MAX).then(|| OperationDeadline::new(timeout));
+    let remaining = || {
+        deadline
+            .map(OperationDeadline::remaining)
+            .transpose()
+            .map(|d| d.unwrap_or(Duration::MAX))
+    };
+    #[cfg(feature = "test-support")]
+    let test_options = take_connect_test_options();
+    let mut dialer = endpoint::Dialer::new(env, headers)?;
+    #[cfg(feature = "test-support")]
+    if let Some(options) = &test_options {
+        dialer.env.test_ca.clone_from(&options.tls_ca_pem);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
-        .build()
-        .map_err(|error| RwError::Message(error.to_string()))?;
-    let initial_remaining = timeout.saturating_sub(started.elapsed());
-    if initial_remaining.is_zero() {
-        return Err(RwError::Timeout(duration_millis_u64(timeout)));
-    }
-    let deadline = tokio::time::Instant::now() + initial_remaining;
-    let detect_playwright_like_first_reply =
-        endpoint.starts_with("ws://") || endpoint.starts_with("wss://");
+        .build()?;
+    let (close_tx, mut close_rx) = oneshot::channel();
     let connect = async {
-        let ws_endpoint = resolve_ws_endpoint(&endpoint, deadline, timeout, &headers).await?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(RwError::Timeout(duration_millis_u64(timeout)));
-        }
+        let (ws, direct) = endpoint::during(
+            deadline,
+            endpoint,
+            ConnectionStep::Discovery,
+            dialer.resolve(endpoint),
+        )
+        .await?;
         #[cfg(feature = "test-support")]
-        if let Some(options) = test_options {
-            options.observe("Upgrade", remaining);
+        if let Some(options) = &test_options {
+            options.observe("Upgrade", remaining().unwrap_or_default());
         }
-        #[cfg(feature = "test-support")]
-        let websocket_connect = CdpClient::connect_with_headers_protocol_detection_and_test_ca(
-            &ws_endpoint,
-            &headers,
-            detect_playwright_like_first_reply,
-            test_options.and_then(|options| options.tls_ca_pem.as_deref()),
-        );
-        #[cfg(not(feature = "test-support"))]
-        let websocket_connect = CdpClient::connect_with_headers_and_protocol_detection(
-            &ws_endpoint,
-            &headers,
-            detect_playwright_like_first_reply,
-        );
-        let client = tokio::time::timeout(remaining, websocket_connect)
-            .await
-            .map_err(|_| RwError::Timeout(duration_millis_u64(timeout)))??;
-        Ok::<_, RwError>((ws_endpoint, client))
+        let client = endpoint::during(
+            deadline,
+            ws.as_str(),
+            ConnectionStep::Upgrade,
+            dialer.upgrade(&ws, direct, close_tx),
+        )
+        .await?;
+        Ok((ws, client))
     };
-    let (ws_endpoint, client) = runtime.block_on(cancelable(cancel.clone(), connect))?;
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        client.close();
-        return Err(RwError::Timeout(duration_millis_u64(timeout)));
-    }
+    let (ws, client) = match runtime.block_on(cancelable(cancel.clone(), connect)) {
+        Ok(pair) => pair,
+        Err(error) => {
+            // A blocking system name lookup may outlive the cancelled request.
+            runtime.shutdown_background();
+            return Err(dialer.public_error(error));
+        }
+    };
     #[cfg(feature = "test-support")]
-    if let Some(options) = test_options {
-        options.observe("Target.setAutoAttach", remaining);
+    if let Some(options) = &test_options {
+        options.observe("Target.setAutoAttach", remaining().unwrap_or_default());
     }
-    let (identity, keyboard_platform, targets) = start_browser_auto_attach_cancelable(
-        &runtime,
-        Arc::clone(&client),
-        remaining,
-        cancel,
-        None,
-    )
-    .inspect_err(|_| client.close())?;
+    let setup = remaining().and_then(|remaining| {
+        start_browser_auto_attach_cancelable(&runtime, Arc::clone(&client), remaining, cancel, None)
+    });
+    let (identity, keyboard_platform, targets) = setup.map_err(|error| {
+        client.close();
+        dialer.public_error(endpoint::setup_error(&ws, error, timeout, &mut close_rx))
+    })?;
+    let ws_endpoint = ws.into();
     let browser = Arc::new(BrowserInner {
         runtime: OwnedRuntime::new(runtime),
         client,
@@ -51609,8 +51575,7 @@ pub fn rustwright_launch_chromium_with_cancel(
 
 /// Attach to an existing Chromium CDP endpoint without taking process ownership.
 ///
-/// Connection failures are deliberately sanitized so endpoints, query strings, and
-/// header values cannot escape through the public error surface.
+/// Errors can include the endpoint path. They omit URL credentials, query and fragment.
 pub fn rustwright_connect_over_cdp(
     endpoint: &str,
     headers: &[(String, String)],
@@ -51620,73 +51585,18 @@ pub fn rustwright_connect_over_cdp(
 }
 
 /// Attach to a CDP endpoint with an optional cancellation signal.
-fn connect_browser_over_cdp_sanitized(
-    endpoint: String,
-    headers: Vec<(String, String)>,
-    timeout: Duration,
-    cancel: Option<CancelToken>,
-) -> RwResult<Arc<BrowserInner>> {
-    #[cfg(feature = "test-support")]
-    let test_options = take_connect_test_options();
-    let started = Instant::now();
-    if timeout.is_zero() {
-        return Err(RwError::InvalidInput(
-            "CDP timeout must be greater than zero".to_string(),
-        ));
-    }
-    if !["ws://", "wss://", "http://", "https://"]
-        .iter()
-        .any(|scheme| endpoint.starts_with(scheme))
-    {
-        return Err(RwError::InvalidInput(
-            "CDP endpoint must use ws, wss, http, or https".to_string(),
-        ));
-    }
-    for (name, value) in &headers {
-        if HeaderName::from_bytes(name.as_bytes()).is_err() || HeaderValue::from_str(value).is_err()
-        {
-            return Err(RwError::InvalidInput(
-                "CDP headers contain an invalid name or value".to_string(),
-            ));
-        }
-    }
-    #[cfg(feature = "test-support")]
-    let result = connect_browser_over_cdp_cancelable(
-        endpoint,
-        headers,
-        timeout,
-        cancel,
-        started,
-        test_options.as_ref(),
-    );
-    #[cfg(not(feature = "test-support"))]
-    let result = connect_browser_over_cdp_cancelable(endpoint, headers, timeout, cancel, started);
-    match result {
-        Ok(inner) => Ok(inner),
-        Err(
-            error @ (RwError::Timeout(_)
-            | RwError::Cancelled
-            | RwError::InvalidInput(_)
-            | RwError::UnsupportedRemoteProtocol(_)
-            | RwError::RemoteProtocolSuspected(_)
-            | RwError::RemoteDiscoveryFailed),
-        ) => Err(error),
-        Err(_) => Err(RwError::ConnectFailed),
-    }
-}
-
-/// Attach to a CDP endpoint with an optional cancellation signal.
 pub fn rustwright_connect_over_cdp_with_cancel(
     endpoint: &str,
     headers: &[(String, String)],
     timeout: Duration,
     cancel: Option<&CancelToken>,
 ) -> RwResult<RustwrightBrowser> {
-    connect_browser_over_cdp_sanitized(
-        endpoint.to_string(),
+    connect_browser_over_cdp(
+        endpoint,
         headers.to_vec(),
         timeout,
         cancel.cloned(),
+        endpoint::Environment::capture(),
     )
     .map(RustwrightBrowser::from_inner)
 }
@@ -51699,11 +51609,7 @@ pub fn rustwright_connect_over_cdp_json(
     headers_json: Option<&str>,
 ) -> RwResult<RustwrightBrowser> {
     let headers = parse_header_pairs(headers_json)?;
-    rustwright_connect_over_cdp(
-        endpoint,
-        &headers,
-        BrowserInner::command_timeout(timeout_ms),
-    )
+    rustwright_connect_over_cdp(endpoint, &headers, endpoint::budget(timeout_ms))
 }
 
 pub fn rustwright_chromium_executable_path() -> Option<String> {
@@ -52722,7 +52628,7 @@ impl RustwrightPage {
         let url = url.to_string();
         let wait_until = wait_until.unwrap_or("load").to_string();
         let referer = referer.map(ToString::to_string);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let budget = NavigationBudget::new(timeout_ms, None);
         let browser = Arc::clone(&page.browser);
         let client = Arc::clone(&browser.client);
         let session_id = page.session_id.clone();
@@ -52731,8 +52637,8 @@ impl RustwrightPage {
             session_id,
             cancel.cloned(),
             async move {
-                let deadline = OperationDeadline::new(timeout);
-                let result = page_goto_async(page, url, wait_until, timeout, referer).await?;
+                let deadline = OperationDeadline::new(budget.timeout);
+                let result = page_goto_async(page, url, wait_until, budget, referer).await?;
                 Ok(observation_from_wait(deadline, result).await.response_json)
             },
         ))
@@ -52751,7 +52657,7 @@ impl RustwrightPage {
         let url = url.to_string();
         let wait_until = wait_until.unwrap_or("load").to_string();
         let referer = referer.map(ToString::to_string);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let budget = NavigationBudget::new(timeout_ms, None);
         let browser = Arc::clone(&page.browser);
         let client = Arc::clone(&browser.client);
         let session_id = page.session_id.clone();
@@ -52759,7 +52665,7 @@ impl RustwrightPage {
             client,
             session_id,
             cancel.cloned(),
-            page_goto_observed_async(page, url, wait_until, timeout, referer),
+            page_goto_observed_async(page, url, wait_until, budget, referer),
         ))
     }
 
@@ -52895,7 +52801,29 @@ impl RustwrightPage {
 
     #[doc(hidden)]
     pub fn watch_document(&self, timeout: Duration) -> RwResult<RustwrightDocumentWatch> {
-        RustwrightDocumentWatch::new(&self.inner, None, false, OperationDeadline::new(timeout))
+        self.watch_url(timeout, "load", None)
+    }
+
+    #[doc(hidden)]
+    pub fn watch_url(
+        &self,
+        timeout: Duration,
+        state: &str,
+        pattern: Option<String>,
+    ) -> RwResult<RustwrightDocumentWatch> {
+        let wait = navigation::Wait::new(
+            "Page.wait_for_url",
+            LoadState::parse(state)?,
+            pattern,
+            NavigationBudget::from(timeout).limit,
+        );
+        RustwrightDocumentWatch::register(
+            &self.inner,
+            None,
+            false,
+            OperationDeadline::new(timeout),
+            Some(wait),
+        )
     }
 
     pub fn wait_for_load_state(&self, state: &str, timeout: Duration) -> RwResult<()> {
@@ -52911,10 +52839,27 @@ impl RustwrightPage {
     ) -> RwResult<()> {
         let state = LoadState::parse(state)?;
         let page = &self.inner;
-        page.browser.block_on_raw(cancelable(
-            cancel.cloned(),
-            wait_for_document_state(page, None, state, OperationDeadline::new(timeout)),
-        ))
+        page.browser
+            .block_on_raw(cancelable(cancel.cloned(), async {
+                let wait = navigation::Wait::new(
+                    "Page.wait_for_load_state",
+                    state,
+                    None,
+                    NavigationBudget::from(timeout).limit,
+                );
+                let watch = RustwrightDocumentWatch::register(
+                    page,
+                    None,
+                    false,
+                    OperationDeadline::new(timeout),
+                    Some(wait),
+                )?;
+                watch
+                    .finish(state, false)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| watch.wait_error(error, false))
+            }))
     }
 
     pub fn content(&self, include_shadow: bool) -> RwResult<String> {
@@ -53598,7 +53543,7 @@ return waitForScrollSettle();
         };
         browser.block_on_raw(cancelable(
             cancel.cloned(),
-            page_screenshot_async(page, options, context, None),
+            page_screenshot_async(page, options, context),
         ))
     }
 
@@ -59497,7 +59442,7 @@ async fn settle_attached_target(
 
 // Private discovery stamps popup downloads before a detach can erase their opener.
 async fn track_page_targets(client: &CdpClient, timeout: Duration) -> RwResult<()> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
     let attached = match client
         .send("Target.attachToBrowserTarget", json!({}), None, timeout)
         .await
@@ -59520,7 +59465,9 @@ async fn track_page_targets(client: &CdpClient, timeout: Duration) -> RwResult<(
                 "filter": [{ "type": "page", "exclude": false }, { "exclude": true }],
             }),
             Some(session_id),
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            deadline.map_or(Duration::MAX, |at| {
+                at.saturating_duration_since(tokio::time::Instant::now())
+            }),
         )
         .await;
     Ok(())
@@ -60500,21 +60447,13 @@ async fn poll_ws_endpoint(
         }
         probes.push(local_port_is_open(port));
         if !port_probe_found_open(&mut probes, LAUNCH_ENDPOINT_POLL_INTERVAL).await {
-            // The same error as the endpoint request gives for a closed port.
-            last_error = Some(RwError::RemoteDiscoveryFailed);
+            last_error = Some(RwError::Message("Debugging port is not open".into()));
             continue;
         }
         // Drop the probes that have no result. They must not hold a socket during the request.
         probes.clear();
         let request_timeout = std::cmp::min(Duration::from_secs(2), deadline - now);
-        match resolve_ws_endpoint(
-            &version_url,
-            tokio::time::Instant::now() + request_timeout,
-            request_timeout,
-            &[],
-        )
-        .await
-        {
+        match endpoint::launch_endpoint(&version_url, request_timeout).await {
             Ok(endpoint) => return Ok(endpoint),
             Err(error) => {
                 if tokio::time::Instant::now() >= deadline {
@@ -60540,7 +60479,6 @@ async fn poll_ws_endpoint_from_devtools_active_port(
     cancelled: Option<Arc<AtomicBool>>,
 ) -> RwResult<String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let active_port_file = profile_arg.join("DevToolsActivePort");
     let mut last_error: Option<RwError> = None;
     loop {
         if launch_was_cancelled(cancelled.as_ref()) {
@@ -60561,25 +60499,8 @@ async fn poll_ws_endpoint_from_devtools_active_port(
                 stderr_path,
             )));
         }
-        match fs::read_to_string(&active_port_file) {
-            Ok(contents) => {
-                let mut lines = contents.lines();
-                let port = lines.next().map(str::trim).filter(|line| !line.is_empty());
-                let path = lines.next().map(str::trim).filter(|line| !line.is_empty());
-                if let (Some(port), Some(path)) = (port, path) {
-                    if port.parse::<u16>().is_ok() {
-                        let separator = if path.starts_with('/') { "" } else { "/" };
-                        return Ok(format!("ws://127.0.0.1:{port}{separator}{path}"));
-                    }
-                    last_error = Some(RwError::Message(format!(
-                        "DevToolsActivePort contained invalid port {port:?}"
-                    )));
-                } else {
-                    last_error = Some(RwError::Message(
-                        "DevToolsActivePort did not contain both port and browser path".to_string(),
-                    ));
-                }
-            }
+        match endpoint::active_port(profile_arg, true) {
+            Ok(endpoint) => return Ok(endpoint),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 last_error = Some(RwError::Message(format!(
@@ -60660,119 +60581,6 @@ fn parse_header_pairs(headers_json: Option<&str>) -> RwResult<Vec<(String, Strin
             Ok((name.clone(), value.to_string()))
         })
         .collect()
-}
-
-fn remote_discovery_urls(endpoint: &str) -> RwResult<(reqwest::Url, reqwest::Url)> {
-    let mut base = reqwest::Url::parse(endpoint)
-        .map_err(|_| RwError::InvalidInput("CDP endpoint URL is invalid".to_string()))?;
-    if !matches!(base.scheme(), "http" | "https") || !base.has_host() {
-        return Err(RwError::InvalidInput(
-            "CDP endpoint URL is invalid".to_string(),
-        ));
-    }
-    base.set_fragment(None);
-    let path = base.path().trim_end_matches('/');
-    let base_path = path
-        .strip_suffix("/json/version")
-        .or_else(|| path.strip_suffix("/json"))
-        .unwrap_or(path)
-        .to_string();
-    let route_path = |suffix: &str| {
-        if base_path.is_empty() || base_path == "/" {
-            format!("/{suffix}")
-        } else {
-            format!("{base_path}/{suffix}")
-        }
-    };
-    let mut version_url = base.clone();
-    version_url.set_path(&route_path("json/version"));
-    let mut json_url = base;
-    json_url.set_path(&route_path("json"));
-    Ok((version_url, json_url))
-}
-
-async fn fetch_remote_discovery_json(
-    client: &reqwest::Client,
-    url: reqwest::Url,
-    headers: &[(String, String)],
-    deadline: tokio::time::Instant,
-    timeout: Duration,
-) -> RwResult<Option<Value>> {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        return Err(RwError::Timeout(duration_millis_u64(timeout)));
-    }
-    let request = async {
-        let mut request = client.get(url);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        #[cfg(feature = "test-support")]
-        {
-            CONNECT_DISCOVERY_REQUEST_COUNT.fetch_add(1, Ordering::SeqCst);
-            CONNECT_DNS_RESOLUTION_COUNT.fetch_add(1, Ordering::SeqCst);
-        }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(_) => return None,
-        };
-        if !response.status().is_success() {
-            return None;
-        }
-        response.json::<Value>().await.ok()
-    };
-    tokio::time::timeout(remaining, request)
-        .await
-        .map_err(|_| RwError::Timeout(duration_millis_u64(timeout)))
-}
-
-fn valid_websocket_debugger_url(payload: &Value) -> Option<String> {
-    let value = payload.get("webSocketDebuggerUrl")?.as_str()?;
-    if value.is_empty() {
-        return None;
-    }
-    let url = reqwest::Url::parse(value).ok()?;
-    (matches!(url.scheme(), "ws" | "wss") && url.has_host()).then(|| value.to_string())
-}
-
-async fn resolve_ws_endpoint(
-    endpoint: &str,
-    deadline: tokio::time::Instant,
-    timeout: Duration,
-    headers: &[(String, String)],
-) -> RwResult<String> {
-    if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
-        return Ok(endpoint.to_string());
-    }
-    let (version_url, json_url) = remote_discovery_urls(endpoint)?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|_| RwError::ConnectFailed)?;
-
-    if let Some(payload) =
-        fetch_remote_discovery_json(&client, version_url, headers, deadline, timeout).await?
-    {
-        if let Some(ws_endpoint) = valid_websocket_debugger_url(&payload) {
-            return Ok(ws_endpoint);
-        }
-    }
-
-    if let Some(payload) =
-        fetch_remote_discovery_json(&client, json_url, headers, deadline, timeout).await?
-    {
-        if payload
-            .get("wsEndpointPath")
-            .and_then(Value::as_str)
-            .is_some_and(|path| !path.is_empty())
-        {
-            return Err(RwError::UnsupportedRemoteProtocol(
-                RemoteProtocolEvidence::PlaywrightHttpDiscovery,
-            ));
-        }
-    }
-
-    Err(RwError::RemoteDiscoveryFailed)
 }
 
 fn pick_unused_port() -> RwResult<u16> {
@@ -63654,13 +63462,6 @@ fn navigation_timeout(deadline: OperationDeadline) -> RwError {
     RwError::Timeout(duration_millis_u64(deadline.timeout))
 }
 
-fn normalize_navigation_timeout(error: RwError, deadline: OperationDeadline) -> RwError {
-    match error {
-        RwError::Timeout(_) => navigation_timeout(deadline),
-        error => error,
-    }
-}
-
 fn navigation_ready_state_satisfies(state: &str, ready_state: &str) -> bool {
     match state {
         "domcontentloaded" => matches!(ready_state, "interactive" | "complete"),
@@ -63912,16 +63713,13 @@ fn process_navigation_event(
                     .is_some_and(|failed| failed.same(hop))
                 {
                     if matcher.saw_response && hop.has_attachment_disposition() {
-                        return Err(RwError::Message("Page.goto: Download is starting".into()));
+                        return Err(RwError::Message("Download is starting".into()));
                     }
                     let reason = hop.navigation_failure();
                     if reason == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" && hop.http_error() {
                         return Ok(Some(completed_navigation(Some(hop.clone()), false)));
                     }
-                    return Err(RwError::Message(format!(
-                        "Page.goto: {reason} at {}",
-                        hop.url()
-                    )));
+                    return Err(RwError::Message(format!("{reason} at {}", hop.url())));
                 }
             }
         } else if matches!(
@@ -68000,6 +67798,8 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     PyModule::import(py, "atexit")?.call_method1("register", (shutdown_gate,))?;
     module.add_class::<PyRustFutureAbort>()?;
     module.add_class::<PyRustCancelToken>()?;
+    module.add_class::<endpoint::Environment>()?;
+    module.add("_DEFAULT_USER_AGENT", endpoint::DEFAULT_USER_AGENT)?;
     module.add_class::<PyPauseGate>()?;
     module.add_class::<PyRustFutureSettler>()?;
     module.add_class::<PyRustShutdownGate>()?;

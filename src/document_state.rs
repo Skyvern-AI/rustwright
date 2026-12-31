@@ -128,13 +128,23 @@ impl FrameDocument {
         }
     }
 
-    fn fire(&mut self, state: LoadState) -> bool {
+    fn fire(&mut self, state: LoadState, id: &str, watches: &HashMap<u64, Watch>) -> bool {
         let i = state as usize;
         if self.fired[i] {
             return false;
         }
         self.fired[i] = true;
         self.counts[i] += 1;
+        for watch in watches.values() {
+            if watch.frame == id && watch.detached.is_none() {
+                if let Some(progress) = &watch.progress {
+                    progress
+                        .lock()
+                        .unwrap()
+                        .fired(watch.events.len() - 1, state);
+                }
+            }
+        }
         true
     }
 }
@@ -647,6 +657,13 @@ impl PageDocuments {
             .map(|hop| hop.url())
     }
 
+    pub(super) fn local_frames(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.frames
+            .iter()
+            .filter(|(_, frame)| !frame.swapping)
+            .map(|(id, frame)| (id.as_str(), frame.owner.as_str()))
+    }
+
     pub fn frame_url(&self, id: &str) -> Option<&String> {
         self.frames.get(id).filter(|f| !f.takeover)?.url.get()
     }
@@ -888,7 +905,7 @@ impl PageDocuments {
                 break;
             }
             if idle {
-                f.fire(NetworkIdle);
+                f.fire(NetworkIdle, &id, &self.watches);
                 if !self.defer_network_wake {
                     self.changed.notify_waiters();
                 }
@@ -981,7 +998,7 @@ impl PageDocuments {
         {
             f.pending_init = None;
         }
-        f.fire(Commit);
+        f.fire(Commit, id, &self.watches);
         self.start_idle(id, now);
         self.changed.notify_waiters();
     }
@@ -1107,7 +1124,8 @@ impl PageDocuments {
         if let Some(name) = frame.and_then(|f| f["name"].as_str()) {
             doc.name = name.into();
         }
-        let restored = restore && (doc.fire(DomContentLoaded) | doc.fire(Load));
+        let restored = restore
+            && (doc.fire(DomContentLoaded, id, &self.watches) | doc.fire(Load, id, &self.watches));
         if restored {
             self.changed.notify_waiters();
         }
@@ -1142,8 +1160,8 @@ impl PageDocuments {
                 doc.has_lifecycle = true;
                 false
             }
-            "DOMContentLoaded" => doc.fire(DomContentLoaded),
-            "load" => doc.fire(Load),
+            "DOMContentLoaded" => doc.fire(DomContentLoaded, id, &self.watches),
+            "load" => doc.fire(Load, id, &self.watches),
             _ => false,
         };
         if changed {
@@ -1270,10 +1288,11 @@ impl PageDocuments {
                 let doc = self.frames.get_mut(id).unwrap();
                 let changed = match method {
                     "Page.frameStoppedLoading" if id != self.main_frame => {
-                        doc.fire(DomContentLoaded) | doc.fire(Load)
+                        doc.fire(DomContentLoaded, id, &self.watches)
+                            | doc.fire(Load, id, &self.watches)
                     }
-                    "Page.domContentEventFired" => doc.fire(DomContentLoaded),
-                    "Page.loadEventFired" => doc.fire(Load),
+                    "Page.domContentEventFired" => doc.fire(DomContentLoaded, id, &self.watches),
+                    "Page.loadEventFired" => doc.fire(Load, id, &self.watches),
                     _ => false,
                 };
                 if changed {
