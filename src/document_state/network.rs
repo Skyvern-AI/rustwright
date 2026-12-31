@@ -56,6 +56,7 @@ impl PageDocuments {
         &mut self,
         p: &Value,
         key: &str,
+        seq: u64,
         hop: &Handle,
         source: &Session,
         session: &str,
@@ -102,6 +103,12 @@ impl PageDocuments {
                 f.current.clone()
             } else {
                 let doc = Document::new(key);
+                f.pending_since = if id == self.main_frame && self.requested && f.pending.is_none()
+                {
+                    self.requested_at
+                } else {
+                    seq
+                };
                 f.committing = f.pending.replace(doc.clone());
                 f.pending_source_ended = false;
                 doc
@@ -146,7 +153,7 @@ impl PageDocuments {
             return;
         }
         if method == "Network.requestWillBeSent" {
-            self.start_request(p, key, &hop, source, session, now);
+            self.start_request(p, key, seq, &hop, source, session, now);
             return;
         }
         if !matches!(method, "Network.loadingFinished" | "Network.loadingFailed") {

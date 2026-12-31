@@ -6726,6 +6726,32 @@ def test_cross_origin_subframe_request_frame_attribution(page, http_server, cros
     assert frame.url == frame_url
     assert response.json() == {"ok": True, "path": "/json"}
 
+    page.evaluate("""() => {
+        document.querySelector('iframe').style.cssText = 'position:fixed;left:400px;top:20px;border:0';
+        const decoy = document.createElement('button');
+        decoy.style.cssText = 'position:fixed;left:0;top:0;width:200px;height:100px';
+        decoy.onclick = () => window.decoyClicked = true;
+        document.body.append(decoy);
+    }""")
+    frame.evaluate("""() => {
+        document.body.innerHTML = '<button style="width:120px;height:40px">Pay</button>';
+        window.clicks = 0;
+        document.querySelector('button').onclick = () => ++window.clicks;
+    }""")
+    frame.click("button", timeout=3000)
+    assert frame.evaluate("window.clicks") == 1
+    assert not page.evaluate("!!window.decoyClicked")
+    page.evaluate("""() => {
+        const cover = document.createElement('div');
+        cover.style.cssText = 'position:fixed;inset:0;z-index:1000';
+        cover.onclick = () => window.coverClicked = true;
+        document.body.append(cover);
+    }""")
+    with pytest.raises(TimeoutError):
+        frame.click("button", timeout=500)
+    assert not page.evaluate("!!window.coverClicked")
+    assert frame.evaluate("window.clicks") == 1
+
 
 def test_response_set_cookie_helpers_use_extra_info_headers(page, http_server):
     response = page.goto(f"{http_server}/set-cookies")
@@ -17927,36 +17953,6 @@ def test_locator_click_waits_for_delayed_element(page):
     assert page.evaluate("document.body.dataset.clicked") == "yes"
 
 
-def test_wait_for_single_retries_transient_actionability_probe_timeout(page, monkeypatch):
-    # A single actionability probe can exceed its own budget over a high-latency remote-CDP
-    # transport (connect_over_cdp attach): its several CDP round trips outlast the per-probe
-    # budget even though the outer action deadline is still far off. The wait loop must treat
-    # that probe TimeoutError as transient and keep polling, not abort the whole action.
-    from rustwright.sync_api import Locator
-
-    page.set_content("<button id='go' onclick=\"document.body.dataset.clicked='yes'\">go</button>")
-
-    real_target_state = Locator._target_state
-    probe = {"calls": 0, "timed_out": 0}
-
-    def flaky_target_state(self, timeout=None, **kwargs):
-        probe["calls"] += 1
-        # Time out only the first probe regardless of how large its budget is, so the retry
-        # path itself is exercised rather than merely the enlarged per-probe budget.
-        if probe["timed_out"] == 0:
-            probe["timed_out"] += 1
-            raise TimeoutError(f"timed out after {int(timeout)} ms")
-        return real_target_state(self, timeout, **kwargs)
-
-    monkeypatch.setattr(Locator, "_target_state", flaky_target_state)
-
-    page.click("#go", timeout=30_000)
-
-    assert page.evaluate("document.body.dataset.clicked") == "yes"
-    assert probe["timed_out"] == 1
-    assert probe["calls"] >= 2  # retried after the transient probe timeout
-
-
 def test_core_fill_loop_retries_transient_probe_timeout(page):
     # A first core-owned Runtime.evaluate probe that outlasts the disabled-timeout
     # per-probe cap must be retried by the core without a Python polling loop.
@@ -18126,6 +18122,22 @@ def test_locator_click_waits_until_target_receives_events(page):
 
     assert page.evaluate("document.body.dataset.clicked") == "clear"
 
+    for trial in (False, True):
+        page.mouse.move(0, 0)
+        page.set_content("""
+            <button id="old" style="width:150px;height:60px">Old</button>
+            <script>
+            document.querySelector('#old').onmousemove = () => {
+              document.open();
+              document.write('<button id="new" style="width:150px;height:60px" onclick="this.textContent=123">New</button>');
+              document.close();
+            };
+            </script>
+        """)
+        with pytest.raises(TimeoutError):
+            page.click("#old", trial=trial, timeout=500)
+        assert page.locator("#new").inner_text() == "New"
+
 
 def test_locator_click_force_skips_receives_events_check(page):
     page.set_content(
@@ -18231,6 +18243,22 @@ def test_native_check_uncheck_mouse_events_and_prevent_default_match_playwright(
 
     native_check_uncheck_mouse_events_and_prevent_default_match_playwright(page)
 
+    page.set_content("""
+        <label for="box">Agree</label><input type="checkbox" id="box">
+        <div role="switch" aria-checked="true" onclick="this.removeAttribute('role')">Switch</div>
+        <script>
+          window.changes = 0;
+          document.addEventListener('change', e => {
+            ++window.changes;
+            e.target.replaceWith(e.target.cloneNode(true));
+          });
+        </script>
+    """)
+    page.check("label")
+    assert page.is_checked("#box") and page.evaluate("changes") == 1
+    with pytest.raises(Error, match="Not a checkbox or radio button"):
+        page.uncheck("[role=switch]")
+
 
 def test_locator_hover_force_skips_receives_events_check(page):
     page.set_content(
@@ -18303,7 +18331,8 @@ def test_forced_drag_hidden_visibility_errors_match_playwright(page):
     forced_drag_hidden_visibility_errors_match_playwright(page)
 
 
-def test_locator_click_waits_for_stable_bounding_box(page):
+@pytest.mark.parametrize("position, property_name", [("absolute", "left"), ("relative", "marginLeft"), ("sticky", "marginLeft")])
+def test_locator_click_waits_for_stable_bounding_box(page, position, property_name):
     page.set_content(
         """
         <style>
@@ -18315,14 +18344,14 @@ def test_locator_click_waits_for_stable_bounding_box(page):
         let step = 0;
         const timer = setInterval(() => {
           step += 1;
-          button.style.left = `${step * 12}px`;
+          button.style.marginLeft = `${step * 12}px`;
           if (step >= 8) {
             clearInterval(timer);
             button.dataset.moving = 'no';
           }
         }, 20);
         </script>
-        """
+        """.replace("position:absolute", f"position:{position}").replace("marginLeft", property_name)
     )
 
     page.locator("#moving").click(timeout=2_000)
@@ -20474,7 +20503,7 @@ def test_add_locator_handler_option_validation_matches_playwright(page):
     add_locator_handler_option_validation_matches_playwright(page)
 
 
-def test_locator_handler_times_and_remove_locator_handler(page):
+def test_locator_handler_times_and_remove_locator_handler(page, monkeypatch):
     calls: list[str] = []
     banner = page.locator("#banner")
 
@@ -20504,6 +20533,12 @@ def test_locator_handler_times_and_remove_locator_handler(page):
 
     page.add_locator_handler(banner, lambda locator: calls.append(locator.get_attribute("id")))
     page.remove_locator_handler(page.locator("#banner"))
+    page.locator("#target").click()
+    assert calls == ["once"]
+
+    # Removal can occur while the visibility request is in flight.
+    page.add_locator_handler(banner, lambda: calls.append("removed"), no_wait_after=True)
+    monkeypatch.setattr(banner, "is_visible", lambda **_: page.remove_locator_handler(banner) or True)
     page.locator("#target").click()
     assert calls == ["once"]
 
@@ -21867,6 +21902,34 @@ def test_frame_locator_actions_resolve_in_the_child_frame_realm(page):
     assert page.locator("#name").input_value() == "parent"
     assert page.locator("body").get_attribute("data-saved") is None
     assert not page.locator("#enabled").is_checked()
+
+    page.evaluate("""() => {
+        document.querySelector('iframe').style.cssText =
+            'position:fixed;left:20px;top:20px;transform-origin:0 0;transform:scale(1.5)';
+    }""")
+    child_frame.evaluate("""() => {
+        document.body.innerHTML = '<div id="split" style="display:flex;width:200px;height:40px;border:2px solid">'
+            + '<span style="width:40px">Left</span><span style="flex:1">Right</span></div>';
+        document.querySelector('#split').onclick = event => document.body.dataset.side = event.target.textContent;
+    }""")
+    child_frame.click("#split", position={"x": 5, "y": 5}, timeout=2_000)
+    assert child_frame.evaluate("document.body.dataset.side") == "Left"
+
+    page.evaluate("""() => {
+        const iframe = document.querySelector('iframe');
+        setTimeout(() => {
+            const next = iframe.cloneNode();
+            next.srcdoc = '<button id="replacement" onclick="this.textContent=123">New</button>';
+            iframe.replaceWith(next);
+        }, 80);
+    }""")
+    with pytest.raises(Error, match="Frame was detached"):
+        child_frame.click("#replacement", timeout=2000)
+    replacement = child_locator.locator("#replacement")
+    assert replacement.inner_text() == "New"
+    replacement.click()
+    assert replacement.inner_text() == "123"
+
 
 def test_cross_origin_oopif_frame_locator_actions_and_page_frames(page, oopif_test_server):
     page.goto(f"{oopif_test_server['top']}/oopif-top")
@@ -25598,7 +25661,7 @@ def test_page_and_locator_click_support_mouse_options(page):
 def test_page_hover_supports_modifiers_and_position(page):
     page.set_content(
         """
-        <button id="target" style="position:absolute; left:50px; top:40px; width:100px; height:50px">Hit</button>
+        <button id="target" style="position:absolute; left:50px; top:40px; width:100px; height:50px; border:3px solid">Hit</button>
         <script>
         window.hoverEvent = null;
         const target = document.querySelector('#target');
@@ -25617,8 +25680,8 @@ def test_page_hover_supports_modifiers_and_position(page):
     page.hover("#target", modifiers=["Shift"], position={"x": 7, "y": 9})
 
     assert page.evaluate("() => window.hoverEvent") == {
-        "clientX": 57,
-        "clientY": 49,
+        "clientX": 60,
+        "clientY": 52,
         "shiftKey": True,
     }
 
@@ -25629,7 +25692,7 @@ def test_page_and_locator_tap_support_modifiers_and_position(browser):
     try:
         page.set_content(
             """
-            <button id="target" style="position:absolute; left:50px; top:40px; width:100px; height:50px">Hit</button>
+            <button id="target" style="position:absolute; left:50px; top:40px; width:100px; height:50px; border:3px solid">Hit</button>
             <script>
             window.tapEvents = [];
             const target = document.querySelector('#target');
@@ -25654,8 +25717,8 @@ def test_page_and_locator_tap_support_modifiers_and_position(browser):
         page.locator("#target").tap(modifiers=["Control"], position={"x": 15, "y": 20})
 
         assert page.evaluate("() => window.tapEvents") == [
-            {"clientX": 58, "clientY": 50, "ctrlKey": False, "shiftKey": True, "isTrusted": True},
-            {"clientX": 65, "clientY": 60, "ctrlKey": True, "shiftKey": False, "isTrusted": True},
+            {"clientX": 61, "clientY": 53, "ctrlKey": False, "shiftKey": True, "isTrusted": True},
+            {"clientX": 68, "clientY": 63, "ctrlKey": True, "shiftKey": False, "isTrusted": True},
         ]
     finally:
         context.close()
@@ -44764,7 +44827,7 @@ def test_async_page_actionable_error_messages_match_sync(monkeypatch):
             with pytest.raises(TimeoutError) as click_error:
                 await page.click("#missing", timeout=50)
             assert str(click_error.value) == (
-                "timed out waiting for locator to be actionable while trying to click; no element matched"
+                'Page.click: Timeout 50ms exceeded.\nCall log:\n  - waiting for locator("#missing")'
             )
 
             with pytest.raises(TimeoutError) as fill_error:
@@ -44810,22 +44873,10 @@ def test_async_page_click_and_fill_native_eligibility_matches_sync(monkeypatch):
             self.page = page
             self.calls = []
 
-        def click_actionable_wait_async(self, *args):
-            async def run():
-                self.calls.append(("click_actionable_wait", args))
-                self.page.mouse._x = 5.0
-                self.page.mouse._y = 6.0
-                self.page.mouse._buttons = 3
-                self.page.keyboard._mask = 4
-                return (12.0, 34.0, 900.0)
-
-            return run()
-
-        def dispatch_mouse_click_async(self, *args):
-            async def run():
-                self.calls.append(("dispatch_mouse_click", args))
-
-            return run()
+        async def action_async(self, selector, strict, method, options, *, on_poll=None):
+            assert callable(on_poll)
+            self.calls.append((method, (selector, strict, json.loads(options))))
+            return True
 
         def fill_actionable_async(self, *args):
             async def run():
@@ -44839,9 +44890,9 @@ def test_async_page_click_and_fill_native_eligibility_matches_sync(monkeypatch):
 
     class FakeSyncPage:
         def __init__(self):
+            self.trace_threads = []
             self._active_page_cdp_event_contexts = 0
             self._default_timeout = 1_000.0
-            self.mouse = type("FakeMouse", (), {"_x": 1.0, "_y": 2.0, "_buttons": 0})()
             self.keyboard = type(
                 "FakeKeyboard",
                 (),
@@ -44855,6 +44906,17 @@ def test_async_page_click_and_fill_native_eligibility_matches_sync(monkeypatch):
 
         def fill(self, *args, **kwargs):
             raise AssertionError("the dispatch stub should intercept sync fill")
+
+        _slow_mo_ms = 0
+
+        def _trace_begin_action(self, method, params):
+            self.trace_threads.append(threading.get_ident())
+            assert method == "click"
+            return "trace"
+
+        def _trace_end_action(self, trace, error=None):
+            self.trace_threads.append(threading.get_ident())
+            assert trace == "trace" and error is None
 
         def _slow_mo(self):
             return None
@@ -44881,24 +44943,20 @@ def test_async_page_click_and_fill_native_eligibility_matches_sync(monkeypatch):
         await page.click("#target")
         await page.fill("#target", "value")
         assert [call[0] for call in sync_page._core.calls] == [
-            "click_actionable_wait",
-            "dispatch_mouse_click",
+            "click",
             "fill_actionable",
         ]
         assert sync_calls == []
         assert sync_page._core.calls[0][1] == (
             "#target",
             False,
-            1_000.0,
+            {"timeout": 1_000.0},
         )
-        assert sync_page._core.calls[1][1] == (12.0, 34.0, 5.0, 6.0, 3, 4, 900.0)
-        assert (sync_page.mouse._x, sync_page.mouse._y) == (12.0, 34.0)
-        assert sync_page.mouse._buttons == 2
-
 
         await page.click("#target", force=False)
         await page.fill("#target", "value", force=False)
-        assert [call[0] for call in sync_calls] == ["click"]
+        assert sync_calls == []
+        assert sync_page._core.calls[-2][1][-1]["force"] is False
         assert sync_page._core.calls[-1][0] == "locator_fill_actionable"
         assert isinstance(
             sync_page._core.calls[-1][1][-1],
@@ -44909,15 +44967,21 @@ def test_async_page_click_and_fill_native_eligibility_matches_sync(monkeypatch):
         sync_page._active_page_cdp_event_contexts = 1
         await page.click("#target")
         await page.fill("#target", "value")
-        assert [call[0] for call in sync_calls] == ["click"]
+        assert sync_calls == []
         assert [call[0] for call in sync_page._core.calls] == [
-            "click_actionable_wait",
-            "dispatch_mouse_click",
+            "click",
             "fill_actionable",
+            "click",
             "locator_fill_actionable",
+            "click",
             "locator_fill_actionable",
         ]
 
+        sync_page._context = SimpleNamespace(tracing=SimpleNamespace(_recording=True))
+        sync_page.trace_threads.clear()
+        await page.click("#target")
+        assert len(sync_page.trace_threads) == 2
+        assert all(thread != threading.get_ident() for thread in sync_page.trace_threads)
 
     asyncio.run(run())
 
@@ -44994,27 +45058,21 @@ def test_async_page_click_preserves_sync_mouse_state_on_dispatch_failure(monkeyp
     from rustwright.sync_api import Page
 
     class FakeCore(_LifecycleCore):
-        async def click_actionable_wait_async(self, *args):
-            sync_page.mouse._x = 5.0
-            sync_page.mouse._y = 6.0
-            sync_page.mouse._buttons = 3
-            sync_page.keyboard._modifiers = {"Meta"}
-            return (12.0, 34.0, 5.0)
-
-        async def dispatch_mouse_click_async(self, *args):
+        async def action_async(self, *args, on_poll=None):
             self.dispatch_args = args
-            assert (sync_page.mouse._x, sync_page.mouse._y, sync_page.mouse._buttons) == (12.0, 34.0, 2)
+            self.mouse_state = (12.0, 34.0, 2)
             raise AsyncTimeoutError("Page.click: timed out after 5 ms")
 
-    class FakeLocator:
-        _selector = "#target"
+        def dispatch_mouse_events(self, events, timeout):
+            event, = json.loads(events)
+            assert event["type"] == "mousePressed"
+            assert not {"x", "y", "buttons"}.intersection(event)
+            self.pressed_at = self.mouse_state
 
     sync_page = Page(FakeCore(), _start_event_pump=False)
     sync_page._default_timeout = 1_000.0
-    sync_page.mouse._x, sync_page.mouse._y, sync_page.mouse._buttons = 1.0, 2.0, 1
     sync_page.keyboard._modifiers = {"Shift"}
     page = async_api.AsyncPage(sync_page)
-    monkeypatch.setattr(async_api, "_native_selector_locator", lambda *args, **kwargs: (FakeLocator(), SimpleNamespace(strict=False)))
 
     async def run() -> None:
         with pytest.raises(AsyncTimeoutError, match="Page.click: timed out after 5 ms"):
@@ -45022,10 +45080,10 @@ def test_async_page_click_preserves_sync_mouse_state_on_dispatch_failure(monkeyp
 
     asyncio.run(run())
 
-    assert sync_page._core.dispatch_args == (12.0, 34.0, 5.0, 6.0, 3, 4, 5.0)
-    # Sync Mouse._click updates coordinates and clears the button before dispatch.
-    assert (sync_page.mouse._x, sync_page.mouse._y) == (12.0, 34.0)
-    assert sync_page.mouse._buttons == 2
+    assert sync_page._core.dispatch_args[:3] == ("#target", False, "click")
+    # The core owns the committed coordinates even if confirmation times out.
+    sync_page.mouse.down()
+    assert sync_page._core.pressed_at == (12.0, 34.0, 2)
 
 
 def test_async_page_native_validation_order_matches_sync(monkeypatch):
@@ -45187,8 +45245,24 @@ def test_async_cancel_pending_mutation_prevents_late_dispatch(wrapper, monkeypat
         finished_at = None
         run_sync_call = async_api._run_sync_call
 
+        await_native_method = async_api._await_native_method
+
+        async def observe_native_start(method, future):
+            nonlocal started_at, finished_at
+            if method not in {"Locator.click", "Frame.click"}:
+                return await await_native_method(method, future)
+            started_at = time.monotonic()
+            entered.set()
+            try:
+                return await await_native_method(method, future)
+            finally:
+                finished_at = time.monotonic()
+                finished.set()
+
+        monkeypatch.setattr(async_api, "_await_native_method", observe_native_start)
+
         async def observe_action_start(func, *args, **kwargs):
-            if func.__name__ in {"click", "fill", "press"} and kwargs.get("timeout") == 30000:
+            if func.__name__ in {"fill", "press"} and kwargs.get("timeout") == 30000:
                 def action():
                     nonlocal started_at, finished_at
                     started_at = time.monotonic()
@@ -45225,8 +45299,7 @@ def test_async_cancel_pending_mutation_prevents_late_dispatch(wrapper, monkeypat
                     finished.clear()
                     finished_at = None
                     pending = asyncio.create_task(getattr(target, method)(*call_args, timeout=30000))
-                    # Prove the executor has started, so cancellation cannot pass
-                    # merely by removing a job that is still queued.
+                    # The native future exists or the executor has entered the call.
                     await asyncio.wait_for(entered.wait(), timeout=5)
                     assert not pending.done()
                     assert not finished.is_set()
@@ -45236,7 +45309,7 @@ def test_async_cancel_pending_mutation_prevents_late_dispatch(wrapper, monkeypat
                     with pytest.raises(asyncio.CancelledError):
                         await pending
                     # The 30 s action cannot time out or find a target here.
-                    # Require actual worker exit, even if loop scheduling is late.
+                    # Wait for cancellation before making the element available.
                     await asyncio.wait_for(finished.wait(), timeout=10)
                     assert finished_at is not None and finished_at - cancelled_at < 10
                     await owner.evaluate("""() => {
@@ -49059,7 +49132,8 @@ def test_async_aria_snapshot_yaml_scalar_quoting_match_playwright():
     asyncio.run(run())
 
 
-def test_async_add_locator_handler_accepts_async_handler():
+@pytest.mark.parametrize("register_during_click", [False, True])
+def test_async_add_locator_handler_accepts_async_handler(register_during_click):
     async def run() -> None:
         from playwright.async_api import async_playwright
 
@@ -49073,7 +49147,7 @@ def test_async_add_locator_handler_accepts_async_handler():
                   #overlay { position: fixed; inset: 0; z-index: 20; background: rgba(0,0,0,.2); }
                   #dismiss { position: absolute; left: 20px; top: 20px; }
                 </style>
-                <button id="target" onclick="document.body.dataset.clicked = 'yes'">Target</button>
+                <button id="target" onclick="window.hits = (window.hits || 0) + 1">Target</button>
                 <div id="overlay"><button id="dismiss" onclick="this.parentElement.remove()">Dismiss</button></div>
                 """
             )
@@ -49085,11 +49159,19 @@ def test_async_add_locator_handler_accepts_async_handler():
                 calls.append(await asyncio.create_task(locator.get_attribute("id")))
                 await page.get_by_role("button", name="Dismiss").click()
 
+            target = page.get_by_role("button", name="Target")
+            if register_during_click:
+                click = asyncio.create_task(target.click(timeout=2000))
+                await asyncio.sleep(0.18)
+                assert not click.done()
             await page.add_locator_handler(page.locator("#overlay"), dismiss_overlay)
-            await page.get_by_role("button", name="Target").click()
+            if register_during_click:
+                await click
+            else:
+                await target.click()
 
             assert calls == ["overlay"]
-            assert await page.evaluate("document.body.dataset.clicked") == "yes"
+            assert await page.evaluate("window.hits") == 1
             await browser.close()
 
     asyncio.run(run())

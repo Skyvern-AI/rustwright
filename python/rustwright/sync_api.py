@@ -1082,6 +1082,10 @@ def _decode_wire_error(message: str) -> Optional[Error]:
             if not isinstance(info, dict) or info_key not in info:
                 return None
             info = info[info_key]
+        if payload["state"] == "pointer":
+            if not isinstance(info, dict) or set(info) != {"message"} or not isinstance(info["message"], str):
+                return None
+            return _annotate_wire_error(TimeoutError(info["message"]), marker_kind, payload)
         raw_count = info.get("count") if isinstance(info, dict) else None
         count = raw_count if type(raw_count) is int and raw_count >= 0 else 0
         detail = "no element matched" if count == 0 else f"last state was {dict(sorted(info.items()))}"
@@ -3919,7 +3923,7 @@ def _capture_aria(page, locator, method, boxes, depth, mode, timeout, as_json):
         result = _call_with_method_prefix(
             method, page._core.aria_snapshot, locator._selector if locator is not None else None,
             boxes or False, depth, mode == "ai", timeout_ms, as_json,
-            on_poll if page._locator_handlers else None,
+            on_poll,
             **(locator._frame_args() if locator is not None else {}), **_action_cancel_kwargs(),
         )
     except TimeoutError as exc:
@@ -9421,19 +9425,10 @@ class JSHandle(_EventEmitter):
     def as_element(self) -> Optional["ElementHandle"]:
         if not self._object_id or not hasattr(self._page, "locator"):
             return None
-        class_name = self._payload.get("className")
-        if isinstance(class_name, str) and class_name.endswith("Element"):
-            scope = self._owner_frame if self._owner_frame is not None else self._page
-            return ElementHandle(scope.locator("*").nth(0), handle=self)
         if self._payload.get("subtype") != "node":
             return None
-        try:
-            if not self.evaluate("(node) => !!node && node.nodeType === 1 && typeof node.tagName === 'string'"):
-                return None
-            scope = self._owner_frame if self._owner_frame is not None else self._page
-            return ElementHandle(scope.locator("*").nth(0), handle=self)
-        except Error:
-            return None
+        scope = self._owner_frame if self._owner_frame is not None else self._page
+        return ElementHandle(scope.locator("*").nth(0), handle=self)
 
     def _evaluate_with_method(
         self,
@@ -13969,36 +13964,10 @@ class Frame(_LocatorGetters, _EventEmitter):
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
+        steps: Optional[int] = None,
     ) -> None:
-        method = "Frame.click"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        delay = _normalize_action_delay(delay, method=method)
-        button = _normalize_action_button(button, method=method)
-        click_count = _normalize_action_click_count(click_count, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        no_wait_after = _normalize_action_boolean(no_wait_after, method=method, name="no_wait_after")
-        selector = _normalize_selector_option(
-            selector,
-            method=method,
-            missing_type_error="Frame._click() missing 1 required positional argument: 'selector'",
-        )
-        timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._click_impl(
-            "Frame.click",
-            modifiers=modifiers,
-            position=position,
-            delay=delay,
-            button=button,
-            click_count=click_count,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Frame.click", locals()).run()
 
     def dblclick(
         self,
@@ -14013,29 +13982,10 @@ class Frame(_LocatorGetters, _EventEmitter):
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
+        steps: Optional[int] = None,
     ) -> None:
-        method = "Frame.dblclick"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        delay = _normalize_action_delay(delay, method=method)
-        button = _normalize_action_button(button, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(selector, method=method)
-        timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._dblclick_impl(
-            "Frame.dblclick",
-            modifiers=modifiers,
-            position=position,
-            delay=delay,
-            button=button,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Frame.dblclick", locals()).run()
 
     def fill(
         self,
@@ -14125,25 +14075,10 @@ class Frame(_LocatorGetters, _EventEmitter):
         force: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
+        steps: Optional[int] = None,
     ) -> None:
-        method = "Frame.hover"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(selector, method=method)
-        timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._hover_impl(
-            "Frame.hover",
-            modifiers=modifiers,
-            position=position,
-            timeout=timeout,
-            no_wait_after=no_wait_after,
-            force=force,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Frame.hover", locals()).run()
 
     def tap(
         self,
@@ -14156,25 +14091,9 @@ class Frame(_LocatorGetters, _EventEmitter):
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "Frame.tap"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(selector, method=method)
-        timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._tap_impl(
-            "Frame.tap",
-            modifiers=modifiers,
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Frame.tap", locals()).run()
 
     def focus(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> None:
         selector = _normalize_selector_option(selector, method="Frame.focus")
@@ -14192,23 +14111,9 @@ class Frame(_LocatorGetters, _EventEmitter):
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "Frame.check"
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(selector, method=method)
-        timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._check_impl(
-            "Frame.check",
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Frame.check", locals()).run()
 
     def uncheck(
         self,
@@ -14220,23 +14125,9 @@ class Frame(_LocatorGetters, _EventEmitter):
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "Frame.uncheck"
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(selector, method=method)
-        timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._uncheck_impl(
-            "Frame.uncheck",
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Frame.uncheck", locals()).run()
 
     def set_checked(
         self,
@@ -14249,24 +14140,9 @@ class Frame(_LocatorGetters, _EventEmitter):
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "Frame.set_checked"
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(selector, method=method)
-        timeout = _default_timeout_for_method(self._page, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._set_checked_impl(
-            "Frame.set_checked",
-            checked,
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Frame.set_checked", locals()).run()
 
     def select_option(
         self,
@@ -15419,7 +15295,9 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._websocket_routes.clear()
         self._bindings.clear()
         self._har_recordings.clear()
-        self._locator_handlers.clear()
+        if self._locator_handlers:
+            self._locator_handlers.clear()
+            self._sync_locator_handler_interest()
         self._clock_script_names.clear()
         self._clock_initialized.clear()
         self._video = None
@@ -17596,61 +17474,10 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
         strict: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
+        steps: Optional[int] = None,
     ) -> None:
-        method = "Page.click"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        delay = _normalize_action_delay(delay, method=method)
-        button = _normalize_action_button(button, method=method)
-        click_count = _normalize_action_click_count(click_count, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        no_wait_after = _normalize_action_boolean(no_wait_after, method=method, name="no_wait_after")
-        selector = _normalize_selector_option(
-            selector,
-            method=method,
-            missing_type_error="Frame._click() missing 1 required positional argument: 'selector'",
-        )
-        timeout = _default_timeout_for_method(self, timeout, method=method)
-        action_options = _clean_options(
-            {
-                "modifiers": modifiers,
-                "position": position,
-                "delay": delay,
-                "button": button,
-                "click_count": click_count,
-                "force": force,
-                "no_wait_after": no_wait_after,
-                "trial": trial,
-                "strict": strict,
-            }
-        )
-        call_id = self._trace_begin_action(
-            "click",
-            {"selector": selector, "timeout": self._default_timeout if timeout is None else timeout, **action_options},
-        )
-        dialog_operation_release = self._begin_dialog_operation()
-        try:
-            locator, lookup = self._selector_locator(selector, {"strict": strict})
-            locator._click_impl(
-                "Page.click",
-                modifiers=modifiers,
-                position=position,
-                delay=delay,
-                button=button,
-                click_count=click_count,
-                timeout=timeout,
-                force=force,
-                no_wait_after=no_wait_after,
-                trial=trial,
-                lookup=lookup,
-            )
-        except Exception as exc:
-            dialog_operation_release()
-            self._trace_end_action(call_id, error=exc)
-            raise
-        dialog_operation_release()
-        self._trace_end_action(call_id)
+        _PointerCall(self, "Page.click", locals()).run()
 
     def dblclick(
         self,
@@ -17665,33 +17492,10 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
+        steps: Optional[int] = None,
     ) -> None:
-        method = "Page.dblclick"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        delay = _normalize_action_delay(delay, method=method)
-        button = _normalize_action_button(button, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(
-            selector,
-            method=method,
-            missing_type_error="Frame.dblclick() missing 1 required positional argument: 'selector'",
-        )
-        timeout = _default_timeout_for_method(self, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._dblclick_impl(
-            "Page.dblclick",
-            modifiers=modifiers,
-            position=position,
-            delay=delay,
-            button=button,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Page.dblclick", locals()).run()
 
     def fill(
         self,
@@ -17810,29 +17614,10 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         force: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
+        steps: Optional[int] = None,
     ) -> None:
-        method = "Page.hover"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(
-            selector,
-            method=method,
-            missing_type_error="Frame.hover() missing 1 required positional argument: 'selector'",
-        )
-        timeout = _default_timeout_for_method(self, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._hover_impl(
-            "Page.hover",
-            modifiers=modifiers,
-            position=position,
-            timeout=timeout,
-            no_wait_after=no_wait_after,
-            force=force,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Page.hover", locals()).run()
 
     def tap(
         self,
@@ -17845,29 +17630,9 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "Page.tap"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(
-            selector,
-            method=method,
-            missing_type_error="Frame.tap() missing 1 required positional argument: 'selector'",
-        )
-        timeout = _default_timeout_for_method(self, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._tap_impl(
-            "Page.tap",
-            modifiers=modifiers,
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Page.tap", locals()).run()
 
     def drag_and_drop(
         self,
@@ -17938,27 +17703,9 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "Page.check"
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(
-            selector,
-            method=method,
-            missing_type_error="Frame.check() missing 1 required positional argument: 'selector'",
-        )
-        timeout = _default_timeout_for_method(self, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._check_impl(
-            "Page.check",
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Page.check", locals()).run()
 
     def uncheck(
         self,
@@ -17970,27 +17717,9 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "Page.uncheck"
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(
-            selector,
-            method=method,
-            missing_type_error="Frame.uncheck() missing 1 required positional argument: 'selector'",
-        )
-        timeout = _default_timeout_for_method(self, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._uncheck_impl(
-            "Page.uncheck",
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Page.uncheck", locals()).run()
 
     def select_option(
         self,
@@ -18130,28 +17859,9 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "Page.set_checked"
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        selector = _normalize_selector_option(
-            selector,
-            method=method,
-            missing_type_error="Frame.check() missing 1 required positional argument: 'selector'",
-        )
-        timeout = _default_timeout_for_method(self, timeout, method=method)
-        locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._set_checked_impl(
-            "Page.set_checked",
-            checked,
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            lookup=lookup,
-        )
+        _PointerCall(self, "Page.set_checked", locals()).run()
 
     def is_editable(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
         selector = _normalize_selector_option(
@@ -18703,6 +18413,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 "remaining": times,
             }
         )
+        self._sync_locator_handler_interest()
 
     def remove_locator_handler(self, locator: "Locator") -> None:
         if not isinstance(locator, Locator):
@@ -18712,6 +18423,10 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             for entry in self._locator_handlers
             if not self._same_locator(entry.get("locator"), locator)
         ]
+        self._sync_locator_handler_interest()
+
+    def _sync_locator_handler_interest(self) -> None:
+        self._core.set_locator_handler_interest(bool(self._locator_handlers) and not self._running_locator_handler)
 
     @staticmethod
     def _same_locator(left: Any, right: Any) -> bool:
@@ -18740,12 +18455,9 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             return
         self._running_locator_handler = True
         try:
+            self._sync_locator_handler_interest()
             for entry in list(self._locator_handlers):
                 if entry not in self._locator_handlers:
-                    continue
-                remaining = entry.get("remaining")
-                if remaining == 0:
-                    self._locator_handlers.remove(entry)
                     continue
                 locator = entry.get("locator")
                 if not isinstance(locator, Locator):
@@ -18756,15 +18468,19 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     continue
                 if time.monotonic() >= deadline or (cancellation is not None and cancellation.is_cancelled()):
                     return
-                if remaining is not None:
-                    entry["remaining"] = remaining - 1
                 handler = entry["handler"]
-                if self._handler_accepts_locator(handler):
+                accepts_locator = self._handler_accepts_locator(handler)
+                # A removal can race the visibility check, even for a re-added locator.
+                if not any(current is entry for current in self._locator_handlers):
+                    continue
+                if entry["remaining"] is not None:
+                    entry["remaining"] -= 1
+                    if entry["remaining"] == 0:
+                        self._locator_handlers.remove(entry)
+                if accepts_locator:
                     handler(locator)
                 else:
                     handler()
-                if entry.get("remaining") == 0 and entry in self._locator_handlers:
-                    self._locator_handlers.remove(entry)
                 if time.monotonic() >= deadline or (cancellation is not None and cancellation.is_cancelled()):
                     return
                 if not entry.get("no_wait_after"):
@@ -18772,6 +18488,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     locator._wait_for(state="hidden", timeout=wait_ms, lookup=_Lookup(strict=_selector_strict(self)))
         finally:
             self._running_locator_handler = False
+            self._sync_locator_handler_interest()
 
     def _run_locator_handlers_for_remaining(self, remaining_ms: float) -> None:
         deadline = time.monotonic() + max(float(remaining_ms), 1.0) / 1000
@@ -20161,6 +19878,114 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     self._worker_thread = None
 
 
+class _PointerCall:
+    def __init__(self, owner: Any, method: str, args: dict[str, Any]):
+        self.method = method
+        surface, self.operation = method.split(".")
+        handle = surface == "ElementHandle"
+        if surface == "Page":
+            self.page = owner
+        elif handle:
+            self.page = owner._locator._page
+        else:
+            self.page = owner._page
+        options = _clean_options({
+            "modifiers": _normalize_action_modifiers(args.get("modifiers"), method=method),
+            "position": _normalize_action_position(args.get("position"), method=method),
+            "delay": _normalize_action_delay(args.get("delay"), method=method),
+            "button": _normalize_action_button(args.get("button"), method=method),
+            "click_count": _normalize_action_click_count(args.get("click_count"), method=method),
+        })
+        for key in ("force", "trial"):
+            if args.get(key) is not None:
+                options[key] = _normalize_boolean_option(args[key], method=method, name=key)
+        if self.operation == "click" and args.get("no_wait_after") is not None:
+            options["no_wait_after"] = _normalize_boolean_option(
+                args["no_wait_after"], method=method, name="no_wait_after",
+            )
+        if args.get("scroll") is not None:
+            options["scroll"] = _normalize_choice_option(
+                args["scroll"], method=method, name="scroll", allowed={"none"}, choices="none",
+            )
+        if "selector" in args:
+            name = {"click": "_click", "set_checked": "check"}.get(self.operation, self.operation)
+            selector = _normalize_selector_option(
+                args["selector"], method=method,
+                missing_type_error=(
+                    f"Frame.{name}() missing 1 required positional argument: 'selector'"
+                    if surface == "Page" or self.operation == "click" else None
+                ),
+            )
+            locator = Locator(owner, selector)
+        else:
+            locator = owner._locator if handle else owner
+        options["timeout"] = _default_timeout_for_method(self.page, args.get("timeout"), method=method)
+        self.strict = True
+        if "selector" in args:
+            self.strict = _selector_strict(self.page, {"strict": args.get("strict"), "strict_method": method})
+        if self.operation == "tap" and not handle:
+            self.page._ensure_touch_enabled(method)
+        if handle:
+            owner._ensure_not_disposed(self.operation)
+        if self.operation == "set_checked":
+            options["checked"] = bool(args["checked"])
+        if args.get("steps") is not None:
+            mouse_steps = surface in {"Locator", "ElementHandle"} and self.operation in {"click", "dblclick"}
+            step_method = "Mouse.move" if mouse_steps else method
+            options["steps"] = max(1, _normalize_integer_option(args["steps"], method=step_method, name="steps"))
+        _raise_if_owner_unavailable(self.page, method=method)
+        locator._check_selector_input(method)
+        self.locator = locator
+        self.selector = "*" if handle else locator._selector
+        if isinstance(locator._frame, Frame) and not locator._frame._is_main:
+            options["frame_id"] = locator._frame._document_frame_id()
+        self.extra = locator._frame_args()
+        if handle:
+            self.extra["handle"] = _json(owner._handle._payload)
+        self.handler_error: Optional[BaseException] = None
+        if not options.get("force"):
+            self.extra["on_poll"] = self.checkpoint
+        self.options = options
+        self.trace = None
+
+    def begin(self) -> None:
+        if self.method == "Page.click":
+            self.trace = self.page._trace_begin_action("click", {"selector": self.selector, **self.options})
+        self.release = self.page._begin_dialog_operation()
+
+    def checkpoint(self, remaining_ms: float) -> None:
+        try:
+            self.page._run_locator_handlers_for_remaining(remaining_ms)
+        except BaseException as exc:
+            # Preserve the Python exception across the native callback boundary.
+            self.handler_error = exc
+            raise
+
+    def arguments(self) -> tuple[str, bool, str, str]:
+        return self.selector, self.strict, self.operation, _json(self.options)
+
+    def finish(self, error: Optional[BaseException]) -> None:
+        self.extra.pop("on_poll", None)
+        self.release()
+        if self.method == "Page.click":
+            self.page._trace_end_action(self.trace, error=error)
+        if isinstance(error, Exception):
+            _raise_if_owner_unavailable(self.page, use_close_reason=True, method=self.method)
+            if self.handler_error is not None and not isinstance(error, TimeoutError):
+                raise self.handler_error from None
+
+    def run(self) -> None:
+        self.begin()
+        try:
+            result = self.locator._target_state(self.options["timeout"], pointer=self)
+        except BaseException as error:
+            self.finish(error)
+            raise
+        self.finish(None)
+        if result:
+            self.page._slow_mo()
+
+
 class Locator(_LocatorGetters, _EventEmitter):
     def __init__(self, frame_or_page: Frame | Page, selector: str):
         self._frame = getattr(frame_or_page, "_main_frame", frame_or_page)
@@ -20627,7 +20452,15 @@ class Locator(_LocatorGetters, _EventEmitter):
         stable_position_required: bool = True,
         action_position: Optional[dict[str, Any]] = None,
         lookup: _Lookup = _LOCATOR_CALL,
-    ) -> dict[str, Any]:
+        pointer: Optional[_PointerCall] = None,
+    ) -> Any:
+        # A pointer request owns the complete state check and input transaction.
+        # Never retry this branch in the Python read loop.
+        if pointer is not None:
+            return _call_with_method_prefix(
+                pointer.method, self._page._core.action, *pointer.arguments(),
+                **pointer.extra, **_action_cancel_kwargs(),
+            )
         method = lookup.method or method
         self._check_selector_input(method or "Locator")
         options = {
@@ -20697,8 +20530,6 @@ class Locator(_LocatorGetters, _EventEmitter):
             return bool(info.get("attached") and info.get("visible") and info.get("enabled"))
         if state == "editable":
             return bool(info.get("attached") and info.get("visible") and info.get("enabled") and info.get("editable"))
-        if state == "scrollable":
-            return bool(info.get("attached") and info.get("has_layout"))
         if state == "stable":
             return bool(info.get("attached") and info.get("visible"))
         if state == "actionable":
@@ -20732,7 +20563,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         timeout_disabled = timeout_ms <= 0
         deadline = time.monotonic() + (24 * 60 * 60 if timeout_disabled else max(timeout_ms, 0.0) / 1000)
         last_info: dict[str, Any] = {}
-        requires_stable = require_stable or (check_stable and state in {"actionable", "stable", "scrollable"})
+        requires_stable = require_stable or (check_stable and state in {"actionable", "stable"})
 
         while True:
             _check_action_cancelled()
@@ -20744,7 +20575,7 @@ class Locator(_LocatorGetters, _EventEmitter):
                 last_info = self._target_state(
                     command_timeout,
                     method=method,
-                    scroll=scroll or state in {"actionable", "scrollable"},
+                    scroll=scroll or state == "actionable",
                     project_rect=action in {"screenshot", "read bounding box"},
                     stable=requires_stable,
                     receives_events=state == "actionable",
@@ -20928,157 +20759,9 @@ class Locator(_LocatorGetters, _EventEmitter):
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
         steps: Optional[int] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        self._click_impl(
-            "Locator.click",
-            modifiers=modifiers,
-            position=position,
-            delay=delay,
-            button=button,
-            click_count=click_count,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            steps=steps,
-        )
-
-    def _click_impl(
-        self,
-        method: str,
-        *,
-        modifiers: Optional[Iterable[str]] = None,
-        position: Optional[dict[str, Any]] = None,
-        delay: Optional[float] = None,
-        button: Optional[str] = None,
-        click_count: Optional[int] = None,
-        timeout: Optional[float] = None,
-        force: Optional[bool] = None,
-        no_wait_after: Optional[bool] = None,
-        trial: Optional[bool] = None,
-        steps: Optional[int] = None,
-        lookup: _Lookup = _LOCATOR_CALL,
-    ) -> None:
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        delay = _normalize_action_delay(delay, method=method)
-        button = _normalize_action_button(button, method=method)
-        click_count = _normalize_action_click_count(click_count, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        no_wait_after = _normalize_action_boolean(no_wait_after, method=method, name="no_wait_after")
-        forced = bool(force)
-
-        def run_post_action_locator_handlers() -> None:
-            if not any(entry.get("no_wait_after") for entry in getattr(self._page, "_locator_handlers", [])):
-                return
-            timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
-            deadline = time.monotonic() + max(timeout_ms, 1.0) / 1000
-            self._page._run_locator_handlers(deadline)
-
-        target_info: Optional[dict[str, Any]] = None
-        if forced:
-            target_info = self._wait_for_forced_visible_pointer_action(
-                "click",
-                method=method,
-                timeout=timeout,
-                action_position=position,
-                lookup=lookup,
-            )
-        else:
-            target_info = self._wait_for_single(
-                "click",
-                state="actionable",
-                timeout=timeout,
-                check_stable=not bool(trial),
-                action_position=position,
-                lookup=lookup,
-            )
-        if trial and not forced:
-            return
-        if forced or any(value is not None for value in (modifiers, position, delay, button, click_count, steps)):
-            point = self._mouse_point_from_target_state(target_info, position=position, timeout=timeout) if target_info else None
-            if point is None:
-                self._mouse_click(
-                    timeout=timeout,
-                    modifiers=modifiers,
-                    position=position,
-                    delay=delay,
-                    button=button,
-                    click_count=click_count,
-                    steps=steps,
-                    lookup=lookup,
-                )
-            else:
-                self._mouse_click_at_point(
-                    point[0],
-                    point[1],
-                    timeout=timeout,
-                    modifiers=modifiers,
-                    delay=delay,
-                    button=button,
-                    click_count=click_count,
-                    steps=steps,
-                    position=position,
-                    lookup=lookup,
-                )
-            run_post_action_locator_handlers()
-            self._page._slow_mo()
-            return
-        if getattr(self._page, "_active_page_cdp_event_contexts", 0) > 0:
-            point = self._mouse_point_from_target_state(target_info, position=None, timeout=timeout) if target_info else None
-            if point is None:
-                self._mouse_click(
-                    timeout=timeout,
-                    modifiers=None,
-                    position=None,
-                    delay=None,
-                    button=None,
-                    click_count=None,
-                    steps=None,
-                    lookup=lookup,
-                )
-            else:
-                self._mouse_click_at_point(
-                    point[0],
-                    point[1],
-                    timeout=timeout,
-                    modifiers=None,
-                    delay=None,
-                    button=None,
-                    click_count=None,
-                    steps=None,
-                    lookup=lookup,
-                )
-            run_post_action_locator_handlers()
-            self._page._slow_mo()
-            return
-        point = self._mouse_point_from_target_state(target_info, position=None, timeout=timeout) if target_info else None
-        if point is None:
-            self._mouse_click(
-                timeout=timeout,
-                modifiers=None,
-                position=None,
-                delay=None,
-                button=None,
-                click_count=None,
-                steps=None,
-                lookup=lookup,
-            )
-        else:
-            self._mouse_click_at_point(
-                point[0],
-                point[1],
-                timeout=timeout,
-                modifiers=None,
-                delay=None,
-                button=None,
-                click_count=None,
-                steps=None,
-                lookup=lookup,
-            )
-        run_post_action_locator_handlers()
-        self._page._slow_mo()
+        _PointerCall(self, "Locator.click", locals()).run()
 
     def dispatch_event(
         self,
@@ -21122,288 +20805,21 @@ class Locator(_LocatorGetters, _EventEmitter):
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
         steps: Optional[int] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        self._dblclick_impl(
-            "Locator.dblclick",
-            modifiers=modifiers,
-            position=position,
-            delay=delay,
-            button=button,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            steps=steps,
-        )
+        _PointerCall(self, "Locator.dblclick", locals()).run()
 
-    def _dblclick_impl(
+    def _dispatch_drag(
         self,
-        method: str,
-        *,
-        modifiers: Optional[Iterable[str]] = None,
-        position: Optional[dict[str, Any]] = None,
-        delay: Optional[float] = None,
-        button: Optional[str] = None,
-        timeout: Optional[float] = None,
-        force: Optional[bool] = None,
-        no_wait_after: Optional[bool] = None,
-        trial: Optional[bool] = None,
-        steps: Optional[int] = None,
-        lookup: _Lookup = _LOCATOR_CALL,
-    ) -> None:
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        delay = _normalize_action_delay(delay, method=method)
-        button = _normalize_action_button(button, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        forced = bool(force)
-        if forced:
-            self._wait_for_forced_visible_pointer_action(
-                "dblclick",
-                method=method,
-                timeout=timeout,
-                action_position=position,
-                lookup=lookup,
-            )
-        else:
-            self._wait_for_single(
-                "dblclick",
-                state="actionable",
-                timeout=timeout,
-                check_stable=not bool(trial),
-                action_position=position,
-                lookup=lookup,
-            )
-        if trial and not forced:
-            return
-        if forced or any(value is not None for value in (modifiers, position, delay, button, steps)):
-            self._mouse_dblclick(
-                timeout=timeout,
-                modifiers=modifiers,
-                position=position,
-                delay=delay,
-                button=button,
-                steps=steps,
-                lookup=lookup,
-            )
-            self._page._slow_mo()
-            return
-        self._mouse_dblclick(
-            timeout=timeout,
-            modifiers=None,
-            position=None,
-            delay=None,
-            button=None,
-            steps=None,
-            lookup=lookup,
-        )
-        self._page._slow_mo()
-
-    def _mouse_point(self, *, position: Optional[dict[str, Any]], timeout: Optional[float], lookup: _Lookup = _LOCATOR_CALL) -> tuple[float, float]:
-        box = self._bounding_box(timeout=timeout, lookup=lookup)
-        if box is None:
-            raise Error("No element matches locator")
-        if position is None:
-            x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
-        else:
-            x, y = box["x"] + float(position.get("x", 0)), box["y"] + float(position.get("y", 0))
-        return x, y
-
-    def _mouse_point_from_target_state(
-        self,
-        info: dict[str, Any],
-        *,
-        position: Optional[dict[str, Any]],
-        timeout: Optional[float],
-    ) -> Optional[tuple[float, float]]:
-        rect = info.get("rect")
-        if not isinstance(rect, dict):
-            return None
-        try:
-            x = float(rect["x"])
-            y = float(rect["y"])
-            width = float(rect["width"])
-            height = float(rect["height"])
-        except (KeyError, TypeError, ValueError):
-            return None
-        if width <= 0 or height <= 0:
-            return None
-        if position is None:
-            point_x, point_y = x + width / 2, y + height / 2
-        else:
-            point_x, point_y = x + float(position.get("x", 0)), y + float(position.get("y", 0))
-        offset_x, offset_y = self._frame_viewport_offset(timeout=timeout)
-        return point_x + offset_x, point_y + offset_y
-
-    def _frame_viewport_offset(self, *, timeout: Optional[float]) -> tuple[float, float]:
-        owners = self._owner_frame()._locator_path
-        offset_x = 0.0
-        offset_y = 0.0
-        for i, selector in enumerate(owners):
-            owner = Locator(self._page._frame_from_path(owners[:i]), selector)
-            owner_offset = owner._eval(
-                """
-if (!el) return null;
-const rect = el.getBoundingClientRect();
-const style = el.ownerDocument.defaultView.getComputedStyle(el);
-return {
-  x: rect.x + el.clientLeft + parseFloat(style.paddingLeft),
-  y: rect.y + el.clientTop + parseFloat(style.paddingTop)
-};
-""",
-                timeout,
-                lookup=_COLLECTION_CALL,
-            )
-            if not isinstance(owner_offset, dict):
-                return offset_x, offset_y
-            try:
-                offset_x += float(owner_offset.get("x") or 0)
-                offset_y += float(owner_offset.get("y") or 0)
-            except (TypeError, ValueError):
-                return offset_x, offset_y
-        return offset_x, offset_y
-
-    def _with_mouse_modifiers(self, modifiers: Optional[Iterable[str]], action: Callable[[], None]) -> None:
-        pending = []
-        for modifier in modifiers or []:
-            normalized = self._page.keyboard._normalize_modifier(str(modifier))
-            if normalized is None:
-                raise Error(f"unsupported mouse modifier: {modifier}")
-            if normalized not in self._page.keyboard._modifiers:
-                pending.append(normalized)
-        if not pending:
-            action()
-            return
-        # Modifier-down is the first input in this sequence. Keep modifier-up
-        # and the pointer sequence inside the same cancellation boundary.
-        _call_action(self._dispatch_with_mouse_modifiers, pending, action)
-
-    def _dispatch_with_mouse_modifiers(self, modifiers: Iterable[str], action: Callable[[], None]) -> None:
-        pressed: list[str] = []
-        existing = set(self._page.keyboard._modifiers)
-        try:
-            for modifier in modifiers or []:
-                normalized = self._page.keyboard._normalize_modifier(str(modifier))
-                if normalized is None:
-                    raise Error(f"unsupported mouse modifier: {modifier}")
-                if normalized not in existing and normalized not in self._page.keyboard._modifiers:
-                    self._page.keyboard.down(normalized)
-                    pressed.append(normalized)
-            action()
-        finally:
-            for modifier in reversed(pressed):
-                if modifier in self._page.keyboard._modifiers:
-                    self._page.keyboard.up(modifier)
-
-    def _mouse_click(
-        self,
-        *,
-        timeout: Optional[float],
-        modifiers: Optional[Iterable[str]],
-        position: Optional[dict[str, Any]],
-        delay: Optional[float],
-        button: Optional[str],
-        click_count: Optional[int],
-        steps: Optional[int],
-        lookup: _Lookup = _LOCATOR_CALL,
-    ) -> None:
-        x, y = self._mouse_point(position=position, timeout=timeout, lookup=lookup)
-        self._mouse_click_at_point(
-            x,
-            y,
-            timeout=timeout,
-            modifiers=modifiers,
-            delay=delay,
-            button=button,
-            click_count=click_count,
-            steps=steps,
-            position=position,
-            lookup=lookup,
-        )
-
-    def _mouse_click_at_point(
-        self,
-        x: float,
-        y: float,
-        *,
-        timeout: Optional[float],
-        modifiers: Optional[Iterable[str]],
-        delay: Optional[float],
-        button: Optional[str],
-        click_count: Optional[int],
-        steps: Optional[int],
-        position: Optional[dict[str, Any]] = None,
-        lookup: _Lookup = _LOCATOR_CALL,
-        kind: str = "click",
-    ) -> None:
-        mouse = self._page.mouse
-        target_x, target_y = mouse._normalize_point("Locator.click", x, y)
-        normalized_button = mouse._normalize_button(button or "left", method="Locator.click")
-        normalized_click_count = mouse._normalize_click_count(click_count, method="Locator.click")
-        normalized_delay = mouse._normalize_delay(delay, method="Locator.click")
-        step_count = 1 if steps is None else max(
-            _normalize_integer_option(steps, method="Mouse.move", name="steps"),
-            1,
-        )
-        initial_buttons = mouse._buttons
-        button_mask = mouse._button_mask(normalized_button)
-
-        def dispatch() -> None:
-            self._dispatch_locator_pointer_action(
-                kind,
-                target_x,
-                target_y,
-                position=position,
-                timeout=timeout,
-                steps=step_count,
-                button=normalized_button,
-                button_mask=button_mask,
-                click_count=normalized_click_count,
-                delay_ms=normalized_delay,
-                initial_buttons=initial_buttons,
-                lookup=lookup,
-            )
-
-        self._with_mouse_modifiers(modifiers, dispatch)
-        mouse._x = target_x
-        mouse._y = target_y
-        if normalized_click_count > 0:
-            mouse._buttons &= ~button_mask
-
-    def _dispatch_locator_pointer_action(
-        self,
-        kind: str,
-        target_x: float,
-        target_y: float,
         *,
         position: Optional[dict[str, Any]],
         timeout: Optional[float],
         steps: int = 1,
-        button: str = "none",
-        button_mask: int = 0,
-        click_count: int = 0,
-        delay_ms: Optional[float] = None,
-        initial_buttons: Optional[int] = None,
         target: Optional["Locator"] = None,
         target_position: Optional[dict[str, Any]] = None,
         lookup: _Lookup = _LOCATOR_CALL,
     ) -> None:
-        mouse = self._page.mouse
-        action: dict[str, Any] = {
-            "kind": kind,
-            "startX": mouse._x,
-            "startY": mouse._y,
-            "targetX": target_x,
-            "targetY": target_y,
-            "steps": max(1, int(steps)),
-            "button": button,
-            "buttonMask": button_mask,
-            "clickCount": click_count,
-            "delayMs": delay_ms or 0.0,
-            "initialButtons": mouse._buttons if initial_buttons is None else initial_buttons,
-            "modifiers": self._page.keyboard._modifiers_mask(),
-        }
+        action: dict[str, Any] = {"steps": max(1, int(steps))}
         if position is not None:
             action["position"] = {"x": float(position.get("x", 0)), "y": float(position.get("y", 0))}
         if target is not None:
@@ -21417,38 +20833,12 @@ return {
                     "y": float(target_position.get("y", 0)),
                 }
         _call(
-            self._page._core.dispatch_locator_pointer_action,
+            self._page._core.dispatch_drag,
             self._selector, lookup.strict,
             json.dumps(action),
             self._page._default_timeout if timeout is None else timeout,
             **_action_cancel_kwargs(),
             **self._frame_args(),
-        )
-
-    def _mouse_dblclick(
-        self,
-        *,
-        timeout: Optional[float],
-        modifiers: Optional[Iterable[str]],
-        position: Optional[dict[str, Any]],
-        delay: Optional[float],
-        button: Optional[str],
-        steps: Optional[int],
-        lookup: _Lookup = _LOCATOR_CALL,
-    ) -> None:
-        x, y = self._mouse_point(position=position, timeout=timeout, lookup=lookup)
-        self._mouse_click_at_point(
-            x,
-            y,
-            timeout=timeout,
-            modifiers=modifiers,
-            delay=delay,
-            button=button,
-            click_count=2,
-            kind="dblclick",
-            steps=steps,
-            position=position,
-            lookup=lookup,
         )
 
     def _try_fast_simple_label_count(self, *, timeout: Optional[float]) -> Any:
@@ -21484,11 +20874,6 @@ return {
         method = lookup.method or _locator_method_for_action(action)
         self._check_selector_input(method)
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
-        on_poll = (
-            self._page._run_locator_handlers_for_remaining
-            if getattr(self._page, "_locator_handlers", None)
-            else None
-        )
         _call_with_method_prefix(
             method,
             self._page._core.locator_fill_actionable,
@@ -21497,7 +20882,7 @@ return {
             bool(force),
             action,
             timeout_ms,
-            on_poll,
+            self._page._run_locator_handlers_for_remaining,
             **_action_cancel_kwargs(),
             **self._frame_args(),
         )
@@ -21633,67 +21018,10 @@ return {
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
+        steps: Optional[int] = None,
     ) -> None:
-        self._hover_impl(
-            "Locator.hover",
-            modifiers=modifiers,
-            position=position,
-            timeout=timeout,
-            no_wait_after=no_wait_after,
-            force=force,
-            trial=trial,
-        )
-
-    def _hover_impl(
-        self,
-        method: str,
-        *,
-        modifiers: Optional[Iterable[str]] = None,
-        position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
-        no_wait_after: Optional[bool] = None,
-        force: Optional[bool] = None,
-        trial: Optional[bool] = None,
-        lookup: _Lookup = _LOCATOR_CALL,
-    ) -> None:
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        forced = bool(force)
-        if forced:
-            self._wait_for_forced_visible_pointer_action(
-                "hover",
-                method=method,
-                timeout=timeout,
-                action_position=position,
-                lookup=lookup,
-            )
-        else:
-            self._wait_for_single(
-                "hover",
-                state="actionable",
-                timeout=timeout,
-                action_position=position,
-                lookup=lookup,
-            )
-        if trial and not forced:
-            return
-        x, y = self._mouse_point(position=position, timeout=timeout, lookup=lookup)
-        self._with_mouse_modifiers(
-            modifiers,
-            lambda: self._dispatch_locator_pointer_action(
-                "hover",
-                x,
-                y,
-                position=position,
-                timeout=timeout,
-                lookup=lookup,
-            ),
-        )
-        self._page.mouse._x = x
-        self._page.mouse._y = y
-        self._page._slow_mo()
+        _PointerCall(self, "Locator.hover", locals()).run()
 
     def tap(
         self,
@@ -21704,68 +21032,9 @@ return {
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        self._tap_impl(
-            "Locator.tap",
-            modifiers=modifiers,
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            require_has_touch=True,
-        )
-
-    def _tap_impl(
-        self,
-        method: str,
-        *,
-        modifiers: Optional[Iterable[str]] = None,
-        position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
-        force: Optional[bool] = None,
-        no_wait_after: Optional[bool] = None,
-        trial: Optional[bool] = None,
-        require_has_touch: bool = True,
-        lookup: _Lookup = _LOCATOR_CALL,
-    ) -> None:
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        if require_has_touch:
-            self._page._ensure_touch_enabled(method)
-        forced = bool(force)
-        if forced:
-            self._wait_for_forced_visible_pointer_action(
-                "tap",
-                method=method,
-                timeout=timeout,
-                action_position=position,
-                lookup=lookup,
-            )
-        else:
-            self._wait_for_single(
-                "tap",
-                state="actionable",
-                timeout=timeout,
-                check_stable=not bool(trial),
-                action_position=position,
-                lookup=lookup,
-            )
-        if trial and not forced:
-            return
-        self._with_mouse_modifiers(
-            modifiers,
-            lambda: self._dispatch_locator_pointer_action(
-                "tap",
-                *self._mouse_point(position=position, timeout=timeout, lookup=lookup),
-                position=position,
-                timeout=timeout,
-                lookup=lookup,
-            ),
-        )
-        self._page._slow_mo()
+        _PointerCall(self, "Locator.tap", locals()).run()
 
     def drag_to(
         self,
@@ -21849,12 +21118,7 @@ return {
             )
         if trial:
             return
-        source_x, source_y = self._mouse_point(position=source_position, timeout=timeout, lookup=lookup)
-        target_x, target_y = target._mouse_point(position=target_position, timeout=timeout, lookup=lookup)
-        self._dispatch_locator_pointer_action(
-            "drag",
-            source_x,
-            source_y,
+        self._dispatch_drag(
             position=source_position,
             timeout=timeout,
             steps=max(1, int(steps or 1)),
@@ -21862,9 +21126,6 @@ return {
             target_position=target_position,
             lookup=lookup,
         )
-        self._page.mouse._x = target_x
-        self._page.mouse._y = target_y
-        self._page.mouse._buttons = 0
         self._page._slow_mo()
 
     def focus(self, *, timeout: Optional[float] = None) -> None:
@@ -21965,44 +21226,6 @@ return true;
             raise Error(f"{method}: Error: Not a checkbox or radio button")
         return state
 
-    @staticmethod
-    def _checked_state_from_target_state(method: str, info: dict[str, Any]) -> dict[str, Any]:
-        if not bool(info.get("checked_valid")):
-            raise Error(f"{method}: Error: Not a checkbox or radio button")
-        return {
-            "valid": True,
-            "checked": bool(info.get("checked")),
-            "indeterminate": bool(info.get("indeterminate")),
-            "native_input": bool(info.get("native_input")),
-            "native_radio": bool(info.get("native_radio")),
-        }
-
-    def _check_mouse_click_from_target_state(
-        self,
-        info: dict[str, Any],
-        action: str,
-        *,
-        position: Optional[dict[str, Any]],
-        timeout: Optional[float],
-        lookup: _Lookup = _LOCATOR_CALL,
-    ) -> None:
-        point = self._mouse_point_from_target_state(info, position=position, timeout=timeout)
-        if point is None:
-            point = self._mouse_point(position=position, timeout=timeout, lookup=lookup)
-        self._mouse_click_at_point(
-            point[0],
-            point[1],
-            timeout=timeout,
-            modifiers=None,
-            delay=None,
-            button=None,
-            click_count=None,
-            steps=None,
-            position=position,
-            kind=action,
-            lookup=lookup,
-        )
-
     def check(
         self,
         *,
@@ -22011,60 +21234,9 @@ return true;
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        self._check_impl(
-            "Locator.check",
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-        )
-
-    def _check_impl(
-        self,
-        method: str,
-        *,
-        position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
-        force: Optional[bool] = None,
-        no_wait_after: Optional[bool] = None,
-        trial: Optional[bool] = None,
-        lookup: _Lookup = _LOCATOR_CALL,
-    ) -> None:
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        forced = bool(force)
-        target_info = self._wait_for_single(
-            "check",
-            state="attached" if forced else "actionable",
-            timeout=timeout,
-            check_stable=not bool(trial) and not forced,
-            action_position=position,
-            lookup=lookup,
-        )
-        state = self._checked_state_from_target_state(method, target_info)
-        if forced:
-            if bool(state.get("checked")):
-                return
-            if not bool(target_info.get("visible")):
-                raise Error(f"{method}: Element is not visible")
-            if trial:
-                return
-            self._check_mouse_click_from_target_state(target_info, "check", position=position, timeout=timeout, lookup=lookup)
-            if not bool(self._checked_state_now(method, timeout=timeout, lookup=lookup).get("checked")):
-                raise Error(f"{method}: Clicking the checkbox did not change its state")
-            self._page._slow_mo()
-            return
-        if trial:
-            return
-        if bool(state.get("checked")):
-            return
-        self._check_mouse_click_from_target_state(target_info, "check", position=position, timeout=timeout, lookup=lookup)
-        if not bool(self._checked_state_now(method, timeout=timeout, lookup=lookup).get("checked")):
-            raise Error(f"{method}: Clicking the checkbox did not change its state")
-        self._page._slow_mo()
+        _PointerCall(self, "Locator.check", locals()).run()
 
     def uncheck(
         self,
@@ -22074,63 +21246,9 @@ return true;
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        self._uncheck_impl(
-            "Locator.uncheck",
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-        )
-
-    def _uncheck_impl(
-        self,
-        method: str,
-        *,
-        position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
-        force: Optional[bool] = None,
-        no_wait_after: Optional[bool] = None,
-        trial: Optional[bool] = None,
-        lookup: _Lookup = _LOCATOR_CALL,
-    ) -> None:
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        forced = bool(force)
-        target_info = self._wait_for_single(
-            "uncheck",
-            state="attached" if forced else "actionable",
-            timeout=timeout,
-            check_stable=not bool(trial) and not forced,
-            action_position=position,
-            lookup=lookup,
-        )
-        state = self._checked_state_from_target_state(method, target_info)
-        if not bool(state.get("checked")):
-            return
-        if bool(state.get("native_radio")):
-            raise Error(
-                f"{method}: Cannot uncheck radio button. "
-                "Radio buttons can only be unchecked by selecting another radio button in the same group."
-            )
-        if forced:
-            if not bool(target_info.get("visible")):
-                raise Error(f"{method}: Element is not visible")
-            if trial:
-                return
-            self._check_mouse_click_from_target_state(target_info, "uncheck", position=position, timeout=timeout, lookup=lookup)
-            if bool(self._checked_state_now(method, timeout=timeout, lookup=lookup).get("checked")):
-                raise Error(f"{method}: Clicking the checkbox did not change its state")
-            self._page._slow_mo()
-            return
-        if trial:
-            return
-        self._check_mouse_click_from_target_state(target_info, "uncheck", position=position, timeout=timeout, lookup=lookup)
-        if bool(self._checked_state_now(method, timeout=timeout, lookup=lookup).get("checked")):
-            raise Error(f"{method}: Clicking the checkbox did not change its state")
-        self._page._slow_mo()
+        _PointerCall(self, "Locator.uncheck", locals()).run()
 
     def set_checked(
         self,
@@ -22141,36 +21259,9 @@ return true;
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        self._set_checked_impl(
-            "Locator.set_checked",
-            checked,
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-        )
-
-    def _set_checked_impl(
-        self,
-        method: str,
-        checked: bool,
-        *,
-        position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
-        force: Optional[bool] = None,
-        no_wait_after: Optional[bool] = None,
-        trial: Optional[bool] = None,
-        lookup: _Lookup = _LOCATOR_CALL,
-    ) -> None:
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        if checked:
-            self._check_impl(method, position=position, timeout=timeout, force=force, no_wait_after=no_wait_after, trial=trial, lookup=lookup)
-        else:
-            self._uncheck_impl(method, position=position, timeout=timeout, force=force, no_wait_after=no_wait_after, trial=trial, lookup=lookup)
+        _PointerCall(self, "Locator.set_checked", locals()).run()
 
     def select_option(
         self,
@@ -22610,7 +21701,7 @@ return { ok: false };
         return {key: float(rect[key]) for key in ("x", "y", "width", "height")}
 
     def scroll_into_view_if_needed(self, *, timeout: Optional[float] = None) -> None:
-        self._wait_for_single("scroll into view", state="scrollable", timeout=timeout)
+        _PointerCall(self, "Locator.scroll_into_view_if_needed", locals()).run()
 
     def select_text(self, *, force: Optional[bool] = None, timeout: Optional[float] = None) -> None:
         self._wait_for_single("select text", state="attached" if force else "visible", timeout=timeout)
@@ -22865,32 +21956,9 @@ class ElementHandle(_EventEmitter):
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
         steps: Optional[int] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "ElementHandle.click"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        delay = _normalize_action_delay(delay, method=method)
-        button = _normalize_action_button(button, method=method)
-        click_count = _normalize_action_click_count(click_count, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        no_wait_after = _normalize_action_boolean(no_wait_after, method=method, name="no_wait_after")
-        timeout = self._timeout_for_method(timeout, "ElementHandle.click")
-        locator = self._live_locator("click")
-        assert locator is not None
-        locator._click_impl(
-            "ElementHandle.click",
-            modifiers=modifiers,
-            position=position,
-            delay=delay,
-            button=button,
-            click_count=click_count,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            steps=steps,
-        )
+        _PointerCall(self, "ElementHandle.click", locals()).run()
 
     def dblclick(
         self,
@@ -22904,29 +21972,9 @@ class ElementHandle(_EventEmitter):
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
         steps: Optional[int] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "ElementHandle.dblclick"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        delay = _normalize_action_delay(delay, method=method)
-        button = _normalize_action_button(button, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        timeout = self._timeout_for_method(timeout, method)
-        locator = self._live_locator("dblclick")
-        assert locator is not None
-        locator._dblclick_impl(
-            "ElementHandle.dblclick",
-            modifiers=modifiers,
-            position=position,
-            delay=delay,
-            button=button,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            steps=steps,
-        )
+        _PointerCall(self, "ElementHandle.dblclick", locals()).run()
 
     def fill(
         self,
@@ -22981,24 +22029,10 @@ class ElementHandle(_EventEmitter):
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
+        steps: Optional[int] = None,
     ) -> None:
-        method = "ElementHandle.hover"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        timeout = self._timeout_for_method(timeout, method)
-        locator = self._live_locator("hover")
-        assert locator is not None
-        locator._hover_impl(
-            "ElementHandle.hover",
-            modifiers=modifiers,
-            position=position,
-            timeout=timeout,
-            no_wait_after=no_wait_after,
-            force=force,
-            trial=trial,
-        )
+        _PointerCall(self, "ElementHandle.hover", locals()).run()
 
     def tap(
         self,
@@ -23009,25 +22043,9 @@ class ElementHandle(_EventEmitter):
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "ElementHandle.tap"
-        modifiers = _normalize_action_modifiers(modifiers, method=method)
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        timeout = self._timeout_for_method(timeout, method)
-        locator = self._live_locator("tap")
-        assert locator is not None
-        locator._tap_impl(
-            "ElementHandle.tap",
-            modifiers=modifiers,
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-            require_has_touch=False,
-        )
+        _PointerCall(self, "ElementHandle.tap", locals()).run()
 
     def dispatch_event(self, type: str, event_init: Optional[dict[str, Any]] = None) -> None:
         self._ensure_not_disposed("dispatch_event")
@@ -23191,22 +22209,9 @@ class ElementHandle(_EventEmitter):
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "ElementHandle.check"
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        timeout = self._timeout_for_method(timeout, method)
-        locator = self._live_locator("check")
-        assert locator is not None
-        locator._check_impl(
-            "ElementHandle.check",
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-        )
+        _PointerCall(self, "ElementHandle.check", locals()).run()
 
     def uncheck(
         self,
@@ -23216,22 +22221,9 @@ class ElementHandle(_EventEmitter):
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "ElementHandle.uncheck"
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        timeout = self._timeout_for_method(timeout, method)
-        locator = self._live_locator("uncheck")
-        assert locator is not None
-        locator._uncheck_impl(
-            "ElementHandle.uncheck",
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-        )
+        _PointerCall(self, "ElementHandle.uncheck", locals()).run()
 
     def set_checked(
         self,
@@ -23242,23 +22234,9 @@ class ElementHandle(_EventEmitter):
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
+        scroll: Optional[Literal["none"]] = None,
     ) -> None:
-        method = "ElementHandle.set_checked"
-        position = _normalize_action_position(position, method=method)
-        force = _normalize_action_boolean(force, method=method, name="force")
-        trial = _normalize_action_boolean(trial, method=method, name="trial")
-        timeout = self._timeout_for_method(timeout, method)
-        locator = self._live_locator("set_checked")
-        assert locator is not None
-        locator._set_checked_impl(
-            "ElementHandle.set_checked",
-            checked,
-            position=position,
-            timeout=timeout,
-            force=force,
-            no_wait_after=no_wait_after,
-            trial=trial,
-        )
+        _PointerCall(self, "ElementHandle.set_checked", locals()).run()
 
     def select_option(
         self,
@@ -23367,10 +22345,7 @@ class ElementHandle(_EventEmitter):
         return None if locator is None else locator.bounding_box()
 
     def scroll_into_view_if_needed(self, *, timeout: Optional[float] = None) -> None:
-        timeout = self._timeout_for_method(timeout, "ElementHandle.scroll_into_view_if_needed")
-        locator = self._live_locator("scroll_into_view_if_needed")
-        assert locator is not None
-        locator.scroll_into_view_if_needed(timeout=timeout)
+        _PointerCall(self, "ElementHandle.scroll_into_view_if_needed", locals()).run()
 
     def select_text(self, *, force: Optional[bool] = None, timeout: Optional[float] = None) -> None:
         timeout = self._timeout_for_method(timeout, "ElementHandle.select_text")
@@ -24261,15 +23236,6 @@ class Keyboard(_EventEmitter):
 class Mouse(_EventEmitter):
     def __init__(self, page: Page):
         self._page = page
-        self._x = 0.0
-        self._y = 0.0
-        self._buttons = 0
-        self._cdp_session: Optional[CDPSession] = None
-
-    def _session(self) -> CDPSession:
-        if self._cdp_session is None or self._cdp_session._detached:
-            self._cdp_session = CDPSession(_call(self._page._core.cdp_session))
-        return self._cdp_session
 
     def move(self, x: float, y: float, *, steps: Optional[int] = None) -> None:
         target_x, target_y = self._normalize_point("Mouse.move", x, y)
@@ -24277,12 +23243,7 @@ class Mouse(_EventEmitter):
             _normalize_integer_option(steps, method="Mouse.move", name="steps"),
             1,
         )
-        start_x = self._x
-        start_y = self._y
-        for index in range(1, step_count + 1):
-            self._x = start_x + (target_x - start_x) * index / step_count
-            self._y = start_y + (target_y - start_y) * index / step_count
-            self._send("mouseMoved")
+        self._send("mouseMoved", x=target_x, y=target_y, steps=step_count)
 
     def _click(
         self,
@@ -24303,26 +23264,14 @@ class Mouse(_EventEmitter):
             _normalize_integer_option(steps, method="Mouse.move", name="steps"),
             1,
         )
-        start_x = self._x
-        start_y = self._y
-        initial_buttons = self._buttons
-        button_mask = self._button_mask(button)
-        self._x = target_x
-        self._y = target_y
-        if click_count_value > 0:
-            self._buttons &= ~button_mask
         _call(
             self._page._core.dispatch_mouse_click_sequence,
-            start_x,
-            start_y,
             target_x,
             target_y,
             step_count,
             button,
-            button_mask,
             click_count_value,
             delay_value,
-            initial_buttons,
             self._page.keyboard._modifiers_mask(),
             30_000.0,
         )
@@ -24363,93 +23312,21 @@ class Mouse(_EventEmitter):
     def down(self, *, button: Optional[str] = None, click_count: Optional[int] = None) -> None:
         button = self._normalize_button(button or "left", method="Mouse.down")
         click_count_value = self._normalize_click_count(click_count, method="Mouse.down")
-        self._buttons |= self._button_mask(button)
-        self._send("mousePressed", button=button, click_count=click_count_value)
+        self._send("mousePressed", button=button, clickCount=click_count_value)
 
     def up(self, *, button: Optional[str] = None, click_count: Optional[int] = None) -> None:
         button = self._normalize_button(button or "left", method="Mouse.up")
         click_count_value = self._normalize_click_count(click_count, method="Mouse.up")
-        self._buttons &= ~self._button_mask(button)
-        self._send("mouseReleased", button=button, click_count=click_count_value)
+        self._send("mouseReleased", button=button, clickCount=click_count_value)
 
     def wheel(self, delta_x: float, delta_y: float) -> None:
         delta_x = _normalize_float_option(delta_x, method="Mouse.wheel", name="delta_x")
         delta_y = _normalize_float_option(delta_y, method="Mouse.wheel", name="delta_y")
-        if self._x == 0 and self._y == 0:
-            self.move(1, 1)
-        self._dispatch_events([self._event_params("mouseWheel", delta_x=delta_x, delta_y=delta_y)])
+        self._send("mouseWheel", deltaX=delta_x, deltaY=delta_y)
 
-    def _send(
-        self,
-        event_type: str,
-        *,
-        button: str = "none",
-        click_count: int = 0,
-        delta_x: float = 0,
-        delta_y: float = 0,
-    ) -> None:
-        self._session().send(
-            "Input.dispatchMouseEvent",
-            self._event_params(
-                event_type,
-                button=button,
-                click_count=click_count,
-                delta_x=delta_x,
-                delta_y=delta_y,
-            ),
-        )
-
-    def _event_params(
-        self,
-        event_type: str,
-        *,
-        button: str = "none",
-        click_count: int = 0,
-        delta_x: float = 0,
-        delta_y: float = 0,
-    ) -> dict[str, Any]:
-        if event_type == "mouseWheel":
-            return {
-                "type": event_type,
-                "x": self._x,
-                "y": self._y,
-                "deltaX": delta_x,
-                "deltaY": delta_y,
-                "buttons": self._buttons,
-                "modifiers": self._page.keyboard._modifiers_mask(),
-            }
-        params: dict[str, Any] = {
-            "type": event_type,
-            "x": self._x,
-            "y": self._y,
-            "button": button,
-            "buttons": self._buttons,
-            "clickCount": click_count,
-            "modifiers": self._page.keyboard._modifiers_mask(),
-        }
-        if event_type == "mouseWheel":
-            params["deltaX"] = delta_x
-            params["deltaY"] = delta_y
-        return params
-
-    def _set_event_delay(self, event: dict[str, Any], delay: Optional[float]) -> None:
-        if delay is None:
-            return
-        normalized = max(delay, 0.0)
-        if normalized:
-            event["__delayAfterMs"] = normalized
-
-    def _dispatch_events(self, events: list[dict[str, Any]]) -> None:
-        if not events:
-            return
-        _call(self._page._core.dispatch_mouse_events, json.dumps(events), 30_000.0)
-
-    def _sleep_for_delay(self, delay: Any) -> None:
-        if delay is None:
-            return
-        seconds = max(delay, 0.0) / 1000.0
-        if seconds:
-            _sleep(seconds)
+    def _send(self, event_type: str, **params: Any) -> None:
+        params.update(type=event_type, modifiers=self._page.keyboard._modifiers_mask())
+        _call(self._page._core.dispatch_mouse_events, json.dumps([params]), 30_000.0)
 
     def _normalize_point(self, method: str, x: Any, y: Any) -> tuple[float, float]:
         return (
@@ -24472,15 +23349,6 @@ class Mouse(_EventEmitter):
         if value not in {"left", "right", "middle"}:
             raise Error(f"{method}: button: expected one of (left|right|middle)")
         return value
-
-    def _button_mask(self, button: str) -> int:
-        return {
-            "left": 1,
-            "right": 2,
-            "middle": 4,
-            "back": 8,
-            "forward": 16,
-        }.get(button, 0)
 
 
 class Touchscreen(_EventEmitter):

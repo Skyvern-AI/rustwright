@@ -52,6 +52,9 @@ pub(super) struct PageDocuments {
     pub(crate) history: VecDeque<Handle>,
     retired: Vec<Handle>,
     requested: bool,
+    requested_at: u64,
+    last_dialog_opened: u64,
+    pub auto_dialog_open: bool,
     initialized: bool,
     pub first_document: bool,
     pub popup: bool,
@@ -100,6 +103,9 @@ struct FrameDocument {
     // The tree or a lifecycle event can identify a loader before frameNavigated.
     navigation_confirmed: bool,
     pending: Option<Arc<Document>>,
+    pending_since: u64,
+    child_requested_at: Option<u64>,
+    last_navigation_start: u64,
     committing: Option<Arc<Document>>,
     pending_source_ended: bool,
     pending_init: Option<String>,
@@ -543,6 +549,14 @@ impl Documents {
             page.defer_network_wake = true;
             page.network(seq, method, event, source, Instant::now(), hop);
             page.defer_network_wake = false;
+            if method == "Network.requestWillBeSent" && event["params"]["type"] == "Document" {
+                if let Some(frame) = page.frames.get_mut(string(&event["params"], "frameId")) {
+                    if frame.pending.is_some() && frame.pending_since == seq {
+                        frame.child_requested_at = None;
+                        frame.last_navigation_start = seq + 1;
+                    }
+                }
+            }
             return Some(page.changed.clone());
         }
         None
@@ -593,6 +607,34 @@ impl PageDocuments {
             ));
         }
         Ok(())
+    }
+
+    pub fn navigation_pending_since(&self, id: &str, cursor: u64) -> bool {
+        let Some(frame) = self.frames.get(id) else {
+            return false;
+        };
+        let requested = if id == self.main_frame {
+            self.requested.then_some(self.requested_at)
+        } else {
+            frame.child_requested_at
+        };
+        requested.is_some_and(|seq| seq >= cursor)
+            || (frame.pending.is_some() && frame.pending_since >= cursor)
+    }
+
+    pub fn evaluation_stalled(&self, frame: &str, root: &str, cursor: u64) -> bool {
+        // A dialog can close or a navigation can fail before the woken reader runs.
+        let stalled = |id: &str| {
+            self.navigation_pending_since(id, 0)
+                || self
+                    .frames
+                    .get(id)
+                    .is_some_and(|f| f.last_navigation_start > cursor)
+        };
+        self.auto_dialog_open
+            || self.last_dialog_opened > cursor
+            || stalled(frame)
+            || (root != frame && stalled(root))
     }
 
     pub fn frame_url(&self, id: &str) -> Option<&String> {
@@ -672,8 +714,7 @@ impl PageDocuments {
         true
     }
 
-    // Child and sibling attachments leave the documents on this path untouched.
-    #[cfg(any(feature = "python", test))]
+    // Sibling frames can change while the selected document and its owners stay live.
     pub(super) fn pin_documents(
         &self,
         frame: &str,
@@ -697,6 +738,35 @@ impl PageDocuments {
                 })
             })
         })
+    }
+
+    // Return the number of owner elements between the target and its CDP session root.
+    pub(super) fn pointer_frame_depth(
+        &self,
+        frame: &str,
+        fixed: Option<(&str, usize)>,
+    ) -> RwResult<usize> {
+        let mut id = frame;
+        let mut depth = 0;
+        let mut local = 0;
+        loop {
+            let node = self.frames.get(id).ok_or(RwError::FrameOwnershipChanged)?;
+            if let Some((expected, hops)) = fixed {
+                if depth == hops && id != expected {
+                    return Err(RwError::FrameDetached);
+                }
+            }
+            let Some(parent) = &node.parent else { break };
+            if local == depth && self.owns(parent, &node.owner) {
+                local += 1;
+            }
+            id = parent;
+            depth += 1;
+        }
+        if fixed.is_some_and(|(_, hops)| hops > depth) {
+            return Err(RwError::FrameDetached);
+        }
+        Ok(local)
     }
 
     pub fn detached(&self, id: &str) -> bool {
@@ -867,6 +937,7 @@ impl PageDocuments {
     fn reset(&mut self, id: &str, loader: &str, cursor: u64, opened: bool, now: Instant) {
         let f = self.frames.get_mut(id).unwrap();
         f.navigation_confirmed = false;
+        f.child_requested_at = None;
         // B can commit after C has already become pending. Both remain live.
         let matches_pending = f.pending.as_ref().is_some_and(|doc| doc.loader == loader);
         let previous = f.committing.take();
@@ -1067,6 +1138,15 @@ impl PageDocuments {
         changed || committed
     }
 
+    fn clear_requested(&mut self, id: &str) -> bool {
+        if id == self.main_frame {
+            std::mem::take(&mut self.requested)
+        } else {
+            let frame = self.frames.get_mut(id).unwrap();
+            frame.child_requested_at.take().is_some()
+        }
+    }
+
     fn apply(
         &mut self,
         seq: u64,
@@ -1076,6 +1156,11 @@ impl PageDocuments {
         session: &str,
         now: Instant,
     ) {
+        if method == "Page.javascriptDialogOpening" {
+            self.last_dialog_opened = seq + 1;
+            self.changed.notify_waiters();
+            return;
+        }
         let frame = &p["frame"];
         let id = p["frameId"]
             .as_str()
@@ -1125,14 +1210,20 @@ impl PageDocuments {
         self.advance(now);
         let changed = match method {
             "Page.lifecycleEvent" => self.lifecycle(id, p, seq + 1, now),
-            "Page.frameRequestedNavigation"
-                if id == self.main_frame && p["disposition"] == "currentTab" =>
-            {
-                self.requested = true;
+            "Page.frameRequestedNavigation" if p["disposition"] == "currentTab" => {
+                let frame = self.frames.get_mut(id).unwrap();
+                frame.last_navigation_start = seq + 1;
+                if id == self.main_frame {
+                    self.requested = true;
+                    self.requested_at = seq;
+                } else {
+                    frame.child_requested_at = Some(seq);
+                }
+                self.changed.notify_waiters();
                 return;
             }
             "Page.javascriptDialogClosed" => {
-                if std::mem::take(&mut self.requested) && p["result"] == false {
+                if self.clear_requested(id) && p["result"] == false {
                     let message = "navigation cancelled by beforeunload dialog".into();
                     self.publish(
                         id,
@@ -1147,6 +1238,9 @@ impl PageDocuments {
                 return;
             }
             "Page.domContentEventFired" | "Page.loadEventFired" | "Page.frameStoppedLoading" => {
+                if method == "Page.frameStoppedLoading" && self.clear_requested(id) {
+                    self.changed.notify_waiters();
+                }
                 if method != "Page.frameStoppedLoading" && id != self.main_frame {
                     return;
                 }
@@ -1174,9 +1268,7 @@ impl PageDocuments {
                 changed || first
             }
             "Page.navigatedWithinDocument" => {
-                if id == self.main_frame {
-                    self.requested = false;
-                }
+                self.clear_requested(id);
                 let frame = self.frames.get_mut(id).unwrap();
                 frame.changed_at = seq + 1;
                 frame.set_url(string(p, "url").into());
@@ -1192,8 +1284,8 @@ impl PageDocuments {
                 let kind = p["type"].as_str().unwrap_or(method);
                 let changed = self.evidence(id, &loader, Some(frame), seq + 1, kind, now);
                 self.frames.get_mut(id).unwrap().changed_at = seq + 1;
+                self.clear_requested(id);
                 if id == self.main_frame {
-                    self.requested = false;
                     self.crashed = false;
                 }
                 changed
@@ -1475,6 +1567,53 @@ mod tests {
         let unchanged = p.pin_documents("nested", "s").unwrap();
         p.seed("sibling", Some("main"), "e");
         assert!(unchanged(&p));
+        emit(
+            &mut p,
+            "Page.frameRequestedNavigation",
+            json!({"frameId":"child","disposition":"currentTab"}),
+            Instant::now(),
+        );
+        assert!(p.evaluation_stalled("child", "main", 2));
+        assert!(p.evaluation_stalled("nested", "child", 2));
+        assert!(!p.evaluation_stalled("nested", "main", 2));
+        emit(
+            &mut p,
+            "Page.frameStoppedLoading",
+            json!({"frameId":"child"}),
+            Instant::now(),
+        );
+        assert!(!p.evaluation_stalled("child", "main", 2));
+        assert!(p.evaluation_stalled("child", "main", 1));
+        assert_eq!(
+            p.pointer_frame_depth("nested", Some(("child", 1))).unwrap(),
+            2
+        );
+        assert!(matches!(
+            p.pointer_frame_depth("nested", Some(("other", 1))),
+            Err(RwError::FrameDetached)
+        ));
+        // Fixed-frame identity crosses sessions. Geometry stops at the local session root.
+        let ids = ["main", "one", "two", "three", "four"];
+        for split in 1..=ids.len() {
+            let mut tree = page();
+            for i in 1..ids.len() {
+                let owner = if i < split { "s" } else { "child-session" };
+                assert!(tree.frame(ids[i], Some(ids[i - 1]), owner));
+            }
+            for path in 0..=2 {
+                for steps in 0..=2 {
+                    let selector =
+                        "iframe >> internal:control=enter-frame >> ".repeat(steps) + "button";
+                    let compiled =
+                        crate::compile_selector(&selector, &vec!["iframe".into(); path]).unwrap();
+                    assert_eq!(compiled.owners.len(), steps);
+                    let fixed = Some((ids[path], compiled.owners.len()));
+                    let depth = path + steps;
+                    let local = if depth < split { depth } else { depth - split };
+                    assert_eq!(tree.pointer_frame_depth(ids[depth], fixed).unwrap(), local);
+                }
+            }
+        }
         let first = p.watch(None, false).unwrap();
         let second = p.watch(None, false).unwrap();
         let now = Instant::now();
@@ -1487,8 +1626,12 @@ mod tests {
             let req = json!({"requestId":id, "loaderId":id, "type":"Document", "frameId":frame});
             emit(&mut p, "Network.requestWillBeSent", req, now);
         }
+        assert!(unchanged(&p));
+        assert!(p.navigation_pending_since("main", 3));
+        assert!(!p.navigation_pending_since("main", 4));
         navigate(&mut p, "main", now);
         assert!(!unchanged(&p));
+        assert!(p.navigation_pending_since("main", 3));
         assert_eq!(p.frames.len(), 1);
         assert_eq!(p.requests.len(), 2);
         let frame = &p.frames["main"];
@@ -1579,6 +1722,7 @@ mod tests {
             (true, true, true),
         ] {
             let mut p = page();
+            let main = p.pin_documents("main", "s").unwrap();
             let now = Instant::now();
             emit(
                 &mut p,
@@ -1629,6 +1773,7 @@ mod tests {
                 assert!(idle(&p, "f"));
             }
             assert!(p.requests.is_empty() && idle(&p, "main"));
+            assert!(main(&p));
         }
         let mut p = page();
         p.seed("child", Some("main"), "c");

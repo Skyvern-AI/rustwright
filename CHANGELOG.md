@@ -34,6 +34,13 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Changed
 
+- Clicks, double-clicks, hovers, taps and checkbox actions use the visible
+  part of the target and account for borders and frame offsets. They check
+  which element receives input, and checkbox actions verify the change even
+  if a label's control was replaced. Pass `scroll="none"` to keep the current
+  scroll position. Timeout errors include a call log that names the blocking
+  element or the state the action waited for. Locator handlers can dismiss
+  overlays that appear while an action waits.
 - Popups send the context's extra headers on their first request and use its
   default viewport from the start. `new_page()` and popups need fewer round trips.
 - Cross-site frames now receive the page's user agent, extra headers, offline
