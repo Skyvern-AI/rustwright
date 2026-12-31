@@ -85,6 +85,8 @@ class TimeoutError extends Error {
 // reports about the wait, for example the state that still blocked an element. It goes into
 // the call log, where Playwright puts its own report.
 function timeoutError(apiName, milliseconds, detail) {
+  if (detail && detail.startsWith(`Timeout ${milliseconds}ms exceeded.\nCall log:\n`))
+    return new TimeoutError(`${apiName}: ${detail}`);
   const callLog = detail ? `\nCall log:\n  - ${detail}` : '';
   return new TimeoutError(`${apiName}: Timeout ${milliseconds}ms exceeded.${callLog}`);
 }
