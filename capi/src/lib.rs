@@ -814,6 +814,50 @@ pub unsafe extern "C" fn rw_chromium_launch(
     })
 }
 
+pub struct RwConnectCancel(rw::CancelToken);
+
+#[no_mangle]
+pub extern "C" fn rw_connect_cancel_new() -> *mut RwConnectCancel {
+    Box::into_raw(Box::new(RwConnectCancel(rw::CancelToken::new())))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rw_connect_cancel(token: *const RwConnectCancel) {
+    if let Some(token) = unsafe { token.as_ref() } {
+        token.0.cancel();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rw_connect_cancel_free(token: *mut RwConnectCancel) {
+    if !token.is_null() {
+        unsafe { drop(Box::from_raw(token)) };
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rw_chromium_connect(
+    endpoint: *const c_char,
+    options_json: *const c_char,
+    cancel: *const RwConnectCancel,
+    out_browser: *mut *mut RwBrowser,
+) -> c_int {
+    ffi_status(|| {
+        if out_browser.is_null() {
+            return Err("out_browser must not be NULL".to_string());
+        }
+        unsafe { *out_browser = ptr::null_mut() };
+        let endpoint = unsafe { required_str(endpoint, "endpoint")? };
+        let options = unsafe { optional_str(options_json, "options_json")? };
+        let options = serde_json::from_str(options.unwrap_or("{}"))
+            .map_err(|_| "Invalid connection options".to_string())?;
+        let token = unsafe { cancel.as_ref() }.map(|c| &c.0);
+        let inner = rw::rustwright_connect(endpoint, options, token).map_err(|e| e.to_string())?;
+        unsafe { *out_browser = Box::into_raw(Box::new(RwBrowser { inner })) };
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rw_chromium_connect_over_cdp(
     endpoint: *const c_char,
