@@ -152,6 +152,7 @@ struct Hop {
     promised: bool,
     extra: [Option<HeaderEvidence>; 2],
     pause: Option<Box<Pause>>,
+    route_turn: Weak<crate::delivery::Operation>,
     deadline: Option<Instant>,
     timestamp: Option<f64>,
     wall_time: Option<f64>,
@@ -200,6 +201,7 @@ impl Hop {
             promised: false,
             extra: [None, None],
             pause: None,
+            route_turn: Weak::new(),
             deadline: None,
             timestamp: p["timestamp"].as_f64(),
             wall_time: p["wallTime"].as_f64(),
@@ -593,6 +595,9 @@ impl Chain {
             if let Some(pause) = &hop.pause {
                 value["pause_id"] = json!(pause.alias);
             }
+            if index + 1 < self.hops.len() {
+                value["is_redirect"] = json!(true);
+            }
             r.headers.project(&mut value);
         }
         Some(value)
@@ -600,6 +605,23 @@ impl Chain {
 }
 
 impl Handle {
+    #[cfg(feature = "python")]
+    pub(crate) fn previous_handle(&self) -> Option<Self> {
+        let index = self.index.checked_sub(1)?;
+        Some(
+            self.chain
+                .lock()
+                .unwrap()
+                .handle(&self.chain, index, "request"),
+        )
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn route_turn(&self) -> Option<Arc<crate::delivery::Operation>> {
+        let mut chain = self.chain.lock().unwrap();
+        std::mem::take(&mut chain.hops[self.index].route_turn).upgrade()
+    }
+
     pub(crate) fn stored(&self) -> Stored {
         Stored {
             chain: Arc::downgrade(&self.chain),
@@ -748,20 +770,13 @@ impl Handle {
         )
     }
 
-    pub(crate) fn ticket(&self, page: &str, seq: u64) -> Option<Value> {
-        (&*self.page == page && self.kind.is_some())
-            .then(|| json!({"hop_id":self.id, "revision":seq}))
-    }
-
     pub(crate) fn event(&self, page: &str, seq: u64, kind: &str) -> Option<Value> {
         let chain = self.chain.lock().unwrap();
         if chain.origin.service_worker.is_some() || &*chain.origin.page != page {
             return None;
         }
         if kind == "response" {
-            if self.index + 1 < chain.hops.len()
-                || chain.hops[self.index].response.as_ref()?.timing.revision > seq
-            {
+            if chain.hops[self.index].response.as_ref()?.timing.revision > seq {
                 return None;
             }
             chain.response(self.index, seq, false)
@@ -900,6 +915,7 @@ struct Pause {
     predecessor: Option<String>,
     user: bool,
     pin: Weak<OnceLock<Handle>>,
+    joined: Option<tokio::sync::oneshot::Sender<Handle>>,
     raw: HeaderList,
     alias: u64,
     headers: HeaderList,
@@ -943,44 +959,14 @@ type Shared = Arc<Mutex<Chain>>;
 
 // Replay and the native index share one pin. Page history owns its last 100 starts.
 struct Retained {
-    chain: Shared,
+    _chain: Shared,
     page: Arc<str>,
     bytes: usize,
 }
 
 #[derive(Default)]
-pub(crate) struct Stream {
-    ended: bool,
-    drained: bool,
-    cursor: u64,
-    waiters: BTreeMap<u64, usize>,
-    oversized: BTreeMap<u64, Shared>,
-}
-
-impl Stream {
-    fn first_unread(&self) -> u64 {
-        let pump = if self.drained { u64::MAX } else { self.cursor };
-        self.waiters
-            .first_key_value()
-            .map_or(pump, |(&seq, _)| pump.min(seq))
-    }
-
-    #[cfg(any(feature = "python", test))]
-    fn release_read(&mut self) {
-        let cursor = self.first_unread();
-        while self
-            .oversized
-            .first_key_value()
-            .is_some_and(|(&seq, _)| seq < cursor)
-        {
-            self.oversized.pop_first();
-        }
-    }
-}
-
-#[derive(Default)]
 pub(crate) struct NetworkStore {
-    pub(crate) streams: HashMap<String, Stream>,
+    pub(crate) live: crate::delivery::Network,
     disconnected: bool,
     // Wire IDs can collide across sessions. Never select a chain by ID alone.
     active: HashMap<Arc<str>, Vec<(SessionKey, Shared)>>,
@@ -1006,7 +992,7 @@ impl NetworkStore {
             .retained
             .remove(&chain.last_pin)
             .unwrap_or_else(|| Retained {
-                chain: shared.clone(),
+                _chain: shared.clone(),
                 page: chain.origin.page.clone(),
                 bytes: 0,
             });
@@ -1017,7 +1003,7 @@ impl NetworkStore {
         self.retained.insert(chain.last_pin, pin);
     }
 
-    pub(crate) fn reserve_receipt(&mut self, seq: u64, bytes: usize, oldest: u64) {
+    pub(crate) fn reserve_receipt(&mut self, seq: u64, bytes: usize) {
         // A chain that cannot fit beside its own receipt must not evict the log.
         if self.retained_bytes + bytes <= crate::CDP_EVENT_LOG_MAX_BYTES {
             return;
@@ -1032,24 +1018,6 @@ impl NetworkStore {
         }
         let pin = self.retained.remove(&key).unwrap();
         self.retained_bytes -= pin.bytes;
-        if let Some(stream) = self.streams.get_mut(&*pin.page) {
-            // Live transfers already have an owner. Late ExtraInfo may be
-            // what puts a completed transfer over the limit.
-            let chain = pin.chain.lock().unwrap();
-            if !chain.hidden {
-                if let Some(end) = chain.hops.last().and_then(|hop| hop.terminal_seq) {
-                    if end >= oldest && end >= stream.first_unread() {
-                        stream.oversized.insert(end, pin.chain.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn evict(&mut self, session: &str, seq: u64) {
-        if let Some(stream) = self.streams.get_mut(session) {
-            stream.oversized.remove(&seq);
-        }
     }
 
     pub(crate) fn trim(&mut self, oldest: u64, room: usize) {
@@ -1061,40 +1029,7 @@ impl NetworkStore {
         }
     }
 
-    #[cfg(any(feature = "python", test))]
-    pub(crate) fn acknowledge(&mut self, session: &str, cursor: u64, drained: bool) {
-        let Some(stream) = self.streams.get_mut(session) else {
-            return;
-        };
-        stream.cursor = cursor;
-        stream.drained |= drained;
-        stream.release_read();
-        if stream.drained && stream.ended {
-            self.release_page(session);
-        }
-    }
-
-    #[cfg(any(feature = "python", test))]
-    pub(crate) fn waiter(&mut self, session: &str, old: Option<u64>, new: Option<u64>) {
-        let Some(stream) = self.streams.get_mut(session) else {
-            return;
-        };
-        if let Some(seq) = old {
-            if let Some(count) = stream.waiters.get_mut(&seq) {
-                *count -= 1;
-                if *count == 0 {
-                    stream.waiters.remove(&seq);
-                }
-            }
-        }
-        if let Some(seq) = new {
-            *stream.waiters.entry(seq).or_default() += 1;
-        }
-        stream.release_read();
-    }
-
     pub(crate) fn release_page(&mut self, session: &str) {
-        self.streams.remove(session);
         self.retained.retain(|_, pin| {
             if &*pin.page != session {
                 return true;
@@ -1107,6 +1042,20 @@ impl NetworkStore {
     #[cfg(any(feature = "python", test))]
     pub(crate) fn handle(&self, id: u64) -> Option<Handle> {
         self.by_id.get(&id)?.pin()
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn join_route(
+        &mut self,
+        alias: u64,
+    ) -> Option<(Instant, tokio::sync::oneshot::Receiver<Handle>)> {
+        let early = self.early.get_mut(&alias)?;
+        let Input::Pause(pause) = &mut early.input else {
+            return None;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pause.joined = Some(tx);
+        Some((early.expires, rx))
     }
 
     #[cfg(any(feature = "python", test))]
@@ -1338,19 +1287,21 @@ impl NetworkStore {
         let failed = chain.handle(&handle.chain, handle.index, "requestfailed");
         failed.kind?;
         self.account(seq, &mut chain, &handle.chain);
+        self.live
+            .publish(&failed.page, "requestfailed", seq, || failed.clone());
         Some(failed)
     }
 
     pub(crate) fn close(&mut self, seq: u64, session: &str) {
-        if let Some(stream) = self.streams.get_mut(session) {
-            stream.ended = true;
-            if stream.drained {
-                self.release_page(session);
-            }
-        }
+        self.close_with_reason(seq, session, "page");
+    }
+
+    pub(crate) fn close_with_reason(&mut self, seq: u64, session: &str, reason: &'static str) {
         self.retired.retain(|key, _| &*key.id != session);
         self.routes.remove(session);
+        self.live.close(session, reason);
         self.finish_open(seq, Some(session));
+        self.release_page(session);
     }
 
     pub(crate) fn finish_open(&mut self, seq: u64, session: Option<&str>) {
@@ -1438,6 +1389,7 @@ impl NetworkStore {
                     predecessor: text(&p["redirectedRequestId"]),
                     user: false,
                     pin: Weak::new(),
+                    joined: None,
                     alias: seq + 1,
                     raw: HeaderList::from_event(event, "request"),
                     headers: HeaderList::provisional_pause(event),
@@ -1549,8 +1501,21 @@ impl NetworkStore {
                 {
                     return None;
                 }
+                let new_response = previous.response.is_none();
                 chain.respond(seq, event, true);
                 chain.hops.last_mut().unwrap().finish(seq, None, event);
+                if !chain.hidden && chain.origin.service_worker.is_none() {
+                    let index = chain.hops.len() - 1;
+                    if new_response && chain.hops[index].response.as_ref()?.status.is_some() {
+                        self.live.publish(&chain.origin.page, "response", seq, || {
+                            chain.handle(&shared, index, "response")
+                        });
+                    }
+                    self.live
+                        .publish(&chain.origin.page, "requestfinished", seq, || {
+                            chain.handle(&shared, index, "requestfinished")
+                        });
+                }
             } else if redirect && p["redirectHasExtraInfo"] == true {
                 chain.slots.push(None);
             }
@@ -1597,7 +1562,12 @@ impl NetworkStore {
                             let _ = pin.set(handle.clone());
                         }
                     }
-                    let e = self.early.remove(&id).unwrap();
+                    let mut e = self.early.remove(&id).unwrap();
+                    if let Input::Pause(pause) = &mut e.input {
+                        if let Some(joined) = pause.joined.take() {
+                            let _ = joined.send(handle.clone());
+                        }
+                    }
                     self.early_bytes -= e.bytes;
                     if let Some(alias) = chain.evidence(seq, e.input) {
                         self.by_id.insert(alias, handle.stored());
@@ -1669,7 +1639,22 @@ impl NetworkStore {
             self.remove(wire, &shared);
         }
         self.account(seq, &mut chain, &shared);
-        publish.map(|kind| chain.handle(&shared, chain.hops.len() - 1, kind))
+        let kind = publish?;
+        let handle = chain.handle(&shared, chain.hops.len() - 1, kind);
+        if handle.kind.is_some()
+            && (kind != "response" || chain.hops.last()?.response.as_ref()?.status.is_some())
+        {
+            if self
+                .live
+                .publish(&handle.page, kind, seq, || handle.clone())
+                && kind == "request"
+                && self.routes.contains(&*handle.page)
+            {
+                // Only a matching application route waits for the request's dispatch.
+                chain.hops[handle.index].route_turn = self.live.route_turn();
+            }
+        }
+        Some(handle)
     }
 }
 
@@ -2020,11 +2005,10 @@ mod tests {
         let mut probe = NetworkStore::default();
         probe.apply(0, &large, &new, true);
         let room = crate::CDP_EVENT_LOG_MAX_BYTES - probe.retained_bytes;
-        log.network.streams.entry("s".into()).or_default();
-        log.network.waiter("s", None, Some(seq));
         large["params"]["request"]["postData"] = json!("x".repeat(room - 1));
         log.push(large.clone());
         assert!(log.oldest_seq() <= seq);
+        let live = log.network_at(seq + 1).unwrap();
         log.push(json!({"sessionId":"s","method":"Network.responseReceived","params":{"requestId":"large","response":{"status":200}}}));
         log.push(json!({"sessionId":"s","method":"Network.loadingFinished","params":{"requestId":"large"}}));
         assert!(log.oldest_seq() <= seq);
@@ -2033,7 +2017,6 @@ mod tests {
             log.network_at(seq + 3).unwrap().kind,
             Some("requestfinished")
         );
-        log.network.acknowledge("s", seq + 4, false);
         for n in 0..100 {
             log.push(
                 json!({"sessionId":"s","method":"Network.requestWillBeSent","params":{
@@ -2041,38 +2024,32 @@ mod tests {
             );
         }
         assert_eq!(log.network_at(seq + 2).unwrap().kind, Some("response"));
-        log.network.waiter("s", Some(seq), None);
+        drop(live);
         assert!(log.network_at(seq + 2).is_none());
 
         large["params"]["request"]["postData"] =
             json!("x".repeat(crate::CDP_EVENT_LOG_MAX_BYTES + 1));
         log.push(large);
         log.push(json!({"sessionId":"s","method":"Network.loadingFinished","params":{"requestId":"large"}}));
-        assert_eq!(log.network.streams["s"].oversized.len(), 1);
+        assert!(!log.network.retained.contains_key(&log.cursor()));
         for _ in 0..crate::CDP_EVENT_LOG_LIMIT {
             log.push(json!({"sessionId":"other","method":"Page.loadEventFired"}));
         }
-        assert!(log.network.streams["s"].oversized.is_empty());
         log.network.release_page("s");
         assert_eq!(log.network.retained_bytes, 0);
         assert!(pin.native(0, 0).completed);
-        for ack_first in [true, false] {
+        for poisoned in [true, false] {
             let mut store = NetworkStore::default();
-            store.streams.entry("s".into()).or_default();
             let open = store.apply(0, &start, &new, true).unwrap();
-            if ack_first {
+            if poisoned {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _chain = open.chain.lock().unwrap();
                     panic!("simulate a failure while updating the request");
                 }));
                 assert!(result.is_err());
-                store.acknowledge("s", 1, true);
             }
             store.close(1, "s");
             assert!(crate::lock_unpoisoned(&open.chain).hops[0].terminal());
-            if !ack_first {
-                store.acknowledge("s", 1, true);
-            }
             assert_eq!(store.retained_bytes, 0);
         }
 

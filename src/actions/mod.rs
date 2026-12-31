@@ -7,7 +7,6 @@ mod probe;
 mod runner;
 
 pub(super) use dispatch::InputState;
-#[cfg(any(feature = "python", test))]
 pub(super) use probe::PREVIEW;
 pub(super) use runner::run;
 
@@ -50,7 +49,6 @@ pub(super) struct ActionPlan {
     name: &'static str,
     options: Options,
     timeout: Duration,
-    pub(super) on_poll: Option<ActionPollHook>,
 }
 
 impl ActionPlan {
@@ -100,7 +98,6 @@ impl ActionPlan {
             name,
             options,
             timeout,
-            on_poll: None,
         })
     }
 

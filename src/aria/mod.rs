@@ -18,9 +18,9 @@ pub(crate) use template::Template;
 
 use super::{
     compile_selector, ensure_not_cancelled, evaluate_locator_resolution, locator_template,
-    named_strict_error, resolve_locator_action_session, run_locator_wait_with_backoff,
-    ActionPollHook, CancelToken, EvaluationExpression, EvaluationKind, OperationDeadline,
-    PageInner, RustwrightPage, RwError, RwResult,
+    named_strict_error, resolve_locator_action_session, run_locator_wait_with_backoff, CancelToken,
+    EvaluationExpression, EvaluationKind, OperationDeadline, PageInner, RustwrightPage, RwError,
+    RwResult,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,60 +63,6 @@ impl Limits<'_> {
     }
 }
 
-pub(super) enum Poll {
-    Sync(ActionPollHook),
-    #[cfg(feature = "python")]
-    Async(pyo3::Py<pyo3::types::PyAny>),
-}
-
-#[cfg(feature = "python")]
-#[pyo3::pyclass]
-struct Resume(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<RwResult<()>>>>);
-
-#[cfg(feature = "python")]
-#[pyo3::pymethods]
-impl Resume {
-    #[pyo3(signature = (error=None))]
-    fn __call__(&self, error: Option<String>) {
-        if let Some(tx) = self.0.lock().unwrap().take() {
-            let _ = tx.send(match error {
-                Some(s) => Err(RwError::Message(s)),
-                None => Ok(()),
-            });
-        }
-    }
-}
-
-impl Poll {
-    async fn run(&self, deadline: OperationDeadline, cancel: Option<&CancelToken>) -> RwResult<()> {
-        ensure_not_cancelled(cancel)?;
-        match self {
-            Self::Sync(callback) => {
-                let callback = Arc::clone(callback);
-                let token = cancel.cloned();
-                tokio::task::spawn_blocking(move || {
-                    ensure_not_cancelled(token.as_ref())?;
-                    callback(deadline.remaining()?)
-                })
-                .await
-                .map_err(|e| RwError::Message(e.to_string()))?
-            }
-            #[cfg(feature = "python")]
-            Self::Async(callback) => {
-                use pyo3::prelude::*;
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let ms = deadline.remaining()?.as_secs_f64() * 1000.0;
-                Python::attach(|py| {
-                    let resume = Py::new(py, Resume(std::sync::Mutex::new(Some(tx))))?;
-                    callback.call1(py, (ms, resume)).map(|_| ())
-                })
-                .map_err(|e| RwError::Message(e.to_string()))?;
-                rx.await.map_err(|_| RwError::Cancelled)?
-            }
-        }
-    }
-}
-
 impl RustwrightPage {
     /// Capture the document, or one strict locator in the specified frame path.
     /// JSON is returned as a string so bindings can decode it without a depth-limited Rust DOM.
@@ -129,7 +75,7 @@ impl RustwrightPage {
     ) -> RwResult<String> {
         self.inner
             .browser
-            .block_on_raw(self.capture_aria(selector, frame, options, json, None, None))
+            .block_on_raw(self.capture_aria(selector, frame, options, json, None))
     }
 
     pub(super) async fn capture_aria(
@@ -138,7 +84,6 @@ impl RustwrightPage {
         frame: &[String],
         options: AriaSnapshotOptions,
         json: bool,
-        hook: Option<Poll>,
         cancel: Option<&CancelToken>,
     ) -> RwResult<String> {
         let strict = selector.is_some();
@@ -163,14 +108,15 @@ impl RustwrightPage {
         let wait = run_locator_wait_with_backoff(
             Arc::clone(page),
             deadline,
-            |budget| read(page, locator, selector, options, budget, &hook, cancel),
+            |budget| read(page, locator, selector, options, budget, cancel),
             |error| {
                 if matches!(
                     error,
                     RwError::LocatorMissing
                         | RwError::FrameNotReady(_)
                         | RwError::AttachmentLost { .. }
-                ) || (deadline.is_none() && matches!(error, RwError::Timeout(_)))
+                ) || (deadline.is_none()
+                    && matches!(error, RwError::Timeout(_) | RwError::WaitTimeout(..)))
                     || EvaluationKind::EngineRead.can_retry(error)
                 {
                     delay = delays.next().unwrap_or(delay);
@@ -210,15 +156,13 @@ async fn read(
     selector: Option<&str>,
     options: AriaSnapshotOptions,
     deadline: OperationDeadline,
-    hook: &Option<Poll>,
     cancel: Option<&CancelToken>,
 ) -> RwResult<(String, String)> {
-    if let Some(callback) = page
-        .locator_handler_hook(hook)
-        .filter(|_| selector.is_some() && !options.ai)
-    {
-        callback.run(deadline, cancel).await?;
-        ensure_not_cancelled(cancel)?;
+    if selector.is_some() && !options.ai {
+        let mut log = crate::call_log::CallLog::default();
+        crate::checkpoint::check(page, Some(deadline), cancel, &mut log)
+            .await
+            .map_err(|e| crate::checkpoint::with_log(e, &log))?;
     }
     let resolution = resolve_locator_action_session(Arc::clone(page), locator, deadline).await?;
     let wire = observe(page, &resolution, selector, options, deadline).await?;

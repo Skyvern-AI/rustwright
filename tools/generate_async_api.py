@@ -2,7 +2,7 @@
 """Generate the mechanical async API mixins from ``sync_api.py``.
 
 The public async classes inherit these mixins. Methods with callback bridges,
-native async implementations, cancellation/close semantics, sliced waits, or
+native async implementations, cancellation/close semantics, or
 other async-specific behavior stay in ``async_api.py`` and are inventoried in
 ``HAND_METHODS`` below.
 """
@@ -126,25 +126,20 @@ HAND_ASYNC_HELPERS = (
     "_await_native",
     "_start_document_wait",
     "_await_document",
+    "_await_network",
     "_await_native_method",
     "_await_native_action",
     "_pointer_action",
     "_async_snapshot",
-    "_async_snapshot.checkpoint",
-    "_wrap_async_locator_handler.call_handler",
     "_await_cleanup_completion",
     "_single_flight_close",
     "_single_flight_close.owned_cleanup",
     "_wait_for_page_creations",
-    "_native_context_page",
-    "_finish_native_page",
-    "_run_sync_wait_sliced",
+    "_create_browser_context",
     "_run_awaitable_on_loop.runner",
     "_async_negated.alias",
     "_make_async_assertion_impl_method.method",
     "_wrap_async_event_handler.wrapper.run_awaitable_with_state.await_result",
-    "_wrap_async_event_predicate.wrapper.call_predicate.evaluate",
-    "_wrap_async_event_predicate.wrapper.call_predicate.bounded",
     "_make_async_assertion_public_method.method",
 )
 
@@ -182,19 +177,7 @@ UNWRAP_ARGUMENTS = {
 }
 
 
-# A sliced wait calls the sync method again after each slice times out. Only a
-# wait that loses nothing when it restarts may be sliced: the engine re-checks a
-# condition that it owns, such as a selector state.
-# Mutations must receive their full timeout once, because a timeout can follow
-# physical input. `wait_for_function` runs caller-supplied code that can be slow
-# or stateful, so a restart can drop its result. It is a single dispatch.
-SLICED_WAIT_METHODS = {
-    "AsyncFrame": ("wait_for_selector",),
-    "AsyncLocator": ("wait_for",),
-    "AsyncElementHandle": ("wait_for_selector", "wait_for_element_state"),
-}
-
-
+# Selector waits can run user callbacks. Restarting a wait could run them twice.
 # These methods call the sync operation once with the caller's full timeout and
 # hand it a cancellation token. They retain async timeout-message formatting.
 # The executor keeps the event loop free while the operation waits.
@@ -206,21 +189,21 @@ SINGLE_DISPATCH_METHODS = {
         "select_option", "set_input_files",
     ),
     "AsyncFrame": (
-        "wait_for_function", "set_content", "goto",
+        "wait_for_function", "wait_for_selector", "set_content", "goto",
         "fill", "type", "press", "focus",
         "select_option",
         "set_input_files", "drag_and_drop",
     ),
     "AsyncLocator": (
         "fill", "type", "press",
-        "focus", "blur", "clear",
+        "focus", "blur", "clear", "wait_for", "element_handle",
         "select_option", "set_input_files",
         "select_text", "press_sequentially",
     ),
     "AsyncElementHandle": (
         "fill", "type", "press",
         "select_option", "set_input_files",
-        "select_text",
+        "select_text", "wait_for_selector", "wait_for_element_state",
     ),
 }
 
@@ -449,9 +432,7 @@ def _delegating_call(
         keywords.append(ast.keyword(arg="_api_request", value=ast.Constant(value=True)))
     runner = "_generated_run_sync_call"
     runner_args: list[ast.expr] = [sync_method, *positional]
-    if method.name in SLICED_WAIT_METHODS.get(async_class, ()):
-        runner = "_generated_run_sync_wait_sliced"
-    elif method.name in SINGLE_DISPATCH_METHODS.get(async_class, ()):
+    if method.name in SINGLE_DISPATCH_METHODS.get(async_class, ()):
         runner = "_generated_run_sync_action"
     elif async_class in {"AsyncRequest", "AsyncResponse"} and method.name in {
         "all_headers", "header_value", "header_values", "headers_array", "response", "sizes",
@@ -464,7 +445,7 @@ def _delegating_call(
         "get_property", "get_properties", "json_value", "dispatch_event", "connect_over_cdp", "screenshot",
     }:
         runner = "_generated_run_cancellable_call"
-    if runner in {"_generated_run_sync_action", "_generated_run_sync_wait_sliced"}:
+    if runner == "_generated_run_sync_action":
         runner_args = [
             ast.Attribute(
                 value=ast.Name(id="self", ctx=ast.Load()),
@@ -757,12 +738,6 @@ async def _generated_run_sync_action(sync_owner: Any, func: Any, /, *args: Any, 
     from .async_api import _run_sync_action
 
     return await _run_sync_action(sync_owner, func, *args, **kwargs)
-
-
-async def _generated_run_sync_wait_sliced(sync_owner: Any, func: Any, /, *args: Any, **kwargs: Any) -> Any:
-    from .async_api import _run_sync_wait_sliced
-
-    return await _run_sync_wait_sliced(sync_owner, func, *args, **kwargs)
 
 
 def _generated_wrap(value: Any, fallback: Optional[str] = None) -> Any:

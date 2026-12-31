@@ -16,6 +16,7 @@ from types import TracebackType
 from typing import Any, Callable, Literal, Optional, Type, Union
 
 from . import _bind_exports, _rustwright
+from ._delivery import HandlerError, for_owner
 from .sync_api import (
     Accessibility as SyncAccessibility,
     Clock as SyncClock,
@@ -31,9 +32,7 @@ from .sync_api import (
     _WebSocketServerRoute,
     _ACTION_CANCELLATION,
     _capture_aria,
-    _selector_strict,
     _PointerCall,
-    _owner_is_closed,
     _DocumentWait,
     _NavigationContextManager,
     _TARGET_CLOSED_MESSAGE,
@@ -118,9 +117,10 @@ from .sync_api import (
     _EVENT_DISPATCH_SEQUENCE,
     _NETWORK_EVENTS,
     _PAGE_OBSERVATION_EVENTS,
-    _NETWORK_DEADLINE,
+    _NetworkWait,
+    _listen_network,
+    _network_connection,
     _abort_owned_requests,
-    _network_predicate,
     _is_ignorable_close_error,
     _validate_timeout_value,
     _to_milliseconds,
@@ -137,6 +137,7 @@ from .sync_api import (
     _normalize_string_option,
     _normalize_wait_for_selector_state,
     _options_from_explicit_kwargs,
+    _browser_context_core_options,
     _pause_call_location,
     _network_payload,
     _response_from_payload,
@@ -353,10 +354,6 @@ async def _run_cancellable_call(func: Callable[..., Any], /, *args: Any, **kwarg
         return await _run_sync_call(func, *args, **kwargs)
     except asyncio.CancelledError:
         cancellation.cancel()
-        owner = getattr(func, "__self__", None)
-        page = getattr(owner, "_page", owner)
-        if isinstance(page, SyncPage):
-            page._finish_locator_handlers(cancellation)
         raise
     finally:
         _ACTION_CANCELLATION.reset(context)
@@ -367,6 +364,8 @@ async def _await_native(awaitable: Any) -> Any:
         return await awaitable
     except (asyncio.CancelledError, OSError):
         raise
+    except HandlerError as exc:
+        raise exc.error from None
     except Exception as exc:
         raise _translate_error(exc) from None
     finally:
@@ -381,7 +380,7 @@ async def _await_native_method(method: str, awaitable: Any) -> Any:
         message = str(exc)
         if message.startswith(f"{method}:"):
             raise
-        if getattr(exc, "_rustwright_error_kind", None) == "timeout":
+        if getattr(exc, "_rustwright_error_kind", None) == "timeout" and not getattr(exc, "_rustwright_wait_log", None):
             ms = exc._rustwright_error_payload["ms"]
             raise _copy_wire_error_metadata(exc, TimeoutError(f"{method}: Timeout {ms}ms exceeded.")) from None
         error_type = TargetClosedError if isinstance(exc, TargetClosedError) else type(exc)
@@ -409,7 +408,6 @@ async def _pointer_action(owner: Any, method: str, args: dict[str, Any]) -> None
     else:
         call.begin()
     error = None
-    call.cancellation = _rustwright._RustCancelToken()
     try:
         future = _call_with_method_prefix(
             method, call.page._core.action_async, *call.arguments(), **call.extra,
@@ -419,11 +417,6 @@ async def _pointer_action(owner: Any, method: str, args: dict[str, Any]) -> None
         error = exc
         raise
     finally:
-        if error is not None:
-            if not isinstance(error, TimeoutError):
-                call.cancellation.cancel()
-            if isinstance(call.page, SyncPage):
-                call.page._finish_locator_handlers(call.cancellation)
         if tracing:
             await asyncio.shield(_run_sync_call(call.finish, error))
         else:
@@ -620,56 +613,20 @@ def _native_locator(sync_page: SyncPage, selector: str, strict: Optional[bool], 
     return _native_selector_locator(sync_page, normalized_selector, strict, method=method)
 
 
-def _native_page_options_supported(context: SyncBrowserContext) -> bool:
-    if not isinstance(context, SyncBrowserContext):
-        return False
-    unsupported_context_events = any(
-        handlers and event not in {"page", "close", "_popup_error"}
-        for event, handlers in context._event_handlers.items()
-    )
-    return bool(
-        context._core is not None
-        and not context._options
-        and not context._init_scripts
-        and not context._routes
-        and not context._har_routes
-        and not context._websocket_routes
-        and not context._bindings
-        and not context._record_har_path
-        and not context._record_video_dir
-        and not context._clock._installed
-        and not unsupported_context_events
-    )
-
-
 def _native_page_hot_path_supported(page: Any) -> bool:
     if not isinstance(page, SyncPage):
         return False
     context = page._context
-    browser = context._browser if context is not None else None
     return bool(
-        not page._owned_cdp_sessions
-        and not any(page._event_handlers.values())
+        not any(page._event_handlers.values())
         and not page._routes
         and not page._bindings
-        and not page._locator_handlers
         and not page._har_recordings
         and not page._fetch_enabled
         and not page._slow_mo_ms
         and (context is None or (not context._options and not context.tracing._recording))
-        and (browser is None or not browser._owned_cdp_sessions)
     )
 
-
-async def _native_context_page(context: SyncBrowserContext, background: Optional[bool] = None) -> SyncPage:
-    context._begin_page_creation(method="BrowserContext.new_page")
-    try:
-        background = _normalize_action_boolean(background, method="BrowserContext.new_page", name="background")
-        create = context._core.new_page_async
-        core = await _await_native(create(background=True) if background else create())
-        return await _finish_native_page(context, core)
-    finally:
-        context._finish_page_creation()
 
 async def _wait_for_page_creations(context: SyncBrowserContext) -> None:
     deadline = _sync_close_wait_deadline()
@@ -695,36 +652,6 @@ def _update_async_cleanup_complete(context: SyncBrowserContext) -> None:
     )
 
 
-async def _finish_native_page(context: SyncBrowserContext, core: Any) -> SyncPage:
-    page = SyncPage(core, context=context, _start_event_pump=False)
-    registered = False
-    try:
-        page._viewport_size = {"width": 1280, "height": 720}
-        page.set_default_timeout(context._default_timeout)
-        if context._default_navigation_timeout is not None:
-            page.set_default_navigation_timeout(context._default_navigation_timeout)
-        context._register_page(page, method="BrowserContext.new_page")
-        registered = True
-        if context._needs_popup_events():
-            await _await_cleanup_completion(_run_sync_call(context._ensure_page_popup_bridge, page))
-        core.mark_delivered()
-        _emit_event(context._event_handlers, "page", page)
-        return page
-    except BaseException:
-        if registered and page in context._pages:
-            with context._rustwright_sync_close_condition:
-                if page in context._pages:
-                    context._pages.remove(page)
-        try:
-            await _await_cleanup_completion(
-                core.close_async(_CLOSE_WAIT_FALLBACK_MS, False)
-            )
-        except Exception as exc:
-            if not _is_ignorable_close_error(_translate_error(exc)):
-                raise
-        raise
-
-
 class _AsyncWrapper:
     def __str__(self) -> str:
         return str(self._sync)
@@ -745,14 +672,29 @@ class _AsyncWrapper:
                 self._loop = asyncio.get_running_loop()
             except RuntimeError:
                 self._loop = None
+        if self._loop is not None and isinstance(sync_obj, (SyncPage, SyncBrowserContext, SyncBrowser)):
+            connection = sync_obj if isinstance(sync_obj, SyncBrowser) else _network_connection(sync_obj)
+            vars(connection).setdefault("_delivery_loop", self._loop)
 
     def on(self, event: str, f: Any) -> None:
+        if event in _NETWORK_EVENTS and isinstance(self._sync, (SyncPage, SyncBrowserContext)):
+            from ._delivery import check_loop
+            check_loop(self._loop)
+            return _listen_network(self._sync, event, f, mapper=_wrap_async)
         self._sync.on(event, _wrap_async_event_handler(self, event, f))
 
     def once(self, event: str, f: Any) -> None:
+        if event in _NETWORK_EVENTS and isinstance(self._sync, (SyncPage, SyncBrowserContext)):
+            from ._delivery import check_loop
+            check_loop(self._loop)
+            return _listen_network(self._sync, event, f, once=True, mapper=_wrap_async)
         self._sync.once(event, _wrap_async_event_handler(self, event, f))
 
     def remove_listener(self, event: str, f: Any) -> None:
+        if event in _NETWORK_EVENTS and isinstance(self._sync, (SyncPage, SyncBrowserContext)):
+            from ._delivery import check_loop
+            check_loop(self._loop)
+            return self._sync.remove_listener(event, f)
         self._sync.remove_listener(event, _forget_async_event_handler(self, event, f))
 
     def __await__(self):
@@ -876,6 +818,16 @@ async def _await_document(wait, mapper=None):
         steps.close()
 
 
+async def _await_network(wait: _NetworkWait) -> Any:
+    if not wait.is_done():
+        remaining = None if wait.deadline is None else max(0, wait.deadline - time.monotonic())
+        future = asyncio.wrap_future(wait.result)
+        future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        if not (await asyncio.wait([future], timeout=remaining))[0]:
+            wait.expire()
+    return _wrap_async(wait.result.result())
+
+
 class _AsyncEventContextManager:
     def __init__(self, sync_manager: Any, value_mapper: Any = None):
         self._sync_manager = sync_manager
@@ -883,6 +835,8 @@ class _AsyncEventContextManager:
         self._task = None
 
     async def __aenter__(self) -> "_AsyncEventContextManager":
+        if isinstance(self._sync_manager, _NetworkWait):
+            return self
         if isinstance(self._sync_manager, _NavigationContextManager):
             wait = self._sync_manager._wait = await _start_document_wait(*self._sync_manager._args)
             self._task = asyncio.create_task(_await_document(wait, self._value_mapper))
@@ -891,7 +845,13 @@ class _AsyncEventContextManager:
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
-        if self._task is None:
+        if isinstance(self._sync_manager, _NetworkWait):
+            try:
+                if exc_type is None:
+                    await _await_network(self._sync_manager)
+            finally:
+                self._sync_manager.dispose()
+        elif self._task is None:
             await _run_sync_call(self._sync_manager.__exit__, exc_type, exc, tb)
         else:
             try:
@@ -904,10 +864,14 @@ class _AsyncEventContextManager:
                 self._sync_manager._wait.watch.close()
 
     def is_done(self) -> bool:
+        if isinstance(self._sync_manager, _NetworkWait):
+            return self._sync_manager.is_done()
         return self._task is not None and self._task.done()
 
     @property
     def value(self) -> Any:
+        if isinstance(self._sync_manager, _NetworkWait) and not self.is_done():
+            return _await_network(self._sync_manager)
         if self._task is not None:
             if not self._task.done():
                 return self._task
@@ -915,9 +879,6 @@ class _AsyncEventContextManager:
         value = self._sync_manager.value
         mapped = self._value_mapper(value) if self._value_mapper else value
         return _awaitable_event_context_value(mapped)
-
-
-_ASYNC_WAIT_SLICE_MS = 50.0
 
 
 def _async_wait_default_timeout(sync_owner: Any) -> float:
@@ -971,54 +932,6 @@ async def _run_sync_action(
         if message == str(exc):
             raise
         raise _copy_wire_error_metadata(exc, TimeoutError(message)) from None
-
-
-async def _run_sync_wait_sliced(
-    sync_owner: Any,
-    wait_func: Callable[..., Any],
-    *args: Any,
-    timeout: Optional[float] = None,
-    **kwargs: Any,
-) -> Any:
-    """Run a restartable sync wait in short slices until it finishes.
-
-    Each slice calls ``wait_func`` again, so the wait must lose nothing when it
-    restarts: it re-checks a condition that the engine owns, such as a selector
-    state. A wait that runs caller-supplied code is not restartable. Use
-    ``_run_sync_action`` for it.
-    """
-    timeout = _to_milliseconds(timeout)
-    raw_timeout = _async_wait_default_timeout(sync_owner) if timeout is None else timeout
-    if isinstance(raw_timeout, bool):
-        return await _run_sync_call(wait_func, *args, timeout=timeout, **kwargs)
-    try:
-        total_timeout = float(raw_timeout)
-    except (TypeError, ValueError):
-        return await _run_sync_call(wait_func, *args, timeout=timeout, **kwargs)
-    if total_timeout <= _ASYNC_WAIT_SLICE_MS:
-        return await _run_sync_call(wait_func, *args, timeout=timeout, **kwargs)
-
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + (total_timeout / 1000)
-    last_timeout: Optional[TimeoutError] = None
-    while True:
-        remaining = (deadline - loop.time()) * 1000
-        if remaining <= 0:
-            if last_timeout is not None:
-                raise TimeoutError(_rewrite_sliced_wait_timeout_message(str(last_timeout), raw_timeout)) from None
-            raise TimeoutError(f"Timeout {_async_wait_timeout_label(raw_timeout)}ms exceeded.")
-        try:
-            return await _run_sync_call(
-                wait_func,
-                *args,
-                timeout=min(_ASYNC_WAIT_SLICE_MS, remaining),
-                **kwargs,
-            )
-        except TimeoutError as exc:
-            last_timeout = exc
-            if loop.time() >= deadline:
-                raise TimeoutError(_rewrite_sliced_wait_timeout_message(str(exc), raw_timeout)) from None
-            await asyncio.sleep(min(0.01, max(deadline - loop.time(), 0.0)))
 
 
 class AsyncClock(_AsyncClockGeneratedMixin, _AsyncWrapper):
@@ -1339,40 +1252,12 @@ def _async_handler_accepts_locator(handler: Any) -> bool:
     return False
 
 
-def _track_locator_handler(entry, pending):
-    def finished(done):
-        entry.pop("pending", None)
-        if not done.cancelled():
-            done.exception()  # The action may have stopped waiting.
+def _wrap_async_locator_handler(handler: Any, registered: Any) -> Any:
+    def wrapper(locator: Any) -> Any:
+        async_locator = registered if isinstance(registered, AsyncLocator) else _wrap_async(locator)
+        return handler(async_locator) if _async_handler_accepts_locator(handler) else handler()
 
-    entry["pending"] = pending
-    pending.add_done_callback(finished)
-    return pending
-
-
-def _wrap_async_locator_handler(handler: Any, owner: Any, registered: Any) -> Any:
-    owner_loop = getattr(owner, "_loop", None) or asyncio.get_running_loop()
-
-    async def call_handler() -> None:
-        locator = registered if isinstance(registered, AsyncLocator) else _wrap_async(registered)
-        result = handler(locator) if _async_handler_accepts_locator(handler) else handler()
-        if _should_await_callback_result(result):
-            await result
-
-    def wrapper(entry: dict[str, Any], deadline: float, cancellation: Any) -> None:
-        pending = _track_locator_handler(entry, asyncio.run_coroutine_threadsafe(call_handler(), owner_loop))
-        while not pending.done():
-            if cancellation is not None and cancellation.is_cancelled():
-                return
-            if _owner_is_closed(owner._sync) or _owner_is_closed(owner._sync._core):
-                raise TargetClosedError(owner._sync._closed_reason or _TARGET_CLOSED_MESSAGE)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            concurrent.futures.wait([pending], timeout=min(remaining, 0.01))
-        pending.result()
-
-    wrapper._aria_handler = call_handler
+    wrapper._async_locator_handler = True
     return wrapper
 
 
@@ -1384,73 +1269,22 @@ async def _async_snapshot(func, **kwargs):
     page = locator._page if locator is not None else owner
     method = ("Locator." if locator is not None else "Page.") + func.__name__
     as_json = func.__name__.endswith("_json")
-    loop = asyncio.get_running_loop()
-    pending = None
-    closed = False
     token = _rustwright._RustCancelToken()
-
-    async def checkpoint(deadline, resume):
-        if page._running_locator_handler:
-            resume()
-            return
-        page._running_locator_handler = token
-        try:
-            page._sync_locator_handler_interest()
-            for entry in list(page._locator_handlers):
-                if entry not in page._locator_handlers or entry["remaining"] == 0:
-                    continue
-                target = entry["locator"]
-                if not await _run_sync_call(target.is_visible, timeout=100.0):
-                    continue
-                if closed or time.monotonic() >= deadline:
-                    break
-                if not page._consume_locator_handler(entry):
-                    continue
-                handler = entry["handler"]
-                if "_aria_handler" in getattr(handler, "__dict__", {}):
-                    result = handler._aria_handler()
-                else:
-                    result = handler(target) if page._handler_accepts_locator(handler) else handler()
-                if inspect.isawaitable(result):
-                    await asyncio.shield(_track_locator_handler(entry, asyncio.ensure_future(result)))
-                if not entry["no_wait_after"] and not closed:
-                    await _await_native_method(method, page._core.wait_for_selector_async(
-                        target._selector, _selector_strict(page), "hidden", max(1, (deadline - time.monotonic()) * 1000),
-                    ))
-        except Exception as exc:
-            resume(str(exc))
-        else:
-            resume()
-        finally:
-            page._finish_locator_handlers(token)
-
-    def start(deadline, resume):
-        nonlocal pending
-        if not closed:
-            pending = loop.create_task(checkpoint(deadline, resume))
-
-    def schedule(ms, resume):
-        loop.call_soon_threadsafe(start, time.monotonic() + ms / 1000, resume)
-
     context = _ACTION_CANCELLATION.set(token)
     try:
-        future, ms = _capture_aria(page, locator, method, as_json=as_json, schedule=schedule, **kwargs)
+        future, ms = _capture_aria(page, locator, method, as_json=as_json, asynchronous=True, **kwargs)
     finally:
         _ACTION_CANCELLATION.reset(context)
     try:
         result = await _await_native_method(method, future)
         return json.loads(result) if as_json else result
     except TimeoutError as exc:
+        if getattr(exc, "_rustwright_wait_log", None):
+            raise
         log = locator._waiting_log() if locator is not None else ""
         raise _copy_wire_error_metadata(exc, TimeoutError(f"{_method_timeout_error(method, ms)}{log}")) from None
     finally:
-        closed = True
         token.cancel()
-        if pending is not None and not pending.done():
-            pending.cancel()
-            page._finish_locator_handlers(token)
-            # Give the callback a cancellation turn without extending the snapshot deadline.
-            await asyncio.sleep(0)
 
 
 def _wrap_async(value: Any, fallback: Any = None) -> Any:
@@ -1537,49 +1371,24 @@ def _wrap_async_binding_callback(callback: Any) -> Any:
 
 
 def _wrap_async_event_predicate(event: str, predicate: Any = None, owner: Any = None) -> Any:
+    if event in _NETWORK_EVENTS:
+        from ._delivery import check_loop
+        check_loop(owner._loop)
     if predicate is None or not callable(predicate):
         return predicate
 
-    if event == "framenavigated":
-        return lambda frame: predicate(_wrap_async(frame))
+    if event == "framenavigated" or event in _NETWORK_EVENTS:
+        return lambda value: predicate(_wrap_async(value))
     owner_loop = getattr(owner, "_loop", None)
 
     def wrapper(value: Any) -> bool:
-        def call_predicate() -> Any:
-            result = predicate(_wrap_async(value))
-            scope = _NETWORK_DEADLINE.get()
-            if not scope or not _should_await_callback_result(result):
-                return result
-
-            deadline = scope[0]
-
-            async def evaluate() -> Any:
-                with _network_predicate(deadline):
-                    return await result
-
-            async def bounded() -> Any:
-                task = asyncio.create_task(evaluate())
-                try:
-                    done, _ = await asyncio.wait([task], timeout=max(0, deadline - time.monotonic()))
-                    if not done:
-                        raise TimeoutError("Timeout exceeded while waiting for network event")
-                    return task.result()
-                finally:
-                    if not task.done():
-                        task.cancel()
-                        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
-
-            return evaluate() if deadline is None else bounded()
-
-        return bool(_run_callback_on_owner_loop(owner_loop, call_predicate))
+        return bool(_run_callback_on_owner_loop(owner_loop, lambda: predicate(_wrap_async(value))))
 
     return wrapper
 
 
 def _wrap_async_url_or_predicate(event: str, url_or_predicate: Any, owner: Any = None) -> Any:
-    if callable(url_or_predicate):
-        return _wrap_async_event_predicate(event, url_or_predicate, owner)
-    return url_or_predicate
+    return _wrap_async_event_predicate(event, url_or_predicate, owner)
 
 
 def _wrap_async_event_handler(owner: Any, event: str, handler: Any) -> Any:
@@ -1594,7 +1403,7 @@ def _wrap_async_event_handler(owner: Any, event: str, handler: Any) -> Any:
     def wrapper(*args: Any) -> None:
         sync_owner = getattr(owner, "_sync", None)
         dispatch = _EVENT_DISPATCH_SEQUENCE.get()
-        if (event in _NETWORK_EVENTS or event == "dialog") and dispatch is not None:
+        if event == "dialog" and dispatch is not None:
             # Context listeners share the page's registration and callback lifetime.
             sync_owner = dispatch[0]
         dialog_claim = _EVENT_DIALOG_CLAIM.get() if event == "dialog" else None
@@ -2344,6 +2153,32 @@ def _finish_cdp_disconnect(browser: SyncBrowser) -> asyncio.Future[None]:
     return _run_on_thread(browser._finish_cdp_disconnect, "rustwright-disconnect")
 
 
+async def _create_browser_context(browser: SyncBrowser, options: dict[str, Any], method: str) -> "AsyncBrowserContext":
+    if (
+        browser._browser_download_behavior or browser._core.single_process_fallback()
+        or options.get("storage_state") is not None or options.get("permissions")
+    ):
+        return _wrap_async(await _run_sync_call(browser._new_context_from_options, options, method=method))
+    effective = browser._context_options(options, method)
+    native = json.dumps(_browser_context_core_options(effective))
+    browser._begin_context_creation(method=method)
+    core = None
+    try:
+        core = await _await_native(browser._core.new_context_async(native))
+        context = SyncBrowserContext(core, browser=browser, options=effective)
+        browser._append_context(context, method=method)
+        return _wrap_async(context)
+    except BaseException:
+        if core is not None:
+            try:
+                await _await_cleanup_completion(core.close_async())
+            except BaseException:
+                pass
+        raise
+    finally:
+        browser._finish_context_creation()
+
+
 class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
     async def new_browser_cdp_session(self) -> "AsyncCDPSession":
         from ._delivery import check_loop
@@ -2408,50 +2243,18 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
         client_certificates: Any = None,
     ) -> "AsyncPage":
         options = _options_from_explicit_kwargs(locals())
-        if (
-            isinstance(self._sync, SyncBrowser)
-            and not options
-            and not self._sync._launch_proxy
-            and not self._sync._launch_downloads_path
-            and not self._sync._browser_download_behavior
-            and not bool(self._sync._core.single_process_fallback())
-        ):
-            self._sync._begin_context_creation(method="Browser.new_page")
-            context: Optional[SyncBrowserContext] = None
-            context_core: Any = None
-            try:
-                context_core = await _await_native(self._sync._core.new_context_async(None))
-                context = SyncBrowserContext(context_core, browser=self._sync, options={})
-                self._sync._append_context(context, method="Browser.new_page")
-            except BaseException:
-                try:
-                    if context_core is not None:
-                        await _await_cleanup_completion(context_core.close_async())
-                except BaseException:
-                    pass
-                raise
-            finally:
-                self._sync._finish_context_creation()
-            try:
-                context._begin_page_creation(method="Browser.new_page")
-            except BaseException:
-                await _run_sync_call(context.close)
-                raise
-            try:
-                page_core = await _await_native(context_core.new_page_async())
-                page = await _finish_native_page(context, page_core)
-            except BaseException:
-                context._finish_page_creation()
-                await _run_sync_call(context.close)
-                raise
-            else:
-                context._finish_page_creation()
-            context._owned_by_page = True
-            page._owns_context = True
-            page._rustwright_sync_close_default_context_cleaned = False
-            return _wrap_async(page)
-
-        return _wrap_async(await _run_sync_call(self._sync.new_page, **options))
+        if not isinstance(self._sync, SyncBrowser):
+            return _wrap_async(await _run_sync_call(self._sync.new_page, **options))
+        context = await _create_browser_context(self._sync, options, "Browser.new_page")
+        try:
+            page = await context.new_page()
+        except BaseException:
+            await context.close()
+            raise
+        context._sync._owned_by_page = True
+        page._sync._owns_context = True
+        page._sync._rustwright_sync_close_default_context_cleaned = False
+        return page
 
     async def new_context(
         self,
@@ -2495,31 +2298,9 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
         client_certificates: Any = None,
     ) -> "AsyncBrowserContext":
         options = _options_from_explicit_kwargs(locals())
-        if (
-            isinstance(self._sync, SyncBrowser)
-            and not options
-            and not self._sync._browser_download_behavior
-            and not self._sync._launch_proxy
-            and not self._sync._launch_downloads_path
-            and not bool(self._sync._core.single_process_fallback())
-        ):
-            self._sync._begin_context_creation(method="Browser.new_context")
-            context_core: Any = None
-            try:
-                context_core = await _await_native(self._sync._core.new_context_async(None))
-                context = SyncBrowserContext(context_core, browser=self._sync, options={})
-                self._sync._append_context(context, method="Browser.new_context")
-                return _wrap_async(context)
-            except BaseException:
-                try:
-                    if context_core is not None:
-                        await _await_cleanup_completion(context_core.close_async())
-                except BaseException:
-                    pass
-                raise
-            finally:
-                self._sync._finish_context_creation()
-        return _wrap_async(await _run_sync_call(self._sync.new_context, **options))
+        if not isinstance(self._sync, SyncBrowser):
+            return _wrap_async(await _run_sync_call(self._sync.new_context, **options))
+        return await _create_browser_context(self._sync, options, "Browser.new_context")
 
     async def close(self, *, reason: Optional[str] = None) -> None:
         if _async_close_is_terminal(self._sync):
@@ -2543,8 +2324,7 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
         )
 
     async def _close_native(self, normalized_reason: Optional[str]) -> None:
-        self._sync._closed_reason = normalized_reason
-        self._sync._abort_api_requests()
+        self._sync._prepare_close(normalized_reason)
         if self._sync._connected_over_cdp:
             self._sync._prepare_cdp_disconnect()
             try:
@@ -2625,10 +2405,52 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
         return _wrap_async(self._sync.debugger)
 
     async def new_page(self, *, background: Optional[bool] = None) -> "AsyncPage":
-        if _native_page_options_supported(self._sync):
-            return _wrap_async(await _native_context_page(self._sync, background))
-        options = {} if background is None else {"background": background}
-        return _wrap_async(await _run_sync_call(self._sync.new_page, **options))
+        context = self._sync
+        if not isinstance(context, SyncBrowserContext):
+            options = {} if background is None else {"background": background}
+            return _wrap_async(await _run_sync_call(context.new_page, **options))
+        method = "BrowserContext.new_page"
+        context._begin_page_creation(method=method)
+        core = page = None
+        try:
+            background = _normalize_action_boolean(background, method=method, name="background")
+            create = context._core.new_page_async
+            try:
+                core = await _await_native(create(background=True) if background else create())
+            except Error as error:
+                if str(error).startswith("Protocol error (Emulation.setDeviceMetricsOverride)"):
+                    raise Error(f"{method}: {error}") from None
+                raise
+            page = SyncPage(core, context=context, _start_event_pump=False)
+            if (context._routes or context._har_routes or context._bindings or context._websocket_routes
+                    or context._record_video_dir or context._record_har_path or context._tracing._started
+                    or context._default_context or context._service_workers_policy == "block"
+                    or context._options.get("client_certificates")
+                    or any(handlers and event not in {"page", "close", "_popup_error"}
+                           for event, handlers in context._event_handlers.items())):
+                await _await_cleanup_completion(_run_sync_call(context._prepare_page, page))
+            context._register_page(page, method=method)
+            if context._clock._installed:
+                await _await_cleanup_completion(_run_sync_call(context._clock._ensure_page, page))
+            if context._needs_popup_events():
+                await _await_cleanup_completion(_run_sync_call(context._ensure_page_popup_bridge, page))
+            result = _wrap_async(page)
+            _emit_event(context._event_handlers, "page", page)
+            core.mark_delivered()
+            return result
+        except BaseException:
+            with context._rustwright_sync_close_condition:
+                if page is not None and page in context._pages:
+                    context._pages.remove(page)
+            if core is not None:
+                try:
+                    await _await_cleanup_completion(core.close_async(_CLOSE_WAIT_FALLBACK_MS, False))
+                except Exception as exc:
+                    if not _is_ignorable_close_error(_translate_error(exc)):
+                        raise
+            raise
+        finally:
+            context._finish_page_creation()
 
     async def close(self, *, reason: Optional[str] = None) -> None:
         if _async_close_is_terminal(self._sync):
@@ -2685,6 +2507,8 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
             return
         self._sync._closed_reason = normalized_reason
         try:
+            if normalized_reason and not for_browser_close:
+                self._sync._set_page_close_reason(normalized_reason)
             self._sync.request._abort_requests(normalized_reason)
             await _wait_for_page_creations(self._sync)
             if not self._sync._rustwright_async_close_har_written:
@@ -2796,6 +2620,10 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
         )
 
     async def wait_for_event(self, event: str, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> Any:
+        if event in _NETWORK_EVENTS:
+            async with self.expect_event(event, predicate, timeout=timeout) as info:
+                pass
+            return await info.value
         value = await _run_sync_call(
             self._sync.wait_for_event,
             event,
@@ -2834,7 +2662,6 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         )
         if getattr(sync_obj, "_event_pump_thread", None) is None and self._loop is not None:
             if self._event_pump_task is None or self._event_pump_task.done():
-                sync_obj._update_network_interest()
                 self._event_pump_task = self._loop.create_task(self._event_pump())
                 sync_obj._rustwright_async_event_pump_task = self._event_pump_task
 
@@ -3157,7 +2984,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         strict: Optional[bool] = None,
     ) -> Optional["AsyncElementHandle"]:
         if not _native_page_hot_path_supported(self._sync):
-            handle = await _run_sync_wait_sliced(
+            handle = await _run_sync_action(
                 self._sync,
                 self._sync.wait_for_selector,
                 selector,
@@ -3207,31 +3034,36 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         )
         timeout_ms = _default_timeout_for_method(self._sync, timeout, method="Page.fill")
         locator, lookup = _native_selector_locator(self._sync, normalized_selector, strict, method="Page.fill")
-        cancellation = _rustwright._RustCancelToken()
-        on_poll = getattr(self._sync, "_run_locator_handlers_for_remaining", None)
-        if on_poll is not None:
-            on_poll = functools.partial(on_poll, cancellation=cancellation)
         if sync_fallback:
-            # The same token stops the worker's native fill and its wait for a handler.
-            future = _run_sync_call(
-                self._sync._core.locator_fill_actionable,
-                locator._selector, lookup.strict, normalized_value, bool(force),
-                "fill", timeout_ms, on_poll, cancellation,
-            )
-        else:
-            future = self._sync._core.fill_actionable_async(
-                locator._selector, lookup.strict, normalized_value, timeout_ms, on_poll,
-            )
-        try:
-            await _await_native_action("Page.fill", future)
-        except BaseException as exc:
-            if not isinstance(exc, TimeoutError):
+            # Cancelling an executor Future does not stop its running sync call. Carry
+            # cancellation into Rust so the fill future—and its guard owner—is dropped.
+            cancellation = _rustwright._RustCancelToken()
+            try:
+                await _await_native_action(
+                    "Page.fill",
+                    _run_sync_call(
+                        self._sync._core.locator_fill_actionable,
+                        locator._selector, lookup.strict,
+                        normalized_value,
+                        bool(force),
+                        "fill",
+                        timeout_ms,
+                        cancellation,
+                    ),
+                )
+            except asyncio.CancelledError:
                 cancellation.cancel()
-            if isinstance(self._sync, SyncPage):
-                self._sync._finish_locator_handlers(cancellation)
-            raise
-        if sync_fallback:
+                raise
             await _run_sync_call(self._sync._slow_mo)
+            return
+        await _await_native_action(
+            "Page.fill",
+            self._sync._core.fill_actionable_async(
+                locator._selector, lookup.strict,
+                normalized_value,
+                timeout_ms,
+            ),
+        )
 
     async def inner_text(
         self,
@@ -3244,14 +3076,6 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
             return await _run_sync_call(self._sync.inner_text, selector, strict=strict, timeout=timeout)
         timeout_ms = _default_timeout_for_method(self._sync, timeout, method="Page.inner_text")
         locator, lookup = _native_locator(self._sync, selector, strict, method="Page.inner_text")
-        await _await_native_method(
-            "Page.inner_text",
-            self._sync._core.wait_for_selector_async(
-                locator._selector, lookup.strict,
-                "attached",
-                timeout_ms,
-            )
-        )
         return await _await_native_method(
             "Page.inner_text",
             self._sync._core.inner_text_async(
@@ -3327,6 +3151,10 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         )
 
     async def wait_for_event(self, event: str, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> Any:
+        if event in _NETWORK_EVENTS:
+            async with self.expect_event(event, predicate, timeout=timeout) as info:
+                pass
+            return await info.value
         if event == "framenavigated":
             match = _wrap_async_event_predicate(event, predicate, self)
             return await _await_document(_DocumentWait(self._sync, "event", None, timeout, match), _wrap_async)
@@ -3343,15 +3171,6 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
             self._sync.expect_event(event, _wrap_async_event_predicate(event, predicate, self), timeout=timeout),
             _wrap_async,
         )
-
-    def on(self, event: str, f: Any) -> None:
-        self._sync.on(event, _wrap_async_event_handler(self, event, f))
-
-    def once(self, event: str, f: Any) -> None:
-        self._sync.once(event, _wrap_async_event_handler(self, event, f))
-
-    def remove_listener(self, event: str, f: Any) -> None:
-        self._sync.remove_listener(event, _forget_async_event_handler(self, event, f))
 
     async def route(self, url: Any, handler: Any, *, times: Optional[int] = None) -> None:
         await _run_sync_call(self._sync.route, url, _remember_async_route_handler(self, url, handler), times=times)
@@ -3438,13 +3257,17 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         times: Optional[int] = None,
     ) -> None:
         sync_locator = locator._sync if isinstance(locator, AsyncLocator) else locator
-        await _run_sync_call(
-            self._sync.add_locator_handler,
-            sync_locator,
-            _wrap_async_locator_handler(handler, self, locator),
-            no_wait_after=no_wait_after,
-            times=times,
-        )
+        callback = _wrap_async_locator_handler(handler, locator)
+        if not isinstance(self._sync, SyncPage):
+            return await _run_sync_call(
+                self._sync.add_locator_handler, sync_locator, callback, no_wait_after=no_wait_after, times=times,
+            )
+        if times != 0:
+            context = self._sync._context
+            connection = getattr(context, "_browser", None) or context or self._sync
+            for_owner(connection, asyncio.get_running_loop()).listen_for_locators(self._sync._core)
+        # Publish the callable in the same loop turn as the native registration.
+        self._sync.add_locator_handler(sync_locator, callback, no_wait_after=no_wait_after, times=times)
 
     async def remove_locator_handler(self, locator: Any) -> None:
         sync_locator = locator._sync if isinstance(locator, AsyncLocator) else locator
@@ -3496,6 +3319,8 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
 
     async def _close_native(self, normalized_reason: Optional[str], unload: bool) -> None:
         self._sync._closed_reason = normalized_reason
+        if normalized_reason and hasattr(self._sync._core, "set_close_reason"):
+            self._sync._core.set_close_reason(normalized_reason)
         first_error: Optional[BaseException] = None
         native_attempted = self._sync._rustwright_sync_close_native_disposed
         try:

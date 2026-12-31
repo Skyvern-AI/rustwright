@@ -57,8 +57,6 @@ All notable user-facing changes to Rustwright are documented in this file.
   scroll position. Timeout errors include a call log that names the blocking
   element or the state the action waited for. Locator handlers can dismiss
   overlays that appear while an action waits.
-- Popups send the context's extra headers on their first request and use its
-  default viewport from the start. `new_page()` and popups need fewer round trips.
 - Cross-site frames now receive the page's user agent, extra headers, offline
   mode and media settings.
 - Cancelling an async ARIA snapshot now stops its wait. Snapshots shorten
@@ -108,10 +106,9 @@ All notable user-facing changes to Rustwright are documented in this file.
   the first URL in the chain.
 - `connect_over_cdp()` saves one browser round trip when it connects to the
   first open page. This reduces startup time on slow connections.
-- Python: In the sync API, `new_page()` saves one browser round trip when
-  there are no extra HTTP headers to set. This also applies when the async
-  API uses the sync API to create a page, for example with a custom viewport
-  or a route on the browser context.
+- New pages and popups use the context's user agent and headers on their first
+  request and apply its settings and init scripts before the first page script.
+  You can now handle a dialog that opens immediately in a popup.
 - Python: `to_be_attached()` and single-element text assertions now fail
   immediately if the locator matches several elements, even when negated.
   Narrow the locator or use `.first` if you want the first match. Checks such
@@ -127,6 +124,24 @@ All notable user-facing changes to Rustwright are documented in this file.
   that starts navigating during capture no longer causes a protocol error.
 - With `screenshots=True`, `browser.stop_tracing()` now returns a trace with
   screenshots even when you omit the output path.
+- Locator handlers now run during assertions, selector waits and element
+  screenshots. Actions and waits let pending navigation finish before running
+  handlers and check for navigation again afterward. Timeout logs show which
+  handler blocked the call. Closing the page reports the supplied reason.
+  Cancelling an action lets a running handler finish.
+- `ElementHandle.wait_for_element_state("visible")` now reports when the
+  original element leaves the DOM, even if another element takes its place.
+- Selector waits on a frame now report when the frame is removed, including
+  while a locator handler is running.
+- Context listeners now receive the first request and response of a popup.
+  Page event waits report the reason supplied when closing the page, its
+  context or its browser. A crash reports `Page crashed`.
+- Python calls such as `page.goto()` now wait for earlier network events.
+  Context listeners run before page listeners and receive the same request
+  or response. Registering a listener twice calls it twice. The next call on
+  the connection reports any listener error.
+- Timeouts from `expect_request()` and `expect_response()` now show the URL
+  or pattern in the call log.
 - Frame locators no longer time out when a frame returns to the page's site
   after visiting another site.
 - Engines registered with `selectors.register()` can now read page variables

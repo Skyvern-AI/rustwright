@@ -30,8 +30,8 @@ from urllib import parse as url_parse
 from . import _bind_exports, _rustwright
 from ._backend import BackendMarker, backend_marker
 from ._assertions import _record_soft_or_raise, assertion_error, response_error
-from ._delivery import hand_over
-from ._events import internal_context
+from ._delivery import HandlerError, hand_over, locator_dispatch
+from ._events import Emitter, internal_context
 
 _Milliseconds = Union[float, timedelta]
 
@@ -882,6 +882,8 @@ class Error(RuntimeError):
 class TimeoutError(Error):
     """Raised when a browser operation exceeds its timeout."""
 
+    _name = "TimeoutError"
+
 
 class TargetClosedError(Error):
     """Raised when an operation targets a closed page, context, or browser."""
@@ -931,6 +933,8 @@ def _annotate_wire_error(error: Error, marker_kind: str, payload: dict[str, Any]
 
 
 def _copy_wire_error_metadata(source: Error, target: Error) -> Error:
+    if log := getattr(source, "_rustwright_wait_log", None):
+        target._rustwright_wait_log = log
     kind = getattr(source, _WIRE_ERROR_KIND_ATTRIBUTE, None)
     payload = getattr(source, _WIRE_ERROR_PAYLOAD_ATTRIBUTE, None)
     if isinstance(kind, str) and isinstance(payload, dict):
@@ -1181,6 +1185,12 @@ def _translate_error(exc: Exception) -> Error:
     message = str(exc)
     wire_error = _decode_wire_error(message)
     if wire_error is not None:
+        if isinstance(wire_error, TargetClosedError) and (reason := getattr(exc, "_rustwright_close_reason", None)):
+            return _copy_wire_error_metadata(wire_error, TargetClosedError(f"{wire_error}: {reason}"))
+        if isinstance(wire_error, TimeoutError) and (log := getattr(exc, "_rustwright_wait_log", None)):
+            ms = wire_error._rustwright_error_payload["ms"]
+            wire_error = _copy_wire_error_metadata(wire_error, TimeoutError(f"Timeout {ms}ms exceeded.{log}"))
+            wire_error._rustwright_wait_log = log
         return wire_error
     if _is_target_closed_message(message):
         return TargetClosedError(message)
@@ -1215,11 +1225,26 @@ def _call_action(fn, *args, **kwargs):
         _ACTION_CANCELLATION.reset(context)
 
 
+def _internal_calls(method):
+    @functools.wraps(method)
+    def run(*args, **kwargs):
+        previous = _rustwright._internal_calls(True)
+        try:
+            return method(*args, **kwargs)
+        finally:
+            _rustwright._internal_calls(previous)
+    return run
+
+
 def _call(fn, *args, **kwargs):
     _check_action_cancelled()
     try:
         return fn(*args, **kwargs)
+    except HandlerError as exc:
+        raise exc.error from None
     except (RuntimeError, ValueError) as exc:
+        if getattr(exc, "_rustwright_listener_error", False):
+            raise
         raise _translate_error(exc) from None
 
 
@@ -1267,6 +1292,8 @@ def _call_wait_with_playwright_timeout(method: str, fn, *args, **kwargs):
         message = str(exc)
         kind = getattr(exc, _WIRE_ERROR_KIND_ATTRIBUTE, None)
         payload = getattr(exc, _WIRE_ERROR_PAYLOAD_ATTRIBUTE, None)
+        if kind == "timeout" and getattr(exc, "_rustwright_wait_log", None):
+            raise _copy_wire_error_metadata(exc, TimeoutError(f"{method}: {message}")) from None
         if kind == "timeout" and isinstance(payload, dict) and type(payload.get("ms")) is int:
             error = TimeoutError(f"{method}: Timeout {payload['ms']}ms exceeded.")
             raise _copy_wire_error_metadata(exc, error) from None
@@ -1274,7 +1301,10 @@ def _call_wait_with_playwright_timeout(method: str, fn, *args, **kwargs):
             raise
         raise TimeoutError(f"{method}: {message}") from None
     except Error as exc:
-        if method.endswith((".wait_for_selector", ".wait_for")) and not str(exc).startswith(f"{method}:"):
+        if (
+            method.endswith((".wait_for_selector", ".wait_for", ".wait_for_element_state"))
+            and not str(exc).startswith(f"{method}:")
+        ):
             raise _copy_wire_error_metadata(exc, type(exc)(f"{method}: {exc}")) from None
         raise
 
@@ -1552,9 +1582,19 @@ def _browser_proxy_bypasses(proxy: dict[str, str], parsed: url_parse.ParseResult
     return False
 
 
-def _browser_context_core_options(options: Dict[str, Any], *, method: str) -> Dict[str, Any]:
+def _browser_context_core_options(options: Dict[str, Any]) -> Dict[str, Any]:
     _normalize_service_workers_policy(options)
-    return _clean_options({"proxy": _normalize_proxy_option(options.get("proxy"), method=method)})
+    keys = (
+        "screen", "device_scale_factor", "is_mobile", "has_touch", "user_agent", "locale", "timezone_id",
+        "extra_http_headers", "http_credentials", "offline", "geolocation", "java_script_enabled",
+        "bypass_csp", "ignore_https_errors", "color_scheme", "reduced_motion", "forced_colors", "contrast",
+    )
+    native = {key: options[key] for key in keys if options.get(key) is not None}
+    if not _no_viewport(options):
+        native["viewport"] = options.get("viewport", {"width": 1280, "height": 720})
+    if options.get("proxy"):
+        native["proxy"] = options["proxy"]
+    return native
 
 
 def _normalize_service_workers_policy(options: Dict[str, Any]) -> str:
@@ -3635,14 +3675,20 @@ def _owner_is_closed(owner: Any) -> bool:
     return bool(getattr(owner, "_closed", False))
 
 
+def _event_close_error(owner: Any) -> Error:
+    if isinstance(owner, Page) or getattr(owner, "_disconnecting_over_cdp", False):
+        return Error(owner._closed_reason or _TARGET_CLOSED_MESSAGE)
+    return Error(_TARGET_CLOSED_MESSAGE)
+
+
 def _raise_if_owner_closed(owner: Any, *, use_close_reason: bool = False, method: Optional[str] = None) -> None:
     if _owner_is_closed(owner):
+        if use_close_reason and method is None:
+            raise _event_close_error(owner)
         close_reason = getattr(owner, "_closed_reason", None)
         if use_close_reason and close_reason:
             raise Error(str(close_reason))
         message = _TARGET_CLOSED_MESSAGE if method is None else f"{method}: {_TARGET_CLOSED_MESSAGE}"
-        if use_close_reason and method is None:
-            raise Error(message)
         raise TargetClosedError(message)
 
 
@@ -3658,16 +3704,17 @@ def _raise_if_owner_unavailable(
     _raise_if_owner_closed(owner, use_close_reason=use_close_reason, method=method)
 
 
-def _check_event_owner(owner: Any, timeout: Optional[_Milliseconds]) -> None:
+def _check_event_owner(owner: Any, timeout: Optional[_Milliseconds]) -> bool:
     if not isinstance(owner, (Page, BrowserContext, Browser)):
-        return
+        return True
     context = getattr(owner, "_context", owner)
     for target in (owner, context, getattr(context, "_browser", None)):
         if _owner_is_closed(target) or getattr(target, "_disconnected_emitted", False):
             limit, _ = _event_timeout_for_target(owner, timeout, method=f"{type(owner).__name__}.wait_for_event")
             if limit is None:
                 raise TargetClosedError(getattr(target, "_closed_reason", None) or _TARGET_CLOSED_MESSAGE)
-            return
+            return False
+    return True
 
 
 def _prepare_owner_event_rejection(owner: Any) -> None:
@@ -3857,7 +3904,7 @@ def _normalize_integer_option(value: Any, *, method: str, name: str) -> int:
     return int(value)
 
 
-def _capture_aria(page, locator, method, boxes, depth, mode, timeout, as_json, *, schedule=None):
+def _capture_aria(page, locator, method, boxes, depth, mode, timeout, as_json, *, asynchronous=False):
     if mode not in (None, "ai", "default"):
         raise Error(f"{method}: mode: expected one of (ai|default)")
     if depth is not None:
@@ -3867,23 +3914,19 @@ def _capture_aria(page, locator, method, boxes, depth, mode, timeout, as_json, *
     timeout_ms = _default_timeout_for_method(page, timeout, method=method)
     if locator is not None:
         locator._check_selector_input(method)
-    cancellation = _ACTION_CANCELLATION.get()
-
-    def on_poll(remaining_ms):
-        page._run_locator_handlers(time.monotonic() + remaining_ms / 1000, cancellation=cancellation)
-
     try:
         result = _call_with_method_prefix(
             method, page._core.aria_snapshot, locator._selector if locator is not None else None,
             boxes or False, depth, mode == "ai", timeout_ms, as_json,
-            schedule or on_poll,
             **(locator._frame_args() if locator is not None else {}), **_action_cancel_kwargs(),
-            asynchronous=schedule is not None,
+            asynchronous=asynchronous,
         )
     except TimeoutError as exc:
+        if getattr(exc, "_rustwright_wait_log", None):
+            raise
         log = locator._waiting_log() if locator is not None else ""
         raise _copy_wire_error_metadata(exc, TimeoutError(f"{_method_timeout_error(method, timeout_ms)}{log}")) from None
-    if schedule is not None:
+    if asynchronous:
         return result, timeout_ms
     return json.loads(result) if as_json else result
 
@@ -4476,39 +4519,6 @@ _KNOWN_PERMISSIONS = {
 }
 
 
-_CHROMIUM_PERMISSION_MAP = {
-    "geolocation": ("geolocation",),
-    "midi": ("midi",),
-    "notifications": ("notifications",),
-    "camera": ("videoCapture",),
-    "microphone": ("audioCapture",),
-    "background-sync": ("backgroundSync",),
-    "ambient-light-sensor": ("sensors",),
-    "accelerometer": ("sensors",),
-    "gyroscope": ("sensors",),
-    "magnetometer": ("sensors",),
-    "clipboard-read": ("clipboardReadWrite",),
-    "clipboard-write": ("clipboardSanitizedWrite",),
-    "payment-handler": ("paymentHandler",),
-    "midi-sysex": ("midiSysex",),
-    "storage-access": ("storageAccess",),
-    "local-fonts": ("localFonts",),
-    "local-network-access": ("localNetworkAccess", "localNetwork", "loopbackNetwork"),
-    "screen-wake-lock": ("wakeLockScreen",),
-}
-
-
-def _chromium_permission_names(permissions: list[str], *, fallback: bool = False) -> list[str]:
-    names: list[str] = []
-    for permission in permissions:
-        if fallback and permission == "local-network-access":
-            mapped = ("localNetworkAccess",)
-        else:
-            mapped = _CHROMIUM_PERMISSION_MAP[permission]
-        names.extend(mapped)
-    return names
-
-
 def _normalize_permissions_option(permissions: Any, *, method: str) -> list[str]:
     if isinstance(permissions, (str, bytes, bytearray)) or not isinstance(permissions, (list, tuple)):
         raise Error(f"{method}: permissions: expected array, got {_playwright_type_name(permissions)}")
@@ -5087,6 +5097,8 @@ class Request(_EventEmitter):
     def frame(self) -> Optional["Frame"]:
         if self._page is None:
             return None
+        if isinstance(self._page, _UnreportedNetwork) or getattr(self._page, "_preparing_network", False):
+            raise Error("Frame for this navigation request is not available, because the request was issued before the frame was created.")
         if self._frame_id:
             return self._page._frame_for_id(self._frame_id)
         frame = self._page._frame_for_request_url(self.url)
@@ -5171,8 +5183,8 @@ class Request(_EventEmitter):
         }
 
     @property
-    def existing_response(self) -> None:
-        return None
+    def existing_response(self) -> Optional["Response"]:
+        return self.response()
 
 
 @dataclass
@@ -5280,6 +5292,8 @@ class Response(_EventEmitter):
         if self._body_cache is not None:
             self._body_cache_was_populated()
             return self._body_cache
+        if getattr(self, "_redirect", False):
+            raise Error("Response body is unavailable for redirect responses")
         options = _action_cancel_kwargs()
         if one_attempt:
             options["one_attempt"] = True
@@ -5304,7 +5318,8 @@ class Response(_EventEmitter):
         return json.loads(self.text())
 
     def finished(self) -> None:
-        self.body()
+        if not getattr(self, "_redirect", False):
+            self.body()
         return None
 
     @property
@@ -6676,7 +6691,10 @@ def _request_from_payload(payload: Optional[dict[str, Any]], page: Optional["Pag
     if handle is None and page is not None and hop_id is not None:
         handle = page._core.network_handle(hop_id)
     post_data = _post_data_bytes_from_payload(payload) if handle is None else None
-    redirected_from = _request_from_payload(payload.get("redirected_from"), page)
+    previous = payload.get("redirected_from")
+    if previous is not None and handle is not None:
+        previous["_handle"] = handle.previous()
+    redirected_from = _request_from_payload(previous, page)
     request = Request(
         url=str(payload.get("url") or ""),
         method=str(payload.get("method") or ""),
@@ -6693,14 +6711,19 @@ def _request_from_payload(payload: Optional[dict[str, Any]], page: Optional["Pag
         _redirected_from=redirected_from,
         _page=page,
     )
-    if redirected_from is not None:
+    if page is not None and hop_id is not None:
+        with page._network_history_lock_for():
+            request = page._adopt_request(request)
+            if redirected_from is not None:
+                redirected_from._redirected_to = request
+    elif redirected_from is not None:
         redirected_from._redirected_to = request
     return request
 
 
 def _request_from_route_payload(payload: dict[str, Any], page: Optional["Page"] = None) -> Request:
     post_data = _post_data_bytes_from_payload(payload)
-    return Request(
+    request = Request(
         url=str(payload.get("url") or ""),
         method=str(payload.get("method") or ""),
         headers=payload.get("headers") or {},
@@ -6714,6 +6737,18 @@ def _request_from_route_payload(payload: dict[str, Any], page: Optional["Page"] 
         failure_text=None if payload.get("failure_text") is None else str(payload.get("failure_text")),
         _page=page,
     )
+    if page is not None and request._pause_id is not None and request._request_id:
+        handle = _call(page._core.route_handle, request._pause_id)
+        if handle is not None and (snapshot := handle.snapshot(None, "request")) is not None:
+            record = _request_from_payload(_network_payload((snapshot, handle)), page)
+            with page._network_history_lock_for():
+                record._pause_id = request._pause_id
+                record.headers = request.headers
+                record._headers_array_cache = request._headers_array_cache
+                record._all_headers_cache = request._all_headers_cache
+                record._post_data_buffer_cache = post_data
+            return record
+    return request
 
 
 def _response_from_payload(
@@ -6747,8 +6782,12 @@ def _response_from_payload(
         _all_headers_cache=None if handle is not None else payload.get("all_headers"),
         _headers_array_cache=[] if handle is not None else payload.get("headers_array") or [],
     )
+    response._redirect = bool(payload.get("is_redirect"))
     if request is not None:
-        request._response = response
+        with page._network_history_lock_for():
+            if request._response is not None:
+                return request._response
+            request._response = response
     return response
 
 
@@ -6984,17 +7023,297 @@ def _network_event_from_payload(page: "Page", payload: dict[str, Any], kind: str
     return event
 
 
-def _network_log_state(page: "Page", kind: str) -> dict[str, Any]:
-    if kind in {"request", "response"}:
-        return {"log_sequence": page._network_log_cursor(kind)}
-    return {}
+_network_owners = threading.RLock()
 
 
-def _network_log_values(page: "Page", state: dict[str, Any], kind: str) -> Iterable[Request | Response]:
-    sequence = state.get("log_sequence")
-    if not isinstance(sequence, int):
-        return ()
-    return page._network_log_values_since(kind, sequence)
+def _network_connection(target):
+    context = target._context if isinstance(target, Page) else target
+    return getattr(context, "_browser", None) or context or target
+
+
+def _bind_network(page):
+    context = page._context
+    if context is not None and not hasattr(context, "_network_key"):
+        context._network_key = _call(page._core.network_key)
+    if not hasattr(page, "_network_key"):
+        page._network_key = page._core.bind_network(
+            context._network_key if context is not None else 0, page._preparing_network,
+        )
+        if context is not None:
+            previous = context._network_pages.get(page._network_key)
+            if isinstance(previous, _UnreportedNetwork):
+                previous.bind(page)
+            context._network_pages[page._network_key] = page
+
+
+def _network_emitter(target):
+    from ._delivery import for_owner
+
+    with _network_owners:
+        if (emitter := getattr(target, "_network_emitter", None)) is not None:
+            return emitter
+        connection = _network_connection(target)
+        delivery = for_owner(connection, getattr(connection, "_delivery_loop", None))
+        if isinstance(target, Page):
+            _bind_network(target)
+            core = target._core
+        else:
+            core = target._cookie_context()
+            if not hasattr(target, "_network_key"):
+                target._network_key = _call(core.network_key)
+            for page in _context_pages(target):
+                _bind_network(page)
+        emitter = target._network_emitter = _NetworkEmitter(delivery, target, core)
+        return emitter
+
+
+def _listen_network(target, event, handler, once=False, mapper=None):
+    emitter = _network_emitter(target)
+    emitter.add(event, handler, once, mapper=mapper)
+    if isinstance(target, BrowserContext) and not target._closed:
+        for page in _context_pages(target):
+            target._ensure_page_popup_bridge(page)
+
+
+class _NetworkEmitter(Emitter):
+    per_event = True
+
+    def __init__(self, owner, target, core):
+        self.target = target
+        self.core = core
+        self.waits = set()
+        self.end_reason = None
+        super().__init__(owner, target._network_key, self.update, self.messages, _event_handler_positional_args)
+
+    def disconnect(self, reason=None):
+        with self.lock:
+            self.end_reason = self.end_reason or reason or "closed"
+            waits = tuple(self.waits)
+        for wait in waits:
+            wait.closed(self.end_reason)
+
+    def close(self):
+        self.disconnect()
+        with self.lock:
+            self.interest(False)
+            with self.owner.condition:
+                self.owner.objects.pop(self.key, None)
+
+    def listening(self):
+        with self.lock:
+            return bool(self.listeners)
+
+    def update(self, enabled):
+        if enabled and self.target._closed:
+            return False
+        mask = sum(1 << i for i, event in enumerate(_NETWORK_EVENTS) if event in self.listeners) if enabled else 0
+        if enabled and "_route" in self.listeners:
+            mask |= 16
+        port = self.core.network_interest(self.key, mask)
+        if enabled and port is False:
+            self.disconnect()
+        return port
+
+    def messages(self, kind, data):
+        if kind == "end":
+            self.disconnect(data)
+        else:
+            yield kind, data
+
+    def network_units(self, kind, key, context, revision, handle, audience):
+        snapshot = handle.snapshot(revision, kind)
+        if snapshot is None:
+            return
+        payload = _network_payload((snapshot, handle))
+        with _network_owners:
+            page = self.target if self.key == key else self.target._network_pages.get(key)
+            if page is None:
+                # A context can see traffic even if the popup never finishes setup.
+                page = _UnreportedNetwork(self.core, handle, self.target._default_timeout)
+                self.target._network_pages[key] = page
+            if isinstance(page, _UnreportedNetwork):
+                value = _network_event_from_payload(page, payload, kind)
+            else:
+                value = None
+        if value is None:
+            value = _network_event_from_payload(page, payload, kind)
+        destinations = (context, key)
+        if audience == "context":
+            destinations = (context,)
+        elif audience == "page":
+            destinations = (key,)
+        for destination in destinations:
+            emitter = self.owner.lookup(kind, destination)
+            if emitter is not None:
+                yield from emitter.sync_units(kind, (value, page, revision))
+
+    def _invoke(self, registration, payload):
+        value, page, revision = payload
+        context = registration.context.copy()
+        context.run(_EVENT_DISPATCH_SEQUENCE.set, (page, revision))
+        context.run(_EVENT_DISPATCH_OWNER.set, _running_asyncio_loop_and_task()[1])
+        fn = registration.original
+        if registration.mapper is not None:
+            value = registration.mapper(value)
+        result = context.run(fn, *self.trim(fn, (value,)))
+        if not inspect.isawaitable(result):
+            return False
+
+        async def run():
+            _EVENT_DISPATCH_OWNER.set(_running_asyncio_loop_and_task()[1])
+            await result
+
+        context.run(self.owner.schedule, run())
+        return True
+
+
+def _network_wait_message(kind, display, matcher):
+    message = _event_timeout_message(kind, display)
+    if kind not in ("request", "response") or not isinstance(matcher, (str, re.Pattern)):
+        return message
+    address = matcher if isinstance(matcher, str) else matcher.pattern
+    if len(address) > 50:
+        address = address[:49] + "…"
+    if isinstance(matcher, str):
+        address = f'"{address}"'
+    else:
+        flags = "".join(flag for flag, bit in (("i", re.I), ("m", re.M), ("s", re.S)) if matcher.flags & bit)
+        address = f"/{address}/{flags}"
+    return f"{message}\nCall log:\n  - waiting for {kind} {address}"
+
+
+class _NetworkWait:
+    def __init__(self, target, event, matcher, timeout, method=None):
+        method = method or f"{type(target).__name__}.wait_for_event"
+        _validate_event_matcher(event, matcher, method=method, target=target)
+        available = _check_event_owner(target, timeout)
+        self.target = target
+        self.event = event
+        self.matcher = matcher
+        self.deadline, display = _event_deadline_for_target(target, timeout, method=method)
+        self.message = _network_wait_message(event, display, matcher)
+        self.result = _api._Future()
+        self.lock = threading.Lock()
+        self.tasks = set()
+        self.handler = self.observe
+        self.emitter = None
+        if not available:
+            return
+        if getattr(target, "_crashed", False):
+            self.closed("crashed")
+            return
+        try:
+            self.emitter = _network_emitter(target)
+            with self.emitter.lock:
+                if self.emitter.end_reason is not None:
+                    self.closed(self.emitter.end_reason)
+                    return
+                self.emitter.waits.add(self)
+            _listen_network(target, event, self.handler)
+            if not self.result.done() and (self.emitter.owner.closed or not _check_event_owner(target, timeout)):
+                self.closed()
+        except TargetClosedError:
+            self.closed()
+        except BaseException:
+            self.dispose()
+            raise
+
+    def closed(self, reason=None):
+        if reason == "crashed" or getattr(self.target, "_crashed", False):
+            self.settle(error=Error("Page crashed"))
+            return
+        self.settle(error=_event_close_error(self.target))
+
+    def settle(self, value=None, error=None):
+        with self.lock:
+            if self.result.done():
+                return
+            if error is None:
+                self.result.set_result(value)
+            else:
+                self.result.set_exception(error)
+
+    def observe(self, value):
+        if self.result.done():
+            return
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            self.expire()
+            return
+        try:
+            with _network_predicate(self.deadline):
+                if callable(self.matcher):
+                    match = self.matcher(value)
+                else:
+                    match = _url_event_matches(self.target, self.matcher, value)
+            if inspect.isawaitable(match):
+                return self.check_async(match, value)
+            if match:
+                self.settle(value)
+        except BaseException as error:
+            self.settle(error=error)
+
+    async def check_async(self, match, value):
+        import asyncio
+
+        task = asyncio.current_task()
+        with self.lock:
+            if self.result.done():
+                if inspect.iscoroutine(match):
+                    match.close()
+                return
+            self.tasks.add(task)
+        try:
+            with _network_predicate(self.deadline):
+                if await match:
+                    if self.deadline is not None and time.monotonic() >= self.deadline:
+                        self.expire()
+                    else:
+                        self.settle(value)
+        except BaseException as error:
+            self.settle(error=error)
+        finally:
+            with self.lock:
+                self.tasks.discard(task)
+
+    def expire(self):
+        self.settle(error=TimeoutError(self.message))
+
+    def dispose(self):
+        if self.emitter is not None:
+            with self.emitter.lock:
+                self.emitter.waits.discard(self)
+            self.target.remove_listener(self.event, self.handler)
+        with self.lock:
+            if not self.result.done():
+                self.result.cancel()
+            tasks = tuple(self.tasks)
+        for task in tasks:
+            loop = task.get_loop()
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(task.cancel)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.value
+        finally:
+            self.dispose()
+
+    def is_done(self):
+        return self.result.done()
+
+    @property
+    def value(self):
+        if not self.result.done():
+            import concurrent.futures
+            hand_over()
+            remaining = None if self.deadline is None else max(0, self.deadline - time.monotonic())
+            if not concurrent.futures.wait([self.result], timeout=remaining).done:
+                self.expire()
+        return self.result.result()
 
 
 def _page_console_waiter(page: "Page", timeout_ms: Optional[float] = None) -> Any:
@@ -7123,8 +7442,6 @@ class _EventWaiterDescriptor:
     decode_payload: Callable[[Any], Any] = _json_event_payload
     payload_filter: Optional[Callable[[Any, Any], bool]] = None
     on_match: Optional[Callable[[Any, Any], None]] = None
-    context_state_factory: Optional[Callable[[Any], dict[str, Any]]] = None
-    buffered_values: Optional[Callable[[Any, dict[str, Any]], Iterable[Any]]] = None
     competing_waiter_factory: Optional[Callable[[Any], Any]] = None
     competing_error: Optional[str] = None
     on_competing_event: Optional[Callable[[Any], None]] = None
@@ -7141,24 +7458,7 @@ class _EventWaiterDescriptor:
     on_context_exit: Optional[Callable[[Any], None]] = None
 
 
-def _network_event_descriptor(kind: str) -> _EventWaiterDescriptor:
-    return _EventWaiterDescriptor(
-        event=kind,
-        timeout_method="Page.wait_for_event",
-        waiter_factory=lambda page: page._core.network_event_waiter(kind),
-        decode_payload=_network_payload,
-        payload_to_value=lambda page, payload: _network_event_from_payload(page, payload, kind),
-        matches=_url_event_matches,
-        context_state_factory=lambda page: _network_log_state(page, kind),
-        buffered_values=lambda page, state: _network_log_values(page, state, kind),
-    )
-
-
 _EVENT_WAITER_DESCRIPTORS: dict[str, _EventWaiterDescriptor] = {
-    "request": _network_event_descriptor("request"),
-    "response": _network_event_descriptor("response"),
-    "requestfinished": _network_event_descriptor("requestfinished"),
-    "requestfailed": _network_event_descriptor("requestfailed"),
     "console": _EventWaiterDescriptor(
         event="console",
         timeout_method="Page.wait_for_event",
@@ -7385,9 +7685,6 @@ def _create_descriptor_waiter(
             raise TimeoutError(_descriptor_timeout_message(descriptor, timeout_display)) from None
 
     if descriptor.event == "console" and target.__class__.__name__ == "Page":
-        arm_worker_auto_attach = getattr(target, "_worker_event_waiter", None)
-        if callable(arm_worker_auto_attach):
-            setup_call(lambda remaining: arm_worker_auto_attach(timeout_ms=remaining))
         return setup_call(lambda remaining: _page_console_waiter(target, remaining))
     if descriptor.event == "pageerror" and target.__class__.__name__ == "Page":
         return setup_call(lambda remaining: target._page_error_event_waiter(remaining))
@@ -7404,7 +7701,6 @@ def _wait_for_descriptor_event(
     competing_waiter: Any = None,
     reject_on_close: bool = True,
     method: Optional[str] = None,
-    state: Optional[dict[str, Any]] = None,
     deadline: Any = _UNSET,
     timeout_display: Optional[str] = None,
 ) -> Any:
@@ -7445,7 +7741,6 @@ def _wait_for_descriptor_event(
             competing_waiter=competing_waiter,
             reject_on_close=reject_on_close,
             method=method,
-            state=state,
             deadline=deadline,
             timeout_display=timeout_display,
         )
@@ -7469,7 +7764,6 @@ def _wait_for_descriptor_event_impl(
     competing_waiter: Any = None,
     reject_on_close: bool = True,
     method: Optional[str] = None,
-    state: Optional[dict[str, Any]] = None,
     deadline: Any = _UNSET,
     timeout_display: Optional[str] = None,
 ) -> Any:
@@ -7488,7 +7782,6 @@ def _wait_for_descriptor_event_impl(
             timeout,
             method=method or descriptor.timeout_method,
         )
-    event_state = state if state is not None else {}
     if waiter is None:
         waiter = _create_descriptor_waiter(target, descriptor, deadline, timeout_display)
     if descriptor.competing_waiter_factory is not None:
@@ -7507,18 +7800,9 @@ def _wait_for_descriptor_event_impl(
     def matches(candidate: Any) -> bool:
         if not descriptor.apply_predicate:
             return True
-        if kind in _NETWORK_EVENTS:
-            with _network_predicate(deadline):
-                return descriptor.matches(target, matcher, candidate)
         return descriptor.matches(target, matcher, candidate)
 
     while True:
-        if descriptor.buffered_values is not None:
-            for buffered_value in descriptor.buffered_values(target, event_state):
-                if matches(buffered_value):
-                    if descriptor.on_match is not None:
-                        descriptor.on_match(target, buffered_value)
-                    return buffered_value
         remaining = _descriptor_remaining_ms(descriptor, timeout_display, deadline)
         if native_wait:
             # A disabled Python timeout is represented by a long native wait. The
@@ -7610,7 +7894,6 @@ class _NativeEventContextManager:
         self._timeout = timeout
         self._waiter: Any = None
         self._competing_waiter: Any = None
-        self._state: dict[str, Any] = {}
         self._defer_to_local_context = False
         self._value: Any = None
         self._complete = False
@@ -7655,8 +7938,6 @@ class _NativeEventContextManager:
             if callable(acquire):
                 self._release_worker_interest = acquire()
         try:
-            if descriptor.context_state_factory is not None:
-                self._state = descriptor.context_state_factory(self._target)
             self._waiter = _create_descriptor_waiter(
                 self._target,
                 descriptor,
@@ -7702,7 +7983,6 @@ class _NativeEventContextManager:
                     timeout=self._timeout,
                     waiter=self._waiter,
                     competing_waiter=self._competing_waiter,
-                    state=self._state,
                     deadline=self._deadline,
                     timeout_display=self._timeout_display,
                 )
@@ -8055,6 +8335,8 @@ def _event_context_manager(
     prefer_native: bool = True,
     method: Optional[str] = None,
 ) -> Any:
+    if kind in _NETWORK_EVENTS:
+        return _NetworkWait(target, kind, matcher, timeout, method)
     descriptor = _event_waiter_descriptor(kind)
     _validate_event_matcher(kind, matcher, method=method or descriptor.timeout_method, target=target)
     strategy = descriptor.context_manager
@@ -8223,67 +8505,14 @@ class _LocalEventContextManager:
         self._handler: Optional[Callable[..., Any]] = None
         self._reject_popup_handler: Optional[Callable[..., Any]] = None
         self._reject_close_handler: Optional[Callable[..., Any]] = None
+        self._reject_crash_handler: Optional[Callable[..., Any]] = None
         self._close_event = "disconnected" if isinstance(target, Browser) else "close"
-        self._page_log_sequences: dict[Page, int] = {}
-        self._predicate_results: dict[int, list[tuple[Any, Any, str]]] = {}
-        self._deadline: Optional[float] = None
-        self._predicate_lock = threading.RLock()
         self._settle_lock = threading.Lock()
 
-    def _predicate_accepts(self, value: Any, *, source: str) -> bool:
+    def _predicate_accepts(self, value: Any) -> bool:
         if self._event == "dialog":
             return _dialog_event_matches(self._predicate, value)
-        if self._event not in {"request", "response"}:
-            if self._event in _NETWORK_EVENTS:
-                with _network_predicate(self._deadline):
-                    return self._predicate is None or bool(self._predicate(value))
-            return self._predicate is None or bool(self._predicate(value))
-
-        from concurrent.futures import Future, TimeoutError as FutureTimeout
-
-        # The listener and history scan share one predicate call per observation.
-        evaluate = False
-        with self._predicate_lock:
-            pending = self._predicate_results.setdefault(id(value), [])
-            for index, (other, result, origin) in enumerate(pending):
-                if other() is value and origin != source:
-                    pending.pop(index)
-                    if not pending:
-                        del self._predicate_results[id(value)]
-                    break
-            else:
-                result = Future()
-                owner, key = weakref.ref(self), id(value)
-
-                def discard(ref: Any) -> None:
-                    manager = owner()
-                    if manager is not None:
-                        with manager._predicate_lock:
-                            entries = manager._predicate_results.get(key)
-                            if entries:
-                                entries[:] = [entry for entry in entries if entry[0] is not ref]
-                                if not entries:
-                                    del manager._predicate_results[key]
-
-                pending.append((weakref.ref(value, discard), result, source))
-                evaluate = True
-        if evaluate:
-            try:
-                with _network_predicate(self._deadline):
-                    accepted = self._predicate is None or bool(self._predicate(value))
-                result.set_result(accepted)
-            except BaseException as exc:
-                result.set_exception(exc)
-        if not result.done():
-            hand_over()
-        try:
-            return result.result(None if self._deadline is None else max(0, self._deadline - time.monotonic()))
-        except BaseException as exc:
-            # Dispatch isolates listener errors. Deliver this one to the waiter.
-            if not result.done() and isinstance(exc, FutureTimeout):
-                exc = TimeoutError(_event_timeout_message(self._event, self._timeout_display))
-            self._settle(error=exc)
-            return False
+        return self._predicate is None or bool(self._predicate(value))
 
     def _settle(self, value: Any = None, *, error: Optional[BaseException] = None) -> None:
         with self._settle_lock:
@@ -8302,11 +8531,8 @@ class _LocalEventContextManager:
             raise
 
     def _register(self) -> "_LocalEventContextManager":
-        _check_event_owner(self._target, self._timeout)
-        if self._event in _NETWORK_EVENTS:
-            self._deadline, self._timeout_display = _event_deadline_for_target(
-                self._target, self._timeout, method=f"{self._target.__class__.__name__}.wait_for_event",
-            )
+        if not _check_event_owner(self._target, self._timeout):
+            return self
 
         def handler(*args: Any) -> None:
             value: Any
@@ -8316,7 +8542,7 @@ class _LocalEventContextManager:
                 value = args[0]
             else:
                 value = args
-            if not self._ready.is_set() and self._predicate_accepts(value, source="handler"):
+            if not self._ready.is_set() and self._predicate_accepts(value):
                 self._settle(value)
 
         if self._event == "dialog":
@@ -8328,65 +8554,41 @@ class _LocalEventContextManager:
 
             self._reject_popup_handler = reject_popup
             self._target.on("_popup_error", reject_popup)
-        # Keep wrappers alive across the gap between taking the cursor and installing the listener.
-        pins: list[Any] = []
-        try:
-            if self._event in {"request", "response"}:
-                for page in _context_pages(self._target):
-                    with page._network_history_lock_for():
-                        self._page_log_sequences[page] = page._network_sequence
-                        page.__dict__.setdefault("_network_registrations", {})[self] = pins
-            self._target.on(self._event, handler)
-        finally:
-            for page in self._page_log_sequences:
-                with page._network_history_lock_for():
-                    page._network_registrations.pop(self, None)
-                    self._page_log_sequences[page] = page._network_sequence
-        for candidate in pins:
-            if self._ready.is_set():
-                break
-            if self._predicate_accepts(candidate, source="fallback"):
-                self._settle(candidate)
+        self._target.on(self._event, handler)
         if self._event != self._close_event and hasattr(self._target, "on"):
             def reject_on_close(*_: Any) -> None:
-                reason = self._target._closed_reason if getattr(self._target, "_disconnecting_over_cdp", False) else None
-                self._settle(error=Error(reason or _TARGET_CLOSED_MESSAGE))
+                self._settle(error=_event_close_error(self._target))
 
             self._reject_close_handler = reject_on_close
             self._target.on(self._close_event, reject_on_close)
+        if isinstance(self._target, Page) and self._event != "crash":
+            def reject_on_crash(*_: Any) -> None:
+                self._settle(error=Error("Page crashed"))
+
+            self._reject_crash_handler = reject_on_crash
+            self._target.on("crash", reject_on_crash)
+            if self._target._crashed:
+                reject_on_crash()
         if not self._ready.is_set():
-            _check_event_owner(self._target, self._timeout)
+            try:
+                available = _check_event_owner(self._target, self._timeout)
+            except TargetClosedError:
+                available = False
+            if not available and self._reject_close_handler is not None:
+                self._reject_close_handler()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         try:
             if exc_type is None:
-                if self._event in _NETWORK_EVENTS:
-                    deadline, timeout_display = self._deadline, self._timeout_display
-                else:
-                    deadline, timeout_display = _event_deadline_for_target(
-                        self._target, self._timeout, method=f"{self._target.__class__.__name__}.wait_for_event",
-                    )
-                while not self._ready.is_set():
-                    fallback = self._fallback_context_network_event()
-                    if fallback is not None:
-                        self._settle(fallback)
-                        break
-                    if deadline is None:
-                        step = 0.05 if self._page_log_sequences else None
-                    else:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        step = min(0.05, remaining) if self._page_log_sequences else remaining
-                    hand_over()
-                    self._ready.wait(step)
+                deadline, timeout_display = _event_deadline_for_target(
+                    self._target, self._timeout, method=f"{self._target.__class__.__name__}.wait_for_event",
+                )
                 if not self._ready.is_set():
-                    fallback = self._fallback_context_network_event()
-                    if fallback is not None:
-                        self._settle(fallback)
-                    else:
-                        self._settle(error=TimeoutError(_event_timeout_message(self._event, timeout_display)))
+                    hand_over()
+                    self._ready.wait(None if deadline is None else max(0, deadline - time.monotonic()))
+                if not self._ready.is_set():
+                    self._settle(error=TimeoutError(_event_timeout_message(self._event, timeout_display)))
                 if self._error is not None:
                     raise self._error
         finally:
@@ -8399,21 +8601,9 @@ class _LocalEventContextManager:
             if self._reject_close_handler is not None:
                 self._target.remove_listener(self._close_event, self._reject_close_handler)
                 self._reject_close_handler = None
-            with self._predicate_lock:
-                self._predicate_results.clear()
-
-    def _fallback_context_network_event(self) -> Any:
-        if self._event not in {"request", "response"}:
-            return None
-        for page, sequence in list(self._page_log_sequences.items()):
-            events, next_sequence = page._network_log_snapshot_since(self._event, sequence)
-            self._page_log_sequences[page] = next_sequence
-            for event in events:
-                if self._ready.is_set():
-                    return None
-                if self._predicate_accepts(event, source="fallback"):
-                    return event
-        return None
+            if self._reject_crash_handler is not None:
+                self._target.remove_listener("crash", self._reject_crash_handler)
+                self._reject_crash_handler = None
 
     @property
     def value(self) -> Any:
@@ -8574,6 +8764,7 @@ class Route(_EventEmitter):
         self._fallback_requested = False
         self._handler_action_taken = False
 
+    @_internal_calls
     def _continue_after_fallback(self) -> None:
         self._handler_action_taken = False
         url = self._fallback_options.get("url")
@@ -9789,14 +9980,18 @@ class BrowserType(_EventEmitter):
         # context. An empty `user_data_dir` does not change that.
         launch_options["persistent"] = True
         browser_launch_options["persistent"] = True
+        launch_options["context_options"] = _browser_context_core_options(context_options)
+        if launch_options.get("proxy"):
+            launch_options["context_options"]["proxy"] = launch_options["proxy"]
         browser = self._launch_with_normalized_options(launch_options, browser_launch_options)
         if browser._launch_proxy is not None:
             context_options["proxy"] = browser._launch_proxy
             context_options["_proxy_from_launch"] = True
-        context = BrowserContext(None, browser=browser, owns_browser=True, options=context_options)
+        context = BrowserContext(
+            browser._core.default_context(), browser=browser, owns_browser=True, options=context_options,
+        )
         browser._contexts.append(context)
         try:
-            context._sync_context_headers()
             context._adopt_persistent_initial_pages()
         except Exception:
             context.close()
@@ -9905,6 +10100,9 @@ class Playwright(_EventEmitter):
         return copy.deepcopy(self._devices)
 
     def stop(self) -> None:
+        from ._delivery import stop_readers
+
+        stop_readers(self.chromium)
         for context in list(self.request._contexts):
             if not context._closed:
                 context.dispose(reason=_TARGET_CLOSED_MESSAGE)
@@ -10358,28 +10556,7 @@ class Browser(_CDPSessionOwner):
         return self._new_page_from_options(options)
 
     def _new_page_from_options(self, options: Dict[str, Any]) -> "Page":
-        effective_options = dict(options)
-        _normalize_page_emulation_options(effective_options, method="Browser.new_page")
-        _normalize_context_environment_options(effective_options, method="Browser.new_page")
-        _normalize_extra_http_headers_options(effective_options, method="Browser.new_page")
-        _normalize_http_credentials_options(effective_options, method="Browser.new_page")
-        _normalize_client_certificates_options(
-            effective_options,
-            method="Browser.new_page",
-            allow_non_empty=True,
-        )
-        _normalize_storage_state_options(effective_options, method="Browser.new_page")
-        _normalize_permissions_options(effective_options, method="Browser.new_page")
-        _normalize_record_video_size_options(effective_options, method="Browser.new_page")
-        _normalize_record_har_options(effective_options, method="Browser.new_page")
-        if "geolocation" in effective_options:
-            effective_options["geolocation"] = _normalize_geolocation_option(
-                effective_options["geolocation"],
-                method="Browser.new_page",
-            )
-        if "downloads_path" not in effective_options and "downloadsPath" not in effective_options and self._launch_downloads_path is not None:
-            effective_options["downloads_path"] = self._launch_downloads_path
-        context = self._new_context_from_options(effective_options, method="Browser.new_page")
+        context = self._new_context_from_options(options, method="Browser.new_page")
         try:
             page = context._new_page(method="Browser.new_page")
         except Exception:
@@ -10553,26 +10730,26 @@ class Browser(_CDPSessionOwner):
             self._rustwright_sync_close_error = snapshot
             self._rustwright_sync_close_condition.notify_all()
 
-    def _new_context_from_options(self, options: Dict[str, Any], *, method: str = "Browser.new_context") -> "BrowserContext":
+    def _context_options(self, options: Dict[str, Any], method: str) -> Dict[str, Any]:
         self._assert_open_for_context_creation(method=method)
         effective_options = dict(options)
-        _normalize_page_emulation_options(effective_options, method="Browser.new_context")
-        _normalize_context_environment_options(effective_options, method="Browser.new_context")
-        _normalize_extra_http_headers_options(effective_options, method="Browser.new_context")
-        _normalize_http_credentials_options(effective_options, method="Browser.new_context")
+        _normalize_page_emulation_options(effective_options, method=method)
+        _normalize_context_environment_options(effective_options, method=method)
+        _normalize_extra_http_headers_options(effective_options, method=method)
+        _normalize_http_credentials_options(effective_options, method=method)
         _normalize_client_certificates_options(
             effective_options,
             method=method,
             allow_non_empty=True,
         )
-        _normalize_storage_state_options(effective_options, method="Browser.new_context")
-        _normalize_permissions_options(effective_options, method="Browser.new_context")
-        _normalize_record_video_size_options(effective_options, method="Browser.new_context")
-        _normalize_record_har_options(effective_options, method="Browser.new_context")
+        _normalize_storage_state_options(effective_options, method=method)
+        _normalize_permissions_options(effective_options, method=method)
+        _normalize_record_video_size_options(effective_options, method=method)
+        _normalize_record_har_options(effective_options, method=method)
         if "geolocation" in effective_options:
             effective_options["geolocation"] = _normalize_geolocation_option(
                 effective_options["geolocation"],
-                method="Browser.new_context",
+                method=method,
             )
         if "proxy" in effective_options and effective_options["proxy"] is not None:
             effective_options["proxy"] = _normalize_proxy_option(effective_options["proxy"], method=method)
@@ -10581,24 +10758,25 @@ class Browser(_CDPSessionOwner):
             effective_options["_proxy_from_launch"] = True
         if "downloads_path" not in effective_options and "downloadsPath" not in effective_options and self._launch_downloads_path is not None:
             effective_options["downloads_path"] = self._launch_downloads_path
+        return effective_options
+
+    def _new_context_from_options(self, options: Dict[str, Any], *, method: str = "Browser.new_context") -> "BrowserContext":
+        effective_options = self._context_options(options, method)
         self._begin_context_creation(method=method)
         context: Optional[BrowserContext] = None
         context_core: Any = None
         registered = False
         try:
-            if bool(getattr(self._core, "single_process_fallback", lambda: False)()):
-                context = BrowserContext(
-                    None, browser=self, clear_default_context_on_close=self._temporary_profile, options=effective_options
-                )
-                self._append_context(context, method=method)
-                registered = True
-                return context
-            core_options = _browser_context_core_options(effective_options, method=method)
-            context_core = _call(
-                self._core.new_context,
-                json_module_dumps(core_options) if core_options else None,
+            native = json_module_dumps(_browser_context_core_options(effective_options))
+            fallback = bool(getattr(self._core, "single_process_fallback", lambda: False)())
+            if fallback and (self._contexts or self._rustwright_sync_close_context_creation_pending > 1):
+                raise Error(f"{method}: single-process Chromium supports only one active browser context")
+            context_core = _call(self._core.default_context if fallback else self._core.new_context, native)
+            context = BrowserContext(
+                context_core, browser=self, options=effective_options,
+                clear_default_context_on_close=fallback and self._temporary_profile,
             )
-            context = BrowserContext(context_core, browser=self, options=effective_options)
+            context._default_context = fallback
             self._append_context(context, method=method)
             registered = True
             self._apply_browser_download_behavior_to_context(context)
@@ -10628,17 +10806,23 @@ class Browser(_CDPSessionOwner):
         normalized_reason = None
         if reason is not None:
             normalized_reason = _normalize_string_option(reason, method="Browser.close", name="reason")
-        self._closed_reason = normalized_reason
         if not self._begin_browser_close():
             return
         try:
-            self._abort_api_requests()
+            self._prepare_close(normalized_reason)
             self._close_impl(normalized_reason=normalized_reason)
         except BaseException as exc:
             self._finish_browser_close_failure(exc)
             raise
         else:
             self._finish_browser_close_success()
+
+    def _prepare_close(self, reason: Optional[str]) -> None:
+        self._closed_reason = reason
+        if reason and not self._connected_over_cdp:
+            for context in list(self._contexts):
+                context._set_page_close_reason(reason)
+        self._abort_api_requests()
 
     def _close_impl(self, *, normalized_reason: Optional[str]) -> None:
         if self._connected_over_cdp:
@@ -10673,6 +10857,7 @@ class Browser(_CDPSessionOwner):
                 owner._closed_reason = self._closed_reason
                 owner._disconnecting_over_cdp = True
 
+    @_internal_calls
     def _finish_cdp_disconnect(self) -> None:
         errors: list[BaseException] = []
         _cdp_cleanup(errors, self._mark_owned_cdp_sessions_closed)
@@ -10694,7 +10879,8 @@ class Browser(_CDPSessionOwner):
         _emit_event(self._event_handlers, "disconnected")
 
     def _adopt_cdp_default_context(self, budget: Optional[tuple[Optional[float], float]]) -> None:
-        context = BrowserContext(None, browser=self, owns_browser=True, options={})
+        core = _call(self._core.default_context)
+        context = BrowserContext(core, browser=self, owns_browser=True, options={})
         default_context_id = getattr(self._core, "default_context_id", None)
         if default_context_id:
             context._persistent_browser_context_id = str(default_context_id)
@@ -10759,7 +10945,7 @@ class Browser(_CDPSessionOwner):
             self._browser_download_behavior = copy.deepcopy(params)
 
     def _apply_browser_download_behavior_to_context(self, context: "BrowserContext") -> None:
-        if not self._browser_download_behavior or context._core is None:
+        if not self._browser_download_behavior or context._default_context:
             return
         context_id = str(getattr(context._core, "context_id", "") or "")
         if not context_id:
@@ -10817,6 +11003,7 @@ class Clock(_EventEmitter):
         self._context = context
         self._installed = False
         self._install_time: Optional[int] = None
+        self._script_registered = False
         self._id = f"clock-{id(self)}"
         self._control_name = _page_internal_global("clock")
         self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
@@ -10833,13 +11020,15 @@ class Clock(_EventEmitter):
         return []
 
     def _install_script_for_future_pages(self) -> None:
-        if self._context is not None and self._script_source not in self._context._init_scripts:
+        if self._context is not None and not self._script_registered:
             self._context.add_init_script(self._script_source)
+            self._script_registered = True
 
     def _ensure_page(self, page: "Page") -> None:
         installed_names = getattr(page, "_clock_script_names", set())
         if self._control_name not in installed_names:
-            page.add_init_script(self._script_source)
+            if not self._script_registered:
+                page.add_init_script(self._script_source)
             try:
                 page.evaluate(self._script_source)
             except Error:
@@ -11091,16 +11280,22 @@ class Video(_EventEmitter):
         self._owns_screencast = False
         self._deleted = False
         self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
-        self._start()
+        self._finalized = False
 
     def _start(self) -> None:
+        if self._finalized or self._deleted:
+            return
         try:
             options: dict[str, Any] = {"path": self._frame_path, "quality": self._quality, "on_frame": self._capture_frame}
             if self._size is not None:
                 options["max_width"] = self._size["width"]
                 options["max_height"] = self._size["height"]
             self._page.screencast.start(**options)
-            self._owns_screencast = True
+            with self._frame_lock:
+                self._owns_screencast = not self._finalized and not self._deleted
+                stop = not self._owns_screencast
+            if stop:
+                self._page.screencast.stop()
         except Error:
             self._owns_screencast = False
 
@@ -11199,9 +11394,12 @@ class Video(_EventEmitter):
         self._ensure_frame_artifact()
 
     def _finalize(self) -> None:
-        if self._owns_screencast:
-            self._page.screencast.stop()
+        with self._frame_lock:
+            self._finalized = True
+            stop = self._owns_screencast
             self._owns_screencast = False
+        if stop:
+            self._page.screencast.stop()
         self._ensure_artifact()
 
     def _raise_if_deleted(self, method: str) -> None:
@@ -11731,6 +11929,7 @@ class BrowserContext:
         self._core = core
         self._browser = browser
         self._owns_browser = owns_browser
+        self._default_context = owns_browser or core is None
         if owns_browser and browser is not None and browser._connected_over_cdp:
             self._cdp_har_lock = threading.Lock()
         self._clear_default_context_on_close = clear_default_context_on_close
@@ -11741,8 +11940,8 @@ class BrowserContext:
         self._owned_by_page = False
         self._popup_adoptions: dict[str, _api._Future] = {}
         self._preparing_popups: dict[str, Page] = {}
+        self._network_pages = weakref.WeakValueDictionary()
         self._inventory_budget: Optional[tuple[Optional[float], float]] = None
-        self._init_scripts: list[str] = []
         self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
         self._routes: list[_RouteRegistration] = []
         self._har_routes: list[_RouteRegistration] = []
@@ -11841,7 +12040,6 @@ class BrowserContext:
         initial_storage_state = _option_value(self._options, "storage_state", "storageState")
         if initial_storage_state is not None:
             self.set_storage_state(initial_storage_state)
-        self._grants: dict[str, list[str]] = {}
         permissions = self._options.get("permissions")
         if permissions:
             self.grant_permissions(
@@ -11870,7 +12068,7 @@ class BrowserContext:
         return self._browser
 
     def _remember_persistent_context_id_from_core(self, core: Any) -> None:
-        if self._core is not None or self._persistent_browser_context_id:
+        if not self._default_context or self._persistent_browser_context_id:
             return
         context_id = str(_call(getattr, core, "context_id", "") or "")
         if context_id:
@@ -11883,7 +12081,7 @@ class BrowserContext:
         return 0 if deadline is None else _remaining_navigation_ms(deadline, timeout, "BrowserType.connect_over_cdp")
 
     def _adopt_existing_pages(self) -> None:
-        if self._core is not None or self._browser is None:
+        if not self._default_context or self._browser is None:
             return
         if self._persistent_browser_context_id:
             cores = _call(
@@ -11916,7 +12114,7 @@ class BrowserContext:
 
     @property
     def background_pages(self) -> list[Any]:
-        if self._core is not None:
+        if not self._default_context:
             cores = _call(self._core.list_background_pages, self._default_timeout)
         elif self._browser is not None and self._persistent_browser_context_id:
             cores = _call(
@@ -11937,7 +12135,7 @@ class BrowserContext:
     def service_workers(self) -> list[Any]:
         if self._service_workers_policy == "block":
             return []
-        if self._core is not None:
+        if not self._default_context:
             cores = _call(self._core.list_service_workers, self._default_timeout)
         elif self._browser is not None and self._persistent_browser_context_id:
             cores = _call(
@@ -12036,7 +12234,10 @@ class BrowserContext:
                     raise Error("BrowserContext is closed")
                 if method == "BrowserContext._adopt_popup" and (page.is_closed() or _owner_is_closed(page._core)):
                     raise TargetClosedError(_TARGET_CLOSED_MESSAGE)
-                self._pages.append(page)
+                with _network_owners:
+                    if hasattr(self, "_network_key"):
+                        _bind_network(page)
+                    self._pages.append(page)
                 if method == "BrowserContext._adopt_popup":
                     self._preparing_popups.pop(page._target_id, None)
         finally:
@@ -12077,66 +12278,14 @@ class BrowserContext:
         registered = False
         try:
             options = {"background": True} if _normalize_action_boolean(background, method=method, name="background") else {}
-            default_viewport = (
-                "viewport" not in self._options
-                and not _no_viewport(self._options)
-                and self._options.get("screen") is None
-                and _option_value(self._options, "device_scale_factor", "deviceScaleFactor") is None
-                and not _option_value(self._options, "is_mobile", "isMobile")
-            )
-            if not default_viewport:
-                options["default_viewport"] = False
-            headers = dict(_option_value(self._options, "extra_http_headers", "extraHTTPHeaders") or {})
-            if headers:
-                options["headers"] = headers
-            if self._core is None:
-                if self._browser is None:
-                    raise Error("persistent context is not attached to a browser")
-                core = _call(self._browser._core.new_page, **options)
-                self._remember_persistent_context_id_from_core(core)
-                page = Page(core, context=self)
-            else:
-                page = Page(_call(self._core.new_page, **options), context=self)
-            if self._core is None and page._uses_single_process_fallback():
-                page._set_context_extra_http_headers(headers)
-                if default_viewport:
-                    page._set_viewport_size({"width": 1280, "height": 720}, method=method)
-            page._context_extra_http_headers = headers
-            page._apply_options(self._options, method=method, default_viewport=default_viewport, fresh_page=True)
-            if self._core is None and self._browser is not None:
-                self._install_default_context_proxy_route(page)
-            self._install_client_certificate_route(page)
-            page.set_default_timeout(self._default_timeout)
-            if self._default_navigation_timeout is not None:
-                page.set_default_navigation_timeout(self._default_navigation_timeout)
-            for source in self._init_scripts:
-                page._add_init_script_source(source, run_immediately=True)
-            for registration in self._routes:
-                page._add_route_registration(registration)
-            for registration in self._har_routes:
-                page._add_route_registration(registration)
-            for matcher, handler in self._websocket_routes:
-                page._add_websocket_route(matcher, handler)
-            for name, callback, needs_source, wants_handle in self._bindings:
-                page._install_context_binding(
-                    name,
-                    callback,
-                    needs_source=needs_source,
-                    wants_handle=wants_handle,
-                )
-            for event in ("request", "response", "requestfinished", "requestfailed", "console"):
-                for handler in self._event_handlers.get(event, []):
-                    page.on(event, handler)
-            if self._event_handlers.get("weberror"):
-                self._ensure_page_web_error_bridge(page)
-            if self._event_handlers.get("pageload"):
-                self._ensure_page_load_bridge(page)
-            if self._event_handlers.get("pageclose"):
-                self._ensure_page_close_bridge(page)
-            if self._record_har_path:
-                self._enable_har_recording_for_page(page)
-            if self._record_video_dir:
-                page._start_video_recording(self._record_video_dir, size=self._record_video_size)
+            try:
+                core = _call(self._core.new_page, **options)
+            except Error as error:
+                if str(error).startswith("Protocol error (Emulation.setDeviceMetricsOverride)"):
+                    raise Error(f"{method}: {error}") from None
+                raise
+            page = Page(core, context=self)
+            self._prepare_page(page)
             self._register_page(page, method=method)
             registered = True
             if self._clock._installed:
@@ -12159,6 +12308,39 @@ class BrowserContext:
             raise
         finally:
             self._finish_page_creation()
+
+    def _prepare_page(self, page: "Page") -> None:
+        self._remember_persistent_context_id_from_core(page._core)
+        if self._service_workers_policy == "block":
+            page._block_service_workers()
+        if self._default_context and self._browser is not None:
+            self._install_default_context_proxy_route(page)
+        self._install_client_certificate_route(page)
+        for registration in self._routes:
+            page._add_route_registration(registration)
+        for registration in self._har_routes:
+            page._add_route_registration(registration)
+        for matcher, handler in self._websocket_routes:
+            page._add_websocket_route(matcher, handler)
+        for name, callback, needs_source, wants_handle in self._bindings:
+            page._install_context_binding(
+                name,
+                callback,
+                needs_source=needs_source,
+                wants_handle=wants_handle,
+            )
+        for handler in self._event_handlers.get("console", []):
+            page.on("console", handler)
+        if self._event_handlers.get("weberror"):
+            self._ensure_page_web_error_bridge(page)
+        if self._event_handlers.get("pageload"):
+            self._ensure_page_load_bridge(page)
+        if self._event_handlers.get("pageclose"):
+            self._ensure_page_close_bridge(page)
+        if self._record_har_path:
+            self._enable_har_recording_for_page(page)
+        if self._record_video_dir:
+            page._start_video_recording(self._record_video_dir, size=self._record_video_size)
 
     def _install_default_context_proxy_route(self, page: "Page") -> None:
         proxy = self._options.get("proxy")
@@ -12234,13 +12416,16 @@ class BrowserContext:
 
         try:
             if page is None:
-                page = Page(core, context=self, _start_event_pump=False)
+                page = Page(core, context=self, _start_event_pump=False, _preparing_network=True)
                 self._preparing_popups[target_id] = page
                 page._opener = opener
                 self._prepare_popup(page)
             if report:
                 self._tracing._attach_page(page)
+                if report_network := getattr(page._core, "report_network", None):
+                    _call(report_network)
                 self._register_page(page, method="BrowserContext._adopt_popup")
+                page._preparing_network = False
         except BaseException as exc:
             if page is not None:
                 page._closed = True
@@ -12278,15 +12463,12 @@ class BrowserContext:
         page._stop_local_resources([])
         page._finish_sync_close_success()
 
+    @_internal_calls
     def _prepare_popup(self, page: "Page") -> None:
-        page.set_default_timeout(self._default_timeout)
-        if self._default_navigation_timeout is not None:
-            page.set_default_navigation_timeout(self._default_navigation_timeout)
         page._installing_popup_listeners = True
         self._tracing._attach_page(page)
-        for event in ("request", "response", "requestfinished", "requestfailed", "console"):
-            for handler in self._event_handlers.get(event, []):
-                page.on(event, handler)
+        for handler in self._event_handlers.get("console", []):
+            page.on("console", handler)
         if self._event_handlers.get("weberror"):
             self._ensure_page_web_error_bridge(page)
         if self._event_handlers.get("pageload"):
@@ -12295,25 +12477,10 @@ class BrowserContext:
             self._ensure_page_close_bridge(page)
         if self._record_har_path:
             self._enable_har_recording_for_page(page)
-        page._installing_popup_listeners = False
+        if self._record_video_dir:
+            page._start_video_recording(self._record_video_dir, size=self._record_video_size)
         page._start_page_event_pump()
-        if page._event_handlers.get("console"):
-            page._ensure_console_thread()
-            page._set_worker_forwarding_interest(True)
-            page._set_worker_event_interest(True)
-            page._ensure_worker_thread()
-            page._attach_existing_worker_console_propagation()
-        elif page._event_handlers.get("pageerror"):
-            page._ensure_page_error_thread()
-        seed = getattr(page._core, "initial_page_settings", None)
-        if seed is None:
-            page._apply_options(self._options)
-        else:
-            viewport, page._context_extra_http_headers = seed
-            page._apply_options(self._options, default_viewport=viewport, fresh_page=True)
         self._install_client_certificate_route(page)
-        for source in self._init_scripts:
-            page._add_init_script_source(source, run_immediately=True)
         for registration in self._routes:
             page._add_route_registration(registration)
         for registration in self._har_routes:
@@ -12327,17 +12494,42 @@ class BrowserContext:
                 needs_source=needs_source,
                 wants_handle=wants_handle,
             )
-        if self._record_video_dir:
-            page._start_video_recording(self._record_video_dir, size=self._record_video_size)
-        if self._clock._installed:
-            self._clock._ensure_page(page)
-        self._ensure_page_popup_bridge(page)
+        if self._needs_popup_events():
+            self._ensure_page_popup_bridge(page)
+        page._installing_popup_listeners = False
+        if (page._event_handlers.get("console") or page._event_handlers.get("pageerror")
+                or self._record_video_dir or self._clock._installed or self._service_workers_policy == "block"):
+            threading.Thread(target=self._start_popup_observers, args=(page,), daemon=True).start()
+
+    def _start_popup_observers(self, page: "Page") -> None:
+        try:
+            video = page.video
+            if video is not None:
+                video._start()
+            if page._event_handlers.get("console"):
+                page._ensure_console_thread()
+                page._set_worker_forwarding_interest(True)
+                page._set_worker_event_interest(True)
+                page._ensure_worker_thread()
+                page._attach_existing_worker_console_propagation()
+            elif page._event_handlers.get("pageerror"):
+                page._ensure_page_error_thread()
+            if self._clock._installed:
+                self._clock._ensure_page(page)
+            if self._service_workers_policy == "block":
+                page._block_service_workers()
+        except Error as error:
+            if not page.is_closed():
+                _emit_event(self._event_handlers, "_popup_error", error)
 
     def _needs_popup_events(self) -> bool:
         return bool(
-            self._record_har_path or self._tracing._started or self._init_scripts or self._bindings
+            self._record_har_path or self._tracing._started or self._bindings
+            or self._clock._installed or self._record_video_dir or self._service_workers_policy == "block"
+            or self.request._http_credentials or "username" in (self._options.get("proxy") or {})
             or self._routes or self._har_routes or self._websocket_routes
-            or any(self._event_handlers.get(event) for event in ("page", "dialog", "console", "weberror", *_NETWORK_EVENTS))
+            or any(self._event_handlers.get(event) for event in ("page", "dialog", "console", "weberror"))
+            or (hasattr(self, "_network_emitter") and self._network_emitter.listening())
         )
 
     def _dialog_handlers(self) -> list[Callable[..., Any]]:
@@ -12398,6 +12590,8 @@ class BrowserContext:
         handlers.clear()
 
     def _release_memory_buffers(self) -> None:
+        if hasattr(self, "_network_emitter"):
+            self._network_emitter.close()
         self._pages.clear()
         for page in list(self._preparing_popups.values()):
             self._abandon_popup(page)
@@ -12407,7 +12601,6 @@ class BrowserContext:
         self._web_error_bridge_handlers.clear()
         self._page_load_bridge_handlers.clear()
         self._page_close_bridge_handlers.clear()
-        self._init_scripts.clear()
         self._routes.clear()
         self._har_routes.clear()
         self._websocket_routes.clear()
@@ -12483,8 +12676,17 @@ class BrowserContext:
             self._rustwright_sync_close_owner = None
             self._rustwright_sync_close_condition.notify_all()
 
+    def _set_page_close_reason(self, reason: str) -> None:
+        # Closing the opener can end another page before its own close starts.
+        for page in [*_context_pages(self), *self._background_pages.values()]:
+            with page._rustwright_sync_close_condition:
+                if page._rustwright_sync_close_state == _SYNC_CLOSE_OPEN and page._rustwright_async_close_state == "open":
+                    page._closed_reason = reason
+
     def _close_impl(self, *, normalized_reason: Optional[str], for_browser_close: bool) -> None:
         self._closed_reason = normalized_reason
+        if normalized_reason and not for_browser_close:
+            self._set_page_close_reason(normalized_reason)
         self.request._abort_requests(normalized_reason)
         self._wait_for_page_creations()
         if not self._rustwright_sync_close_har_written:
@@ -12538,6 +12740,7 @@ class BrowserContext:
         _emit_event(self._event_handlers, "close", self)
         self._release_memory_buffers()
 
+    @_internal_calls
     def _export_cdp_hars(self) -> None:
         with self._cdp_har_lock:
             if self._browser is None or not self._browser.is_connected():
@@ -12592,6 +12795,7 @@ class BrowserContext:
         else:
             self._finish_close_success()
 
+    @_internal_calls
     def _cleanup_default_context_state(self) -> None:
         if not self._clear_default_context_on_close:
             return
@@ -12630,6 +12834,7 @@ class BrowserContext:
             except Error:
                 pass
 
+    @_internal_calls
     def _close_for_browser_close(self, *, reason: Optional[str] = None) -> None:
         with self._rustwright_sync_close_condition:
             if self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSED:
@@ -12663,10 +12868,7 @@ class BrowserContext:
 
     def add_init_script(self, script: Optional[str] = None, *, path: Optional[str] = None) -> None:
         source = _read_script(script=script, path=path, missing_message="Either path or script parameter must be specified")
-        self._init_scripts.append(source)
-        for page in self._pages:
-            page.add_init_script(source)
-            self._ensure_page_popup_bridge(page)
+        _call(self._cookie_context().add_init_script, source, self._default_timeout)
 
     def expose_function(self, name: str, callback: Callable[..., Any]) -> None:
         binding_name = _normalize_string_option(name, method="BrowserContext.expose_function", name="name")
@@ -12710,21 +12912,8 @@ class BrowserContext:
             headers,
             method="BrowserContext.set_extra_http_headers",
         )
-        self._options["extra_http_headers"] = dict(normalized)
+        _call(self._cookie_context().set_extra_http_headers, normalized, self._default_timeout)
         self.request._extra_http_headers = dict(normalized)
-        self._sync_context_headers()
-
-    def _sync_context_headers(self) -> None:
-        headers = dict(_option_value(self._options, "extra_http_headers", "extraHTTPHeaders") or {})
-        pages = [*self._pages, *self._preparing_popups.values()]
-        if self._core is None and getattr(self._browser._core, "single_process_fallback", lambda: False)():
-            for page in pages:
-                page._set_context_extra_http_headers(headers)
-            return
-        overrides = {p._target_id: p._page_extra_http_headers for p in pages if p._page_extra_http_headers}
-        for page in pages:
-            page._context_extra_http_headers = dict(headers)
-        _call(self._cookie_context().set_initial_headers, headers, overrides, self._default_timeout)
 
     def grant_permissions(self, permissions: list[str], *, origin: Optional[str] = None) -> None:
         normalized_permissions = _normalize_permissions_option(
@@ -12737,63 +12926,22 @@ class BrowserContext:
                 method="BrowserContext.grant_permissions",
                 name="origin",
             )
-        key = _url_origin(origin) if origin else "*"
-        normalized_permissions = list(dict.fromkeys([*self._grants.get(key, ()), *normalized_permissions]))
-        if self._core is not None:
-            _call_with_method_prefix(
-                "BrowserContext.grant_permissions",
-                self._core.grant_permissions,
-                json_module_dumps(normalized_permissions),
-                origin,
-                30_000.0,
-            )
-        elif self._browser is not None:
-            mapped_permissions = _chromium_permission_names(normalized_permissions)
-            fallback_permissions = _chromium_permission_names(normalized_permissions, fallback=True)
-            params: dict[str, Any] = {"permissions": mapped_permissions}
-            if origin is not None and origin != "*":
-                params["origin"] = origin
-            try:
-                self._send_default_context_browser_command("Browser.grantPermissions", params)
-            except Error:
-                if fallback_permissions == mapped_permissions:
-                    raise
-                fallback_params = dict(params)
-                fallback_params["permissions"] = fallback_permissions
-                self._send_default_context_browser_command("Browser.grantPermissions", fallback_params)
-        self._grants[key] = normalized_permissions
+        _call_with_method_prefix(
+            "BrowserContext.grant_permissions", self._cookie_context().grant_permissions,
+            json_module_dumps(normalized_permissions), _url_origin(origin) if origin and origin != "*" else None, 30_000.0,
+        )
 
     def clear_permissions(self) -> None:
-        if self._core is not None:
-            _call(self._core.clear_permissions, 30_000.0)
-        elif self._browser is not None:
-            self._send_default_context_browser_command("Browser.resetPermissions")
-        self._grants.clear()
+        _call(self._cookie_context().clear_permissions, 30_000.0)
 
     def set_geolocation(self, geolocation: Optional[Dict[str, Any]] = None) -> None:
-        if geolocation is None:
-            self._options["geolocation"] = None
-            self._options.pop("geolocation_unavailable", None)
-            normalized_geolocation = None
-        else:
-            normalized_geolocation = _normalize_geolocation_option(
-                geolocation,
-                method="BrowserContext.set_geolocation",
-            )
-            self._options["geolocation"] = dict(normalized_geolocation)
-            self._options.pop("geolocation_unavailable", None)
-        for page in self._pages:
-            page._set_geolocation(normalized_geolocation)
+        if geolocation is not None:
+            geolocation = _normalize_geolocation_option(geolocation, method="BrowserContext.set_geolocation")
+        _call(self._cookie_context().set_geolocation, json_module_dumps(geolocation), self._default_timeout)
 
     def set_offline(self, offline: bool) -> None:
-        offline = _normalize_boolean_option(
-            offline,
-            method="BrowserContext.set_offline",
-            name="offline",
-        )
-        self._options["offline"] = offline
-        for page in self._pages:
-            page._set_offline(offline)
+        offline = _normalize_boolean_option(offline, method="BrowserContext.set_offline", name="offline")
+        _call(self._cookie_context().set_offline, offline, self._default_timeout)
 
     def route(
         self,
@@ -13054,7 +13202,7 @@ class BrowserContext:
         return _LocalEventContextManager(self, "page", predicate, timeout)
 
     def _background_page_event_waiter(self) -> Any:
-        if self._core is not None:
+        if not self._default_context:
             return self._core.background_page_event_waiter(self._default_timeout)
         if self._browser is None:
             raise Error("background page events require an attached browser context")
@@ -13072,10 +13220,6 @@ class BrowserContext:
             return existing
         self._remember_persistent_context_id_from_core(core)
         page = Page(core, context=self)
-        page._apply_options(self._options)
-        page.set_default_timeout(self._default_timeout)
-        if self._default_navigation_timeout is not None:
-            page.set_default_navigation_timeout(self._default_navigation_timeout)
         if target_id:
             self._background_pages[target_id] = page
         return page
@@ -13096,7 +13240,7 @@ class BrowserContext:
         )
 
     def _service_worker_event_waiter(self) -> Any:
-        if self._core is not None:
+        if not self._default_context:
             return self._core.service_worker_event_waiter(self._default_timeout)
         if self._browser is None:
             raise Error("service worker events require an attached browser context")
@@ -13159,13 +13303,11 @@ class BrowserContext:
         *,
         timeout: Optional[_Milliseconds] = None,
     ) -> _LocalEventContextManager:
+        if event in _NETWORK_EVENTS:
+            return _NetworkWait(self, event, predicate, timeout)
         if event in {
             "page",
             "close",
-            "request",
-            "response",
-            "requestfinished",
-            "requestfailed",
             "dialog",
             "weberror",
             "pageload",
@@ -13210,12 +13352,14 @@ class BrowserContext:
             self._ensure_page_popup_bridge(page)
 
     def on(self, event: str, f: Callable[..., Any]) -> None:
+        if event in _NETWORK_EVENTS:
+            return _listen_network(self, event, f)
         self.remove_listener(event, f)
         self._event_handlers.setdefault(event, []).append(f)
         if self._closed or self._disconnecting_over_cdp:
             return
         pages = _context_pages(self)
-        if event in {*_NETWORK_EVENTS, "console"}:
+        if event == "console":
             for page in pages:
                 page.on(event, f)
         if event == "pageload":
@@ -13224,7 +13368,7 @@ class BrowserContext:
         if event == "pageclose":
             for page in pages:
                 self._ensure_page_close_bridge(page)
-        if event in {"page", "dialog", "console", "weberror", *_NETWORK_EVENTS}:
+        if event in {"page", "dialog", "console", "weberror"}:
             for page in pages:
                 self._ensure_page_popup_bridge(page)
         if event == "dialog":
@@ -13238,16 +13382,22 @@ class BrowserContext:
             self._ensure_service_worker_thread()
 
     def once(self, event: str, f: Callable[..., Any]) -> None:
+        if event in _NETWORK_EVENTS:
+            return _listen_network(self, event, f, once=True)
         _register_once_listener(self, event, f)
 
     def remove_listener(self, event: str, f: Callable[..., Any]) -> None:
+        if event in _NETWORK_EVENTS:
+            if hasattr(self, "_network_emitter"):
+                self._network_emitter.remove(event, f)
+            return
         before = len(self._event_handlers.get(event, ()))
         removed = _remove_listener_from_handlers(self, event, f, self._event_handlers)
         if self._closed or self._disconnecting_over_cdp:
             return
         if event == "dialog" and before != len(self._event_handlers[event]):
             self._cookie_context().set_dialog_interest(len(self._event_handlers[event]))
-        if event in {*_NETWORK_EVENTS, "console"}:
+        if event == "console":
             for page in _context_pages(self):
                 page.remove_listener(event, removed)
                 if removed is not f:
@@ -13587,19 +13737,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         state = _normalize_wait_for_selector_state(state, method="Frame.wait_for_selector")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.wait_for_selector")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
-        attached = _call_wait_with_playwright_timeout(
-            "Frame.wait_for_selector",
-            self._page._core.wait_for_selector,
-            locator._selector, lookup.strict,
-            state,
-            timeout,
-            **locator._frame_args(),
-        )
-        if attached and state in {"attached", "visible"}:
-            locator._ensure_single("wait_for_selector", lookup=lookup)
-        if state in {"hidden", "detached"}:
-            return None
-        return _element_handle_from_locator(locator, lookup=lookup) if attached else None
+        return locator._wait_for(state=state, timeout=timeout, lookup=lookup, return_handle=True)
 
     def evaluate(self, expression: str, arg: Any = None) -> Any:
         if self._is_main:
@@ -14336,10 +14474,6 @@ class FrameLocator(_LocatorGetters, _EventEmitter):
 
 
 _PAGE_OBSERVATION_EVENTS = {
-    "request",
-    "response",
-    "requestfinished",
-    "requestfailed",
     "console",
     "pageerror",
     "dialog",
@@ -14368,7 +14502,9 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         context: Optional[BrowserContext] = None,
         *,
         _start_event_pump: bool = True,
+        _preparing_network: bool = False,
     ):
+        self._preparing_network = _preparing_network
         self._core = core
         self._context = context
         self._opener: Optional["Page"] = None
@@ -14376,25 +14512,16 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._trace_page_id = f"page@{os.urandom(16).hex()}"
         self._owns_context = False
         self._slow_mo_ms = getattr(context, "_slow_mo_ms", 0.0) if context is not None else 0.0
-        self._default_timeout = 30_000.0
-        self._default_navigation_timeout: Optional[float] = None
-        self._base_url: Optional[str] = None
+        options = getattr(context, "_options", {})
+        self._default_timeout = getattr(context, "_default_timeout", 30_000.0)
+        self._default_navigation_timeout = getattr(context, "_default_navigation_timeout", None)
+        self._base_url = getattr(context, "_base_url", None)
         self._last_url = "about:blank"
-        self._strict_selectors = False
-        self._viewport_size: Optional[dict[str, int]] = None
-        self._screen_size: Optional[dict[str, int]] = None
-        self._device_scale_factor = 1.0
-        self._is_mobile = False
-        self._has_touch = False
+        self._strict_selectors = bool(options.get("strict_selectors"))
+        size, self._has_touch = getattr(core, "emulation", (None, False))
+        self._viewport_size = None if size is None else {"width": size[0], "height": size[1]}
+        self._device_scale_factor = size[2] if size is not None else 1.0
         self._service_workers_blocked = False
-        self._context_extra_http_headers: dict[str, str] = {}
-        self._page_extra_http_headers: dict[str, str] = {}
-        self._user_agent: Optional[str] = None
-        self._media: Optional[str] = None
-        self._color_scheme: Optional[str] = None
-        self._reduced_motion: Optional[str] = None
-        self._forced_colors: Optional[str] = None
-        self._contrast: Optional[str] = None
         self._keyboard = Keyboard(self)
         self._mouse = Mouse(self)
         self._touchscreen = Touchscreen(self)
@@ -14446,8 +14573,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._crash_lock = threading.Lock()
         self._crashed = False
         self._sessions: list[CDPSession] = []
-        self._download_dir: Optional[str] = None
-        self._accept_downloads = True
+        self._download_dir = options.get("downloads_path")
+        self._accept_downloads = options.get("accept_downloads", True)
         self._downloads_enabled = False
         self._download_thread: Optional[threading.Thread] = None
         self._download_waiter: Any = None
@@ -14467,15 +14594,12 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._websocket_route_binding_name = _page_internal_global("routeWebSocket")
         self._websocket_route_installed_name = _page_internal_global("webSocketRoutingInstalled")
         self._websocket_route_deliver_name = _page_internal_global("webSocketRouteDeliver")
-        self._locator_handlers: list[dict[str, Any]] = []
-        self._running_locator_handler = False
+        self._locator_callbacks: dict[int, Callable[[], Any]] = {}
         self._pick_locator_state_name = _page_internal_global("pickLocator")
         self._pick_locator_cancelled = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
-        self._worker_starting: Optional[threading.Event] = None
         self._worker_thread_stop = threading.Event()
         self._worker_thread_lock = threading.Lock()
-        self._worker_auto_attach_configured = False
         self._worker_waiter: Any = None
         self._workers: dict[str, Worker] = {}
         self._closed_workers_by_session: dict[str, Worker] = {}
@@ -14528,15 +14652,27 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._event_handler_registrations: dict[tuple[str, int], _EventHandlerRegistration] = {}
         self._installing_popup_listeners = False
         self._event_stream = self._core.combined_event_stream()
+        with _network_owners:
+            if context is not None and hasattr(context, "_network_key"):
+                _bind_network(self)
         self._event_pump_terminal_consumed = False
+        self._last_observation_sequence = -1
         self._event_pump_thread: Optional[threading.Thread] = None
         if context is not None and context._tracing._recording:
             context._tracing._attach_page(self)
+        auth = core.take_auth() if hasattr(core, "take_auth") else None
+        if auth is not None:
+            (http, self._proxy_auth_credentials), self._auth_waiter = auth
+            if http is not None:
+                username, password, origin = http
+                self._http_auth_credentials = (username, password, _url_origin(origin) if origin else None)
+            self._fetch_auth_enabled = True
+            self._auth_thread = threading.Thread(target=self._auth_loop, daemon=True, name="rustwright-auth-listener")
+            self._auth_thread.start()
         if _start_event_pump:
             self._start_page_event_pump()
 
     def _start_page_event_pump(self) -> None:
-        self._update_network_interest()
         self._event_pump_thread = threading.Thread(
             target=self._event_pump,
             daemon=True,
@@ -14870,112 +15006,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     def frame_locator(self, selector: Optional[str] = None) -> FrameLocator:
         return FrameLocator(self, "internal:control=any-frame" if selector is None else selector)
 
-    def _apply_options(
-        self,
-        options: Dict[str, Any],
-        *,
-        method: str = "BrowserContext.new_page",
-        fresh_page: bool = False,
-        default_viewport: bool = False,
-    ) -> None:
-        base_url = _option_value(options, "base_url", "baseURL")
-        if base_url:
-            self._base_url = str(base_url)
-        strict_selectors = _option_value(options, "strict_selectors", "strictSelectors")
-        if strict_selectors is not None:
-            self._strict_selectors = bool(strict_selectors)
-        device_scale_factor = _option_value(options, "device_scale_factor", "deviceScaleFactor")
-        if device_scale_factor is not None:
-            self._device_scale_factor = float(device_scale_factor)
-        is_mobile = _option_value(options, "is_mobile", "isMobile")
-        if is_mobile is not None:
-            self._is_mobile = bool(is_mobile)
-        has_touch = _option_value(options, "has_touch", "hasTouch")
-        if has_touch is not None:
-            self._has_touch = bool(has_touch)
-        screen = options.get("screen")
-        if isinstance(screen, dict):
-            self._screen_size = {"width": int(screen["width"]), "height": int(screen["height"])}
-        viewport = options.get("viewport")
-        if default_viewport:
-            self._viewport_size = {"width": 1280, "height": 720}
-        elif _no_viewport(options):
-            self._viewport_size = None
-        elif isinstance(viewport, dict):
-            self._set_viewport_size(viewport, method=method)
-        elif "viewport" not in options:
-            self._set_viewport_size({"width": 1280, "height": 720}, method=method)
-        elif viewport is None:
-            self._viewport_size = None
-        elif self._device_scale_factor != 1.0 or self._is_mobile:
-            self._set_viewport_size(self._viewport_size or {"width": 1280, "height": 720}, method=method)
-        user_agent = _option_value(options, "user_agent", "userAgent")
-        locale = options.get("locale")
-        if user_agent:
-            self._set_user_agent(str(user_agent), accept_language=str(locale) if locale else None, mobile=self._is_mobile)
-        if has_touch is not None:
-            self._set_touch_emulation(self._has_touch)
-        page_headers = dict(_option_value(options, "extra_http_headers", "extraHTTPHeaders") or {})
-        http_credentials = _option_value(options, "http_credentials", "httpCredentials")
-        http_authorization_is_custom = any(key.lower() == "authorization" for key in page_headers)
-        if isinstance(http_credentials, dict) and not http_authorization_is_custom:
-            username = str(http_credentials.get("username") or "")
-            password = str(http_credentials.get("password") or "")
-            origin = http_credentials.get("origin")
-            self._ensure_http_auth(username, password, origin=None if origin is None else _url_origin(str(origin)))
-        # An adopted page may still have extra headers from another client.
-        if fresh_page and self._context_extra_http_headers == page_headers:
-            _check_action_cancelled()
-        else:
-            self._set_context_extra_http_headers(page_headers)
-        proxy = options.get("proxy")
-        if isinstance(proxy, dict) and ("username" in proxy or "password" in proxy):
-            self._ensure_proxy_auth(
-                str(proxy.get("username") or ""),
-                str(proxy.get("password") or ""),
-            )
-        downloads_path = _option_value(options, "downloads_path", "downloadsPath")
-        if downloads_path is not None:
-            self._download_dir = str(downloads_path)
-        accept_downloads = _option_value(options, "accept_downloads", "acceptDownloads")
-        if accept_downloads is not None:
-            self._accept_downloads = bool(accept_downloads)
-        ignore_https_errors = _option_value(options, "ignore_https_errors", "ignoreHTTPSErrors")
-        if ignore_https_errors is not None:
-            self._set_ignore_https_errors(bool(ignore_https_errors))
-        bypass_csp = _option_value(options, "bypass_csp", "bypassCSP")
-        if bypass_csp is not None:
-            self._set_bypass_csp(bool(bypass_csp))
-        java_script_enabled = _option_value(options, "java_script_enabled", "javaScriptEnabled")
-        if java_script_enabled is not None:
-            self._set_java_script_enabled(bool(java_script_enabled))
-        if _normalize_service_workers_policy(options) == "block":
-            self._block_service_workers()
-        geolocation = options.get("geolocation")
-        if options.get("geolocation_unavailable"):
-            self._set_geolocation(None)
-        elif isinstance(geolocation, dict):
-            self._set_geolocation(geolocation)
-        if "offline" in options:
-            self._set_offline(bool(options["offline"]))
-        timezone_id = _option_value(options, "timezone_id", "timezoneId")
-        if timezone_id:
-            self._set_timezone_id(str(timezone_id))
-        if locale:
-            self._set_locale(str(locale))
-        color_scheme = _option_value(options, "color_scheme", "colorScheme")
-        if color_scheme:
-            self._set_color_scheme(str(color_scheme))
-        reduced_motion = _option_value(options, "reduced_motion", "reducedMotion")
-        if reduced_motion:
-            self._set_reduced_motion(str(reduced_motion))
-        forced_colors = _option_value(options, "forced_colors", "forcedColors")
-        if forced_colors:
-            self._set_forced_colors(str(forced_colors))
-        contrast = options.get("contrast")
-        if contrast:
-            self._set_contrast(str(contrast))
-
     def _resolve_url(self, url: str) -> str:
         if self._base_url and not url_parse.urlparse(url).scheme:
             return url_parse.urljoin(self._base_url, url)
@@ -15027,10 +15057,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             if previous() is None:
                 events[key] = (seq, weakref.ref(value))
             return
-        if registrations := getattr(self, "_network_registrations", None):
-            for manager, pins in registrations.items():
-                if manager._event == kind:
-                    pins.append(value)
         events[key or self._network_sequence] = (self._network_sequence, weakref.ref(value))
         self._network_sequence += 1
         if len(events) > 100:
@@ -15161,6 +15187,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 self._retain_response_body(response)
             return response
 
+    @_internal_calls
     def _retain_navigation_response_bodies(self, deadline) -> None:
         with self._network_history_lock_for():
             responses = self._live_navigations()
@@ -15178,6 +15205,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._prune_navigation_responses()
 
     def _release_memory_buffers(self) -> None:
+        if hasattr(self, "_network_emitter"):
+            self._network_emitter.disconnect()
         release = getattr(self._core, "release_memory_buffers", None)
         if callable(release):
             try:
@@ -15205,9 +15234,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._websocket_routes.clear()
         self._bindings.clear()
         self._har_recordings.clear()
-        if self._locator_handlers:
-            self._locator_handlers.clear()
-            self._sync_locator_handler_interest()
+        self._locator_callbacks.clear()
         self._clock_script_names.clear()
         self._clock_initialized.clear()
         self._video = None
@@ -15256,17 +15283,13 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             payload = {}
         self._apply_retained_navigation_response_bodies(payload)
 
-    def _uses_single_process_fallback(self) -> bool:
-        browser = self._context._browser if self._context is not None else None
-        if browser is None:
-            return False
-        return bool(getattr(browser._core, "single_process_fallback", lambda: False)())
-
     def _mark_crashed(self) -> None:
         with self._crash_lock:
             if self._crashed:
                 return
             self._crashed = True
+        if hasattr(self, "_network_emitter"):
+            self._network_emitter.disconnect("crashed")
         self._stop_event_pump()
         _emit_event(self._event_handlers, "crash", self)
 
@@ -15446,30 +15469,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     ) -> None:
         _DocumentWait(self, "url", wait_until, timeout, url).run()
 
-    def _wait_for_network_event(
-        self,
-        kind: str,
-        matcher: Any = None,
-        *,
-        timeout: Optional[float] = None,
-        waiter: Any = None,
-        method: str = "Page.wait_for_event",
-        reject_on_close: bool = True,
-        log_sequence: Optional[int] = None,
-    ) -> Request | Response:
-        if kind not in {"request", "response", "requestfinished", "requestfailed"}:
-            raise Error(f"unsupported network event kind: {kind}")
-        return _wait_for_descriptor_event(
-            self,
-            kind,
-            matcher,
-            timeout=timeout,
-            waiter=waiter,
-            reject_on_close=reject_on_close,
-            method=method,
-            state={} if log_sequence is None else {"log_sequence": log_sequence},
-        )
-
     def expect_request(
         self,
         url_or_predicate: Any,
@@ -15636,6 +15635,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         return self._default_timeout
 
     def _popup_event_waiter(self) -> Any:
+        if self._installing_popup_listeners:
+            return self._core.popup_event_waiter(self._setup_timeout(), discover=False)
         return self._core.popup_event_waiter(self._setup_timeout())
 
     def _maybe_start_transient_popup_adoption(self, expression: str) -> None:
@@ -15751,19 +15752,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
 
         return release
 
-    def _worker_event_waiter(
-        self,
-        *,
-        configure: Optional[bool] = None,
-        timeout_ms: Optional[float] = None,
-    ) -> Any:
-        if configure is None:
-            configure = not self._worker_auto_attach_configured
-        setup_timeout = self._default_timeout if timeout_ms is None else timeout_ms
-        waiter = _call(self._core.worker_event_waiter, setup_timeout, configure=configure)
-        if configure:
-            self._worker_auto_attach_configured = True
-        return waiter
+    def _worker_event_waiter(self) -> Any:
+        return _call(self._core.worker_event_waiter, self._default_timeout)
 
     @staticmethod
     def _worker_forward_key(worker: "Worker") -> str:
@@ -15848,31 +15838,13 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if worker is None:
             worker = Worker(core=core, page=self)
         self._cache_worker(worker)
-        attach_succeeded = False
-        claimed = True
         try:
-            claim = getattr(worker, "_claim_capture_handoff", None)
-            if callable(claim):
-                claimed = claim()
             self._attach_worker_console_propagation(worker)
-            mark_ready = getattr(worker, "_mark_capture_ready", None)
-            if callable(mark_ready):
-                mark_ready()
-            attach_succeeded = True
-            if claimed and not worker._resume_if_waiting_for_debugger():
-                raise RuntimeError("worker debugger resume failed")
-        except BaseException:
-            if claimed:
-                fail = getattr(worker, "_fail_capture_handoff", None)
-                if callable(fail):
-                    try:
-                        fail()
-                    except BaseException:
-                        pass
-            if not attach_succeeded:
-                self._remove_worker(worker)
+        except Error:
+            self._remove_worker(worker)
+        finally:
+            worker._mark_capture_ready()
         return worker
-
 
     def _attach_worker_console_propagation(self, worker: "Worker") -> None:
         key = self._worker_forward_key(worker)
@@ -16113,12 +16085,10 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         timeout: Optional[_Milliseconds] = None,
     ) -> Any:
         _check_event_owner(self, timeout)
-        if event == "request":
-            return self._wait_for_network_event("request", predicate, timeout=timeout)
-        if event == "response":
-            return self._wait_for_network_event("response", predicate, timeout=timeout)
-        if event in {"requestfinished", "requestfailed"}:
-            return self._wait_for_network_event(event, predicate, timeout=timeout)
+        if event in _NETWORK_EVENTS:
+            with _NetworkWait(self, event, predicate, timeout) as wait:
+                pass
+            return wait.value
         if event == "console":
             if not self._event_handlers.get("console") and not self._workers:
                 return self._wait_for_console_event(predicate, timeout=timeout)
@@ -16244,9 +16214,18 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         return any(registration.active for registration in self._routes)
 
     def _update_user_routes(self) -> None:
-        active = any(not r.internal and r.active for r in self._routes)
-        self._core.set_network_routes(active)
+        with self._active_route_condition:
+            active = any(not r.internal and r.active for r in self._routes)
+            self._core.set_network_routes(active)
+            if active != getattr(self, "_ordered_routes", False):
+                emitter = _network_emitter(self)
+                if active:
+                    emitter.add("_route", self._route_loop)
+                else:
+                    emitter.remove("_route", self._route_loop)
+                self._ordered_routes = active
 
+    @_internal_calls
     def _enable_fetch_for_current_handlers(self) -> None:
         has_routes = self._has_active_routes()
         if not has_routes and not self._fetch_auth_enabled:
@@ -16260,6 +16239,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._default_timeout,
             self._fetch_auth_enabled,
             cache_disabled,
+            self._installing_popup_listeners,
         )
         self._fetch_enabled = has_routes
         if cache_ok:
@@ -16267,6 +16247,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if not has_routes:
             self._redirect_headers.clear()
 
+    @_internal_calls
     def _disable_fetch(self, *, force_cache_reset: bool = False, timeout_ms: Optional[float] = None) -> None:
         cache_disabled = False if force_cache_reset or self._fetch_cache_disabled else None
         try:
@@ -16311,35 +16292,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 hand_over()
                 self._active_route_condition.wait(timeout=0.05)
 
-    def _ensure_proxy_auth(self, username: str, password: str) -> None:
-        self._proxy_auth_credentials = (username, password)
-        self._ensure_auth_listener()
-
-    def _ensure_http_auth(self, username: str, password: str, *, origin: Optional[str] = None) -> None:
-        self._http_auth_credentials = (username, password, origin)
-        self._ensure_auth_listener()
-
-    def _ensure_auth_listener(self) -> None:
-        existing = self._auth_thread
-        listening = existing is not None and existing.is_alive()
-        if not listening:
-            # Fetch.enable can pause a request before its reply.
-            self._auth_waiter = self._core.auth_event_waiter()
-        was_enabled = self._fetch_auth_enabled
-        self._fetch_auth_enabled = True
-        try:
-            self._enable_fetch_for_current_handlers()
-        except BaseException:
-            self._fetch_auth_enabled = was_enabled
-            if not listening:
-                self._auth_waiter = None
-            raise
-        if listening:
-            return
-        thread = threading.Thread(target=self._auth_loop, daemon=True, name="rustwright-auth-listener")
-        self._auth_thread = thread
-        thread.start()
-
+    @_internal_calls
     def _auth_loop(self) -> None:
         while self._event_listeners_active() and self._fetch_auth_enabled:
             if self._proxy_auth_credentials is None and self._http_auth_credentials is None:
@@ -16491,7 +16444,19 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 break
             self._begin_route_handler()
             try:
-                request = _request_from_route_payload(payload, self)
+                try:
+                    request = _request_from_route_payload(payload, self)
+                except TimeoutError:
+                    # A stalled listener must not leave Fetch paused indefinitely.
+                    try:
+                        _internal_calls(_call)(
+                            self._core.fetch_fail, payload["route_request_id"], "TimedOut", self._default_timeout,
+                        )
+                    except Error:
+                        pass
+                    continue
+                except Error:
+                    break
                 route = Route(
                     self,
                     str(payload.get("route_request_id") or ""),
@@ -16503,7 +16468,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     route._redirect_headers_json = self._redirect_headers.pop(route._redirected_request_id, None)
                 if request.url.partition("#")[0].endswith("/favicon.ico"):
                     try:
-                        route.abort("aborted")
+                        _internal_calls(route.abort)("aborted")
                     except Error:
                         pass
                     continue
@@ -16539,13 +16504,15 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     if (
                         not registration.internal
                         and request._pause_id is not None
-                        and request._handle is None
                         and request._route_pin is None
                     ):
                         request._route_pin = self._core.network_user_route(request._pause_id)
                     token = _ROUTE_DISPATCH_PAGE.set(self)
                     try:
-                        self._invoke_route_handler(registration.handler, route, route.request)
+                        invoke = self._invoke_route_handler
+                        if registration.internal:
+                            invoke = _internal_calls(invoke)
+                        invoke(registration.handler, route, route.request)
                     except Exception as exc:
                         if route._fallback_requested:
                             continue
@@ -16637,7 +16604,10 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._trace_end_action(call_id)
 
     def _add_init_script_source(self, source: str, *, run_immediately: bool = False) -> None:
-        _call(self._core.add_init_script, source, self._default_timeout, bool(run_immediately))
+        _call(
+            self._core.add_init_script, source, self._default_timeout, bool(run_immediately),
+            self._installing_popup_listeners,
+        )
 
     def add_init_script(self, script: Optional[str] = None, *, path: Optional[str] = None) -> None:
         self._add_init_script_source(
@@ -16728,7 +16698,9 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if self._binding_dispatch_name:
             return self._binding_dispatch_name
         self._binding_dispatch_name = _page_internal_global("bindingDispatch")
-        _call(self._core.add_binding, self._binding_dispatch_name, self._default_timeout)
+        _call(
+            self._core.add_binding, self._binding_dispatch_name, self._default_timeout, self._installing_popup_listeners,
+        )
         self._binding_dispatch_waiter = self._core.binding_event_waiter(self._binding_dispatch_name)
         thread = threading.Thread(target=self._binding_dispatch_loop, daemon=True, name="rustwright-binding-dispatch")
         self._binding_dispatch_thread = thread
@@ -16766,6 +16738,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 if self._closed:
                     break
 
+    @_internal_calls
     def _resolve_binding_callback(self, frame: Frame, callback_id: str, response: Dict[str, Any]) -> None:
         expression = "([name, id, response]) => globalThis[name]?.(id, response)"
         arg_json = json.dumps([self._binding_resolve_name, callback_id, response])
@@ -16774,6 +16747,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             return
         frame.evaluate(expression, [self._binding_resolve_name, callback_id, response])
 
+    @_internal_calls
     def _binding_callback_frame(self, payload: Dict[str, Any]) -> Frame:
         callback_source = payload.get("callbackSource")
         if not isinstance(callback_source, dict):
@@ -16801,6 +16775,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         json.dumps(result)
         return {"ok": True, "value": result}
 
+    @_internal_calls
     def _binding_source_frame(self, payload: Dict[str, Any]) -> Frame:
         source = payload.get("source")
         if not isinstance(source, dict):
@@ -16828,6 +16803,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 return frame
         return self.main_frame
 
+    @_internal_calls
     def _binding_handle_from_payload(self, args: list[Any], source_frame: Frame) -> JSHandle:
         if len(args) != 1 or not isinstance(args[0], dict):
             raise Error("expose_binding(handle=True) expects exactly one handle argument")
@@ -16848,46 +16824,20 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     def _navigation_referer(self, url: str, referer: Optional[str], method: str, state: str) -> Optional[str]:
         if referer is not None:
             referer = _normalize_string_option(referer, method=method, name="referer")
-            header = _request_header_value(self._page_extra_http_headers, "referer")
-            if header is None:
-                header = _request_header_value(self._context_extra_http_headers, "referer")
+            header = self._core.extra_referer
             if header is not None and header != referer:
                 _call(self._core.goto_error, method, url, state, 0, '"referer" is already specified as extra HTTP header')
         return referer
-
-    def _apply_effective_extra_http_headers(self) -> None:
-        overridden = {key.lower() for key in self._page_extra_http_headers}
-        headers = {k: v for k, v in self._context_extra_http_headers.items() if k.lower() not in overridden}
-        headers.update(self._page_extra_http_headers)
-        _call(
-            self._core.set_extra_http_headers,
-            json.dumps(headers),
-            self._setup_timeout(),
-        )
-
-    def _set_context_extra_http_headers(self, headers: dict[str, str]) -> None:
-        self._context_extra_http_headers = dict(headers)
-        self._apply_effective_extra_http_headers()
 
     def set_extra_http_headers(self, headers: Dict[str, str]) -> None:
         normalized = _normalize_set_extra_http_headers(
             headers,
             method="Page.set_extra_http_headers",
         )
-        self._page_extra_http_headers = dict(normalized)
-        self._apply_effective_extra_http_headers()
-
-    def _set_ignore_https_errors(self, ignore: bool) -> None:
-        _call(self._core.set_ignore_https_errors, bool(ignore), self._default_timeout)
-
-    def _set_bypass_csp(self, enabled: bool) -> None:
-        _call(self._core.set_bypass_csp, bool(enabled), self._default_timeout)
+        _call(self._core.set_extra_http_headers, json.dumps(normalized), self._setup_timeout())
 
     def _set_bypass_service_worker(self, enabled: bool) -> None:
         _call(self._core.set_bypass_service_worker, bool(enabled), self._default_timeout)
-
-    def _set_java_script_enabled(self, enabled: bool) -> None:
-        _call(self._core.set_script_execution_disabled, not bool(enabled), self._default_timeout)
 
     def _block_service_workers(self) -> None:
         if self._service_workers_blocked:
@@ -16900,43 +16850,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             pass
         self._service_workers_blocked = True
 
-    def _set_viewport_size(self, viewport_size: Dict[str, int], *, method: str) -> None:
-        normalized = {"width": int(viewport_size["width"]), "height": int(viewport_size["height"])}
-        try:
-            if self._screen_size is not None:
-                _call_with_method_prefix(
-                    method,
-                    self._core.set_device_metrics_with_screen,
-                    normalized["width"],
-                    normalized["height"],
-                    self._device_scale_factor,
-                    self._is_mobile,
-                    self._screen_size["width"],
-                    self._screen_size["height"],
-                    self._setup_timeout(),
-                )
-            else:
-                _call_with_method_prefix(
-                    method,
-                    self._core.set_device_metrics,
-                    normalized["width"],
-                    normalized["height"],
-                    self._device_scale_factor,
-                    self._is_mobile,
-                    self._setup_timeout(),
-                )
-        except Error as exc:
-            message = str(exc)
-            if "Protocol error (Emulation.setDeviceMetricsOverride): Width and height values must be positive" in message:
-                raise Error(
-                    message.replace(
-                        "Protocol error (Emulation.setDeviceMetricsOverride): Width and height values",
-                        "Protocol error (Emulation.setDeviceMetricsOverride): Screen width and height values",
-                    )
-                ) from None
-            raise
-        self._viewport_size = normalized
-
     def set_viewport_size(self, viewport_size: Dict[str, int]) -> None:
         normalized = _normalize_size_option(
             viewport_size,
@@ -16944,124 +16857,17 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             name="viewport_size",
             field_prefix="viewportSize",
         )
-        self._set_viewport_size(normalized, method="Page.set_viewport_size")
-
-    def _set_user_agent(
-        self,
-        user_agent: str,
-        *,
-        accept_language: Optional[str] = None,
-        mobile: Optional[bool] = None,
-    ) -> None:
-        self._user_agent = str(user_agent)
-        _call(self._core.set_user_agent, self._user_agent, accept_language, self._default_timeout, mobile)
-
-    def _set_touch_emulation(self, enabled: bool, *, max_touch_points: Optional[int] = None) -> None:
-        self._has_touch = bool(enabled)
-        _call(self._core.set_touch_emulation, self._has_touch, max_touch_points, self._default_timeout)
+        _call_with_method_prefix(
+            "Page.set_viewport_size", self._core.set_viewport_size,
+            normalized["width"], normalized["height"], self._setup_timeout(),
+        )
+        self._viewport_size = normalized
 
     def _ensure_touch_enabled(self, method: str) -> None:
         if not self._has_touch:
             if method == "Touchscreen.tap":
                 raise Error("Touchscreen.tap: hasTouch must be enabled on the browser context before using the touchscreen.")
             raise Error(f"{method}: The page does not support tap. Use hasTouch context option to enable touch support.")
-
-    def _set_geolocation(self, geolocation: Optional[Dict[str, Any]] = None) -> None:
-        if geolocation is None:
-            _call(self._core.set_geolocation_unavailable, self._default_timeout)
-            return
-        _call(
-            self._core.set_geolocation,
-            float(geolocation["latitude"]),
-            float(geolocation["longitude"]),
-            None if geolocation.get("accuracy") is None else float(geolocation["accuracy"]),
-            self._default_timeout,
-        )
-
-    def _set_offline(self, offline: bool) -> None:
-        _call(self._core.set_offline, bool(offline), self._default_timeout)
-
-    def _set_timezone_id(self, timezone_id: str) -> None:
-        _call(self._core.set_timezone, timezone_id, self._default_timeout)
-
-    def _set_locale(self, locale: str) -> None:
-        locale = str(locale)
-        _call(self._core.set_locale, locale, self._default_timeout)
-        if not self._user_agent:
-            _call(self._core.set_user_agent, None, locale, self._default_timeout, self._is_mobile)
-
-    def _set_color_scheme(self, color_scheme: str) -> None:
-        self._color_scheme = self._normalize_media_feature(
-            "color_scheme",
-            color_scheme,
-            {"dark", "light", "no-preference"},
-            "dark|light|no-preference|no-override",
-        )
-        self._apply_emulated_media()
-
-    def _set_reduced_motion(self, reduced_motion: str) -> None:
-        self._reduced_motion = self._normalize_media_feature(
-            "reduced_motion",
-            reduced_motion,
-            {"reduce", "no-preference"},
-            "reduce|no-preference|no-override",
-        )
-        self._apply_emulated_media()
-
-    def _set_forced_colors(self, forced_colors: str) -> None:
-        self._forced_colors = self._normalize_media_feature(
-            "forced_colors",
-            forced_colors,
-            {"active", "none"},
-            "active|none|no-override",
-        )
-        self._apply_emulated_media()
-
-    def _set_contrast(self, contrast: str) -> None:
-        self._contrast = self._normalize_media_feature(
-            "contrast",
-            contrast,
-            {"more", "no-preference"},
-            "no-preference|more|no-override",
-        )
-        self._apply_emulated_media()
-
-    def _normalize_media_feature(
-        self,
-        name: str,
-        value: Optional[str],
-        allowed: set[str],
-        choices: str,
-        *,
-        method: str = "Page.emulate_media",
-    ) -> Optional[str]:
-        if value is None:
-            return None
-        return _normalize_choice_option(
-            value,
-            method=method,
-            name=name,
-            allowed=allowed,
-            choices=choices,
-            no_override=True,
-        )
-
-    def _apply_emulated_media(self) -> None:
-        features = []
-        if self._color_scheme is not None:
-            features.append({"name": "prefers-color-scheme", "value": self._color_scheme})
-        if self._reduced_motion is not None:
-            features.append({"name": "prefers-reduced-motion", "value": self._reduced_motion})
-        if self._forced_colors is not None:
-            features.append({"name": "forced-colors", "value": self._forced_colors})
-        if self._contrast is not None:
-            features.append({"name": "prefers-contrast", "value": self._contrast})
-        _call(
-            self._core.set_emulated_media,
-            self._media,
-            json.dumps(features, separators=(",", ":")),
-            self._default_timeout,
-        )
 
     def emulate_media(
         self,
@@ -17072,44 +16878,17 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         contrast: Optional[str] = None,
         media: Optional[str] = None,
     ) -> None:
+        changes = _clean_options({
+            "color_scheme": color_scheme, "reduced_motion": reduced_motion,
+            "forced_colors": forced_colors, "contrast": contrast,
+        })
+        _normalize_context_environment_options(changes, method="Page.emulate_media")
         if media is not None:
-            self._media = _normalize_choice_option(
-                media,
-                method="Page.emulate_media",
-                name="media",
-                allowed={"screen", "print"},
-                choices="screen|print|no-override",
-                no_override=True,
+            changes["media"] = _normalize_choice_option(
+                media, method="Page.emulate_media", name="media", allowed={"screen", "print"},
+                choices="screen|print|no-override", no_override=True,
             )
-        if color_scheme is not None:
-            self._color_scheme = self._normalize_media_feature(
-                "color_scheme",
-                color_scheme,
-                {"dark", "light", "no-preference"},
-                "dark|light|no-preference|no-override",
-            )
-        if reduced_motion is not None:
-            self._reduced_motion = self._normalize_media_feature(
-                "reduced_motion",
-                reduced_motion,
-                {"reduce", "no-preference"},
-                "reduce|no-preference|no-override",
-            )
-        if forced_colors is not None:
-            self._forced_colors = self._normalize_media_feature(
-                "forced_colors",
-                forced_colors,
-                {"active", "none"},
-                "active|none|no-override",
-            )
-        if contrast is not None:
-            self._contrast = self._normalize_media_feature(
-                "contrast",
-                contrast,
-                {"more", "no-preference"},
-                "no-preference|more|no-override",
-            )
-        self._apply_emulated_media()
+        _call(self._core.set_emulated_media, json.dumps(changes), self._default_timeout)
 
     def _evaluate_with_method(self, expression: str, arg: Any = None, *, method: str) -> Any:
         expression = _normalize_string_option(expression, method=method, name="expression")
@@ -17123,6 +16902,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     trace_params = {"expression": expression, "arg": arg}
                 call_id = self._trace_begin_action("evaluate", trace_params)
                 self._maybe_start_transient_popup_adoption(expression)
+                observation_start = self._observation_start("frameattached", "framenavigated", "framedetached")
                 value = _evaluate_value(self, self._main_frame, expression, arg, method)
             finally:
                 dialog_operation_release()
@@ -17131,6 +16911,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             raise
         self._trace_end_action(call_id, result={"value": value})
         self._settle_console_dispatch_after_action(console_marker)
+        if observation_start is not None:
+            self._settle_observations(observation_start)
         return value
 
     def evaluate(self, expression: str, arg: Any = None) -> Any:
@@ -17365,21 +17147,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         state = _normalize_wait_for_selector_state(state, method="Page.wait_for_selector")
         timeout = _default_timeout_for_method(self, timeout, method="Page.wait_for_selector")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
-        if locator._try_fast_simple_css_immediate_hidden_or_detached(state, timeout=timeout, method="Page.wait_for_selector", lookup=lookup) is True:
-            return None
-        attached = _call_wait_with_playwright_timeout(
-            "Page.wait_for_selector",
-            self._core.wait_for_selector,
-            locator._selector, lookup.strict,
-            state,
-            timeout,
-            **locator._frame_args(),
-        )
-        if attached and state in {"attached", "visible"}:
-            locator._ensure_single("wait_for_selector", lookup=lookup)
-        if state in {"hidden", "detached"}:
-            return None
-        return _element_handle_from_locator(locator, lookup=lookup) if attached else None
+        return locator._wait_for(state=state, timeout=timeout, lookup=lookup, return_handle=True)
 
     def click(
         self,
@@ -17930,8 +17698,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     target = target._live_locator("screenshot", timeout=remaining())
                     assert target is not None
                 options["target"] = locator_spec(target)
-                if self._locator_handlers:
-                    self._run_locator_handlers_for_remaining(remaining())
             if mask is not None:
                 if isinstance(mask, (Locator, ElementHandle)):
                     mask = [mask]
@@ -18153,11 +17919,14 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 installed_name=self._websocket_route_installed_name,
                 deliver_name=self._websocket_route_deliver_name,
             )
-            self.add_init_script(source)
-            try:
-                self.evaluate(source)
-            except Error:
-                pass
+            if self._installing_popup_listeners:
+                self._add_init_script_source(source, run_immediately=True)
+            else:
+                self.add_init_script(source)
+                try:
+                    self.evaluate(source)
+                except Error:
+                    pass
             self._websocket_route_script_installed = True
 
     def _handle_websocket_route_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -18221,6 +17990,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         _validate_url_glob(self._base_url, url, method="Page.expect_navigation")
         return _NavigationContextManager(self, url, wait_until, timeout)
 
+    @_internal_calls
     def _start_video_recording(
         self,
         directory: str | Path,
@@ -18229,6 +17999,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     ) -> Video:
         if self._video is None:
             self._video = Video(self, directory, size=size)
+            if not self._installing_popup_listeners:
+                self._video._start()
         return self._video
 
     def pause(self) -> None:
@@ -18280,37 +18052,27 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         )
         if times == 0:
             return
-        self._locator_handlers.append(
-            {
-                "locator": locator,
-                "handler": handler,
-                "no_wait_after": normalized_no_wait_after,
-                "remaining": times,
-            }
+        # Only a positive whole number can reach zero by repeated subtraction.
+        limit = None
+        if isinstance(times, (int, float)) and 0 < times < 2**63 and int(times) == times:
+            limit = int(times)
+
+        def callback() -> Any:
+            # Like the client, defer argument and callable errors until delivery.
+            return handler(locator) if self._handler_accepts_locator(handler) else handler()
+
+        uid = _call(
+            self._core.add_locator_handler, locator._selector, locator_dispatch(self),
+            getattr(handler, "_async_locator_handler", False) is True, normalized_no_wait_after, limit,
         )
-        self._sync_locator_handler_interest()
+        self._locator_callbacks[uid] = callback
 
     def remove_locator_handler(self, locator: "Locator") -> None:
         if not isinstance(locator, Locator):
             getattr(locator, "_impl_obj")
-        self._locator_handlers = [
-            entry
-            for entry in self._locator_handlers
-            if not self._same_locator(entry.get("locator"), locator)
-        ]
-        self._sync_locator_handler_interest()
-
-    def _sync_locator_handler_interest(self) -> None:
-        self._core.set_locator_handler_interest(bool(self._locator_handlers) and not self._running_locator_handler)
-
-    @staticmethod
-    def _same_locator(left: Any, right: Any) -> bool:
-        return (
-            isinstance(left, Locator)
-            and isinstance(right, Locator)
-            and left._frame is right._frame
-            and left._selector == right._selector
-        )
+        if locator._frame is self.main_frame:
+            for uid in _call(self._core.remove_locator_handler, locator._selector):
+                self._locator_callbacks.pop(uid, None)
 
     @staticmethod
     def _handler_accepts_locator(handler: Callable[..., Any]) -> bool:
@@ -18324,66 +18086,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             if parameter.kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}:
                 return parameter.default is inspect.Parameter.empty
         return False
-
-    def _consume_locator_handler(self, entry: dict[str, Any]) -> bool:
-        # Visibility can yield to removal and registration of an identical handler.
-        if entry.get("pending") is not None:
-            return False
-        for index, current in enumerate(self._locator_handlers):
-            if current is entry and entry["remaining"] != 0:
-                if entry["remaining"] is not None:
-                    entry["remaining"] -= 1
-                    if entry["remaining"] == 0:
-                        del self._locator_handlers[index]
-                return True
-        return False
-
-    def _finish_locator_handlers(self, owner: Any) -> None:
-        # A cancelled worker may unwind after another action has started.
-        if self._running_locator_handler is owner:
-            self._running_locator_handler = False
-            self._sync_locator_handler_interest()
-
-    def _run_locator_handlers(self, deadline: float, *, cancellation=None) -> None:
-        if self._running_locator_handler or not self._locator_handlers:
-            return
-        if cancellation is None:
-            cancellation = _ACTION_CANCELLATION.get()
-        self._running_locator_handler = owner = cancellation or True
-        try:
-            self._sync_locator_handler_interest()
-            for entry in list(self._locator_handlers):
-                if entry not in self._locator_handlers:
-                    continue
-                locator = entry.get("locator")
-                if not isinstance(locator, Locator):
-                    continue
-                if cancellation is not None and cancellation.is_cancelled():
-                    return
-                if not locator.is_visible(timeout=100.0):
-                    continue
-                if time.monotonic() >= deadline or (cancellation is not None and cancellation.is_cancelled()):
-                    return
-                handler = entry["handler"]
-                if not self._consume_locator_handler(entry):
-                    continue
-                if "_aria_handler" in getattr(handler, "__dict__", {}):
-                    handler(entry, deadline, cancellation)
-                elif self._handler_accepts_locator(handler):
-                    handler(locator)
-                else:
-                    handler()
-                if time.monotonic() >= deadline or (cancellation is not None and cancellation.is_cancelled()):
-                    return
-                if not entry.get("no_wait_after"):
-                    wait_ms = max((deadline - time.monotonic()) * 1000, 1.0)
-                    locator._wait_for(state="hidden", timeout=wait_ms, lookup=_Lookup(strict=_selector_strict(self)))
-        finally:
-            self._finish_locator_handlers(owner)
-
-    def _run_locator_handlers_for_remaining(self, remaining_ms: float, *, cancellation=None) -> None:
-        deadline = time.monotonic() + max(float(remaining_ms), 0.0) / 1000
-        self._run_locator_handlers(deadline, cancellation=cancellation)
 
     def pick_locator(self) -> "Locator":
         if self._closed:
@@ -18475,6 +18177,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if outcome.error is not None:
             _raise_close_error(outcome.error)
 
+    @_internal_calls
     def _fallback_close_dialog(self) -> None:
         self._maybe_fallback_pending_dialogs()
 
@@ -18630,6 +18333,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._closed = True
         self._finish_sync_close_success()
 
+    @_internal_calls
     def _stop_local_resources(self, errors: list[BaseException]) -> None:
         if self._video is not None:
             _cdp_cleanup(errors, self._video._finalize)
@@ -18712,6 +18416,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
 
     def _close_impl(self, *, normalized_reason: Optional[str], run_before_unload: bool) -> None:
         self._closed_reason = normalized_reason
+        if normalized_reason and hasattr(self._core, "set_close_reason"):
+            self._core.set_close_reason(normalized_reason)
         first_error: Optional[BaseException] = None
         native_attempted = self._rustwright_sync_close_native_disposed
         try:
@@ -19096,6 +18802,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if dialog_dispatch is not None:
             dialog_dispatch.finish_if_idle()
         return activated
+    @_internal_calls
     def _dismiss_dialog_if_unhandled(self, dialog: Dialog) -> None:
         with dialog._fallback_lock:
             if dialog._handled or dialog._fallback_attempted:
@@ -19124,11 +18831,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         setter = getattr(self._core, "set_dialog_interest", None)
         if setter is not None:
             setter(len(self._event_handlers.get("dialog", ())))
-
-    def _update_network_interest(self) -> None:
-        setter = getattr(getattr(self, "_core", None), "set_network_interest", None)
-        if setter is not None and not (self._closed or self._disconnecting_over_cdp):
-            setter(any(self._event_handlers.get(kind) for kind in _NETWORK_EVENTS))
 
     def _snapshot_event_handlers(
         self,
@@ -19170,8 +18872,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     ]
                     if event == "dialog":
                         self._update_dialog_interest()
-                    if event in _NETWORK_EVENTS:
-                        self._update_network_interest()
                     detach_worker_forwards = (
                         event == "console" and not self._event_handlers.get("console")
                     )
@@ -19194,6 +18894,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
 
 
     def on(self, event: str, f: Callable[..., Any]) -> None:
+        if event in _NETWORK_EVENTS:
+            return _listen_network(self, event, f)
         self._on(event, f)
 
     def _on(self, event: str, f: Callable[..., Any], *, original: Any = None) -> None:
@@ -19213,8 +18915,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._event_handlers.setdefault(event, []).append(f)
             if event == "dialog":
                 self._update_dialog_interest()
-            if event in _NETWORK_EVENTS:
-                self._update_network_interest()
             if original is not None:
                 self.__dict__.setdefault("_once_event_wrappers", []).append((event, original, f))
             if event in {"console", "pageerror"}:
@@ -19240,16 +18940,20 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._ensure_crash_thread()
 
     def once(self, event: str, f: Callable[..., Any]) -> None:
+        if event in _NETWORK_EVENTS:
+            return _listen_network(self, event, f, once=True)
         _register_once_listener(self, event, f)
     def remove_listener(self, event: str, f: Callable[..., Any]) -> None:
+        if event in _NETWORK_EVENTS:
+            if hasattr(self, "_network_emitter"):
+                self._network_emitter.remove(event, f)
+            return
         detach_worker_forwards = False
         with self._event_dispatch_condition:
             removed = _remove_listener_from_handlers(self, event, f, self._event_handlers)
             self._cancel_event_handler_locked(event, removed)
             if event == "dialog":
                 self._update_dialog_interest()
-            if event in _NETWORK_EVENTS:
-                self._update_network_interest()
             if event in {"console", "pageerror"}:
                 self._event_handler_cursors.pop((event, id(f)), None)
                 if removed is not f:
@@ -19347,9 +19051,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         event_sequence: Optional[int] = None,
     ) -> None:
         payload = payload if isinstance(payload, dict) else {}
-        if event in {"request", "response", "requestfinished", "requestfailed"}:
-            self._handle_network_event(event, payload)
-        elif event == "dialog":
+        if event == "dialog":
             self._handle_dialog_event(payload)
         elif event == "console":
             self._handle_console_event(payload, event_sequence=event_sequence)
@@ -19361,21 +19063,33 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._dispatch_event_handlers(event, self._frame_from_navigated_payload(payload))
         elif event in {"frameattached", "framedetached"}:
             self._handle_frame_lifecycle_event(event, payload)
+        if event_sequence is not None and event in {"frameattached", "framenavigated", "framedetached"}:
+            with self._event_dispatch_condition:
+                self._last_observation_sequence = event_sequence
+                self._event_dispatch_condition.notify_all()
 
-    def _handle_network_event(self, event: str, payload: dict[str, Any]) -> None:
-        hop_id = payload.get("hop_id")
-        if hop_id is not None:
-            if not self._event_handlers.get(event):
-                return
-            handle = self._core.network_handle(hop_id)
-            if handle is None:
-                return
-            snapshot = handle.snapshot(payload["revision"], event)
-            if snapshot is None:
-                return
-            payload = _network_payload((snapshot, handle))
-        value = _network_event_from_payload(self, payload, event)
-        self._dispatch_event_handlers(event, value, event_sequence=payload.get("revision"))
+    def _observation_start(self, *events: str) -> Optional[int]:
+        if not any(self._event_handlers.get(event) for event in events):
+            return None
+        if _EVENT_DISPATCH_OWNER.get() is not None or threading.current_thread() is self._event_pump_thread:
+            return None
+        if not hasattr(self._event_stream, "last_observation"):
+            return None
+        return self._core.event_cursor()
+
+    def _settle_observations(self, start: int) -> None:
+        # Only wait for events already in the log when the action finishes.
+        last = self._event_stream.last_observation(start)
+        if last is None:
+            return
+        deadline = time.monotonic() + 0.5
+        with self._event_dispatch_condition:
+            while self._last_observation_sequence < last and self._event_listeners_active():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._event_pump_terminal_consumed:
+                    return
+                hand_over()
+                self._event_dispatch_condition.wait(remaining)
 
     def _handle_console_event(
         self,
@@ -19668,37 +19382,20 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._dispatch_event_handlers("websocket", event)
 
     def _ensure_worker_thread(self) -> None:
-        while True:
-            with self._worker_thread_lock:
-                self._worker_thread_stop.clear()
-                if self._worker_thread is not None and self._worker_thread.is_alive():
-                    return
-                starting = self._worker_starting
-                if starting is None:
-                    # Reserve the cursor before another registration can see the start.
-                    waiter = self._worker_event_waiter(configure=False)
-                    self._worker_starting = threading.Event()
-                    break
-            hand_over()
-            starting.wait()
-            # If setup failed, the next listener reserves its own waiter.
-        try:
-            if not self._worker_auto_attach_configured:
-                _call(self._core.configure_worker_events, self._default_timeout)
-                self._worker_auto_attach_configured = True
-            with self._event_dispatch_condition, self._worker_thread_lock:
-                if self._worker_thread_stop.is_set() or not self._event_listeners_active():
-                    return
-                if not (self._event_handlers.get("console") or self._event_handlers.get("worker")):
-                    return
-                self._worker_waiter = waiter
-                thread = threading.Thread(target=self._worker_loop, daemon=True, name="rustwright-worker-listener")
-                self._worker_thread = thread
-                thread.start()
-        finally:
-            with self._worker_thread_lock:
-                self._worker_starting.set()
-                self._worker_starting = None
+        with self._event_dispatch_condition, self._worker_thread_lock:
+            if not self._event_listeners_active():
+                return
+            if not (self._event_handlers.get("console") or self._event_handlers.get("worker")):
+                return
+            self._worker_thread_stop.clear()
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return
+            # Auto-attachment is already active. This only reserves a local cursor.
+            self._worker_waiter = self._worker_event_waiter()
+            self._worker_thread = threading.Thread(
+                target=self._worker_loop, daemon=True, name="rustwright-worker-listener"
+            )
+            self._worker_thread.start()
 
     def _worker_loop(self) -> None:
         current_thread = threading.current_thread()
@@ -19725,29 +19422,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     continue
                 except Error:
                     break
-                self._cache_worker(event)
-                attach_succeeded = False
-                claimed = True
-                try:
-                    claim = getattr(event, "_claim_capture_handoff", None)
-                    if callable(claim):
-                        claimed = claim()
-                    mark_ready = getattr(event, "_mark_capture_ready", None)
-                    if callable(mark_ready):
-                        mark_ready()
-                    attach_succeeded = True
-                    if claimed and not event._resume_if_waiting_for_debugger():
-                        raise RuntimeError("worker debugger resume failed")
-                except BaseException:
-                    if claimed:
-                        fail = getattr(event, "_fail_capture_handoff", None)
-                        if callable(fail):
-                            try:
-                                fail()
-                            except BaseException:
-                                pass
-                    if not attach_succeeded:
-                        self._remove_worker(event)
                 self._dispatch_event_handlers("worker", event)
 
         finally:
@@ -19824,10 +19498,6 @@ class _PointerCall:
         self.extra = locator._frame_args()
         if handle:
             self.extra["handle"] = _json(owner._handle._payload)
-        self.handler_error: Optional[BaseException] = None
-        self.cancellation = _ACTION_CANCELLATION.get()
-        if not options.get("force"):
-            self.extra["on_poll"] = self.checkpoint
         self.options = options
         self.trace = None
 
@@ -19836,26 +19506,15 @@ class _PointerCall:
             self.trace = self.page._trace_begin_action("click", {"selector": self.selector, **self.options})
         self.release = self.page._begin_dialog_operation()
 
-    def checkpoint(self, remaining_ms: float) -> None:
-        try:
-            self.page._run_locator_handlers_for_remaining(remaining_ms, cancellation=self.cancellation)
-        except BaseException as exc:
-            # Preserve the Python exception across the native callback boundary.
-            self.handler_error = exc
-            raise
-
     def arguments(self) -> tuple[str, bool, str, str]:
         return self.selector, self.strict, self.operation, _json(self.options)
 
     def finish(self, error: Optional[BaseException]) -> None:
-        self.extra.pop("on_poll", None)
         self.release()
         if self.method == "Page.click":
             self.page._trace_end_action(self.trace, error=error)
         if isinstance(error, Exception):
             _raise_if_owner_unavailable(self.page, use_close_reason=True, method=self.method)
-            if self.handler_error is not None and not isinstance(error, TimeoutError):
-                raise self.handler_error from None
 
     def run(self) -> None:
         self.begin()
@@ -19867,6 +19526,46 @@ class _PointerCall:
         self.finish(None)
         if result:
             self.page._slow_mo()
+
+
+class _UnreportedNetwork:
+    """Record ownership before a popup has a Python Page, including failed setup."""
+
+    _network_history_lock_for = Page._network_history_lock_for
+    _request_key = Page._request_key
+    _adopt_request = Page._adopt_request
+    _record_request = Page._adopt_request
+    _transfer_fulfilled_route_body_locked = Page._transfer_fulfilled_route_body_locked
+
+    def __init__(self, context_core, handle, timeout):
+        self._context_core = context_core
+        self._handle = handle
+        self._default_timeout = timeout
+        self._network_history_lock = threading.RLock()
+        self._requests_by_key = weakref.WeakValueDictionary()
+        self._fulfilled_route_bodies = {}
+
+    @property
+    def _core(self):
+        page = self._context_core.network_page(self._handle)
+        if page is None:
+            raise TargetClosedError(_TARGET_CLOSED_MESSAGE)
+        return page
+
+    def _record_response(self, response):
+        return response
+
+    def _prune_navigation_responses(self):
+        pass
+
+    def bind(self, page):
+        with self._network_history_lock:
+            page._network_history_lock = self._network_history_lock
+            page._requests_by_key = self._requests_by_key
+            for request in list(self._requests_by_key.values()):
+                request._page = page
+                if request._response is not None:
+                    request._response._page = page
 
 
 class Locator(_LocatorGetters, _EventEmitter):
@@ -20048,10 +19747,7 @@ class Locator(_LocatorGetters, _EventEmitter):
     ) -> Any:
         method = lookup.method or method
         self._check_selector_input(method)
-        payload = {
-            "has_handlers": bool(getattr(self._page, "_locator_handlers", None)),
-            **(args or {}),
-        }
+        payload = args or {}
         result = _call_with_method_prefix(
             method,
             self._page._core.locator_fast_path,
@@ -20305,24 +20001,6 @@ class Locator(_LocatorGetters, _EventEmitter):
             raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while trying to check visibility")
         return _MISSING
 
-    def _try_fast_simple_css_immediate_hidden_or_detached(self, state: str, *, timeout: Optional[float], method: str, lookup: _Lookup = _LOCATOR_CALL) -> Any:
-        self._check_selector_input(method)
-        if state not in {"hidden", "detached"}:
-            return _MISSING
-        result = self._native_locator_fast_path(
-            "css_immediate_state",
-            timeout=timeout,
-            method=method,
-            args={"state": state},
-            lookup=lookup,
-        )
-        if isinstance(result, dict) and result.get("ok"):
-            return True if result.get("satisfied") else _MISSING
-        if isinstance(result, dict) and result.get("type") == "strict":
-            count = int(result.get("count") or 0)
-            raise Error(f"strict mode violation: {self._render()} resolved to {count} elements while waiting for selector")
-        return _MISSING
-
     def _target_state(
         self,
         timeout: Optional[float] = None,
@@ -20335,6 +20013,8 @@ class Locator(_LocatorGetters, _EventEmitter):
         action_position: Optional[dict[str, Any]] = None,
         lookup: _Lookup = _LOCATOR_CALL,
         pointer: Optional[_PointerCall] = None,
+        checkpoint_ms: Optional[float] = None,
+        lookup_checkpoint: bool = False,
     ) -> Any:
         # A pointer request owns the complete state check and input transaction.
         # Never retry this branch in the Python read loop.
@@ -20359,6 +20039,9 @@ class Locator(_LocatorGetters, _EventEmitter):
         }
         if project_rect:
             options["project_rect"] = True
+        if checkpoint_ms is not None:
+            options["checkpoint_ms"] = checkpoint_ms
+            options["lookup"] = lookup_checkpoint
         result = _call_with_method_prefix(
             method,
             self._page._core.locator_probe_state,
@@ -20426,11 +20109,10 @@ class Locator(_LocatorGetters, _EventEmitter):
         scroll: bool = False,
         action_position: Optional[dict[str, Any]] = None,
         lookup: _Lookup = _LOCATOR_CALL,
+        force: bool = False,
     ) -> dict[str, Any]:
         _check_action_cancelled()
         method = lookup.method or _locator_method_for_action(action)
-        if self._page._locator_handlers:
-            self._validate_selector(method)
         _raise_if_owner_unavailable(self._page, method=method)
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
         timeout_disabled = timeout_ms <= 0
@@ -20443,19 +20125,25 @@ class Locator(_LocatorGetters, _EventEmitter):
             _raise_if_owner_unavailable(self._page, method=method)
             remaining_ms = max((deadline - time.monotonic()) * 1000, 1.0)
             command_timeout = _actionability_probe_timeout(remaining_ms, timeout_disabled)
-            self._page._run_locator_handlers(deadline)
             try:
                 last_info = self._target_state(
                     command_timeout,
                     method=method,
                     scroll=scroll or state == "actionable",
                     project_rect=action == "read bounding box",
+                    lookup_checkpoint=action in {"select text", "drag"} and not last_info.get("attached"),
+                    checkpoint_ms=remaining_ms if not force and action in {
+                        "type", "press", "press sequentially", "focus", "blur", "drag", "set input files",
+                        "select option", "select text", "wait for element state",
+                    } else None,
                     stable=requires_stable,
                     receives_events=state == "actionable",
                     action_position=action_position,
                     lookup=lookup,
                 )
-            except TimeoutError:
+            except TimeoutError as exc:
+                if getattr(exc, "_rustwright_wait_log", None):
+                    raise
                 # A single actionability probe that exceeds its own budget is transient,
                 # not fatal: over a high-latency remote-CDP transport one probe's round
                 # trips can outlast a small fixed cap. Surface owner unavailability
@@ -20501,6 +20189,7 @@ class Locator(_LocatorGetters, _EventEmitter):
             state="attached",
             timeout=timeout,
             check_stable=False,
+            force=True,
             action_position=action_position,
             lookup=lookup,
         )
@@ -20740,7 +20429,6 @@ class Locator(_LocatorGetters, _EventEmitter):
             bool(force),
             action,
             timeout_ms,
-            functools.partial(self._page._run_locator_handlers_for_remaining, cancellation=_ACTION_CANCELLATION.get()),
             **_action_cancel_kwargs(),
             **self._frame_args(),
         )
@@ -21163,8 +20851,10 @@ return true;
         raw_labels = _normalize_select_options(label, method=method, field="label")
         raw_indexes = _normalize_select_options(index, method=method, field="index")
         try:
-            self._wait_for_single("select option", state="enabled" if forced else "selectable", timeout=timeout_ms, lookup=lookup)
-        except TimeoutError:
+            self._wait_for_single("select option", state="enabled" if forced else "selectable", timeout=timeout_ms, lookup=lookup, force=forced)
+        except TimeoutError as exc:
+            if getattr(exc, "_rustwright_wait_log", None):
+                raise
             raise _method_timeout_error(method, timeout_ms) from None
         if element is not None:
             elements = element if isinstance(element, (list, tuple)) else [element]
@@ -21176,6 +20866,12 @@ return true;
         disabled = False
         while True:
             remaining_ms = max((deadline - time.monotonic()) * 1000, 1.0)
+            if not forced:
+                _call_with_method_prefix(
+                    method, self._page._core.action_checkpoint,
+                    remaining_ms if timeout_ms > 0 else 0, **_action_cancel_kwargs(),
+                )
+                remaining_ms = max((deadline - time.monotonic()) * 1000, 1.0)
             command_timeout = _actionability_probe_timeout(remaining_ms, timeout_ms <= 0)
             try:
                 result = self._select_apply(
@@ -21284,35 +20980,34 @@ return true;
             missing_type_error="Frame.get_attribute() missing 1 required positional argument: 'name'",
         )
         timeout_ms = _default_timeout_for_method(self._page, timeout, method="Locator.get_attribute")
-        if not getattr(self._page, "_locator_handlers", None):
-            fast_attribute = self._try_fast_simple_css_attribute(name, timeout=timeout_ms, lookup=lookup)
-            if fast_attribute is not _MISSING:
-                return fast_attribute
-            fast_attribute = self._try_fast_simple_role_attribute(name, timeout=timeout_ms, lookup=lookup)
-            if fast_attribute is not _MISSING:
-                return fast_attribute
-            fast_attribute = self._try_fast_simple_label_attribute(name, timeout=timeout_ms, lookup=lookup)
-            if fast_attribute is not _MISSING:
-                return fast_attribute
-            strict_single = "true" if lookup.strict else "false"
-            missing_marker = "__RUSTWRIGHT_MISSING_LOCATOR_FOR_ATTRIBUTE__"
-            try:
-                value = self._eval(
-                    f"""
+        fast_attribute = self._try_fast_simple_css_attribute(name, timeout=timeout_ms, lookup=lookup)
+        if fast_attribute is not _MISSING:
+            return fast_attribute
+        fast_attribute = self._try_fast_simple_role_attribute(name, timeout=timeout_ms, lookup=lookup)
+        if fast_attribute is not _MISSING:
+            return fast_attribute
+        fast_attribute = self._try_fast_simple_label_attribute(name, timeout=timeout_ms, lookup=lookup)
+        if fast_attribute is not _MISSING:
+            return fast_attribute
+        strict_single = "true" if lookup.strict else "false"
+        missing_marker = "__RUSTWRIGHT_MISSING_LOCATOR_FOR_ATTRIBUTE__"
+        try:
+            value = self._eval(
+                f"""
 if ({strict_single} && matches.length > 1) return matches.length;
 if (!el) throw new Error({json.dumps(missing_marker)});
 return el.getAttribute({json.dumps(str(name))});
 """,
-                    timeout_ms,
-                    method="Locator.get_attribute",
-                    lookup=lookup,
-                )
-                if isinstance(value, int):
-                    raise Error(f"strict mode violation: {self._render()} resolved to {value} elements while trying to get attribute")
-                return value
-            except Error as exc:
-                if missing_marker not in str(exc):
-                    raise
+                timeout_ms,
+                method="Locator.get_attribute",
+                lookup=lookup,
+            )
+            if isinstance(value, int):
+                raise Error(f"strict mode violation: {self._render()} resolved to {value} elements while trying to get attribute")
+            return value
+        except Error as exc:
+            if missing_marker not in str(exc):
+                raise
         self._wait_for_single("get attribute", state="attached", timeout=timeout_ms, lookup=lookup)
         return self._eval(
             f"""
@@ -21552,7 +21247,7 @@ return { ok: false };
         _PointerCall(self, "Locator.scroll_into_view_if_needed", locals()).run()
 
     def select_text(self, *, force: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
-        self._wait_for_single("select text", state="attached" if force else "visible", timeout=timeout)
+        self._wait_for_single("select text", state="attached" if force else "visible", timeout=timeout, force=bool(force))
         _call_action(
             self._eval_write,
             """
@@ -21690,27 +21385,26 @@ return true;
         state: str = "visible",
         timeout: Optional[float] = None,
         lookup: _Lookup = _LOCATOR_CALL,
-    ) -> None:
-        state = _normalize_wait_for_selector_state(state, method="Locator.wait_for")
-        timeout_ms = _default_timeout_for_method(self._page, timeout, method="Locator.wait_for")
-        if self._try_fast_simple_css_immediate_hidden_or_detached(state, timeout=timeout_ms, method="Locator.wait_for", lookup=lookup) is True:
-            return None
-        try:
-            _call_wait_with_playwright_timeout(
-                lookup.method or "Locator.wait_for",
-                self._page._core.wait_for_selector,
-                self._selector, lookup.strict,
-                state,
-                timeout_ms,
-                **self._frame_args(),
-            )
-        except TimeoutError as exc:
-            raise _copy_wire_error_metadata(exc, TimeoutError(f"{exc}{self._waiting_log()}")) from None
+        return_handle: bool = False,
+    ) -> Optional["ElementHandle"]:
+        method = lookup.method or "Locator.wait_for"
+        state = _normalize_wait_for_selector_state(state, method=method)
+        timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
+        self._check_selector_input(method)
+        # Only the starting frame is fixed. A FrameLocator can still find a new child.
+        frame_id = self._frame._document_frame_id() if isinstance(self._frame, Frame) else None
+        result = _call_wait_with_playwright_timeout(
+            method, self._page._core.wait_for_selector,
+            self._selector, lookup.strict, state, timeout_ms,
+            frame_id=frame_id, return_handle=return_handle, **self._frame_args(), **_action_cancel_kwargs(),
+        )
+        if return_handle and state in {"attached", "visible"}:
+            handle = JSHandle(self._page, json.loads(result), owner_frame=self._owner_frame())
+            return ElementHandle(self, handle=handle)
+        return None
 
     def element_handle(self, *, timeout: Optional[_Milliseconds] = None) -> Optional["ElementHandle"]:
-        self._wait_for_single("resolve element handle", state="attached", timeout=timeout)
-        self.wait_for(state="attached", timeout=timeout)
-        return _element_handle_from_locator(self)
+        return self._wait_for(state="attached", timeout=timeout, return_handle=True)
 
 
 def _element_handle_from_locator(
@@ -22034,16 +21728,17 @@ class ElementHandle(_EventEmitter):
         object_id = self._handle._object_id
         if not object_id:
             raise Error("ElementHandle.wait_for_selector: JSHandle is not an Element")
-        _call_wait_with_playwright_timeout(
+        result = _call_wait_with_playwright_timeout(
             "ElementHandle.wait_for_selector",
             self._locator._page._core.element_handle_wait_for_selector,
             object_id,
             selector, strict, normalized_state, timeout,
-            *self._handle._session_args(),
+            *self._handle._session_args(), **_action_cancel_kwargs(),
         )
         if normalized_state in {"hidden", "detached"}:
             return None
-        return self._query_one("wait_for_selector", selector, strict)
+        handle = JSHandle(self._locator._page, json.loads(result), owner_frame=self._handle._owner_frame)
+        return self._element_handle_from_remote(selector, 0, handle)
 
     def focus(self) -> None:
         locator = self._live_locator("focus")
@@ -22206,23 +21901,16 @@ class ElementHandle(_EventEmitter):
         state = _normalize_element_handle_wait_state(state)
         timeout = self._timeout_for_method(timeout, "ElementHandle.wait_for_element_state")
         timeout_message = f"ElementHandle.wait_for_element_state: Timeout {_format_timeout_value(timeout)}ms exceeded."
-        locator = self._live_locator("wait_for_element_state", require_attached=False)
-        if locator is None:
-            if state == "hidden":
-                return
-            raise Error("ElementHandle.wait_for_element_state: Element is not attached to the DOM")
-        if state == "visible":
-            try:
-                locator.wait_for(state="visible", timeout=timeout)
-            except TimeoutError:
-                raise TimeoutError(timeout_message) from None
+        if state in {"visible", "hidden"}:
+            self._ensure_not_disposed("wait_for_element_state")
+            _call_wait_with_playwright_timeout(
+                "ElementHandle.wait_for_element_state",
+                self._locator._page._core.element_handle_wait_for_visibility,
+                _json(self._handle._payload), state == "visible", timeout, **_action_cancel_kwargs(),
+            )
             return
-        if state == "hidden":
-            try:
-                locator.wait_for(state=state, timeout=timeout)
-            except TimeoutError:
-                raise TimeoutError(timeout_message) from None
-            return
+        locator = self._live_locator("wait_for_element_state")
+        assert locator is not None
         if state == "stable":
             try:
                 locator._wait_for_single("wait for element state", state="stable", timeout=timeout)
@@ -22231,6 +21919,10 @@ class ElementHandle(_EventEmitter):
             return
         deadline = time.monotonic() + ((timeout or locator._page._default_timeout) / 1000)
         while time.monotonic() < deadline:
+            _call_with_method_prefix(
+                "ElementHandle.wait_for_element_state", locator._page._core.action_checkpoint,
+                max(1, (deadline - time.monotonic()) * 1000), **_action_cancel_kwargs(),
+            )
             if state == "enabled" and self.is_enabled():
                 return
             if state == "disabled" and self.is_disabled():
@@ -22498,30 +22190,15 @@ def _evaluate_value(
     report_miss: bool = False, strict: bool = True, match_index: int = 0,
 ) -> Any:
     prepared = _PreparedEvaluateArgument(arg)
-    handlers = locator is not None and not all_matches and bool(page._locator_handlers)
     options = _evaluation_options(page, prepared, method, frame, receiver, locator, all_matches,
-                                  by_value, snapshot, kind, report_miss or handlers or lookup_selector is not None,
+                                  by_value, snapshot, kind, report_miss or lookup_selector is not None,
                                   polling, property_read, strict, match_index)
-    if handlers:
-        deadline = time.monotonic() + (timeout or 86_400_000) / 1000
-    while True:
-        if handlers:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"{method}: Timeout exceeded while waiting for the locator")
-            page._run_locator_handlers(deadline)
-            timeout = (deadline - time.monotonic()) * 1000
-            if timeout <= 0:
-                raise TimeoutError(f"{method}: Timeout exceeded while waiting for the locator")
-        result = _call_with_method_prefix(method, page._core.evaluate_value, expression, prepared.value,
-                                          options, timeout, **_action_cancel_kwargs())
-        if result is not None:
-            break
+    result = _call_with_method_prefix(method, page._core.evaluate_value, expression, prepared.value,
+                                      options, timeout, **_action_cancel_kwargs())
+    if result is None:
         if lookup_selector is not None:
             raise Error(f'{method}: Failed to find element matching selector "{lookup_selector}"')
-        if report_miss:
-            raise Error("no element matched")
-        options = json_module_dumps({**json.loads(options), "probe": True})
-        _sleep_until_next_poll(deadline)
+        raise Error("no element matched")
     return _decode_evaluation(result) if by_value else JSHandle(page, json.loads(result), owner_frame=frame)
 
 
@@ -23718,14 +23395,15 @@ class Worker(_EventEmitter):
         self._event_thread_generations: dict[str, int] = {}
         self._next_event_thread_generation = 0
         self._event_thread_lock = threading.Lock()
+
+    @property
+    def url(self) -> str:
+        # A new worker may still be paused while its console listener is installed.
         if not self._url and self._core is not None:
             try:
                 self._url = str(self.evaluate("() => self.location.href"))
             except Error:
-                self._url = ""
-
-    @property
-    def url(self) -> str:
+                pass
         return self._url
 
     def evaluate(self, expression: str, arg: Any = None) -> Any:
@@ -23749,13 +23427,6 @@ class Worker(_EventEmitter):
             raise Error("worker is not attached")
         return self._core.close_event_waiter()
 
-    def _claim_capture_handoff(self) -> bool:
-        if self._core is None:
-            return True
-        claim = getattr(self._core, "claim_capture_handoff", None)
-        if not callable(claim):
-            return True
-        return bool(_call(claim))
     def _mark_capture_ready(self) -> bool:
         if self._core is None:
             return True
@@ -23763,23 +23434,6 @@ class Worker(_EventEmitter):
         if not callable(mark_ready):
             return True
         return bool(_call(mark_ready))
-
-    def _fail_capture_handoff(self) -> None:
-        if self._core is None:
-            return
-        fail = getattr(self._core, "fail_capture_handoff", None)
-        if callable(fail):
-            _call(fail)
-
-    def _resume_if_waiting_for_debugger(self) -> bool:
-        if self._core is None:
-            return True
-        try:
-            _call(self._core.run_if_waiting_for_debugger, self._default_timeout)
-        except Exception:
-            return False
-        return True
-
 
     def _wait_for_event(
         self,

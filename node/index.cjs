@@ -43,7 +43,16 @@ function normalizeProxy(proxy) {
 function normalizeContextOptions(options = {}) {
   if (options == null) options = {};
   const out = {};
-  if (hasOwn(options, 'ignoreHTTPSErrors')) out.ignoreHTTPSErrors = Boolean(options.ignoreHTTPSErrors);
+  if (hasOwn(options, 'ignoreHTTPSErrors')) out.ignore_https_errors = Boolean(options.ignoreHTTPSErrors);
+  for (const [name, key] of Object.entries({
+    userAgent: 'user_agent', locale: 'locale', timezoneId: 'timezone_id', viewport: 'viewport', screen: 'screen',
+    deviceScaleFactor: 'device_scale_factor', isMobile: 'is_mobile', hasTouch: 'has_touch',
+    colorScheme: 'color_scheme', reducedMotion: 'reduced_motion', forcedColors: 'forced_colors', contrast: 'contrast',
+    geolocation: 'geolocation', javaScriptEnabled: 'java_script_enabled', bypassCSP: 'bypass_csp',
+    extraHTTPHeaders: 'extra_http_headers'
+  })) {
+    if (options[name] != null) out[key] = options[name];
+  }
   if (hasOwn(options, 'timeout')) out.timeout = Number(options.timeout);
   if (hasOwn(options, 'navigationTimeout')) out.navigationTimeout = Number(options.navigationTimeout);
   if (hasOwn(options, 'offline')) out.offline = Boolean(options.offline);
@@ -340,7 +349,7 @@ class Browser {
   // The context has its own cookies and storage. The engine applies `offline` and `proxy`.
   async newContext(options = {}) {
     const normalized = normalizeContextOptions(options);
-    const nativeOptions = JSON.stringify({ offline: normalized.offline, proxy: normalized.proxy });
+    const nativeOptions = JSON.stringify(normalized);
     const inner = await addonCall('browser.newContext', this._inner.newContext(nativeOptions));
     const context = new BrowserContext(this, inner, normalized);
     this._contexts.push(context);
@@ -373,8 +382,6 @@ class Browser {
   }
 }
 
-let warnedIgnoreHttpsErrors = false;
-
 function normalizeCookieUrls(urls) {
   if (urls == null) return [];
   return (Array.isArray(urls) ? urls : [urls]).map(String);
@@ -393,7 +400,6 @@ class BrowserContext {
   constructor(browser, inner, options = {}, isDefault = false) {
     this._browser = browser;
     this._inner = inner;
-    this._options = options;
     this._isDefault = isDefault;
     this._closed = false;
     this._closing = null;
@@ -401,18 +407,6 @@ class BrowserContext {
     this._pages = [];
     this._defaultTimeout = options.timeout;
     this._defaultNavigationTimeout = options.navigationTimeout;
-
-    if (options.ignoreHTTPSErrors && !warnedIgnoreHttpsErrors) {
-      warnedIgnoreHttpsErrors = true;
-      // Certificate handling is a launch-time concern for the current engine and
-      // cannot be toggled per-context after the browser is running. Warn rather
-      // than silently pretend a security-relevant flag took effect.
-      console.warn(
-        'rustwright: newContext({ ignoreHTTPSErrors: true }) is accepted for API ' +
-          'compatibility but not yet enforced by the Node engine. Launch Chromium with ' +
-          "args: ['--ignore-certificate-errors'] if you need to bypass TLS errors."
-      );
-    }
   }
 
   browser() {

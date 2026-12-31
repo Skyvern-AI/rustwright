@@ -26,25 +26,51 @@ impl LoadState {
 #[derive(PartialEq)]
 pub(crate) enum Detail {
     Start(String),
+    Pending(Option<String>),
     Navigated(Arc<OnceLock<String>>),
     Fired(usize, LoadState),
     Already(LoadState),
 }
 
 impl Detail {
+    pub(crate) fn pending(url: Option<&str>) -> Self {
+        Self::Pending(url.map(short_url))
+    }
+
+    pub(crate) fn committed(url: &str) -> Self {
+        Self::Navigated(Arc::new(OnceLock::from(short_url(url))))
+    }
+
     pub(super) fn bytes(&self) -> usize {
         match self {
-            Self::Start(line) => line.len(),
+            Self::Start(line) | Self::Pending(Some(line)) => line.len(),
             Self::Navigated(url) => url.get().map_or(0, String::len),
-            _ => 0,
+            Self::Pending(None) | Self::Fired(..) | Self::Already(_) => 0,
         }
     }
+}
+
+// Action checkpoints retain only the URL preview, even for a long data URL.
+fn short_url(url: &str) -> String {
+    let mut short: String = url.chars().take(200).collect();
+    if short.len() != url.len() {
+        short.pop();
+        short.push('…');
+    }
+    short
 }
 
 impl Display for Detail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Start(line) => f.write_str(line),
+            Self::Pending(url) => {
+                f.write_str("waiting for")?;
+                if let Some(url) = url {
+                    write!(f, " \"{url}\"")?;
+                }
+                f.write_str(" navigation to finish...")
+            }
             Self::Navigated(url) => write!(f, "navigated to \"{}\"", url.get().unwrap()),
             Self::Fired(_, state) => write!(f, "\"{}\" event fired", state.name()),
             Self::Already(state) => {
@@ -181,7 +207,10 @@ pub(crate) fn command_error(
     if watch.is_some()
         || !matches!(
             error,
-            RwError::TargetClosed(_) | RwError::Closed | RwError::Disconnected
+            RwError::TargetClosed(_)
+                | RwError::ClosedWithReason(_)
+                | RwError::Closed
+                | RwError::Disconnected
         )
     {
         let start = match url {
@@ -207,7 +236,12 @@ fn navigation_error(
     waiter: bool,
 ) -> RwError {
     let cause = match error {
-        RwError::Cancelled | RwError::InvalidInput(_) | RwError::PageCrashed => return error,
+        #[cfg(feature = "python")]
+        RwError::Handler(_) => return error,
+        RwError::Cancelled
+        | RwError::InvalidInput(_)
+        | RwError::PageCrashed
+        | RwError::Navigation { .. } => return error,
         RwError::Closed | RwError::Disconnected => RwError::TargetClosed(TargetClosedKind::Page),
         ref e if crate::reply_says_target_is_gone(e) => {
             RwError::TargetClosed(TargetClosedKind::Page)
@@ -219,11 +253,25 @@ fn navigation_error(
     };
     let mut message = match &cause {
         RwError::Timeout(_) => format!("Timeout {limit}ms exceeded."),
+        RwError::WaitTimeout(ms, _) => format!("Timeout {ms}ms exceeded."),
+        RwError::ClosedWithReason(reason) => {
+            format!(
+                "{}: {reason}",
+                RwError::TargetClosed(TargetClosedKind::Page)
+            )
+        }
         RwError::FrameDetached if waiter => "Navigating frame was detached!".into(),
         _ => cause.to_string(),
     };
-    if !log.0.is_empty() {
+    if !log.is_empty() {
         message.push_str(&log.render());
+    }
+    if let RwError::WaitTimeout(_, inner) = &cause {
+        message.push_str(if log.is_empty() {
+            inner
+        } else {
+            inner.strip_prefix("\nCall log:").unwrap_or(inner)
+        });
     }
     RwError::Navigation {
         method: method.into(),
@@ -261,5 +309,39 @@ Call log:
     - "domcontentloaded" event fired
     - "load" event fired"#
         );
+
+        for (cause, kind, detail) in [
+            (
+                RwError::ClosedWithReason("window closed".into()),
+                crate::FailureKind::TargetClosed,
+                "window closed",
+            ),
+            (
+                RwError::WaitTimeout(75, "\nCall log:\n    - waiting for a handler".into()),
+                crate::FailureKind::Timeout,
+                "waiting for a handler",
+            ),
+        ] {
+            let error = wait.error(cause, 0, false);
+            assert_eq!(error.failure_metadata().kind, Some(kind));
+            let message = error.to_string();
+            assert_eq!(message.matches("Call log:").count(), 1);
+            assert_eq!(message.matches(detail).count(), 1);
+        }
+
+        let mut log = CallLog::default();
+        log.push(Event::WaitState("waiting for locator".into()));
+        log.push(Event::Navigation(Detail::pending(None)));
+        let url = "é".repeat(210);
+        log.push(Event::Navigation(Detail::committed(&url)));
+        assert!(log
+            .render()
+            .ends_with(&format!("navigated to \"{}…\"", "é".repeat(199))));
+        assert_eq!(
+            log.1,
+            "waiting for locator".len() + 199 * 2 + '…'.len_utf8()
+        );
+        log.push(Event::Checkpoint("x".repeat(1024 * 1024)));
+        assert_eq!(log.render(), "\nCall log:\n  - waiting for locator");
     }
 }

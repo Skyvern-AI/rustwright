@@ -34,7 +34,10 @@ fn engine_error(error: rw::RwError) -> Error {
     match error {
         rw::RwError::Timeout(milliseconds) => tagged_error(&format!("timeout:{milliseconds}"), ""),
         rw::RwError::Navigation { message, cause, .. } => {
-            let kind = if matches!(*cause, rw::RwError::Timeout(_)) {
+            let kind = if matches!(
+                *cause,
+                rw::RwError::Timeout(_) | rw::RwError::WaitTimeout(..)
+            ) {
                 "navigation_timeout"
             } else {
                 "navigation"

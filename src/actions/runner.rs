@@ -12,44 +12,6 @@ fn selector_delay(timeout: Duration, index: usize) -> u64 {
         .unwrap_or(0)
 }
 
-async fn navigation_checkpoint(
-    page: &PageInner,
-    deadline: OperationDeadline,
-    cursor: u64,
-) -> RwResult<()> {
-    loop {
-        let change = {
-            let mut log = page.browser.client.event_log.lock().unwrap();
-            let docs = log.documents.page(&page.session_id)?;
-            if !docs.navigation_pending_since(&docs.main_frame, cursor) {
-                return Ok(());
-            }
-            docs.changed.clone().notified_owned()
-        };
-        tokio::time::timeout_at(deadline.at, change)
-            .await
-            .map_err(|_| RwError::Timeout(duration_millis_u64(deadline.timeout)))?;
-    }
-}
-
-// No page or input lock may span this call. A handler can start another action.
-async fn locator_handler_checkpoint(
-    page: &PageInner,
-    plan: &ActionPlan,
-    deadline: OperationDeadline,
-) -> RwResult<()> {
-    let hook = page.locator_handler_hook(&plan.on_poll);
-    if hook.is_none() {
-        return Ok(());
-    }
-    let remaining = deadline.remaining()?;
-    tokio::time::timeout_at(deadline.at, run_action_poll_hook(hook, remaining))
-        .await
-        .map_err(|_| locator_wait_timeout(plan.timeout))??;
-    deadline.remaining()?;
-    navigation_checkpoint(page, deadline, 0).await
-}
-
 impl PageInner {
     pub(crate) async fn lock_input(
         &self,
@@ -125,8 +87,7 @@ async fn execute(
             cancel.clone(),
             page.until_frame_end(plan.options.frame_id.as_deref(), async {
                 if !plan.options.force {
-                    navigation_checkpoint(&page, deadline, 0).await?;
-                    locator_handler_checkpoint(&page, &plan, deadline).await?;
+                    checkpoint::check(&page, Some(deadline), cancel.as_ref(), log).await?;
                 }
                 Ok(preflight(&page, &mut pin, &plan, attempt, deadline).await)
             }),
@@ -310,7 +271,9 @@ async fn execute(
                         )
                         .await?;
                 }
-                navigation_checkpoint(&page, deadline, cursor).await
+                tokio::time::timeout_at(deadline.at, checkpoint::navigation(&page, cursor, log))
+                    .await
+                    .map_err(|_| locator_wait_timeout(deadline.timeout))?
             })
             .await?;
         }
@@ -337,14 +300,14 @@ pub(crate) async fn run(
         .await
         .map_err(|e| {
             // The owner can end on the same tick as a transport timeout.
+            if let Some(end) = locator_wait_terminal_error(&page) {
+                return end;
+            }
             if let Some(end) = page.document_change().err() {
                 return end;
             }
             if !page.browser.client.is_connected() {
                 return RwError::Disconnected;
-            }
-            if let Some(end) = locator_wait_terminal_error(&page) {
-                return end;
             }
             match e {
                 RwError::Timeout(_) => {

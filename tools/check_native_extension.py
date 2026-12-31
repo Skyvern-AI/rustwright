@@ -7,6 +7,8 @@ import sys
 
 REQUIRED_PAGE_METHODS = {
     "aria_snapshot",
+    "take_auth",
+    "remove_init_script",
     "dispatch_mouse_events",
     "dispatch_mouse_click_sequence",
     "web_storage",
@@ -19,6 +21,9 @@ REQUIRED_WAIT_FOR_SELECTOR_PARAMETERS = [
     "state",
     "timeout_ms",
     "frame",
+    "frame_id",
+    "cancel",
+    "return_handle",
 ]
 
 
@@ -47,8 +52,21 @@ def main() -> int:
         # Check the order of positional arguments as well as their number.
         for call, expected in (
             (_rustwright._selector_register, "name script content_script"),
-            (page.set_locator_handler_interest, "self enabled"),
-            (page.fill_actionable_async, "self selector strict value timeout_ms on_poll"),
+            (page.add_locator_handler, "self selector callback asynchronous no_wait_after times"),
+            (page.remove_locator_handler, "self selector"),
+            (page.locator_reader, "self"),
+            (page.set_close_reason, "self reason"),
+            (page.action_checkpoint, "self timeout_ms cancel"),
+            (page.screenshot, "self options_json viewport has_touch cancel"),
+            (page.screenshot_async, "self options_json viewport has_touch"),
+            (page.action, "self selector strict method options frame handle cancel"),
+            (page.action_async, "self selector strict method options frame handle"),
+            (page.fill_actionable_async, "self selector strict value timeout_ms"),
+            (page.locator_fill_actionable, "self selector strict value forced action timeout_ms cancel frame"),
+            (page.aria_snapshot, "self selector boxes depth ai timeout_ms json frame cancel asynchronous"),
+            (page.wait_for_selector_async, "self selector strict state timeout_ms return_handle"),
+            (page.element_handle_wait_for_selector, "self object_id selector strict state timeout_ms session_id cancel"),
+            (page.element_handle_wait_for_visibility, "self handle visible timeout_ms cancel"),
             (page.dispatch_mouse_events, "self events_json timeout_ms"),
             (page.dispatch_mouse_click_sequence,
              "self target_x target_y step_count button click_count delay_ms modifiers timeout_ms"),
@@ -60,6 +78,13 @@ def main() -> int:
             if list(signature.parameters) != expected.split():
                 raise ValueError(f"{call.__qualname__} has signature {signature}, expected {expected}")
         inspect.signature(_rustwright._proxy_parts).bind("server")
+        inspect.signature(page.locator_fill_actionable).bind(None, "*", True, "", False, "fill", 0, None, frame=None)
+        inspect.signature(page.wait_for_selector).bind(
+            None, "*", True, "visible", 0, frame=None, frame_id=None, cancel=None, return_handle=True
+        )
+        inspect.signature(page.aria_snapshot).bind(
+            None, "*", False, None, False, 0, False, frame=None, cancel=None, asynchronous=True
+        )
         inspect.signature(page.element_handle_query_selector).bind(None, None, "*", True, main_world=True)
         inspect.signature(page.response_body).bind(None, "id", 0, cancel=None, one_attempt=True)
         for suffix in ("", "_async"):
@@ -68,10 +93,6 @@ def main() -> int:
             inspect.signature(getattr(page, "expect_page" + suffix)).bind(None, None, False, 0, cancel=None)
     except (AttributeError, TypeError, ValueError) as exc:
         print(f"Native extension is stale: {exc}. Rebuild the extension.", file=sys.stderr)
-        return 1
-
-    if not {"cancel", "asynchronous"}.issubset(inspect.signature(_rustwright.Page.aria_snapshot).parameters):
-        print("Native Page.aria_snapshot lacks cancellation support. Rebuild the extension.", file=sys.stderr)
         return 1
 
     if parameters != REQUIRED_WAIT_FOR_SELECTOR_PARAMETERS:

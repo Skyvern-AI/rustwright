@@ -6176,6 +6176,8 @@ def test_cdp_handler_can_wait_for_a_binding_on_the_same_session(page):
 
     def wait_for_first(_event):
         signal.set()
+        # Yield the reader so it can reach the first handler's evaluation result.
+        assert page.evaluate("43") == 43
         assert resumed.wait(5)
         returned.set()
 
@@ -6215,14 +6217,18 @@ def test_cdp_large_event_behind_blocked_handler(page):
 
     def log(event):
         entered.set()
-        release.wait()
+        assert release.wait(5)
         seen.append(event["args"][0]["value"])
 
+    def both_logged():
+        assert entered.wait(5)
+        release.set()
+
+    # The binding runs independently of the ordered evaluation result.
+    page.expose_function("bothLogged", both_logged)
     session.on("Runtime.consoleAPICalled", log)
     try:
-        page.evaluate("console.log('first')")
-        assert entered.wait(5)
-        page.evaluate("console.log('x'.repeat(131072))")
+        page.evaluate("() => { console.log('first'); console.log('x'.repeat(131072)); return bothLogged(); }")
     finally:
         release.set()
     session.detach()
@@ -15090,12 +15096,11 @@ def test_sync_async_page_and_locator_fill_accept_browser_constrained_and_control
     assert page.locator("#maxlength").input_value() == "abcd"
     assert page.locator("#controlled").input_value() == "MIXEDCASE"
 
-    original_run_sync_wait_sliced = async_api._run_sync_wait_sliced
+    original_run_sync_action = async_api._run_sync_action
 
     async def reject_sync_fallback(*args, **kwargs):
         raise AssertionError("AsyncPage.fill should use the native async path")
 
-    monkeypatch.setattr(async_api, "_run_sync_wait_sliced", reject_sync_fallback)
 
     async def run():
         from rustwright.async_api import async_playwright
@@ -15104,12 +15109,13 @@ def test_sync_async_page_and_locator_fill_accept_browser_constrained_and_control
             browser = await playwright.chromium.launch()
             async_page = await browser.new_page()
             await async_page.set_content(markup)
+            monkeypatch.setattr(async_api, "_run_sync_action", reject_sync_fallback)
             await async_page.fill("#maxlength", "abcdef")
             await async_page.fill("#controlled", "mixedCase")
             assert await async_page.locator("#maxlength").input_value() == "abcd"
             assert await async_page.locator("#controlled").input_value() == "MIXEDCASE"
 
-            monkeypatch.setattr(async_api, "_run_sync_wait_sliced", original_run_sync_wait_sliced)
+            monkeypatch.setattr(async_api, "_run_sync_action", original_run_sync_action)
             await async_page.set_content(markup)
             await async_page.locator("#maxlength").fill("abcdef")
             await async_page.locator("#controlled").fill("mixedCase")
@@ -20522,9 +20528,10 @@ def test_locator_handler_times_and_remove_locator_handler(page, monkeypatch):
     page.locator("#target").click()
     assert calls == ["once"]
 
-    # Removal can occur while the visibility request is in flight.
+    # Removal by an earlier callback invalidates the batched visibility result.
+    page.add_locator_handler(page.locator("body"), lambda: page.remove_locator_handler(banner), no_wait_after=True)
     page.add_locator_handler(banner, lambda: calls.append("removed"), no_wait_after=True)
-    monkeypatch.setattr(banner, "is_visible", lambda **_: page.remove_locator_handler(banner) or True)
+    monkeypatch.setattr(banner, "is_visible", lambda **_: pytest.fail("unexpected Python visibility probe"))
     page.locator("#target").click()
     assert calls == ["once"]
 
@@ -23445,6 +23452,50 @@ def test_context_expect_page_captures_popup(browser):
         assert popup.text_content("main") == "Opened from context"
     finally:
         context.close()
+
+
+@pytest.mark.parametrize("child", [False, True], ids=["popup", "cross-site-frame"])
+def test_popup_context_at_first_script(playwright, child):
+    probe = """<script>
+      const first = [navigator.userAgent, navigator.language, Intl.DateTimeFormat().resolvedOptions().timeZone,
+        'ontouchstart' in window, matchMedia('(prefers-color-scheme: dark)').matches,
+        window.initCount];
+      if (parent === window) window.first = [...first, innerWidth, innerHeight];
+      else parent.postMessage(first, '*');
+    </script>"""
+
+    def respond(path, headers, count):
+        body = probe
+        if child and path == "/popup":
+            body = f"""<script>addEventListener('message', e => window.first = e.data)</script>
+                <iframe width="640" height="360" src="{other}/frame"></iframe>"""
+        return 200, "text/html", body, 0
+
+    server, origin, requests = _start_remote_http_fixture(respond)
+    other = origin.replace("127.0.0.1", "localhost")
+    try:
+        with playwright.chromium.launch(headless=True, args=["--site-per-process"]) as browser, browser.new_context(
+            user_agent="ContextProbe/1", locale="fr-FR", timezone_id="Europe/Paris",
+            viewport={"width": 640, "height": 360}, has_touch=True, color_scheme="dark",
+        ) as context:
+            page = context.new_page()
+            context.add_init_script("window.initCount = (window.initCount || 0) + 1")
+            page.goto(origin)
+            page.set_viewport_size({"width": 800, "height": 600})
+            page.emulate_media(color_scheme="light")
+            page.add_init_script("window.initCount = 100")
+            with page.expect_popup() as opened:
+                page.evaluate("() => { window.open('/popup'); }")
+            popup = opened.value
+            popup.wait_for_function("() => Array.isArray(window.first)").dispose()
+            expected = ["ContextProbe/1", "fr-FR", "Europe/Paris", True, True, 1]
+            if not child:
+                expected.extend([640, 360])
+            assert popup.evaluate("window.first") == expected
+            assert next(h["user-agent"] for path, h in requests if path == "/popup") == "ContextProbe/1"
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_context_init_script_and_binding_apply_to_popup_pages(browser):
@@ -26463,7 +26514,7 @@ def test_owned_default_context_page_close_isolates_origin_state(browser, http_se
 
     monkeypatch.setattr(browser, "_core", DefaultContextCore())
     first = browser.new_page()
-    assert first.context._core is None
+    assert first.context._core.context_id is None
     first.goto(http_server)
     first.evaluate("""async () => {
         await navigator.serviceWorker.register('/sw.js');
@@ -36268,7 +36319,10 @@ def test_async_cancelled_event_batch_is_replayed_transactionally_without_network
             await asyncio.sleep(0)
 
             stream = page._sync._event_stream
-            page._sync._core.set_network_interest(True)
+            requests = []
+            responses = []
+            page.on("request", requests.append)
+            page.on("response", responses.append)
             while True:
                 drained = json.loads(await stream.wait_batch_async(1.0, 64))
                 stream.ack_batch()
@@ -36288,48 +36342,18 @@ def test_async_cancelled_event_batch_is_replayed_transactionally_without_network
                 await pending_batch
             await navigation
 
-            def snapshots(batch):
-                for envelope in batch:
-                    payload = envelope.get("payload")
-                    if isinstance(payload, dict) and "hop_id" in payload:
-                        handle = page._sync._core.network_handle(payload["hop_id"])
-                        envelope["payload"] = json.loads(handle.snapshot(payload["revision"], envelope["kind"]))
-                return batch
-
-            replayed = snapshots(json.loads(await stream.wait_batch_async(1_000.0, 64)))
-            assert any(
-                envelope.get("kind") == "request"
-                and envelope.get("payload", {}).get("url") == marker_url
-                for envelope in replayed
-            ), replayed
+            replayed = json.loads(await stream.wait_batch_async(1_000.0, 64))
+            assert any(event["kind"] == "framenavigated" for event in replayed)
             stream.ack_batch()
-
-            envelopes = list(replayed)
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                if any(
-                    envelope.get("kind") == "response"
-                    and str(envelope.get("payload", {}).get("url", "")).endswith("/json")
-                    for envelope in envelopes
-                ):
-                    break
-                next_batch = snapshots(json.loads(await stream.wait_batch_async(500.0, 64)))
-                stream.ack_batch()
-                envelopes.extend(next_batch)
-
-            delivered_sequences = [
-                envelope["seq"]
-                for envelope in envelopes
-                if envelope.get("kind") not in {"_closed", "_overflow"}
-            ]
-            assert len(delivered_sequences) == len(set(delivered_sequences))
-            responses = [
-                envelope["payload"]
-                for envelope in envelopes
-                if envelope.get("kind") == "response"
-            ]
-            assert responses
-            assert all(response["request"]["url"] == response["url"] for response in responses)
+            following = json.loads(await stream.wait_batch_async(1.0, 64))
+            stream.ack_batch()
+            sequences = [event["seq"] for event in replayed + following]
+            assert len(sequences) == len(set(sequences))
+            assert any(request.url == marker_url for request in requests)
+            assert any(response.url.endswith("/json") for response in responses)
+            for response in responses:
+                assert response.request.url == response.url
+                assert any(request is response.request for request in requests)
             await browser.close()
 
     asyncio.run(run())
@@ -36405,7 +36429,6 @@ def test_async_event_batch_consumer_defers_mid_batch_cancellation_until_ack(http
             pump.cancel()
             await asyncio.gather(pump, return_exceptions=True)
             stream = page._sync._event_stream
-            page._sync._core.set_network_interest(True)
 
             while True:
                 drained = json.loads(await stream.wait_batch_async(1.0, 64))
@@ -44766,10 +44789,13 @@ def test_async_page_click_default_dispatches_native_trusted_sequence(monkeypatch
     import rustwright.async_api as async_api
 
 
-    async def reject_sync_dispatch(*args, **kwargs):
-        raise AssertionError("optionless page click should use native actionability")
+    original = async_api._run_sync_action
 
-    monkeypatch.setattr(async_api, "_run_sync_wait_sliced", reject_sync_dispatch)
+    async def reject_sync_dispatch(owner, func, *args, **kwargs):
+        assert func.__name__ != "click", "optionless page click should use native actionability"
+        return await original(owner, func, *args, **kwargs)
+
+    monkeypatch.setattr(async_api, "_run_sync_action", reject_sync_dispatch)
 
     async def run() -> None:
         from playwright.async_api import async_playwright
@@ -44823,10 +44849,13 @@ def test_async_page_fill_default_commits_natively_without_synthetic_change(monke
     import rustwright.async_api as async_api
 
 
-    async def reject_sync_dispatch(*args, **kwargs):
-        raise AssertionError("optionless page fill should use native actionability")
+    original = async_api._run_sync_action
 
-    monkeypatch.setattr(async_api, "_run_sync_wait_sliced", reject_sync_dispatch)
+    async def reject_sync_dispatch(owner, func, *args, **kwargs):
+        assert func.__name__ != "fill", "optionless page fill should use native actionability"
+        return await original(owner, func, *args, **kwargs)
+
+    monkeypatch.setattr(async_api, "_run_sync_action", reject_sync_dispatch)
 
     async def run() -> None:
         from playwright.async_api import async_playwright
@@ -44937,8 +44966,7 @@ def test_async_page_click_and_fill_native_eligibility_matches_sync(monkeypatch):
             self.page = page
             self.calls = []
 
-        async def action_async(self, selector, strict, method, options, *, on_poll=None):
-            assert callable(on_poll)
+        async def action_async(self, selector, strict, method, options):
             self.calls.append((method, (selector, strict, json.loads(options))))
             return True
 
@@ -44962,7 +44990,7 @@ def test_async_page_click_and_fill_native_eligibility_matches_sync(monkeypatch):
                 (),
                 {"_mask": 8, "_modifiers_mask": lambda self: self._mask},
             )()
-            self._locator_handlers = []
+            self._locator_callbacks = {}
             self._core = FakeCore(self)
 
         def click(self, *args, **kwargs):
@@ -45075,7 +45103,7 @@ def test_async_page_fill_sync_fallback_cancellation_signals_rust_token(monkeypat
     class FakeSyncPage:
         _active_page_cdp_event_contexts = 0
         _default_timeout = 30_000.0
-        _locator_handlers = []
+        _locator_callbacks = {}
 
         def __init__(self):
             self._core = FakeCore()
@@ -45122,7 +45150,7 @@ def test_async_page_click_preserves_sync_mouse_state_on_dispatch_failure(monkeyp
     from rustwright.sync_api import Page
 
     class FakeCore(_LifecycleCore):
-        async def action_async(self, *args, on_poll=None):
+        async def action_async(self, *args):
             self.dispatch_args = args
             self.mouse_state = (12.0, 34.0, 2)
             raise AsyncTimeoutError("Page.click: timed out after 5 ms")
@@ -52362,7 +52390,7 @@ def test_async_dispatch_horizon_is_scoped_to_source_page():
 
     asyncio.run(run())
 
-def test_worker_listener_claims_before_real_worker_forwarding_and_resume():
+def test_worker_listener_signals_ready_after_installing_console_forwarding():
     import rustwright.sync_api as sync_api
 
     class Waiter:
@@ -52370,8 +52398,6 @@ def test_worker_listener_claims_before_real_worker_forwarding_and_resume():
             raise sync_api.Error("test waiter complete")
 
     handoff_order: list[str] = []
-    claim_entered = threading.Event()
-    capture_ready = threading.Event()
 
     class Core:
         target_id = "worker-target"
@@ -52390,13 +52416,7 @@ def test_worker_listener_claims_before_real_worker_forwarding_and_resume():
         def set_worker_forwarding_interest(self, _interested, _timeout_ms):
             return None
 
-        def claim_capture_handoff(self):
-            handoff_order.append("claim")
-            claim_entered.set()
-            return True
-
         def console_event_waiter(self, _timeout_ms):
-            assert claim_entered.is_set()
             handoff_order.append("attach")
             return Waiter()
 
@@ -52404,14 +52424,9 @@ def test_worker_listener_claims_before_real_worker_forwarding_and_resume():
             return Waiter()
 
         def mark_capture_ready(self):
-            assert handoff_order == ["claim", "attach"]
+            assert handoff_order == ["attach"]
             handoff_order.append("ready")
-            capture_ready.set()
             return True
-
-        def run_if_waiting_for_debugger(self, _timeout_ms):
-            assert capture_ready.is_set()
-            handoff_order.append("resume")
 
     page = sync_api.Page(Core(), _start_event_pump=False)
     page._ensure_console_thread = lambda: None
@@ -52421,7 +52436,7 @@ def test_worker_listener_claims_before_real_worker_forwarding_and_resume():
     worker = page._worker_from_core(Core())
 
     assert worker is page._workers[Core.target_id]
-    assert handoff_order == ["claim", "attach", "ready", "resume"]
+    assert handoff_order == ["attach", "ready"]
     page.remove_listener("console", page._event_handlers["console"][0])
 
 def test_page_event_waiter_interest_is_released_on_context_exit():
@@ -52444,7 +52459,7 @@ def test_page_event_waiter_interest_is_released_on_context_exit():
         def set_worker_event_interest(self, interested, _timeout_ms):
             self.interest.append(interested)
 
-        def worker_event_waiter(self, _timeout_ms, configure=True):
+        def worker_event_waiter(self, _timeout_ms):
             return Waiter()
 
     core = Core()
