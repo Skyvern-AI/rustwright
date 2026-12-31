@@ -1248,6 +1248,13 @@ def _call_wait_with_playwright_timeout(method: str, fn, *args, display_timeout_m
         raise
 
 
+def _cdp_cleanup(errors: list[BaseException], operation: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+    try:
+        operation(*args, **kwargs)
+    except BaseException as exc:
+        errors.append(exc)
+
+
 def _is_ignorable_close_error(error: Error) -> bool:
     # Structured wire kinds first: a close racing owner or transport loss is
     # benign, while a genuine close timeout must still surface.
@@ -1490,7 +1497,7 @@ def _normalize_string_array_option(value: Any, *, method: str, name: str, item_n
 
 def _validate_chromium_control_launch_args(args: list[str], *, method: str) -> None:
     for arg in args:
-        if arg == "--user-data-dir" or arg.startswith("--user-data-dir="):
+        if arg.partition("=")[0] in ("--user-data-dir", "-user-data-dir"):
             raise Error(
                 f"{method}: Pass user_data_dir parameter to "
                 "'browser_type.launch_persistent_context(user_data_dir, **kwargs)' "
@@ -7660,7 +7667,7 @@ def _wait_for_descriptor_event_impl(
                     _raise_if_owner_unavailable(owner, use_close_reason=True)
                 except Error:
                     raise
-                if getattr(owner, "_closing", False):
+                if getattr(owner, "_closing", False) or getattr(owner, "_disconnecting_over_cdp", False):
                     close_reason = getattr(owner, "_closed_reason", None)
                     if close_reason:
                         raise Error(str(close_reason))
@@ -7862,6 +7869,10 @@ class _DocumentWait:
             self.raise_error(exc)
 
     def raise_error(self, exc):
+        if self.page._disconnecting_over_cdp and (isinstance(exc, TargetClosedError) or exc.kind == "disconnected"):
+            if self.page._closed_reason:
+                raise Error(self.page._closed_reason) from None
+            raise TargetClosedError(_TARGET_CLOSED_MESSAGE) from None
         if isinstance(exc, TimeoutError):
             if self.mode == "event":
                 raise TimeoutError(_event_timeout_message("framenavigated", self.display)) from None
@@ -8447,7 +8458,8 @@ class _LocalEventContextManager:
         self._target.on(self._event, handler)
         if self._event != "close" and hasattr(self._target, "on"):
             def reject_on_close(*_: Any) -> None:
-                self._settle(error=Error(_TARGET_CLOSED_MESSAGE))
+                reason = self._target._closed_reason if getattr(self._target, "_disconnecting_over_cdp", False) else None
+                self._settle(error=Error(reason or _TARGET_CLOSED_MESSAGE))
 
             self._reject_close_handler = reject_on_close
             self._target.on("close", reject_on_close)
@@ -9867,6 +9879,7 @@ class BrowserType(_EventEmitter):
         # The browser starts with the `about:blank` page that becomes the initial page of the
         # context. An empty `user_data_dir` does not change that.
         launch_options["persistent"] = True
+        browser_launch_options["persistent"] = True
         browser = self._launch_with_normalized_options(launch_options, browser_launch_options)
         if browser._launch_proxy is not None:
             context_options["proxy"] = browser._launch_proxy
@@ -10320,6 +10333,7 @@ class Browser(_CDPSessionOwner):
         self._tracing_path: Optional[str | Path] = None
         self._bound_endpoint: Optional[str] = None
         self._connected_over_cdp = bool(launch_options.get("_connected_over_cdp"))
+        self._temporary_profile = not self._connected_over_cdp and not launch_options.get("persistent")
         # True only for a browser that this library launched with
         # `headless=False`. `page.pause()` stops the script only in such a
         # browser, as in Playwright.
@@ -10561,7 +10575,7 @@ class Browser(_CDPSessionOwner):
                 if outcome.error is not None:
                     _raise_close_error(outcome.error)
                 return False
-            if self._closed or self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSED:
+            if self._close_complete() or self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSED:
                 return False
             if self._rustwright_sync_close_context_creation_threads.get(current_thread, 0):
                 return False
@@ -10588,8 +10602,8 @@ class Browser(_CDPSessionOwner):
             snapshot = _CloseErrorSnapshot.from_exception(error)
             generation = self._rustwright_sync_close_generation
             self._rustwright_sync_close_outcomes[generation] = _CloseAttemptOutcome(generation, snapshot)
-            self._closed = False
-            self._rustwright_sync_close_state = _SYNC_CLOSE_OPEN
+            self._closed = self._connected_over_cdp and self._disconnected_emitted
+            self._rustwright_sync_close_state = _SYNC_CLOSE_CLOSED if self._closed else _SYNC_CLOSE_OPEN
             self._rustwright_sync_close_owner = None
             self._rustwright_sync_close_error = snapshot
             self._rustwright_sync_close_condition.notify_all()
@@ -10628,7 +10642,9 @@ class Browser(_CDPSessionOwner):
         registered = False
         try:
             if bool(getattr(self._core, "single_process_fallback", lambda: False)()):
-                context = BrowserContext(None, browser=self, options=effective_options)
+                context = BrowserContext(
+                    None, browser=self, clear_default_context_on_close=self._temporary_profile, options=effective_options
+                )
                 self._append_context(context, method=method)
                 registered = True
                 return context
@@ -10656,9 +10672,13 @@ class Browser(_CDPSessionOwner):
         finally:
             self._finish_context_creation()
 
+    def _close_complete(self) -> bool:
+        # A lost CDP connection can still have local contexts to close.
+        return self._closed and not (self._connected_over_cdp and self._contexts)
+
     def close(self, *, reason: Optional[str] = None) -> None:
         with self._rustwright_sync_close_condition:
-            if self._closed or self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSED:
+            if self._close_complete() or self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSED:
                 return
         normalized_reason = None
         if reason is not None:
@@ -10675,19 +10695,17 @@ class Browser(_CDPSessionOwner):
             self._finish_browser_close_success()
 
     def _close_impl(self, *, normalized_reason: Optional[str]) -> None:
-        self._wait_for_context_creations()
-        self._mark_owned_cdp_sessions_closed()
         if self._connected_over_cdp:
-            self._stop_page_event_pumps()
+            self._prepare_cdp_disconnect()
             try:
                 _call(self._core.close)
             except Error as exc:
                 if not _is_ignorable_close_error(exc):
                     raise
-            self._closed = True
-            self._contexts.clear()
-            self._emit_disconnected()
+            self._finish_cdp_disconnect()
             return
+        self._wait_for_context_creations()
+        self._mark_owned_cdp_sessions_closed()
         for context in list(self._contexts):
             try:
                 context._close_for_browser_close(reason=normalized_reason)
@@ -10703,6 +10721,23 @@ class Browser(_CDPSessionOwner):
         self._contexts.clear()
         self._emit_disconnected()
 
+    def _prepare_cdp_disconnect(self) -> None:
+        for context in list(self._contexts):
+            for owner in (context, *context.pages):
+                owner._closed_reason = self._closed_reason
+                owner._disconnecting_over_cdp = True
+
+    def _finish_cdp_disconnect(self) -> None:
+        errors: list[BaseException] = []
+        _cdp_cleanup(errors, self._mark_owned_cdp_sessions_closed)
+        for context in list(self._contexts):
+            _cdp_cleanup(errors, context._close_on_disconnect, errors)
+        self._closed = True
+        self._contexts.clear()
+        _cdp_cleanup(errors, self._emit_disconnected)
+        if errors:
+            raise errors[0]
+
     def is_connected(self) -> bool:
         return bool(self._core.is_connected())
 
@@ -10713,7 +10748,7 @@ class Browser(_CDPSessionOwner):
         _emit_event(self._event_handlers, "disconnected")
 
     def _adopt_cdp_default_context(self) -> None:
-        context = BrowserContext(None, browser=self, options={})
+        context = BrowserContext(None, browser=self, owns_browser=True, options={})
         try:
             default_context_id = self._browser_command("Target.getBrowserContexts").get(
                 "defaultBrowserContextId"
@@ -10745,6 +10780,11 @@ class Browser(_CDPSessionOwner):
             except Error:
                 connected = False
             if not connected:
+                if self._connected_over_cdp and (
+                    self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSING
+                    or self._rustwright_async_close_state == "closing"
+                ):
+                    return  # Explicit disconnect emits the event after page and context close.
                 self._closed = True
                 self._mark_owned_cdp_sessions_closed()
                 self._stop_page_event_pumps()
@@ -11069,7 +11109,7 @@ class Screencast(_EventEmitter):
                     self._on_frame(frame)
                 _emit_event(self._event_handlers, "frame", frame)
             finally:
-                if session_id:
+                if session_id and not self._page._disconnecting_over_cdp:
                     try:
                         session.send("Page.screencastFrameAck", {"sessionId": session_id})
                     except Error:
@@ -11080,12 +11120,14 @@ class Screencast(_EventEmitter):
             return
         self._running = False
         session = self._session
-        if session is not None:
+        if session is not None and not self._page._disconnecting_over_cdp:
             try:
                 session.send("Page.stopScreencast")
             except Error:
                 pass
-        if self._thread is not None:
+        if self._thread is not None and not (
+            self._page._disconnecting_over_cdp and self._thread is threading.current_thread()
+        ):
             _join_thread(self._thread, timeout=1.0)
         self._session = None
         self._thread = None
@@ -11186,6 +11228,9 @@ class Video(_EventEmitter):
         if self._deleted:
             return
         if self._frame_path.exists() and self._frame_path.stat().st_size > 0:
+            return
+        if self._page._disconnecting_over_cdp:
+            self._frame_path.touch()
             return
         try:
             self._page.screenshot(path=str(self._frame_path))
@@ -11796,11 +11841,15 @@ class BrowserContext:
         *,
         browser: Optional[Browser] = None,
         owns_browser: bool = False,
+        clear_default_context_on_close: bool = False,
         options: Optional[Dict[str, Any]] = None,
     ):
         self._core = core
         self._browser = browser
         self._owns_browser = owns_browser
+        if owns_browser and browser is not None and browser._connected_over_cdp:
+            self._cdp_har_lock = threading.Lock()
+        self._clear_default_context_on_close = clear_default_context_on_close
         self._options = options or {}
         self._base_url = _option_value(self._options, "base_url", "baseURL") or None
         self._slow_mo_ms = browser._slow_mo_ms if browser is not None else 0.0
@@ -12556,6 +12605,35 @@ class BrowserContext:
         _emit_event(self._event_handlers, "close", self)
         self._release_memory_buffers()
 
+    def _export_cdp_hars(self) -> None:
+        with self._cdp_har_lock:
+            if self._browser is None or not self._browser.is_connected():
+                return
+            if not self._rustwright_sync_close_har_written:
+                _write_har(
+                    self._record_har_path, self.pages, self._record_har_url_filter,
+                    content_mode=self._record_har_content, har_mode=self._record_har_mode,
+                )
+                self._rustwright_sync_close_har_written = self._rustwright_async_close_har_written = True
+            for page in self.pages:
+                while page._har_recordings:
+                    path, url_filter, content_mode, har_mode = page._har_recordings[0]
+                    _write_har(path, [page], url_filter, content_mode=content_mode, har_mode=har_mode)
+                    del page._har_recordings[:1]
+
+    def _close_on_disconnect(self, errors: list[BaseException]) -> None:
+        if not self._begin_close():
+            return
+        for page in list(self._pages):
+            _cdp_cleanup(errors, page._close_on_disconnect, errors)
+        _cdp_cleanup(errors, self.request.dispose)
+        self._closed = True
+        if self._browser is not None and self in self._browser._contexts:
+            self._browser._contexts.remove(self)
+        _cdp_cleanup(errors, _emit_event, self._event_handlers, "close", self, isolate_exceptions=True)
+        _cdp_cleanup(errors, self._release_memory_buffers)
+        self._finish_close_success()
+
     def close(self, *, reason: Optional[str] = None) -> None:
         with self._rustwright_sync_close_condition:
             if self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSED:
@@ -12564,6 +12642,13 @@ class BrowserContext:
         if reason is not None:
             normalized_reason = _normalize_string_option(reason, method="BrowserContext.close", name="reason")
         self._closed_reason = normalized_reason
+        if self._owns_browser and self._browser is not None and self._browser._connected_over_cdp:
+            with self._rustwright_sync_close_condition:
+                if self._rustwright_sync_close_page_creation_threads.get(threading.get_ident(), 0):
+                    return
+            self._export_cdp_hars()
+            self._browser.close(reason=normalized_reason)
+            return
         if not self._begin_close():
             return
         try:
@@ -12575,7 +12660,7 @@ class BrowserContext:
             self._finish_close_success()
 
     def _cleanup_default_context_state(self) -> None:
-        if self._core is not None or self._browser is None:
+        if not self._clear_default_context_on_close:
             return
         origins = set(self._storage_state_origins)
         for page in list(self._pages):
@@ -14478,6 +14563,8 @@ _PAGE_OBSERVATION_EVENTS = {
 
 
 class Page(_LocatorGetters, _CDPSessionOwner):
+    _disconnecting_over_cdp = False
+
     def __init__(
         self,
         core: Any,
@@ -19025,6 +19112,28 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         else:
             self._finish_sync_close_success()
 
+    def _close_on_disconnect(self, errors: list[BaseException]) -> None:
+        if not self._begin_sync_close():
+            return
+        # Chrome owns the tab and drops its sessions with the transport.
+        self._closing = True
+        self._rustwright_sync_close_native_disposed = True
+        self._rustwright_sync_close_default_context_cleaned = True
+        if self._video is not None:
+            _cdp_cleanup(errors, self._video._finalize)
+        _cdp_cleanup(errors, self._screencast.stop)
+        if self._binding_server is not None:
+            _cdp_cleanup(errors, self._binding_server.stop)
+            self._binding_server = None
+        self._crash_session = self._crash_waiter = None
+        _cdp_cleanup(errors, self._stop_event_pump)
+        _cdp_cleanup(errors, self._detach_worker_console_propagation, force=True)
+        _cdp_cleanup(errors, self._stop_worker_thread)
+        _cdp_cleanup(errors, self._reap_worker_event_threads)
+        _cdp_cleanup(errors, self._run_close_cleanup)
+        self._closed = True
+        self._finish_sync_close_success()
+
     def _purge_owned_default_context(self) -> None:
         if self._rustwright_sync_close_default_context_cleaned:
             return
@@ -19061,7 +19170,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if not self._rustwright_sync_close_close_event_emitted:
             self._closed = True
             try:
-                _emit_event(self._event_handlers, "close", self)
+                _emit_event(self._event_handlers, "close", self, isolate_exceptions=self._disconnecting_over_cdp)
             except BaseException as exc:
                 first_error = first_error or exc
             else:

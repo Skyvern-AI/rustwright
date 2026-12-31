@@ -65,6 +65,10 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- In Python, closing a persistent context no longer clears the cookies, storage
+  or permissions saved in your user data folder. Closing the default context
+  of a browser connected over CDP disconnects Rustwright and leaves the
+  browser's tabs and data intact.
 - Python locators now preserve `nth=` and captures when you chain selectors.
   Filters inside nested frames now use the selected frame, including its index.
 - ARIA snapshots now work in frames that loaded before the first snapshot

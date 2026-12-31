@@ -2458,6 +2458,21 @@ class AsyncTracing(_AsyncTracingGeneratedMixin, _AsyncWrapper):
     pass
 
 
+def _finish_cdp_disconnect(browser: SyncBrowser) -> asyncio.Future[None]:
+    # Register the loop callback before the worker can post events or finish.
+    result: concurrent.futures.Future[None] = concurrent.futures.Future()
+    finished = asyncio.wrap_future(result)
+
+    def run() -> None:
+        try:
+            result.set_result(browser._finish_cdp_disconnect())
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
+    return finished
+
+
 class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
     async def new_browser_cdp_session(self) -> "AsyncCDPSession":
         from ._delivery import check_loop
@@ -2642,7 +2657,7 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
                 lambda: _run_sync_call(self._sync.close, reason=reason),
             )
             return
-        if self._sync._closed or getattr(
+        if self._sync._close_complete() or getattr(
             self._sync, "_rustwright_async_close_state", _CLOSE_OPEN
         ) == _CLOSE_CLOSED:
             return
@@ -2657,12 +2672,13 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
     async def _close_native(self, normalized_reason: Optional[str]) -> None:
         if self._sync._connected_over_cdp:
             self._sync._closed_reason = normalized_reason
-            self._sync._stop_page_event_pumps()
-            await _await_native(self._sync._core.close_async())
-            self._sync._closed = True
-            self._sync._mark_owned_cdp_sessions_closed()
-            self._sync._contexts.clear()
-            self._sync._emit_disconnected()
+            self._sync._prepare_cdp_disconnect()
+            try:
+                await _await_native(self._sync._core.close_async())
+            except Error as exc:
+                if not _is_ignorable_close_error(exc):
+                    raise
+            await _await_cleanup_completion(_finish_cdp_disconnect(self._sync))
             return
         for context in list(self._sync._contexts):
             await _wrap_async_browser_context(context)._close_for_browser_close(reason=normalized_reason)
@@ -2753,6 +2769,10 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
                     method="BrowserContext.close",
                     name="reason",
                 )
+            if browser._connected_over_cdp and (
+                not self._sync._rustwright_sync_close_har_written or any(page._har_recordings for page in self._sync.pages)
+            ):
+                await _run_sync_call(self._sync._export_cdp_hars)
             await _wrap_async_browser(browser).close(reason=normalized_reason)
             return
         await self._close_native(reason=reason, for_browser_close=False)
