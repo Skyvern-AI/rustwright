@@ -139,6 +139,7 @@ pub struct LaunchOptions {
     pub env: HashMap<String, String>,
     pub chromium_sandbox: bool,
     pub proxy: Option<ProxyOptions>,
+    pub stealth: bool,
 }
 
 impl Default for LaunchOptions {
@@ -155,6 +156,7 @@ impl Default for LaunchOptions {
             env: HashMap::new(),
             chromium_sandbox: false,
             proxy: None,
+            stealth: true,
         }
     }
 }
@@ -175,6 +177,13 @@ impl LaunchOptions {
     /// Override the launch timeout in milliseconds; `None` uses the core default.
     pub fn timeout(mut self, timeout_ms: Option<f64>) -> Self {
         self.timeout = timeout_ms;
+        self
+    }
+
+    /// Set whether to normalize what a page can read about the browser, such as
+    /// `navigator.webdriver`, `window.chrome` and the user agent. It is on by default.
+    pub fn stealth(mut self, stealth: bool) -> Self {
+        self.stealth = stealth;
         self
     }
 
