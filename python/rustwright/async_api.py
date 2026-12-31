@@ -132,6 +132,7 @@ from .sync_api import (
     _raise_close_wait_timeout,
     _update_sync_cleanup_complete,
     _method_timeout_error,
+    _request_failure,
     _navigation_timeout_for_method,
     _normalize_action_boolean,
     _normalize_lifecycle_state,
@@ -195,13 +196,11 @@ internal_context.add(_ASYNC_CLOSE_OWNER)
 _ASYNC_EXECUTOR_LOCK = threading.Lock()
 _ASYNC_EXECUTOR: Optional[concurrent.futures.Executor] = None
 _ASYNC_EXECUTOR_OWNS = False
-_REQUEST_EXECUTOR: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
 
 def _reset_executors_after_fork() -> None:
-    global _ASYNC_EXECUTOR_LOCK, _REQUEST_EXECUTOR, _ASYNC_EXECUTOR, _ASYNC_EXECUTOR_OWNS
+    global _ASYNC_EXECUTOR_LOCK, _ASYNC_EXECUTOR, _ASYNC_EXECUTOR_OWNS
     _ASYNC_EXECUTOR_LOCK = threading.Lock()
-    _REQUEST_EXECUTOR = None
     if _ASYNC_EXECUTOR_OWNS:
         _ASYNC_EXECUTOR = None
         _ASYNC_EXECUTOR_OWNS = False
@@ -271,14 +270,9 @@ def _copy_worker_outcome(source: asyncio.Future[Any], target: asyncio.Future[Any
         target.set_result(source.result())
 
 
-async def _run_sync_call(func: Callable[..., Any], /, *args: Any, _api_request: bool = False, **kwargs: Any) -> Any:
-    global _REQUEST_EXECUTOR
+async def _run_sync_call(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
     with _ASYNC_EXECUTOR_LOCK:
         executor = _ASYNC_EXECUTOR
-        if _api_request and executor is None:
-            if _REQUEST_EXECUTOR is None:
-                _REQUEST_EXECUTOR = concurrent.futures.ThreadPoolExecutor(32, thread_name_prefix="rustwright-request")
-            executor = _REQUEST_EXECUTOR
     owner = _ASYNC_CLOSE_OWNER.get()
 
     def call() -> Any:
@@ -302,36 +296,6 @@ async def _run_sync_call(func: Callable[..., Any], /, *args: Any, _api_request: 
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
     wrapped_call = functools.partial(ctx.run, call)
-    if _api_request:
-        context = getattr(func, "__self__", None)
-        method = f"APIRequestContext.{func.__name__}"
-        timeout = kwargs.get("timeout")
-        if isinstance(context, SyncRoute):
-            method = "Route.fetch"
-            page = context._page
-            if timeout is None:
-                timeout = page._default_timeout
-            context = page.context.request if page.context is not None else None
-        if isinstance(context, SyncAPIRequestContext):
-            with context._operation(method, timeout, queued=True) as progress:
-                kwargs["timeout"] = progress
-                progress.remaining()
-                future = loop.run_in_executor(executor, wrapped_call)
-                with context._active_lock:
-                    progress.wake = lambda: loop.call_soon_threadsafe(future.cancel)
-                try:
-                    return await asyncio.wait_for(future, progress.remaining())
-                except asyncio.TimeoutError:
-                    raise _method_timeout_error(method, progress.timeout) from None
-                except asyncio.CancelledError:
-                    if context._closed:
-                        raise progress.closed_error() from None
-                    raise
-                finally:
-                    with context._active_lock:
-                        progress.wake = None
-                        if future.cancel() or future.cancelled():
-                            progress.cancel()
     future = loop.run_in_executor(executor, wrapped_call)
     try:
         if future.done():
@@ -2147,7 +2111,10 @@ async def _create_browser_context(browser: SyncBrowser, options: dict[str, Any],
         or options.get("storage_state") is not None or options.get("permissions")
     ):
         return _wrap_async(await _run_sync_call(browser._new_context_from_options, options, method=method))
-    effective = browser._context_options(options, method)
+    if options.get("client_certificates"):
+        effective = await _run_sync_call(browser._context_options, options, method)
+    else:
+        effective = browser._context_options(options, method)
     native = json.dumps(_browser_context_core_options(effective))
     browser._begin_context_creation(method=method)
     core = None
@@ -2418,8 +2385,6 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
                            for event, handlers in context._event_handlers.items())):
                 await _await_cleanup_completion(_run_sync_call(context._prepare_page, page))
             context._register_page(page, method=method)
-            if context._clock._installed:
-                await _await_cleanup_completion(_run_sync_call(context._clock._ensure_page, page))
             if context._needs_popup_events():
                 await _await_cleanup_completion(_run_sync_call(context._ensure_page_popup_bridge, page))
             result = _wrap_async(page)
@@ -3404,7 +3369,7 @@ class AsyncFrame(_AsyncLocatorGetters, _AsyncFrameGeneratedMixin, _AsyncWrapper)
             AsyncLocator,
         )
 
-    def frame_locator(self, selector: str) -> "AsyncFrameLocator":
+    def frame_locator(self, selector: Optional[str] = None) -> "AsyncFrameLocator":
         return _wrap_async(self._sync.frame_locator(selector))
 
     async def wait_for_load_state(self, state: Optional[str] = None, *, timeout: Optional[_Milliseconds] = None) -> None:
@@ -3646,6 +3611,10 @@ class AsyncAPIResponse(_AsyncAPIResponseGeneratedMixin, _AsyncWrapper):
     def headers_array(self) -> list[dict[str, str]]:
         return self._sync.headers_array
 
+    @property
+    def timing(self) -> ResourceTiming:
+        return self._sync.timing
+
 
 class AsyncRoute(_AsyncRouteGeneratedMixin, _AsyncWrapper):
     @property
@@ -3659,230 +3628,27 @@ class AsyncAPIRequest(_AsyncAPIRequestGeneratedMixin, _AsyncWrapper):
 
 class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrapper):
     async def dispose(self, *, reason: Optional[str] = None) -> None:
-        # The configured executor may be full of requests waiting for us to close them.
         self._sync.dispose(reason=reason)
 
-    async def _run_request(
-        self,
-        request_method: Callable[..., SyncAPIResponse],
-        *args: Any,
-        **kwargs: Any,
-    ) -> AsyncAPIResponse:
-        return _wrap_async(await _run_sync_call(request_method, *args, _api_request=True, **kwargs), AsyncAPIResponse)
 
-    async def fetch(
-        self,
-        url_or_request: Any,
-        *,
-        params: Any = None,
-        method: Optional[str] = None,
-        headers: Optional[dict[str, str]] = None,
-        data: Any = None,
-        form: Optional[Union[dict[str, Any], FormData]] = None,
-        multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[_Milliseconds] = None,
-        fail_on_status_code: Optional[bool] = None,
-        ignore_https_errors: Optional[bool] = None,
-        max_redirects: Optional[int] = None,
-        max_retries: Optional[int] = None,
-    ) -> AsyncAPIResponse:
-        if isinstance(url_or_request, AsyncRequest):
-            url_or_request = url_or_request._sync
-        return await self._run_request(
-            self._sync.fetch,
-                url_or_request,
-                params=params,
-                method=method,
-                headers=headers,
-                data=data,
-                form=form,
-                multipart=multipart,
-                timeout=timeout,
-                fail_on_status_code=fail_on_status_code,
-                ignore_https_errors=ignore_https_errors,
-                max_redirects=max_redirects,
-                max_retries=max_retries,
-        )
-
-    async def get(
-        self,
-        url: str,
-        *,
-        params: Any = None,
-        headers: Optional[dict[str, str]] = None,
-        data: Any = None,
-        form: Optional[Union[dict[str, Any], FormData]] = None,
-        multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[_Milliseconds] = None,
-        fail_on_status_code: Optional[bool] = None,
-        ignore_https_errors: Optional[bool] = None,
-        max_redirects: Optional[int] = None,
-        max_retries: Optional[int] = None,
-    ) -> AsyncAPIResponse:
-        return await self._run_request(
-            self._sync.get,
-                url,
-                params=params,
-                headers=headers,
-                data=data,
-                form=form,
-                multipart=multipart,
-                timeout=timeout,
-                fail_on_status_code=fail_on_status_code,
-                ignore_https_errors=ignore_https_errors,
-                max_redirects=max_redirects,
-                max_retries=max_retries,
-        )
-
-    async def post(
-        self,
-        url: str,
-        *,
-        params: Any = None,
-        headers: Optional[dict[str, str]] = None,
-        data: Any = None,
-        form: Optional[Union[dict[str, Any], FormData]] = None,
-        multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[_Milliseconds] = None,
-        fail_on_status_code: Optional[bool] = None,
-        ignore_https_errors: Optional[bool] = None,
-        max_redirects: Optional[int] = None,
-        max_retries: Optional[int] = None,
-    ) -> AsyncAPIResponse:
-        return await self._run_request(
-            self._sync.post,
-                url,
-                params=params,
-                headers=headers,
-                data=data,
-                form=form,
-                multipart=multipart,
-                timeout=timeout,
-                fail_on_status_code=fail_on_status_code,
-                ignore_https_errors=ignore_https_errors,
-                max_redirects=max_redirects,
-                max_retries=max_retries,
-        )
-
-    async def put(
-        self,
-        url: str,
-        *,
-        params: Any = None,
-        headers: Optional[dict[str, str]] = None,
-        data: Any = None,
-        form: Optional[Union[dict[str, Any], FormData]] = None,
-        multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[_Milliseconds] = None,
-        fail_on_status_code: Optional[bool] = None,
-        ignore_https_errors: Optional[bool] = None,
-        max_redirects: Optional[int] = None,
-        max_retries: Optional[int] = None,
-    ) -> AsyncAPIResponse:
-        return await self._run_request(
-            self._sync.put,
-                url,
-                params=params,
-                headers=headers,
-                data=data,
-                form=form,
-                multipart=multipart,
-                timeout=timeout,
-                fail_on_status_code=fail_on_status_code,
-                ignore_https_errors=ignore_https_errors,
-                max_redirects=max_redirects,
-                max_retries=max_retries,
-        )
-
-    async def patch(
-        self,
-        url: str,
-        *,
-        params: Any = None,
-        headers: Optional[dict[str, str]] = None,
-        data: Any = None,
-        form: Optional[Union[dict[str, Any], FormData]] = None,
-        multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[_Milliseconds] = None,
-        fail_on_status_code: Optional[bool] = None,
-        ignore_https_errors: Optional[bool] = None,
-        max_redirects: Optional[int] = None,
-        max_retries: Optional[int] = None,
-    ) -> AsyncAPIResponse:
-        return await self._run_request(
-            self._sync.patch,
-                url,
-                params=params,
-                headers=headers,
-                data=data,
-                form=form,
-                multipart=multipart,
-                timeout=timeout,
-                fail_on_status_code=fail_on_status_code,
-                ignore_https_errors=ignore_https_errors,
-                max_redirects=max_redirects,
-                max_retries=max_retries,
-        )
-
-    async def delete(
-        self,
-        url: str,
-        *,
-        params: Any = None,
-        headers: Optional[dict[str, str]] = None,
-        data: Any = None,
-        form: Optional[Union[dict[str, Any], FormData]] = None,
-        multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[_Milliseconds] = None,
-        fail_on_status_code: Optional[bool] = None,
-        ignore_https_errors: Optional[bool] = None,
-        max_redirects: Optional[int] = None,
-        max_retries: Optional[int] = None,
-    ) -> AsyncAPIResponse:
-        return await self._run_request(
-            self._sync.delete,
-                url,
-                params=params,
-                headers=headers,
-                data=data,
-                form=form,
-                multipart=multipart,
-                timeout=timeout,
-                fail_on_status_code=fail_on_status_code,
-                ignore_https_errors=ignore_https_errors,
-                max_redirects=max_redirects,
-                max_retries=max_retries,
-        )
-
-    async def head(
-        self,
-        url: str,
-        *,
-        params: Any = None,
-        headers: Optional[dict[str, str]] = None,
-        data: Any = None,
-        form: Optional[Union[dict[str, Any], FormData]] = None,
-        multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[_Milliseconds] = None,
-        fail_on_status_code: Optional[bool] = None,
-        ignore_https_errors: Optional[bool] = None,
-        max_redirects: Optional[int] = None,
-        max_retries: Optional[int] = None,
-    ) -> AsyncAPIResponse:
-        return await self._run_request(
-            self._sync.head,
-                url,
-                params=params,
-                headers=headers,
-                data=data,
-                form=form,
-                multipart=multipart,
-                timeout=timeout,
-                fail_on_status_code=fail_on_status_code,
-                ignore_https_errors=ignore_https_errors,
-                max_redirects=max_redirects,
-                max_retries=max_retries,
-        )
+async def _api_fetch(func, *args, **kwargs):
+    owner = getattr(func, "__self__", None)
+    page = None
+    if isinstance(owner, SyncRoute):
+        name, page = "Route.fetch", owner._page
+        future, ms = owner._fetch(**kwargs, asynchronous=True)
+    elif isinstance(owner, SyncAPIRequestContext):
+        verb = func.__name__
+        name = f"APIRequestContext.{verb}"
+        if verb != "fetch":
+            kwargs["method"] = verb.upper()
+        future, ms = owner._request(*args, **kwargs, api_name=verb, asynchronous=True)
+    else:
+        return await _run_sync_call(func, *args, **kwargs)
+    try:
+        return SyncAPIResponse(*(await future))
+    except (RuntimeError, ValueError) as exc:
+        raise _request_failure(name, exc, ms, page) from None
 
 
 class AsyncWebSocket(_AsyncWrapper):
