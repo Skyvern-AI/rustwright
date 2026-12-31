@@ -2264,7 +2264,6 @@ def slow_attach_cdp_server():
         "private_commands": [],
         "port": None,
         "delay_create_target": False,
-        "frame_owner_present": False,
         "withhold_iframe_file_chooser": False,
         "withheld_commands": [],
         "slow_create_started": slow_create_started,
@@ -2338,14 +2337,6 @@ def slow_attach_cdp_server():
         if method == "Runtime.evaluate":
             if command["params"].get("contextId") == 71 and "document_html" in state:
                 return {"result": {"type": "string", "value": state["document_html"]}}
-            expression = str(command.get("params", {}).get("expression") or "")
-            if "document.querySelectorAll('iframe,frame')" in expression:
-                entries = (
-                    [{"name": "", "url": "", "frame_index": 0}]
-                    if state["frame_owner_present"]
-                    else []
-                )
-                return {"result": {"type": "object", "value": entries}}
             return {"result": {"type": "undefined"}}
         if method == "Browser.getVersion":
             return {
@@ -5363,7 +5354,11 @@ def test_context_close_retries_only_incomplete_cleanup_stages(monkeypatch, tmp_p
     from rustwright.sync_api import BrowserContext
 
     har_writes = []
-    monkeypatch.setattr(sync_api, "_write_har", lambda *args, **kwargs: har_writes.append((args, kwargs)))
+    class Recording:
+        def stop(self):
+            har_writes.append("stop")
+
+    monkeypatch.setattr(BrowserContext, "_start_har", lambda self, *args: self._har_recordings.append(Recording()))
 
     class ContextCore:
         def __init__(self):
@@ -12051,6 +12046,7 @@ def test_context_route_from_har_update_records_live_response(browser, http_serve
         with page.expect_response("**/json") as response_info:
             page.click("#fetch")
         assert response_info.value.status == 201
+        response_info.value.finished()
     finally:
         context.close()
 
@@ -12058,7 +12054,9 @@ def test_context_route_from_har_update_records_live_response(browser, http_serve
     entries = har["log"]["entries"]
     assert len(entries) == 1
     assert entries[0]["request"]["url"] == f"{http_server}/json"
-    assert json.loads(entries[0]["response"]["content"]["text"]) == {"ok": True, "path": "/json"}
+    assert "pages" not in har["log"]
+    file = entries[0]["response"]["content"]["_file"]
+    assert json.loads((har_path.parent / file).read_bytes()) == {"ok": True, "path": "/json"}
 
 
 def test_context_route_from_har_update_minimal_mode(browser, http_server, tmp_path: Path):
@@ -12079,7 +12077,8 @@ def test_context_route_from_har_update_minimal_mode(browser, http_server, tmp_pa
     entry = har["log"]["entries"][0]
     assert entry["response"]["bodySize"] == -1
     assert entry["response"]["content"]["size"] == -1
-    assert json.loads(entry["response"]["content"]["text"]) == {"ok": True, "path": "/json"}
+    file = entry["response"]["content"]["_file"]
+    assert json.loads((har_path.parent / file).read_bytes()) == {"ok": True, "path": "/json"}
 
 
 def test_page_route_from_har_update_records_on_page_close(page, http_server, tmp_path: Path):
@@ -12089,6 +12088,7 @@ def test_page_route_from_har_update_records_on_page_close(page, http_server, tmp
     with page.expect_response("**/json") as response_info:
         page.click("#fetch")
     assert response_info.value.status == 201
+    response_info.value.finished()
 
     page.close()
 
@@ -12096,7 +12096,9 @@ def test_page_route_from_har_update_records_on_page_close(page, http_server, tmp
     entries = har["log"]["entries"]
     assert len(entries) == 1
     assert entries[0]["request"]["url"] == f"{http_server}/json"
-    assert json.loads(entries[0]["response"]["content"]["text"]) == {"ok": True, "path": "/json"}
+    assert "pages" not in har["log"]
+    file = entries[0]["response"]["content"]["_file"]
+    assert json.loads((har_path.parent / file).read_bytes()) == {"ok": True, "path": "/json"}
 
 
 def test_set_content_and_content(page):
@@ -21921,6 +21923,75 @@ def test_frame_locator_scopes_locators_to_iframe_content(page):
     assert '<template shadowrootmode="open"><span>shadow</span></template>' in frame.content(include_shadow=True)
 
 
+@pytest.mark.parametrize("other_site", [False, True], ids=["srcdoc", "other-site"])
+def test_frame_identity_after_prepend(page, oopif_test_server, other_site):
+    page.goto(f"{oopif_test_server['top']}/oopif-top")
+    if not other_site:
+        page.set_content('<iframe id="child" srcdoc="<input>"></iframe>')
+    page.locator("#child").evaluate("""frame => {
+        frame.style.cssText = 'position:fixed;top:20px;left:200px;border:none;width:140px;height:100px';
+    }""")
+    original = page.frames[1]
+    field = original.locator("input").first
+    field.evaluate("""input => {
+        input.style.cssText = 'position:fixed;top:0;left:0;width:100px;height:40px';
+        input.value = 'original';
+    }""")
+    handle = field.element_handle()
+    page.evaluate("""() => new Promise(resolve => {
+        const copy = document.querySelector('#child').cloneNode();
+        copy.id = 'copy';
+        copy.style.left = '10px';
+        copy.onload = () => resolve();
+        document.body.prepend(copy);
+    })""")
+    assert page.frames[1] is original
+    assert page.query_selector("#child").content_frame() is original
+    assert handle.owner_frame() is original
+    assert field.input_value() == "original"
+    field.fill("private")
+    assert handle.input_value() == "private"
+    assert page.frame_locator("#copy").locator("input").first.input_value() == ""
+    masked = page.screenshot(mask=[field])
+    assert png_pixel(masked, 220, 40)[:3] == (255, 0, 255)
+    assert png_pixel(masked, 30, 40)[:3] != (255, 0, 255)
+    page.locator("#child").evaluate("frame => frame.remove()")
+    with pytest.raises(Error, match=r"^ElementHandle\.inner_text: Frame was detached$") as failure:
+        handle.inner_text()
+    assert type(failure.value) is Error
+    with pytest.raises(Error, match="Frame was detached"):
+        page.screenshot(mask=[field])
+
+
+def test_nested_request_and_binding_share_the_frame(page, http_server):
+    seen = []
+    page.expose_binding("recordCaller", lambda source: seen.append(source["frame"]))
+    page.goto(f"{http_server}/page")
+    page.set_content('<iframe srcdoc="&lt;iframe name=inner&gt;&lt;/iframe&gt;"></iframe>')
+    inner = page.frame(name="inner")
+    assert inner is not None and inner.parent_frame is page.frames[1]
+    with page.expect_request("**/page?from=nested") as pending:
+        inner.evaluate("async () => { await recordCaller(); await fetch('/page?from=nested'); }")
+    assert pending.value.frame is inner
+    assert seen == [inner]
+
+
+def test_selector_wait_follows_replaced_frame_owner(page):
+    page.set_content('<section><iframe id="owner"></iframe></section>')
+    root = page.query_selector("section")
+    previous = page.frames[1]
+    page.evaluate("""() => setTimeout(() => {
+        const next = document.createElement('iframe');
+        next.id = 'owner';
+        next.srcdoc = '<button>new</button>';
+        document.querySelector('#owner').replaceWith(next);
+    }, 50)""")
+    button = root.wait_for_selector("#owner >> internal:control=enter-frame >> button", timeout=3000)
+    assert previous.is_detached()
+    assert button.owner_frame() is page.frames[1]
+    assert button.inner_text() == "new"
+
+
 def test_frame_locator_actions_resolve_in_the_child_frame_realm(page):
     child = """
     <select id="color">
@@ -26345,7 +26416,6 @@ def test_page_close_har_export_failure_preserves_retryable_cleanup(monkeypatch, 
         core = _LifecycleCore()
         page = sync_api.Page(core, _start_event_pump=not async_mode)
         wrapper = AsyncPage(page) if async_mode else None
-        page._har_recordings.append(("retry.har", None, "embed", "minimal"))
         received = threading.Event()
         messages = []
 
@@ -26363,15 +26433,15 @@ def test_page_close_har_export_failure_preserves_retryable_cleanup(monkeypatch, 
             core.stream.emit("console", {"type": "log", "text": text, "args": []})
             assert received.wait(2), "live event pump stopped during pre-native export"
 
-        def write_har(path, _pages, _url_filter, *, content_mode, har_mode):
+        def write_har():
             if fail[0]:
                 # Force two separate pump iterations while export is in progress.
                 receive_console("during export 1")
                 receive_console("during export 2")
                 raise OSError("output directory is unwritable")
-            writes.append((path, content_mode, har_mode))
+            writes.append("stop")
 
-        monkeypatch.setattr(sync_api, "_write_har", write_har)
+        page._har_recordings.append(type("Recording", (), {"stop": staticmethod(write_har)})())
 
         async def close():
             if wrapper is not None:
@@ -26380,7 +26450,7 @@ def test_page_close_har_export_failure_preserves_retryable_cleanup(monkeypatch, 
                 await asyncio.to_thread(page.close)
 
         try:
-            with pytest.raises(OSError, match="unwritable"):
+            with pytest.raises(Error, match="unwritable"):
                 await close()
             assert core.close_calls == 0
             assert page._rustwright_sync_close_state == "open"
@@ -26393,7 +26463,7 @@ def test_page_close_har_export_failure_preserves_retryable_cleanup(monkeypatch, 
             fail[0] = False
             await close()
             assert core.close_calls == 1
-            assert writes == [("retry.har", "embed", "minimal")]
+            assert writes == ["stop"]
             assert messages == ["during export 1", "during export 2", "after failure"]
         finally:
             page._stop_event_pump()
@@ -26429,6 +26499,7 @@ def test_owned_page_purges_storage_and_service_workers_before_native_close(monke
 
             def __init__(self):
                 self._pages = [page]
+                self._tracing = SimpleNamespace(_responses={})
                 self.closed = False
                 self.fail_purge = fail_first
 
@@ -35705,7 +35776,6 @@ def test_async_close_is_single_flight_for_page_context_browser_and_recursive_own
 
             context = await browser.new_context()
             page = await context.new_page()
-            page._sync._response_log.append(Response(url="https://example.test/retained"))
             page._sync._navigation_responses.append(
                 Response(url="https://example.test/navigation", _body_cache=b"body")
             )
@@ -35717,7 +35787,6 @@ def test_async_close_is_single_flight_for_page_context_browser_and_recursive_own
             await asyncio.gather(page.close(), page.close())
             assert core.sent_target_close_count() - target_closes == 1
             assert len(page_close_events) == 1
-            assert page._sync._response_log == []
             assert page._sync._navigation_responses == []
 
             context_disposals = core.sent_context_dispose_count()
@@ -35908,7 +35977,6 @@ def test_fake_cdp_frame_lookup_preserves_fresh_routable_metadata(slow_attach_cdp
         version_reads = sum(cmd["method"] == "Browser.getVersion" for cmd in state["commands"])
         assert browser.version == "120.0.0.0"
         assert sum(cmd["method"] == "Browser.getVersion" for cmd in state["commands"]) == version_reads
-        state["frame_owner_present"] = True
         state["withhold_iframe_file_chooser"] = True
         state["emit"](
             {
