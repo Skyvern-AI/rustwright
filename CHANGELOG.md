@@ -113,12 +113,25 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Frame locators no longer time out when a frame returns to the page's site
   after visiting another site.
 - Engines registered with `selectors.register()` can now read page variables
-  during assertions, accessibility snapshots and actions by default, while
-  engines registered with `content_script=True` run in isolation when used alone.
+  during assertions, accessibility snapshots and actions by default.
+  With `content_script=True`, queries normally run in isolation. List callbacks
+  and JavaScript property comparisons still run in the page's own world.
+- In Python, `dialog.dismiss()` no longer raises an error if the tab has
+  already closed.
+- Python HAR export no longer retries until timeout when Chrome cannot
+  return the body of a cached response.
+- In Python, response listeners can read the body supplied to `route.fulfill()`
+  even if the response arrives before the call returns.
+- Python pages now handle HTTP and proxy authentication challenges that
+  arrive as request interception starts.
+- In async Python, a failed `page.evaluate()` no longer keeps the caller's
+  local variables alive until the next garbage collection.
 - Async Python requests in the same context can now run in parallel.
   The timeout includes the wait for a worker, DNS lookup, connection and
   response. Closing a context or losing the browser connection stops pending
   requests and releases response bodies. The first disposal reason is kept.
+  Closing a page created with `browser.new_page()` also stops its pending
+  API requests, even with a single executor worker.
 - Python API requests make one attempt by default. With a positive
   `max_retries`, any method, including POST, can retry if the connection
   drops before all response headers arrive or while reading a compressed
@@ -157,7 +170,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 - In Python, closing a persistent context no longer clears the cookies, storage
   or permissions saved in your user data folder. Closing the default context
   of a browser connected over CDP disconnects Rustwright and leaves the
-  browser's tabs and data intact.
+  browser's tabs and data intact. A pending `context.expect_event("dialog")`
+  reports the reason you pass to `close()`.
 - Python locators now preserve `nth=` and captures when you chain selectors.
   Filters inside nested frames now use the selected frame, including its index.
 - ARIA snapshots now work in frames that loaded before the first snapshot
@@ -194,7 +208,6 @@ All notable user-facing changes to Rustwright are documented in this file.
   and `307` and `308` keep the method and the body. The default limit is 20
   redirects, and one timeout covers the whole request. If you omit `timeout`,
   API requests use the context's time limit or 30 seconds by default.
-  `max_retries` repeats the request only when the connection resets.
 - Pages of a persistent context with a proxy use the proxy of the browser
   directly. `page.url` and the response are correct after a redirect.
 - Python URL patterns now support alternatives such as `**/*.{png,jpg}` and
