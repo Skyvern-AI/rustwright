@@ -866,7 +866,7 @@ fn classify_core_error(
             .error(timeout_ms)
             .unwrap_or(BrowserError::Cancelled);
     }
-    if matches!(error, Error::Timeout(_)) {
+    if matches!(error, Error::Timeout(_) | Error::WaitTimeout(..)) {
         return BrowserError::Timeout(timeout_ms);
     }
     let metadata = error.failure_metadata();
