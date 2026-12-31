@@ -30,6 +30,8 @@ from .sync_api import (
     WebStorage as SyncWebStorage,
     _WebSocketServerRoute,
     _ACTION_CANCELLATION,
+    _capture_aria,
+    _selector_strict,
     _PointerCall,
     _DocumentWait,
     _NavigationContextManager,
@@ -88,6 +90,7 @@ from .sync_api import (
     WebSocketRoute as SyncWebSocketRoute,
     Worker as SyncWorker,
     APIResponseAssertionsImpl as SyncAPIResponseAssertionsImpl,
+    Locator as SyncLocator,
     LocatorAssertionsImpl as SyncLocatorAssertionsImpl,
     _Expectation as SyncExpectation,
     _MISSING,
@@ -1331,7 +1334,84 @@ def _wrap_async_locator_handler(handler: Any, owner: Any, registered: Any) -> An
 
         _run_callback_on_owner_loop(owner_loop, call_handler)
 
+    wrapper._aria_handler = lambda: handler(registered) if _async_handler_accepts_locator(handler) else handler()
     return wrapper
+
+
+async def _async_snapshot(func, **kwargs):
+    owner = func.__self__
+    locator = owner if isinstance(owner, SyncLocator) else None
+    page = locator._page if locator is not None else owner
+    method = ("Locator." if locator is not None else "Page.") + func.__name__
+    as_json = func.__name__.endswith("_json")
+    loop = asyncio.get_running_loop()
+    pending = None
+    closed = False
+    token = _rustwright._RustCancelToken()
+
+    async def checkpoint(deadline, resume):
+        if page._running_locator_handler:
+            resume()
+            return
+        page._running_locator_handler = True
+        try:
+            page._sync_locator_handler_interest()
+            for entry in list(page._locator_handlers):
+                if entry not in page._locator_handlers or entry["remaining"] == 0:
+                    continue
+                target = entry["locator"]
+                if not await _run_sync_call(target.is_visible, timeout=100.0):
+                    continue
+                if closed or time.monotonic() >= deadline:
+                    break
+                if entry["remaining"] is not None:
+                    entry["remaining"] -= 1
+                handler = entry["handler"]
+                if hasattr(handler, "_aria_handler"):
+                    result = handler._aria_handler()
+                else:
+                    result = handler(target) if page._handler_accepts_locator(handler) else handler()
+                if inspect.isawaitable(result):
+                    await result
+                if entry["remaining"] == 0 and entry in page._locator_handlers:
+                    page._locator_handlers.remove(entry)
+                if not entry["no_wait_after"] and not closed:
+                    await _await_native_method(method, page._core.wait_for_selector_async(
+                        target._selector, _selector_strict(page), "hidden", max(1, (deadline - time.monotonic()) * 1000),
+                    ))
+        except Exception as exc:
+            resume(str(exc))
+        else:
+            resume()
+        finally:
+            page._running_locator_handler = False
+            page._sync_locator_handler_interest()
+
+    def start(deadline, resume):
+        nonlocal pending
+        if not closed:
+            pending = loop.create_task(checkpoint(deadline, resume))
+
+    def schedule(ms, resume):
+        loop.call_soon_threadsafe(start, time.monotonic() + ms / 1000, resume)
+
+    context = _ACTION_CANCELLATION.set(token)
+    try:
+        future, ms = _capture_aria(page, locator, method, as_json=as_json, schedule=schedule, **kwargs)
+    finally:
+        _ACTION_CANCELLATION.reset(context)
+    try:
+        result = await _await_native_method(method, future)
+        return json.loads(result) if as_json else result
+    except TimeoutError as exc:
+        log = locator._waiting_log() if locator is not None else ""
+        raise _copy_wire_error_metadata(exc, TimeoutError(f"{_method_timeout_error(method, ms)}{log}")) from None
+    finally:
+        closed = True
+        token.cancel()
+        if pending is not None and not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
 
 def _wrap_async(value: Any, fallback: Any = None) -> Any:
@@ -3062,7 +3142,10 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
             AsyncLocator,
         )
 
-    def frame_locator(self, selector: str) -> "AsyncFrameLocator":
+    def get_by_ref(self, ref: str) -> "AsyncLocator":
+        return _wrap_async(self._sync.get_by_ref(ref))
+
+    def frame_locator(self, selector: Optional[str] = None) -> "AsyncFrameLocator":
         return _wrap_async(self._sync.frame_locator(selector))
 
     async def pause(self) -> None:

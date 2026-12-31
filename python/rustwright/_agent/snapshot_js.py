@@ -21,13 +21,21 @@ def assert_hook_unique(helper: Optional[str] = None) -> None:
         )
 
 
-def build_fingerprint_expression(mask_password_values: bool = True, *, restore: Optional[dict] = None) -> str:
+def build_fingerprint_expression(mask_password_values: bool = True, *, marker: Optional[str] = None) -> str:
     """Read a masked fingerprint in the same isolated world as the snapshot."""
 
     options = json.dumps({
-        "maskPasswordValues": mask_password_values, "remaining": 5000, "fingerprint": True, "restore": restore,
+        "maskPasswordValues": mask_password_values, "remaining": 5000, "fingerprint": True, "marker": marker, "maxChars": 200000,
     })
-    return f"if (matches.length !== 1) return null;\nreturn ariaSnapshot(el, false, false, read => read(el, {options}));"
+    return f"if (matches.length !== 1) return null;\nreturn ariaSnapshot(el, false, false, ({_rustwright._ARIA_AGENT})({options}, el));"
+
+
+def build_restore_expression(attr: str, session: str, dirty: bool) -> str:
+    options = json.dumps({
+        "maskPasswordValues": True, "remaining": 5000, "maxChars": 200000,
+        "restoreAll": {"attr": attr, "session": session, "dirty": dirty},
+    })
+    return f"return ariaSnapshot(el, false, false, ({_rustwright._ARIA_AGENT})({options}, el));"
 
 
 def _require_int(name: str, value: int, minimum: int) -> None:

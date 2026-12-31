@@ -8,7 +8,7 @@ from rustwright.sync_api import sync_playwright
 
 from .errors import AgentError
 from .refs import RefRegistry, RefState
-from .snapshot_js import build_fingerprint_expression
+from .snapshot_js import build_restore_expression
 from .session import BrowserSession
 
 
@@ -109,7 +109,7 @@ class AttachedSession(BrowserSession):
             self._handle_dialog(adopted_page, dialog)
 
         page.on("dialog", on_dialog)
-        if self._restore_refs and self._session_nonce:
+        if self._session_nonce:
             self._restore_page_refs(page, registry)
 
     def _adopt_page(self, page: Any, make_active: bool = True) -> str:
@@ -131,45 +131,16 @@ class AttachedSession(BrowserSession):
         nonce = self._session_nonce
         if not nonce:
             return
-        expression = re.compile(r"^%s:g([1-9][0-9]*):(e[1-9][0-9]*)$" % re.escape(nonce))
         try:
-            locator = page.locator('[data-rustwright-ref^="%s:g"]' % nonce)
-            count = locator.count()
-            tagged = []
-            highest_epoch = 0
-            for index in range(count):
-                candidate = locator.nth(index)
-                value = candidate.get_attribute("data-rustwright-ref")
-                match = expression.fullmatch(value or "")
-                if match is None:
-                    continue
-                epoch = int(match.group(1))
-                highest_epoch = max(highest_epoch, epoch)
-                tagged.append((candidate, value, epoch, match.group(2)))
-
-            if highest_epoch == 0:
-                return
-            generation = "%s:g%d" % (nonce, highest_epoch)
-            active = {}  # type: Dict[str, Dict[str, str]]
-            for candidate, marker, epoch, ref in tagged:
-                fingerprint = candidate._eval(build_fingerprint_expression(restore={
-                    "attr": registry.attr, "marker": marker, "session": nonce,
-                    "generation": "%s:g%d" % (nonce, epoch), "ref": ref,
-                }))
-                if epoch != highest_epoch or not isinstance(fingerprint, dict):
-                    continue
-                role = fingerprint.get("role")
-                name = fingerprint.get("name")
-                if isinstance(role, str) and isinstance(name, str):
-                    active[ref] = {"role": role, "name": name}
-            registry._epoch = highest_epoch
-            registry.state = RefState(
-                generation,
-                highest_epoch,
-                str(page.url),
-                page_target_id(page),
-                active,
+            result = page.locator(":scope")._eval_write(
+                build_restore_expression(registry.attr, nonce, not self._restore_refs)
             )
+            registry._epoch = int(result["epoch"])
+            if registry._epoch and self._restore_refs:
+                registry.state = RefState(
+                    "%s:g%d" % (nonce, registry._epoch), registry._epoch,
+                    str(page.url), page_target_id(page), result["active"],
+                )
         except Exception:
             # Restoration is best-effort. Empty active refs fail safely and make
             # callers take a fresh snapshot.
