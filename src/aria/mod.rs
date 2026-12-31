@@ -1,318 +1,310 @@
+#[cfg(any(feature = "python", test))]
+mod matches;
+mod reader;
+mod render;
 pub(crate) mod rules;
+#[cfg(any(feature = "python", test))]
+mod template;
+mod tree;
+#[cfg(any(feature = "python", test))]
+pub(crate) use template::Template;
 
-pub(super) const SNAPSHOT: &str = r#"
-const ariaSnapshot = (function(el, maxDepth, aiMode) {
-if (!el) throw new Error('No element matches locator');
-let refCounter = 0;
+use super::{
+    compile_selector, ensure_not_cancelled, evaluate_locator_resolution, locator_template,
+    named_strict_error, resolve_locator_action_session, run_locator_wait_with_backoff,
+    ActionPollHook, CancelToken, EvaluationExpression, EvaluationKind, OperationDeadline,
+    PageInner, RustwrightPage, RwError, RwResult,
+};
+use std::sync::Arc;
+use std::time::Duration;
 
-const rawScalar = value => {
-  const raw = String(value ?? '');
-  const normalized = normalize(raw);
-  return raw === normalized ? normalized : JSON.stringify(raw);
-};
-const needsQuotedYamlScalar = value => {
-  const normalized = normalize(value);
-  if (!normalized) return false;
-  if (/^[-#\[\]{},&*!|>'"%@`]/.test(normalized)) return true;
-  return /:\s/.test(normalized);
-};
-const yamlScalar = value => {
-  const normalized = normalize(value);
-  if (/^".*"$/.test(normalized)) return normalized;
-  return needsQuotedYamlScalar(normalized) ? JSON.stringify(normalized) : normalized;
-};
-const yamlEscapeValueIfNeeded = value => {
-  const raw = String(value ?? '');
-  if (!yamlStringNeedsQuotes(raw)) return raw;
-  return '"' + raw.replace(/[\\"\x00-\x1f\x7f-\x9f]/g, char => {
-    if (char === '\\') return '\\\\';
-    if (char === '"') return '\\"';
-    if (char === '\b') return '\\b';
-    if (char === '\f') return '\\f';
-    if (char === '\n') return '\\n';
-    if (char === '\r') return '\\r';
-    if (char === '\t') return '\\t';
-    return '\\x' + char.charCodeAt(0).toString(16).padStart(2, '0');
-  }) + '"';
-};
-const yamlStringNeedsQuotes = value => {
-  const raw = String(value ?? '');
-  if (!raw) return true;
-  if (/^\s|\s$/.test(raw)) return true;
-  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(raw)) return true;
-  if (/^-/.test(raw)) return true;
-  if (/[\n:](\s|$)/.test(raw)) return true;
-  if (/\s#/.test(raw)) return true;
-  if (/[\n\r]/.test(raw)) return true;
-  if (/^[&*\],?!>|@"'#%]/.test(raw)) return true;
-  if (/[{}`]/.test(raw)) return true;
-  if (/^\[/.test(raw)) return true;
-  if (!isNaN(Number(raw)) || ['y', 'n', 'yes', 'no', 'true', 'false', 'on', 'off', 'null'].includes(raw.toLowerCase())) return true;
-  return false;
-};
-const roleValueLabelPattern = /^[a-z]+(?: "[^"]*")?(?: \[[^\]]+\])*: /;
-const yamlLabel = value => {
-  const normalized = normalize(value);
-  if (!needsQuotedYamlScalar(normalized) || roleValueLabelPattern.test(normalized)) return normalized;
-  return `'${normalized.replace(/'/g, "''")}'`;
-};
-const quoted = value => JSON.stringify(normalize(value));
-const quotedName = value => {
-  const normalized = normalize(value);
-  return normalized.startsWith('/') && normalized.endsWith('/') ? normalized : JSON.stringify(normalized);
-};
-const snapshotRole = node => {
-  if (['IFRAME','FRAME'].includes(roleTag(node))) return 'iframe';
-  const role = locatorRoleOf(node);
-  return tables().presentation(role) ? '' : role;
-};
-const elementText = node => {
-  const seen = new WeakSet();
-  const read = child => {
-    if (seen.has(child) || (child !== node && visited.has(child))) return '';
-    seen.add(child);
-    if (typeOf(child) === 3) return renderedText(child) ? child.nodeValue : '';
-    if (typeOf(child) !== 1 || isHiddenForAria(child)) return '';
-    let text = cssContent(child, '::before') || '';
-    for (const inner of composedChildren(child)) text += read(inner);
-    text += cssContent(child, '::after') || '';
-    return child === node || (ariaStyle(child).display === 'inline' && nameOf(child) !== 'BR') ? text : ' ' + text + ' ';
-  };
-  return normalize(read(node) || (roleTag(node) === 'INPUT' && controlValue(node)) || '');
-};
-const comparableScalar = value => {
-  const normalized = normalize(value);
-  if (normalized.length >= 2 && normalized.startsWith('"') && normalized.endsWith('"')) {
-    try {
-      return normalize(JSON.parse(normalized));
-    } catch {
-      return normalized;
-    }
-  }
-  return normalized;
-};
-const authorLabeledValueFor = (node, role, name) => {
-  if (!name || !nameInfo(node).source) return '';
-  const tag = roleTag(node);
-  const type = String(attrOf(node, 'type') || '').toLowerCase();
-  if (tag === 'INPUT') {
-    if (role !== 'button' || !['button', 'submit', 'reset', 'image'].includes(type)) return '';
-  }
-  const value = elementText(node);
-  return value && normalize(value) !== normalize(name) ? value : '';
-};
-const valueFor = (node, role, semanticChildren, name) => {
-  if (role === 'document' && roleTag(node) === 'HTML') return '';
-  if (role !== 'link' && (role === 'listitem' || tables().fromContent.includes(role))) {
-    const authorValue = authorLabeledValueFor(node, role, name);
-    if (authorValue) return authorValue;
-  }
-  if (['blockquote', 'caption', 'code', 'definition', 'deletion', 'emphasis', 'insertion', 'mark', 'paragraph', 'search', 'strong', 'term', 'time'].includes(role)) {
-    return !semanticChildren ? elementText(node) : '';
-  }
-  if ([
-    'alert', 'alertdialog', 'application', 'banner', 'combobox', 'contentinfo',
-    'directory', 'document', 'feed', 'form', 'grid', 'group', 'list',
-    'listitem', 'log', 'main', 'marquee', 'navigation', 'note', 'region',
-    'rowgroup', 'scrollbar', 'table', 'tabpanel', 'timer', 'toolbar',
-    'treegrid',
-  ].includes(role) && !semanticChildren) {
-    return elementText(node);
-  }
-  if (['cell', 'columnheader', 'gridcell', 'row', 'rowheader'].includes(role) && !semanticChildren && nameInfo(node).source) {
-    return elementText(node);
-  }
-  if (role === 'separator') {
-    const value = elementText(node);
-    return value ? quoted(value) : '';
-  }
-  if (role === 'math') return elementText(node);
-  if (role === 'subscript' || role === 'superscript') {
-    const value = elementText(node);
-    return value ? quoted(value) : '';
-  }
-  if (role === 'textbox' || role === 'searchbox') {
-    const value = normalize(controlValue(node) || '');
-    if (roleTag(node) === 'INPUT' && String(attrOf(node, 'type') || '').toLowerCase() === 'color') {
-      return value ? quoted(value) : '';
-    }
-    return value;
-  }
-  if (role === 'spinbutton' || role === 'slider') {
-    const value = normalize(controlValue(node) || controlValue(node, true) || '');
-    return value ? quoted(value) : '';
-  }
-  if (role === 'meter') return elementText(node);
-  if (role === 'button' && roleTag(node) === 'INPUT' && String(attrOf(node, 'type') || '').toLowerCase() === 'image') {
-    return normalize(controlValue(node) || '');
-  }
-  if (role === 'status') {
-    const value = elementText(node);
-    if (!value) return '';
-    return roleTag(node) === 'OUTPUT' ? quoted(value) : value;
-  }
-  if (['article', 'complementary', 'dialog', 'figure', 'generic'].includes(role) && !semanticChildren) {
-    return elementText(node);
-  }
-  return '';
-};
-const stateSuffix = (node, role) => {
-  const parts = [];
-  for (const [key, read] of Object.entries(states)) {
-    if (!supportsState(key, role)) continue;
-    const value = read(node);
-    if (value) parts.push('[' + key + (value === true ? '' : '=' + value) + ']');
-  }
-  if (aiMode) {
-    refCounter += 1;
-    parts.push(`[ref=e${refCounter}]`);
-  }
-  return parts.length ? ` ${parts.join(' ')}` : '';
-};
-const visited = new WeakSet();
-const hasSemanticChild = node => {
-  const seen = new WeakSet([node]), pending = [node];
-  while (pending.length) {
-    const parent = pending.pop();
-    for (const child of composedChildren(parent)) {
-      if (typeOf(child) !== 1 || seen.has(child) || visited.has(child) || isHiddenForAria(child)) continue;
-      if (snapshotRole(child)) return true;
-      seen.add(child);
-      pending.push(child);
-    }
-  }
-  return false;
-};
-const appendSnapshotNode = (result, item) => {
-  if (!item) return;
-  const previous = result[result.length - 1];
-  if (
-    item.kind === 'text' &&
-    previous &&
-    previous.kind === 'text' &&
-    !item.text.startsWith('/url:') &&
-    !item.text.startsWith('/placeholder:') &&
-    !previous.text.startsWith('/url:') &&
-    !previous.text.startsWith('/placeholder:')
-  ) {
-    previous.text = normalize(`${previous.text} ${item.text}`);
-    return;
-  }
-  result.push(item);
-};
-const collectGenericChildren = (node, depth) => {
-  const result = [];
-  const textPart = value => {
-    const text = normalize(value);
-    if (text) appendSnapshotNode(result, { kind: 'text', text });
-  };
-  textPart(cssContent(node, '::before'));
-  for (const child of composedChildren(node)) {
-    if (typeOf(child) === 3 && renderedText(child)) textPart(child.nodeValue);
-    if (typeOf(child) === 1) {
-      for (const item of snapshotNodes(child, depth)) appendSnapshotNode(result, item);
-    }
-  }
-  textPart(cssContent(node, '::after'));
-  return result;
-};
-const terminalRoles = [
-  'img', 'textbox', 'searchbox', 'spinbutton', 'slider', 'progressbar', 'meter',
-  'status', 'separator', 'math', 'iframe',
-];
-const textSemanticRoles = [
-  'blockquote', 'caption', 'code', 'definition', 'deletion', 'emphasis', 'insertion',
-  'mark', 'paragraph', 'strong', 'subscript', 'superscript', 'term', 'time',
-];
-const snapshotNodes = (node, depth) => {
-  if (!node || typeOf(node) !== 1 || visited.has(node) || isHiddenForAria(node)) return [];
-  visited.add(node);
-  const role = snapshotRole(node);
-  if (!role) return collectGenericChildren(node, depth);
+#[cfg(feature = "python")]
+pub(crate) use reader::AGENT;
+pub(crate) use reader::{IDENTITIES, SNAPSHOT};
 
-  const semanticChildren = hasSemanticChild(node);
-  const name = role === 'iframe' ? '' : normalize(nameInfo(node, false, aiMode).text);
-  let value = valueFor(node, role, semanticChildren, name);
-  // A partial name cannot serve as a stable reference fingerprint.
-  if (snapshotOptions?.remaining < 0) return [];
-  let children = [];
-  const terminal = terminalRoles.includes(role) || (role !== 'row' && tables().fromContent.includes(role));
-  if ((!terminal || (['button', 'link'].includes(role) && semanticChildren)) && (maxDepth == null || depth < maxDepth)) {
-    children = collectGenericChildren(node, depth + 1);
-  }
-  if (role === 'link' && !children.length) {
-    const text = authorLabeledValueFor(node, role, name);
-    if (text) children = [{ kind: 'text', text }];
-  }
-  const duplicateNameValue = Boolean(name && value && comparableScalar(value) === normalize(name));
-  if (duplicateNameValue) value = '';
-  const placeholder = hasAttr(node, 'placeholder') ? attrOf(node, 'placeholder') || '' : '';
-  const placeholderName = normalize(placeholder);
-  if (role === 'textbox' && placeholderName && name && placeholderName !== name) {
-    children = [{ kind: 'text', text: `/placeholder: ${rawScalar(placeholder)}` }];
-    if (value) children.push({ kind: 'text', text: value });
-    value = '';
-  }
-  if ((role === 'listitem' || textSemanticRoles.includes(role)) && !semanticChildren) {
-    children = [];
-  }
-  if (role === 'group' && roleTag(node) === 'DETAILS' && !node.open && !semanticChildren) {
-    children = [];
-  }
-  if (role === 'region' && name && !semanticChildren) children = [];
-  if (role === 'row' && !semanticChildren) children = [];
-  if ((value || duplicateNameValue) && [
-    'alert', 'alertdialog', 'application', 'article', 'banner', 'combobox',
-    'complementary', 'contentinfo', 'dialog', 'directory', 'document', 'feed',
-    'figure', 'form', 'generic', 'grid', 'group', 'list', 'listitem', 'log',
-    'main', 'marquee', 'navigation', 'note', 'region', 'row', 'rowgroup',
-    'scrollbar', 'search', 'table', 'tabpanel', 'timer', 'toolbar', 'treegrid',
-    'cell', 'columnheader', 'gridcell', 'rowheader',
-  ].includes(role) && !semanticChildren) {
-    children = [];
-  }
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AriaSnapshotOptions {
+    pub ai: bool,
+    pub boxes: bool,
+    pub depth: Option<i64>,
+    pub timeout_ms: Option<f64>,
+}
 
-  let label = role;
-  if (name && !textSemanticRoles.includes(role)) {
-    label += ` ${quotedName(name)}`;
-  }
-  label += stateSuffix(node, role);
-  if (value) {
-    label += `: ${yamlScalar(value)}`;
-  } else if (textSemanticRoles.includes(role) && children.length === 0 && name) {
-    label += `: ${yamlScalar(name)}`;
-  } else if (children.length > 0) {
-    label += ':';
-  }
-  const result = [{ kind: 'node', label, children }];
-  if (role === 'link') {
-    if (hasAttr(node, 'href')) {
-      const href = attrOf(node, 'href') || '';
-      if (!result[0].label.endsWith(':')) result[0].label += ':';
-      result[0].children = [{ kind: 'text', text: `/url: ${yamlEscapeValueIfNeeded(href)}` }, ...result[0].children];
+// Leave space for the wire data and binding copies within a browser message budget.
+const MAX_BYTES: usize = crate::CDP_WEBSOCKET_MAX_BYTES / 4;
+
+fn too_large() -> RwError {
+    RwError::Message(format!(
+        "Accessibility snapshot exceeds the {} MiB size limit",
+        MAX_BYTES >> 20
+    ))
+}
+
+#[derive(Clone, Copy, Default)]
+struct Limits<'a> {
+    deadline: Option<OperationDeadline>,
+    cancel: Option<&'a CancelToken>,
+}
+
+impl Limits<'_> {
+    fn check(self) -> RwResult<()> {
+        ensure_not_cancelled(self.cancel)?;
+        if let Some(deadline) = self.deadline {
+            deadline.remaining()?;
+        }
+        Ok(())
     }
-  }
-  return result;
-};
-const render = (nodes, indent = 0) => {
-  const lines = [];
-  const prefix = '  '.repeat(indent);
-  for (const node of nodes) {
-    if (node.kind === 'text') {
-      const specialText = node.text.startsWith('/url:') || node.text.startsWith('/placeholder:');
-      lines.push(`${prefix}- ${specialText ? node.text : `text: ${yamlScalar(node.text)}`}`);
+}
+
+impl RustwrightPage {
+    /// Capture the document, or one strict locator in the specified frame path.
+    /// JSON is returned as a string so bindings can decode it without a depth-limited Rust DOM.
+    pub fn aria_snapshot(
+        &self,
+        selector: Option<&str>,
+        frame: &[String],
+        options: AriaSnapshotOptions,
+        json: bool,
+    ) -> RwResult<String> {
+        self.inner
+            .browser
+            .block_on_raw(self.capture_aria(selector, frame, options, json, None, None))
+    }
+
+    pub(super) async fn capture_aria(
+        &self,
+        selector: Option<&str>,
+        frame: &[String],
+        options: AriaSnapshotOptions,
+        json: bool,
+        hook: Option<ActionPollHook>,
+        cancel: Option<&CancelToken>,
+    ) -> RwResult<String> {
+        let strict = selector.is_some();
+        let source = selector.unwrap_or("body,frameset,:root:not(html)");
+        let compiled = compile_selector(source, frame)?;
+        let ms = self.resolve_timeout(options.timeout_ms, false);
+        let timeout = crate::BrowserInner::command_timeout(ms);
+        let deadline = (ms != Some(0.0)).then(|| OperationDeadline::new(timeout));
+        let limits = Limits { deadline, cancel };
+        let delays: &[u64] = if strict && !options.ai {
+            &[20, 50, 100, 100, 500]
+        } else {
+            &[1000, 2000, 4000, 8000]
+        };
+        let mut delays = delays
+            .iter()
+            .copied()
+            .filter(|&ms| !strict || options.ai || Duration::from_millis(ms) <= timeout / 5);
+        let mut delay = 0;
+        let page = &self.inner;
+        let locator = compiled.wire(strict);
+        let wait = run_locator_wait_with_backoff(
+            Arc::clone(page),
+            deadline,
+            |budget| read(page, locator, selector, options, budget, &hook, cancel),
+            |error| {
+                if matches!(
+                    error,
+                    RwError::LocatorMissing
+                        | RwError::FrameNotReady(_)
+                        | RwError::AttachmentLost { .. }
+                ) || (deadline.is_none() && matches!(error, RwError::Timeout(_)))
+                    || EvaluationKind::EngineRead.can_retry(error)
+                {
+                    delay = delays.next().unwrap_or(delay);
+                    Some(Duration::from_millis(delay))
+                } else {
+                    None
+                }
+            },
+        );
+        let wire = match deadline {
+            Some(d) => tokio::time::timeout_at(d.at, wait)
+                .await
+                .map_err(|_| crate::locator_wait_timeout(timeout))?,
+            None => wait.await,
+        }
+        .map_err(|e| named_strict_error(e, source))?;
+        let limit = options.depth.and_then(|n| usize::try_from(n).ok());
+        tree::Tree::decode(&wire, false, limits)?.write_tree(json, limit, limits, |_, _| {})
+    }
+}
+
+async fn read(
+    page: &Arc<PageInner>,
+    locator: &str,
+    selector: Option<&str>,
+    options: AriaSnapshotOptions,
+    deadline: OperationDeadline,
+    hook: &Option<ActionPollHook>,
+    cancel: Option<&CancelToken>,
+) -> RwResult<String> {
+    if let Some(callback) = hook.as_ref().filter(|_| selector.is_some() && !options.ai) {
+        let callback = Arc::clone(callback);
+        let token = cancel.cloned();
+        tokio::task::spawn_blocking(move || {
+            ensure_not_cancelled(token.as_ref())?;
+            callback(deadline.remaining()?)
+        })
+        .await
+        .map_err(|e| RwError::Message(e.to_string()))??;
+        ensure_not_cancelled(cancel)?;
+    }
+    let resolution = resolve_locator_action_session(Arc::clone(page), locator, deadline).await?;
+    let body = format!(
+        "if (!el || ({} && matches.length > 1)) return matches.length;\nreturn ariaSnapshot(el, {}, {});",
+        selector.is_some(), options.ai, options.boxes
+    );
+    let spec = &resolution.locator_json;
+    let template = locator_template(spec, &body);
+    let runtime = template.runtime();
+    let script = template.script(spec, 0, &body, "document", Some(runtime));
+    let wire = evaluate_locator_resolution(
+        EvaluationKind::EngineRead,
+        page,
+        &resolution,
+        EvaluationExpression::Snapshot(script, runtime),
+        deadline,
+        Duration::ZERO,
+    )
+    .await?;
+    match wire.parse::<u64>() {
+        Ok(0) => match selector {
+            Some(s) if options.ai => Err(RwError::Message(format!(
+                "Selector \"{s}\" does not match any element"
+            ))),
+            _ => Err(RwError::LocatorMissing),
+        },
+        Ok(count) => Err(RwError::AmbiguousLocator {
+            count,
+            action: "aria snapshot".into(),
+        }),
+        Err(_) => Ok(wire),
+    }
+}
+
+// The agent reserves its own reference range. Record line positions while writing
+// so markup that looks like a reference can never create one.
+#[cfg(feature = "python")]
+#[pyo3::pyfunction]
+pub(super) fn _render_agent_snapshot(
+    wire: &str,
+    partial: bool,
+    first: u64,
+    max_refs: u64,
+    max_chars: usize,
+) -> pyo3::PyResult<String> {
+    use serde_json::json;
+    let limits = Limits::default();
+    let tree = tree::Tree::decode(wire, true, limits).map_err(super::py_err)?;
+    let mut entries = Vec::new();
+    let mut text = tree
+        .write_tree(false, None, limits, |id, offset| {
+            let node = &tree.0[id];
+            if let Some(key) = &node.reference {
+                let number = key[1..].parse::<u64>().unwrap_or(0);
+                entries.push((offset, number, node));
+            }
+        })
+        .map_err(super::py_err)?;
+    let mut truncated = partial;
+    if let Some((offset, _, _)) = entries
+        .iter()
+        .find(|(_, n, _)| !(*n >= first && *n - first < max_refs))
+    {
+        text.truncate(text[..*offset].rfind('\n').unwrap_or(0));
+        truncated = true;
+    }
+    truncated |= text.encode_utf16().count() > max_chars;
+    if truncated {
+        let suffix = "... [snapshot truncated]";
+        let mut left = max_chars.saturating_sub(suffix.len());
+        let mut keep = 0;
+        for line in text.lines() {
+            let Some(rest) = left.checked_sub(line.encode_utf16().count() + 1) else {
+                break;
+            };
+            left = rest;
+            keep += line.len() + 1;
+        }
+        text.truncate(keep.saturating_sub(1));
+        entries.retain(|(offset, _, _)| *offset <= text.len());
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&suffix[..max_chars.min(suffix.len())]);
+    }
+    entries.sort_unstable_by_key(|(_, n, _)| *n);
+    let refs: Vec<_> = entries
+        .into_iter()
+        .map(|(_, _, node)| json!({"ref": node.reference, "role": node.role, "name": node.name}))
+        .collect();
+    Ok(json!({"text": text, "refs": refs, "truncated": truncated}).to_string())
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn diagnostic(wire: &str, deadline: OperationDeadline) -> RwResult<String> {
+    let limits = Limits {
+        deadline: Some(deadline),
+        cancel: None,
+    };
+    tree::Tree::decode(wire, false, limits)?.write_tree(false, None, limits, |_, _| {})
+}
+
+// Keep the caller's indentation, including leading and trailing blank lines.
+#[cfg(feature = "python")]
+pub(crate) fn failure(
+    input: &serde_json::Value,
+    selector: Option<&str>,
+    negated: bool,
+    ms: f64,
+    received: Option<&str>,
+    error: Option<&str>,
+    count: usize,
+) -> String {
+    let subject = if selector.is_some() {
+        "Locator"
     } else {
-      if (node.children && node.children.length) {
-        const label = node.label.endsWith(':') ? node.label.slice(0, -1) : node.label;
-        lines.push(`${prefix}- ${yamlLabel(label)}:`);
-      } else {
-        lines.push(`${prefix}- ${yamlLabel(node.label)}`);
-      }
-      if (node.children && node.children.length) lines.push(...render(node.children, indent + 1));
+        "Page"
+    };
+    let negative = if negated { "not " } else { "" };
+    let method = if negated {
+        "not_to_match_aria_snapshot"
+    } else {
+        "to_match_aria_snapshot"
+    };
+    let expected = input["expected"].as_str().unwrap_or_default();
+    let mut message = if let Some(custom) = input["custom"].as_str().filter(|s| !s.is_empty()) {
+        format!("{custom}\nExpected value: '{expected}'")
+    } else {
+        format!("{subject} expected {negative}to match Aria snapshot '{expected}'")
+    };
+    message.push_str("\nActual value: ");
+    message.push_str(received.unwrap_or("None"));
+    if let Some(reason) = error {
+        message.push_str("\nError: ");
+        message.push_str(reason);
+    } else if count > 1 {
+        message.push_str(&format!(
+            "\nError: strict mode violation: locator resolved to {count} elements"
+        ));
     }
-  }
-  return lines;
-};
-return render(snapshotNodes(el, 0)).join('\n');
-});
-"#;
+    message.push_str(&format!(" \nCall log:\n  - Expect \"{method}\""));
+    if ms > 0.0 {
+        message.push_str(&format!(" with timeout {ms}ms"));
+    }
+    message.push('\n');
+    if let Some(selector) = selector {
+        message.push_str(&format!(
+            "  - waiting for {}\n",
+            crate::selector::render(selector)
+        ));
+    }
+    if let Some(raw) = received {
+        message.push_str("    - unexpected value \"");
+        message.push_str(raw);
+        message.push_str("\"\n");
+    }
+    message
+}

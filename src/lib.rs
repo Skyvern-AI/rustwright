@@ -81,6 +81,7 @@ mod url_glob;
 mod user_session;
 use user_session::{UserCommand, UserSession, UserSessions};
 
+pub use aria::AriaSnapshotOptions;
 pub use screenshot::ScreenshotOptions;
 
 pub type RwResult<T> = Result<T, RwError>;
@@ -8297,10 +8298,12 @@ multiline-compatible = """4.5.6"""
         assert_eq!(full.matches("const queryAllDeep =").count(), 1);
         assert_eq!(full.matches("const lex =").count(), 1);
         assert_eq!(full.matches("const createCssEvaluator =").count(), 1);
-        let capture = "return ariaSnapshot(el, null, false);";
+        let capture = "return ariaSnapshot(el, false, false);";
         let snapshot = locator_template(&locator_json, capture).runtime();
         assert!(snapshot.installer.contains("const ariaSnapshot ="));
-        assert!(!snapshot.declarations.contains("snapshotNodes"));
+        assert!(snapshot.installer.contains(aria::IDENTITIES));
+        assert!(!snapshot.installer.contains("snapshotNodes"));
+        assert!(!snapshot.declarations.contains("const ariaSnapshot ="));
         assert_eq!(
             snapshot.bit,
             locator_template(&full_json, capture).runtime().bit
@@ -8308,7 +8311,7 @@ multiline-compatible = """4.5.6"""
         for spec in [&locator_json, &full_json] {
             let read = locator_template(spec, "return el.getAttribute('ariaSnapshot(');").runtime();
             assert_ne!(read.bit, snapshot.bit);
-            assert!(!read.installer.contains("snapshotNodes"));
+            assert!(!read.installer.contains("const ariaSnapshot ="));
         }
         for (selector, extended) in [
             (r#"[data-label=":visible"]"#, false),
@@ -41232,6 +41235,7 @@ async fn send_serialized_evaluate(
 enum EvaluationExpression {
     Plain(String),
     Locator(String, &'static LocatorRuntime),
+    Snapshot(String, &'static LocatorRuntime),
 }
 
 impl From<String> for EvaluationExpression {
@@ -41248,9 +41252,11 @@ async fn evaluate_serialized_expression_before(
     deadline: OperationDeadline,
     owner: Option<(&PageInner, &LocatorSessionResolution)>,
 ) -> RwResult<String> {
+    let snapshot = matches!(&expression, EvaluationExpression::Snapshot(..));
     let (expression, locator) = match &expression {
         EvaluationExpression::Plain(source) => (source.as_str(), None),
-        EvaluationExpression::Locator(source, runtime) => (source.as_str(), Some(*runtime)),
+        EvaluationExpression::Locator(source, runtime)
+        | EvaluationExpression::Snapshot(source, runtime) => (source.as_str(), Some(*runtime)),
     };
     if is_script_goal_evaluate_expression(expression) {
         let result = send_inline_serialized_evaluate(
@@ -41265,7 +41271,12 @@ async fn evaluate_serialized_expression_before(
             .map(runtime_serialized_value_to_json);
     }
 
-    let function_declaration = serialize_evaluate_result_function(expression);
+    // Snapshot rows already form a flat JSON string. Skip the graph codec and its array wrappers.
+    let function_declaration = if snapshot {
+        format!("function(){{return ({expression});}}")
+    } else {
+        serialize_evaluate_result_function(expression)
+    };
     let expected_wrapper_line = function_declaration.lines().count();
     let mut current = realm.clone();
     let mut reinstalled = false;
@@ -44880,17 +44891,41 @@ async fn wait_before_rearming_locator_wait(
 async fn run_locator_wait_retry_before<T, Attempt, AttemptFuture>(
     page: Arc<PageInner>,
     deadline: OperationDeadline,
-    mut attempt: Attempt,
+    attempt: Attempt,
 ) -> RwResult<T>
 where
     Attempt: FnMut(OperationDeadline) -> AttemptFuture,
     AttemptFuture: Future<Output = RwResult<T>>,
 {
+    run_locator_wait_with_backoff(page, Some(deadline), attempt, |_| None).await
+}
+
+async fn run_locator_wait_with_backoff<T, Attempt, AttemptFuture>(
+    page: Arc<PageInner>,
+    limit: Option<OperationDeadline>,
+    mut attempt: Attempt,
+    mut retry: impl FnMut(&RwError) -> Option<Duration>,
+) -> RwResult<T>
+where
+    Attempt: FnMut(OperationDeadline) -> AttemptFuture,
+    AttemptFuture: Future<Output = RwResult<T>>,
+{
+    let mut delay = Duration::ZERO;
     loop {
         if let Some(error) = locator_wait_terminal_error(&page) {
             return Err(error);
         }
-        let attempt = attempt(deadline);
+        // Unlimited waits renew the per-command transport budget on each attempt.
+        let deadline =
+            limit.unwrap_or_else(|| OperationDeadline::new(BrowserInner::command_timeout(None)));
+        let wait = delay;
+        let attempt = async {
+            if !wait.is_zero() {
+                tokio::time::sleep(deadline.remaining_capped(wait)?).await;
+            }
+            deadline.remaining()?;
+            attempt(deadline).await
+        };
         tokio::pin!(attempt);
         let result = loop {
             tokio::select! {
@@ -44902,6 +44937,10 @@ where
                 }
             }
         };
+        if let Some(wait) = result.as_ref().err().and_then(&mut retry) {
+            delay = wait;
+            continue;
+        }
         match result {
             Ok(value) => return Ok(value),
             Err(error) if EvaluationKind::EngineRead.can_retry(&error) => {
@@ -46154,10 +46193,6 @@ impl PyPage {
     }
     fn is_closed(&self) -> bool {
         self.inner.target_closed.load(Ordering::SeqCst)
-    }
-
-    fn _assertion_terminal_error(&self) -> Option<String> {
-        locator_wait_terminal_error(&self.inner).map(|error| error.to_string())
     }
 
     fn background_override_active(&self) -> bool {
@@ -47994,6 +48029,43 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             wait_until,
             timeout_ms,
             cancel.map(|c| c.token.clone()),
+        )
+    }
+
+    #[pyo3(signature = (selector, boxes, depth, ai, timeout_ms, json, on_poll=None, *, frame=None, cancel=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn aria_snapshot(
+        &self,
+        py: Python<'_>,
+        selector: Option<&str>,
+        boxes: bool,
+        depth: Option<i64>,
+        ai: bool,
+        timeout_ms: f64,
+        json: bool,
+        on_poll: Option<Py<PyAny>>,
+        frame: Option<Vec<String>>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<String> {
+        let token = cancel.map(|c| c.token.clone());
+        let hook = on_poll.map(python_action_poll_hook);
+        let page = RustwrightPage {
+            inner: Arc::clone(&self.inner),
+        };
+        let options = AriaSnapshotOptions {
+            boxes,
+            depth,
+            ai,
+            timeout_ms: Some(timeout_ms),
+        };
+        let frame = frame.unwrap_or_default();
+        wait_with_signals(
+            py,
+            &page.inner.browser,
+            cancelable(
+                token.clone(),
+                page.capture_aria(selector, &frame, options, json, hook, token.as_ref()),
+            ),
         )
     }
 
@@ -68043,7 +68115,8 @@ impl LocatorTemplate {
                 LOCATOR_TEXT_ACCESS
             };
             let setup = [LOCATOR_ANCESTORS, LOCATOR_DOM, access, text].concat().replace('\n', "");
-            let factory = format!("(()=>{{{setup}{tables}return locatorRoot=>{{{helpers}return {{__proto__:null,{names}}};}};}})()");
+            let identities = if kind == ARIA_LOCATOR_KIND { aria::IDENTITIES } else { "" };
+            let factory = format!("(()=>{{{setup}{tables}{identities}return locatorRoot=>{{{helpers}return {{__proto__:null,{names}}};}};}})()");
             let installer = format!("(this.locators??={{__proto__:null}})[{kind}]??={factory};");
             let declarations = format!(
                 "  const {{{names}}}=arguments[0].locators[{kind}](locatorRoot);\n"
@@ -68354,30 +68427,9 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
         LOCATOR_TARGET_STATE_TEMPLATE,
     )?;
     module.add("_LOCATOR_ANCESTORS", LOCATOR_ANCESTORS)?;
-    // The agent transforms the same function into a standalone expression.
-    module.add(
-        "_ARIA_SNAPSHOT",
-        [
-            "(() => {",
-            LOCATOR_ANCESTORS,
-            LOCATOR_DOM,
-            LOCATOR_NODE_ACCESS,
-            LOCATOR_TEXT_ACCESS,
-            aria::rules::FILTER_TABLE,
-            aria::rules::TABLES,
-            LOCATOR_CACHE,
-            CSS_VISIBLE,
-            aria::rules::ROLES,
-            aria::rules::DISABLED,
-            aria::rules::HIDDEN,
-            aria::rules::STATES,
-            aria::rules::NORMALIZE,
-            aria::rules::NAMES,
-            aria::SNAPSHOT,
-            "return (...args) => { resetObservation(); snapshotOptions = args[3]; try { return ariaSnapshot(...args); } finally { snapshotOptions = undefined; } };})()",
-        ]
-        .concat(),
-    )?;
+    module.add_function(wrap_pyfunction!(aria::_render_agent_snapshot, module)?)?;
+    module.add("_ARIA_AGENT", aria::AGENT)?;
+    module.add("_ARIA_SNAPSHOT", aria::SNAPSHOT)?;
     module.add("_LOCATOR_FILL_TEMPLATE", LOCATOR_FILL_TEMPLATE)?;
     module.add("_LOCATOR_INNER_TEXT", LOCATOR_INNER_TEXT)?;
     module.add("_DISPATCH_EVENT", DISPATCH_EVENT)?;

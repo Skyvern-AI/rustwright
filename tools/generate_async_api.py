@@ -80,10 +80,10 @@ GENERATED_METHODS = {
     "AsyncTracing": ("start", "stop", "start_chunk", "stop_chunk", "group", "group_end"),
     "AsyncBrowser": ("start_tracing", "stop_tracing", "bind", "unbind"),
     "AsyncBrowserContext": ("add_init_script", "cookies", "add_cookies", "clear_cookies", "storage_state", "set_storage_state", "set_extra_http_headers", "grant_permissions", "clear_permissions", "set_geolocation", "set_offline", "route_from_har"),
-    "AsyncPage": ("reload", "go_back", "go_forward", "wait_for_timeout", "set_content", "add_init_script", "evaluate_handle", "set_extra_http_headers", "set_viewport_size", "emulate_media", "title", "content", "query_selector", "query_selector_all", "eval_on_selector", "eval_on_selector_all", "dispatch_event", "get_attribute", "inner_html", "text_content", "input_value", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "route_from_har", "pdf", "bring_to_front", "requests", "console_messages", "clear_console_messages", "page_errors", "clear_page_errors", "request_gc", "pick_locator", "cancel_pick_locator", "aria_snapshot", "wait_for_function", "dblclick", "type", "press", "hover", "tap", "drag_and_drop", "focus", "check", "uncheck", "select_option", "set_input_files", "set_checked", "opener"),
+    "AsyncPage": ("reload", "go_back", "go_forward", "wait_for_timeout", "set_content", "add_init_script", "evaluate_handle", "set_extra_http_headers", "set_viewport_size", "emulate_media", "title", "content", "query_selector", "query_selector_all", "eval_on_selector", "eval_on_selector_all", "dispatch_event", "get_attribute", "inner_html", "text_content", "input_value", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "route_from_har", "pdf", "bring_to_front", "requests", "console_messages", "clear_console_messages", "page_errors", "clear_page_errors", "request_gc", "pick_locator", "cancel_pick_locator", "aria_snapshot", "aria_snapshot_json", "wait_for_function", "dblclick", "type", "press", "hover", "tap", "drag_and_drop", "focus", "check", "uncheck", "select_option", "set_input_files", "set_checked", "opener"),
     "AsyncJSHandle": ("json_value", "get_property", "get_properties", "evaluate", "evaluate_handle", "dispose"),
     "AsyncFrame": ("query_selector", "query_selector_all", "evaluate", "evaluate_handle", "eval_on_selector", "eval_on_selector_all", "dispatch_event", "content", "title", "set_content", "goto", "wait_for_timeout", "add_script_tag", "add_style_tag", "text_content", "inner_text", "inner_html", "get_attribute", "input_value", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "frame_element", "wait_for_selector", "wait_for_function", "click", "dblclick", "fill", "type", "press", "hover", "tap", "focus", "check", "uncheck", "set_checked", "select_option", "set_input_files", "drag_and_drop"),
-    "AsyncLocator": ("count", "evaluate", "evaluate_handle", "evaluate_all", "dispatch_event", "inner_text", "inner_html", "text_content", "get_attribute", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "input_value", "all_inner_texts", "all_text_contents", "all", "element_handles", "bounding_box", "highlight", "aria_snapshot", "element_handle", "normalize", "click", "dblclick", "fill", "type", "press", "hover", "tap", "focus", "blur", "clear", "check", "uncheck", "set_checked", "select_option", "set_input_files", "scroll_into_view_if_needed", "select_text", "press_sequentially", "screenshot", "wait_for"),
+    "AsyncLocator": ("count", "evaluate", "evaluate_handle", "evaluate_all", "dispatch_event", "inner_text", "inner_html", "text_content", "get_attribute", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "input_value", "all_inner_texts", "all_text_contents", "all", "element_handles", "bounding_box", "highlight", "aria_snapshot", "aria_snapshot_json", "element_handle", "normalize", "click", "dblclick", "fill", "type", "press", "hover", "tap", "focus", "blur", "clear", "check", "uncheck", "set_checked", "select_option", "set_input_files", "scroll_into_view_if_needed", "select_text", "press_sequentially", "screenshot", "wait_for"),
     "AsyncElementHandle": ("dispatch_event", "evaluate", "evaluate_handle", "eval_on_selector", "eval_on_selector_all", "query_selector", "query_selector_all", "focus", "text_content", "inner_text", "inner_html", "get_attribute", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_editable", "input_value", "is_checked", "bounding_box", "get_property", "get_properties", "json_value", "content_frame", "owner_frame", "dispose", "click", "dblclick", "fill", "type", "press", "hover", "tap", "wait_for_selector", "check", "uncheck", "set_checked", "select_option", "set_input_files", "scroll_into_view_if_needed", "select_text", "wait_for_element_state", "screenshot"),
     "AsyncKeyboard": ("type", "insert_text", "press", "down", "up"),
     "AsyncMouse": ("move", "click", "dblclick", "down", "up", "wheel"),
@@ -511,6 +511,7 @@ def _delegating_call(
     }:
         runner = "_generated_network_call"
     elif method.name in {
+        "aria_snapshot", "aria_snapshot_json",
         "evaluate", "evaluate_handle", "evaluate_all", "eval_on_selector", "eval_on_selector_all",
         "get_property", "get_properties", "json_value", "dispatch_event",
     }:
@@ -729,6 +730,7 @@ def generate_async_api(sync_source: str) -> str:
 # sync_api.py sha256: {fingerprint}
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Pattern, Union
 

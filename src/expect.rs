@@ -17,6 +17,9 @@ pub(super) enum Texts {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum LocatorMatcher {
+    Aria {
+        expected: String,
+    },
     Visible,
     Hidden,
     Attached,
@@ -94,6 +97,9 @@ pub(super) enum Accessible {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum PageMatcher {
+    Aria {
+        expected: String,
+    },
     Title {
         expected: ExpectedText,
     },
@@ -144,6 +150,8 @@ struct Observation {
     previews: Vec<String>,
     // Keep the codec envelope intact, including undefined, null and shared references.
     value: Option<String>,
+    #[serde(default)]
+    snapshot: Option<String>,
     problem: Option<Problem>,
     message: Option<String>,
 }
@@ -205,6 +213,7 @@ struct Request<'a> {
     selector: Option<Arc<Value>>,
     frame: Option<&'a str>,
     matcher: Value,
+    aria: Option<aria::Template>,
     strict: bool,
     negated: bool,
     accepts_missing: bool,
@@ -225,6 +234,7 @@ pub(super) async fn expect_locator(
         selector: Some(selector::lowered(selector.wire(matcher.strict()))?),
         frame,
         matcher: serde_json::to_value(&matcher)?,
+        aria: None,
         strict: matcher.strict(),
         negated,
         accepts_missing: matcher.accepts_missing(negated),
@@ -247,8 +257,11 @@ pub(super) async fn expect_page(
     negated: bool,
     ms: f64,
 ) -> RwResult<ExpectResult> {
+    let selector = matches!(matcher, PageMatcher::Aria { .. })
+        .then(|| Arc::new(json!({"kind":"css","selector":"body"})));
     Request {
-        selector: None,
+        selector,
+        aria: None,
         frame: None,
         matcher: serde_json::to_value(matcher)?,
         strict: true,
@@ -264,7 +277,7 @@ pub(super) async fn expect_page(
 
 impl Request<'_> {
     async fn run(
-        &self,
+        mut self,
         page: &Arc<PageInner>,
         deadline: Option<OperationDeadline>,
     ) -> RwResult<ExpectResult> {
@@ -272,6 +285,18 @@ impl Request<'_> {
             matches: self.negated,
             ..Default::default()
         };
+        if self.matcher["kind"] == "aria" {
+            match aria::Template::parse(self.matcher["expected"].as_str().unwrap_or_default()) {
+                Ok(template) => {
+                    self.matcher = json!({"kind":"aria","sources":template.sources});
+                    self.aria = Some(template);
+                }
+                Err(error) => {
+                    result.reason = Some(RwError::Message(error));
+                    return Ok(result);
+                }
+            }
+        }
         let operation = self.poll(page, deadline, &mut result);
         let end = page.until_frame_end(self.frame, operation).await;
         if let Err(error) = end {
@@ -338,6 +363,9 @@ impl Request<'_> {
                     let fatal = observation.problem.is_some()
                         && observation.problem != Some(Problem::Missing);
                     let read = self.property_attempt.is_some() && observation.value.is_some();
+                    if self.aria.is_some() || observation.snapshot.is_some() {
+                        result.events.clear();
+                    }
                     result.record(observation);
                     if fatal || read {
                         return Ok(());
@@ -451,6 +479,12 @@ impl Request<'_> {
             };
             check()?;
             let page_read = spec.is_none();
+            let runtime =
+                if self.aria.is_some() || (self.matcher["kind"] == "visible" && !self.negated) {
+                    full_locator_template(true).runtime()
+                } else {
+                    full_locator_runtime()
+                };
             let mut guard = LocatorCommandGuard {
                 realm: &world,
                 object_id: &codec,
@@ -462,7 +496,7 @@ impl Request<'_> {
             let args = if let Some(spec) = &spec {
                 json!([
                     {"value":spec.as_ref()}, {"value":self.matcher}, {"value":self.strict},
-                    {"value":self.negated}, {"value":visible}, {"value":FULL_LOCATOR_KIND}
+                    {"value":self.negated}, {"value":visible}, {"value":runtime.bit.trailing_zeros()}
                 ])
             } else {
                 json!([{"value": self.matcher}, {"value": self.negated}])
@@ -473,7 +507,7 @@ impl Request<'_> {
                 &world,
                 &codec,
                 declaration,
-                (!page_read).then(full_locator_runtime),
+                (!page_read).then_some(runtime),
                 deadline,
                 args,
                 true,
@@ -501,6 +535,18 @@ impl Request<'_> {
             }
             reply => reply?,
         };
+        if let Some(template) = self.aria.as_ref().filter(|_| value.get("wire").is_some()) {
+            return Ok(template
+                .compare(value, self.negated, deadline)?
+                .map(|raw| Observation {
+                    count: 1,
+                    previews: vec![],
+                    value: Some(raw),
+                    snapshot: None,
+                    problem: None,
+                    message: None,
+                }));
+        }
         match value {
             Value::Bool(true) => Ok(None),
             Value::Bool(false) if self.accepts_missing => Ok(None),
@@ -508,6 +554,7 @@ impl Request<'_> {
                 count: 0,
                 previews: Vec::new(),
                 value: None,
+                snapshot: None,
                 problem: Some(Problem::Missing),
                 message: Some(
                     if self.property_attempt.is_some() {
@@ -518,7 +565,13 @@ impl Request<'_> {
                     .into(),
                 ),
             })),
-            failure => Ok(Some(serde_json::from_value(failure)?)),
+            failure => {
+                let mut observation: Observation = serde_json::from_value(failure)?;
+                if let Some(wire) = observation.snapshot.take() {
+                    observation.snapshot = aria::diagnostic(&wire, deadline).ok();
+                }
+                Ok(Some(observation))
+            }
         }
     }
 }
@@ -570,7 +623,7 @@ const PAGE_COMPARE: &str = r#"function(m, negated) {
 
 const COMPARE: &str = r#"function(spec, m, strict, negated, frameVisible, runtime) {
   const {all, visible, checkInfo, stateTarget, disabledState, editability, locatorRoleOf, outer,
-    accessibleName, accessibleDescription, accessibleError, selectorText, normalize, regexFor} =
+    accessibleName, accessibleDescription, accessibleError, selectorText, normalize, regexFor, ariaSnapshot} =
     this.locators[runtime](document);
   let nodes;
   try {
@@ -612,9 +665,15 @@ const COMPARE: &str = r#"function(spec, m, strict, negated, frameVisible, runtim
   };
   let actual;
   switch (kind) {
+    case 'aria': return ariaSnapshot(el, false, false, null, m.sources);
     case 'count': return compare(count === expected, count);
     case 'attached': case 'detached': return state('attached');
-    case 'visible': case 'hidden': return state(frameVisible && visible(el) ? 'visible' : 'hidden');
+    case 'visible': case 'hidden': {
+      const observed = state(frameVisible && visible(el) ? 'visible' : 'hidden');
+      if (kind === 'visible' && !negated && observed !== true && document.body)
+        observed.snapshot = ariaSnapshot(document.body, false, false);
+      return observed;
+    }
     case 'enabled': case 'disabled': return state(disabledState(stateTarget(el)) ? 'disabled' : 'enabled');
     case 'editable': case 'readonly': {
       actual = editability(stateTarget(el));
@@ -765,6 +824,8 @@ pub(super) fn execute(
     asynchronous: bool,
 ) -> PyResult<Py<PyAny>> {
     let input = data(matcher.as_any(), 0)?;
+    let aria =
+        (input["kind"] == "aria").then(|| (input.clone(), locator.as_ref().map(|l| l.0.clone())));
     let token = cancel.map(|c| c.token.clone());
     let page = Arc::clone(page);
     let browser = Arc::clone(&page.browser);
@@ -782,23 +843,52 @@ pub(super) fn execute(
             py,
             browser.runtime.handle().clone(),
             operation,
-            move |py, result| to_python(py, result, negated),
+            move |py, result| to_python(py, result, negated, ms, aria),
         )
     } else {
-        to_python(py, wait_with_signals(py, &browser, operation)?, negated)
+        let result = wait_with_signals(py, &browser, operation)?;
+        to_python(py, result, negated, ms, aria)
     }
 }
 
 #[cfg(feature = "python")]
-fn to_python(py: Python<'_>, result: ExpectResult, negated: bool) -> PyResult<Py<PyAny>> {
+fn to_python(
+    py: Python<'_>,
+    result: ExpectResult,
+    negated: bool,
+    ms: f64,
+    aria: Option<(Value, Option<String>)>,
+) -> PyResult<Py<PyAny>> {
     if result.matches != negated {
         return Ok(py.None());
     }
     let out = PyDict::new(py);
+    if let Some((input, selector)) = aria {
+        let last = result.events.back().map(|(event, _)| event);
+        let reason = result.reason.as_ref().map(ToString::to_string);
+        out.set_item(
+            "aria_error",
+            aria::failure(
+                &input,
+                selector.as_deref(),
+                negated,
+                ms,
+                last.and_then(|e| e.value.as_deref()),
+                reason
+                    .as_deref()
+                    .or_else(|| last.and_then(|e| e.message.as_deref())),
+                last.map_or(0, |e| e.count),
+            ),
+        )?;
+        return Ok(out.unbind().into_any());
+    }
     out.set_item("matches", result.matches)?;
     out.set_item("timed_out", result.timed_out)?;
     if let Some((last, _)) = result.events.back() {
         out.set_item("value", last.value.as_deref())?;
+        if let Some(snapshot) = &last.snapshot {
+            out.set_item("aria_snapshot", snapshot)?;
+        }
         out.set_item("count", last.count)?;
         out.set_item("previews", last.previews.as_slice())?;
         out.set_item("message", last.message.as_deref())?;

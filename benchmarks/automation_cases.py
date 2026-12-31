@@ -8843,7 +8843,8 @@ def aria_snapshot_depth_mode_and_fragment_url_match_playwright(page):
     assert page.aria_snapshot(depth=0) == full_snapshot
     assert page.locator("main").aria_snapshot(depth=0) == full_snapshot
     assert page.locator("main").aria_snapshot(depth=1) == '- main "Depth options":\n  - region "Nested region"'
-    assert page.locator("main").aria_snapshot(depth=-1) == ""
+    # The JSON API arrived with the new depth and data URL rules.
+    assert page.locator("main").aria_snapshot(depth=-1) == (full_snapshot if hasattr(page, "aria_snapshot_json") else "")
     assert page.locator("#hash-link").aria_snapshot() == '- link "Hash Link":\n  - /url: "#"'
 
     invalid_calls = [
@@ -8897,6 +8898,7 @@ def empty_href_url_snapshot_match_playwright(page):
         """
     )
 
+    data = "data:text/plain,…" if hasattr(page, "aria_snapshot_json") else "data:text/plain,a:b"
     assert page.aria_snapshot() == (
         '- main "URL probe":\n'
         '  - link "Empty":\n'
@@ -8906,14 +8908,14 @@ def empty_href_url_snapshot_match_playwright(page):
         '  - link "Relative":\n'
         '    - /url: rel/path\n'
         '  - link "Data":\n'
-        '    - /url: data:text/plain,a:b\n'
+        f'    - /url: {data}\n'
         '  - link "Empty area":\n'
         '    - /url: ""'
     )
     assert page.locator("#empty").aria_snapshot() == '- link "Empty":\n  - /url: ""'
     assert page.locator("#hash").aria_snapshot() == '- link "Hash":\n  - /url: "#x"'
     assert page.locator("#relative").aria_snapshot() == '- link "Relative":\n  - /url: rel/path'
-    assert page.locator("#data").aria_snapshot() == '- link "Data":\n  - /url: data:text/plain,a:b'
+    assert page.locator("#data").aria_snapshot() == f'- link "Data":\n  - /url: {data}'
     assert page.locator("#empty-area").aria_snapshot() == '- link "Empty area":\n  - /url: ""'
 
 
@@ -8933,6 +8935,7 @@ def aria_snapshot_yaml_scalar_quoting_match_playwright(page):
         """
     )
 
+    data = "data:text/plain,…" if hasattr(page, "aria_snapshot_json") else "data:text/plain,a:b"
     assert page.aria_snapshot() == (
         '- main "Scalar probe":\n'
         '  - paragraph: "Name: value"\n'
@@ -8942,7 +8945,7 @@ def aria_snapshot_yaml_scalar_quoting_match_playwright(page):
         '  - paragraph: "#hash text"\n'
         '  - \'button "Name: value"\'\n'
         '  - link "Url Colon":\n'
-        "    - /url: data:text/plain,a:b"
+        f"    - /url: {data}"
     )
     assert page.locator("#colon").aria_snapshot() == '- paragraph: "Name: value"'
     assert page.locator("#dash").aria_snapshot() == '- paragraph: "- leading dash"'

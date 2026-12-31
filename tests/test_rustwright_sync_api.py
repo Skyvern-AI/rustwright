@@ -18746,7 +18746,7 @@ def test_role_name_hidden_descendants_preserve_display_boundaries(page):
     assert page.get_by_role("button", name="A B", exact=True).get_attribute("id") == "block"
     assert page.get_by_role("button", name="A B", exact=True)._try_fast_simple_role_count(timeout=500) == 1
     assert page.locator("#inline").aria_snapshot().splitlines()[0].removesuffix(":") == '- button "AB"'
-    assert page.locator("#block").aria_snapshot().splitlines()[0].removesuffix(":") == '- button "A B"'
+    assert page.locator("#block").aria_snapshot() == '- button "A B": AB'
 
 
 def test_named_attribute_locators_preserve_zero_width_characters(page):
@@ -18780,7 +18780,7 @@ def test_swagger_operation_aria_snapshot_matches_playwright(page):
     assert snapshot == (
         '- button "GET /items/ Read Items":\n'
         "  - text: GET\n"
-        "  - link /items/:\n"
+        "  - link \"/items/\":\n"
         '    - /url: "#/default/read_items_items__get"\n'
         "  - text: Read Items"
     )
@@ -19258,7 +19258,7 @@ def test_aria_snapshot_covers_common_roles_names_and_states(page):
         '  - text: Phone\n'
         '  - textbox "Phone":\n'
         '    - /placeholder: Phone number\n'
-        '    - text: 555\n'
+        '    - text: "555"\n'
         '  - textbox "Website":\n'
         '    - /placeholder: URL hint\n'
         '    - text: https://example.com\n'
@@ -20411,9 +20411,23 @@ def test_aria_owns_snapshot_structure_match_playwright(page):
 
 
 def test_aria_snapshot_depth_mode_and_fragment_url_match_playwright(page):
-    from benchmarks.automation_cases import aria_snapshot_depth_mode_and_fragment_url_match_playwright
-
-    aria_snapshot_depth_mode_and_fragment_url_match_playwright(page)
+    page.set_content('<main aria-label="Depth"><section aria-label="Region"><a href="#">Hash</a></section></main>')
+    main = page.locator("main")
+    full = '- main "Depth":\n  - region "Region":\n    - link "Hash":\n      - /url: "#"'
+    assert page.aria_snapshot(depth=0) == main.aria_snapshot(depth=0) == full
+    assert main.aria_snapshot(depth=-1) == full
+    assert main.aria_snapshot(depth=1) == '- main "Depth":\n  - region "Region"'
+    assert main.locator("a").aria_snapshot() == '- link "Hash":\n  - /url: "#"'
+    for target, name in [(page, "Page"), (main, "Locator")]:
+        for args, message in [
+            ({"depth": "1"}, "depth: expected integer, got string"),
+            ({"depth": 1.2}, "depth: expected integer, got float 1.2"),
+            ({"depth": True}, "depth: expected integer, got boolean"),
+            ({"mode": "compact"}, "mode: expected one of (ai|default)"),
+        ]:
+            with pytest.raises(Error) as exc:
+                target.aria_snapshot(**args)
+            assert str(exc.value).splitlines()[0] == f"{name}.aria_snapshot: {message}"
 
 
 def test_empty_href_url_snapshot_match_playwright(page):
@@ -48921,7 +48935,7 @@ def test_async_aria_snapshot_depth_mode_and_fragment_url_match_playwright():
             assert await page.locator("main").aria_snapshot(depth=1) == (
                 '- main "Depth options":\n  - region "Nested region"'
             )
-            assert await page.locator("main").aria_snapshot(depth=-1) == ""
+            assert await page.locator("main").aria_snapshot(depth=-1) == full_snapshot
             assert await page.locator("#hash-link").aria_snapshot() == '- link "Hash Link":\n  - /url: "#"'
 
             invalid_calls = [
@@ -48989,14 +49003,14 @@ def test_async_empty_href_url_snapshot_match_playwright():
                 '  - link "Relative":\n'
                 '    - /url: rel/path\n'
                 '  - link "Data":\n'
-                '    - /url: data:text/plain,a:b\n'
+                '    - /url: data:text/plain,…\n'
                 '  - link "Empty area":\n'
                 '    - /url: ""'
             )
             assert await page.locator("#empty").aria_snapshot() == '- link "Empty":\n  - /url: ""'
             assert await page.locator("#hash").aria_snapshot() == '- link "Hash":\n  - /url: "#x"'
             assert await page.locator("#relative").aria_snapshot() == '- link "Relative":\n  - /url: rel/path'
-            assert await page.locator("#data").aria_snapshot() == '- link "Data":\n  - /url: data:text/plain,a:b'
+            assert await page.locator("#data").aria_snapshot() == '- link "Data":\n  - /url: data:text/plain,…'
             assert await page.locator("#empty-area").aria_snapshot() == '- link "Empty area":\n  - /url: ""'
             await browser.close()
 
@@ -49033,7 +49047,7 @@ def test_async_aria_snapshot_yaml_scalar_quoting_match_playwright():
                 '  - paragraph: "#hash text"\n'
                 '  - \'button "Name: value"\'\n'
                 '  - link "Url Colon":\n'
-                "    - /url: data:text/plain,a:b"
+                "    - /url: data:text/plain,…"
             )
             assert await page.locator("#colon").aria_snapshot() == '- paragraph: "Name: value"'
             assert await page.locator("#dash").aria_snapshot() == '- paragraph: "- leading dash"'

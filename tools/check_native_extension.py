@@ -6,6 +6,7 @@ import sys
 
 
 REQUIRED_PAGE_METHODS = {
+    "aria_snapshot",
     "dispatch_mouse_events",
     "dispatch_mouse_click_sequence",
 }
@@ -41,6 +42,10 @@ def main() -> int:
         parameters = list(inspect.signature(_rustwright.Page.wait_for_selector).parameters)
     except Exception as exc:
         print(f"Could not inspect Page.wait_for_selector signature: {exc}", file=sys.stderr)
+        return 1
+
+    if "cancel" not in inspect.signature(_rustwright.Page.aria_snapshot).parameters:
+        print("Native Page.aria_snapshot lacks cancellation support. Rebuild the extension.", file=sys.stderr)
         return 1
 
     if parameters != REQUIRED_WAIT_FOR_SELECTOR_PARAMETERS:

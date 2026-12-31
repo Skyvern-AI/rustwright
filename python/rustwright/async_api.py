@@ -2161,7 +2161,7 @@ class AsyncExpectation:
 
     def _run_assertion(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         method = getattr(self._sync, method_name)
-        if method_name in ("to_match_aria_snapshot", "to_be_ok") or not isinstance(self._sync, _AsyncAssertionAdapter):
+        if method_name == "to_be_ok" or not isinstance(self._sync, _AsyncAssertionAdapter):
             return _run_cancellable_call(method, *args, **kwargs)
         return method(*args, **kwargs)
 
@@ -2284,7 +2284,9 @@ class AsyncExpectation:
             "to_have_accessible_error_message", error_message, ignore_case=ignore_case, timeout=timeout
         )
 
-    async def to_match_aria_snapshot(self, expected: str, *, timeout: Optional[float] = None) -> None:
+    async def to_match_aria_snapshot(
+        self, expected: str, *, timeout: Optional[Union[float, timedelta]] = None,
+    ) -> None:
         await self._run_assertion("to_match_aria_snapshot", expected, timeout=timeout)
 
     async def to_have_css(self, name: str, value: Any, *, timeout: Optional[float] = None) -> None:
