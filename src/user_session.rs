@@ -609,6 +609,11 @@ impl UserSession {
         deadline: Deadline,
         operation: Option<Arc<Operation>>,
     ) -> RwResult<Value> {
+        if method.starts_with("Rustwright.") {
+            return Err(RwError::InvalidInput(
+                "Reserved remote control method".into(),
+            ));
+        }
         let call = self.begin(Command {
             method: method.to_owned(),
             operation,

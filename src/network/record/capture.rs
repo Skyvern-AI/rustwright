@@ -4,39 +4,19 @@ use crate::recording::files::Sealed;
 use crate::CdpClient;
 use tokio::sync::watch;
 
-impl CdpClient {
-    pub(crate) fn record_decision(&self, har: Option<(u64, String)>, params: &Value) {
-        let Some((alias, action)) = har else { return };
-        let mut log = self.event_log.lock().unwrap();
-        let store = &mut log.network;
-        if store.har.is_empty() {
-            return;
-        }
-        let set = |pause: &mut Pause| {
-            let mut decision = params.clone();
-            decision["action"] = json!(action);
-            pause.decision = Some(Box::new(decision));
-        };
-        if let Some(handle) = store.handle(alias) {
-            let mut chain = handle.chain.lock().unwrap();
-            if let Some(pause) = chain.hops[handle.index]
-                .pause
-                .as_mut()
-                .filter(|p| p.alias == alias)
-            {
-                set(pause);
+impl Handle {
+    pub(crate) fn record_decision(&self, action: &str, params: &Value) {
+        let mut chain = self.chain.lock().unwrap();
+        let hop = &mut chain.hops[self.index];
+        if hop.capture.is_some() {
+            if let Some(pause) = &mut hop.pause {
+                let mut decision = params.clone();
+                decision["action"] = json!(action);
+                pause.decision = Some(Box::new(decision));
             }
-        } else if let Some(Early {
-            input: Input::Pause(p),
-            ..
-        }) = store.early.get_mut(&alias)
-        {
-            set(p);
         }
     }
-}
 
-impl Handle {
     pub(crate) fn capture(&self) -> Option<Arc<Body>> {
         self.chain.lock().unwrap().hops[self.index].capture.clone()
     }

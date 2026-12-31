@@ -197,6 +197,20 @@ int32_t rw_chromium_executable_path(char **out_path);
  */
 int32_t rw_chromium_launch(const char *options_json, RwBrowser **out_browser);
 
+/** A one-use token. Cancel from another thread and free after connect returns. */
+typedef struct RwConnectCancel RwConnectCancel;
+RwConnectCancel *rw_connect_cancel_new(void);
+void rw_connect_cancel(const RwConnectCancel *token);
+void rw_connect_cancel_free(RwConnectCancel *token);
+
+/**
+ * Connect to a Rustwright WebSocket endpoint. The optional JSON object accepts
+ * headers, timeout and slowMo in milliseconds, exposeNetwork and launchOptions.
+ * Pass NULL for no cancellation token. Close and free the returned browser.
+ */
+int32_t rw_chromium_connect(const char *endpoint, const char *options_json,
+                            const RwConnectCancel *cancel, RwBrowser **out_browser);
+
 /**
  * Attach to a running Chromium browser by channel or CDP URL. Pass a UTF-8
  * JSON object of headers or NULL. Use NaN for 30 seconds or 0 for no limit.

@@ -87,8 +87,6 @@ pub(super) struct PageState {
     pub retained: bool,
     pub headers: HashMap<String, String>,
     overrides: HashMap<String, String>,
-    #[cfg(feature = "python")]
-    pub auth: Option<context_state::PendingAuth>,
 }
 
 impl PageState {
@@ -164,9 +162,16 @@ impl PageState {
         self.scripts.clear();
         self.headers.clear();
         self.overrides.clear();
-        #[cfg(feature = "python")]
-        {
-            self.auth = None;
+    }
+
+    pub(super) fn set_fetch(&mut self, routes: bool, auth: bool) {
+        self.settings
+            .retain(|c| !matches!(c.method, "Fetch.enable" | "Network.setCacheDisabled"));
+        if routes {
+            self.settings.push(PageCommand::cache(true));
+        }
+        if auth || routes {
+            self.settings.push(PageCommand::fetch(auth));
         }
     }
 
@@ -383,6 +388,22 @@ impl PageCommand {
             .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
     }
 
+    fn cache(disabled: bool) -> Self {
+        Self::new(
+            "Network.setCacheDisabled",
+            json!({"cacheDisabled":disabled}),
+            Rule::Required,
+        )
+    }
+
+    fn fetch(auth: bool) -> Self {
+        Self::new(
+            "Fetch.enable",
+            json!({"handleAuthRequests":auth,"patterns":[{"urlPattern":"*"}]}),
+            Rule::Required,
+        )
+    }
+
     pub(super) fn network() -> Self {
         Self::new("Network.enable", json!({}), Rule::Required)
     }
@@ -513,15 +534,6 @@ impl PageCommand {
         );
         command.id = id;
         command
-    }
-
-    #[cfg(feature = "python")]
-    pub fn auth() -> Self {
-        Self::new(
-            "Fetch.enable",
-            json!({"handleAuthRequests":true,"patterns":[{"urlPattern":"*"}]}),
-            Rule::MainOnly,
-        )
     }
 
     pub(super) fn metrics(
@@ -890,6 +902,55 @@ impl PageState {
 }
 
 impl PageInner {
+    // A session still waiting for its snapshot inherits the new settings in submit.
+    pub(super) fn queue_fetch(&self, routes: bool, auth: bool) -> Vec<RwResult<QueuedCdpCommand>> {
+        let submission = self.frame_state.lock().unwrap().page.submission.clone();
+        let _order = submission.lock().unwrap();
+        let sessions = {
+            let mut state = self.frame_state.lock().unwrap();
+            let page = &mut state.page;
+            if page.closing.load(Ordering::Acquire)
+                || self.lifecycle.is_closing_or_closed()
+                || page
+                    .settings
+                    .iter()
+                    .any(|c| c.method == "Network.setCacheDisabled")
+                    == routes
+            {
+                return Vec::new();
+            }
+            page.set_fetch(routes, auth);
+            page.sessions
+                .values()
+                .filter(|s| {
+                    s.pending.is_none()
+                        && s.kind != SessionKind::Private
+                        && matches!(s.phase, SessionPhase::SettingUp | SessionPhase::Ready)
+                })
+                .map(|s| s.session_id.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut commands = Vec::new();
+        for id in sessions {
+            let enqueue = |cmd: PageCommand| {
+                cmd.enqueue(
+                    &self.browser.client,
+                    &id,
+                    BrowserInner::command_timeout(None),
+                )
+            };
+            commands.push(enqueue(PageCommand::cache(routes)));
+            if !auth {
+                commands.push(enqueue(if routes {
+                    PageCommand::fetch(false)
+                } else {
+                    PageCommand::new("Fetch.disable", json!({}), Rule::Required)
+                }));
+            }
+        }
+        commands
+    }
+
     // A console listener can get the attachment before the debugger owner runs.
     // Whichever arrives first queues the prefix. Only the owner may resume.
     pub(super) fn queue_worker_setup(&self, session: &str, automatic: bool) {

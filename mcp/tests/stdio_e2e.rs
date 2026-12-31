@@ -2354,7 +2354,7 @@ fn real_stdio_physical_drag_is_trusted_strict_and_updates_live_dom() {
         assert!(
             error.contains("strict mode violation")
                 && error.contains("2 elements")
-                && error.contains("trying to drag"),
+                && error.contains("drag failed"),
             "{endpoint} endpoint ambiguity did not preserve strict resolution: {error}"
         );
     }

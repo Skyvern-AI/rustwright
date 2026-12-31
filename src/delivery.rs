@@ -4,6 +4,7 @@ use tokio::sync::Notify;
 
 pub(super) enum Item {
     Event(u64, Value),
+    Route(u64, Box<interception::Offer>),
     Network {
         page: u64,
         context: u64,
@@ -119,14 +120,8 @@ impl Network {
         false
     }
 
-    pub(super) fn route_turn(&self) -> Weak<Operation> {
-        let Some(port) = self.port.upgrade() else {
-            return Weak::new();
-        };
-        let op = Arc::new(Operation::new(&port));
-        let turn = Arc::downgrade(&op);
-        port.push(Item::Done(op));
-        turn
+    pub(super) fn page_key(&self, session: &str) -> Option<u64> {
+        self.pages.get(session).map(|p| p.0)
     }
 }
 
@@ -192,6 +187,8 @@ pub(super) struct Delivery {
     active: AtomicBool,
     #[cfg(feature = "python")]
     loop_thread: std::sync::OnceLock<std::thread::ThreadId>,
+    #[cfg(feature = "python")]
+    pub(super) managed_calls: OnceLock<watch::Sender<()>>,
     #[cfg(feature = "python")]
     listener_error: Mutex<Option<PyErr>>,
     #[cfg(feature = "python")]
@@ -259,7 +256,7 @@ impl Delivery {
         }
     }
 
-    fn push(&self, item: Item) {
+    pub(super) fn push(&self, item: Item) {
         self.enqueue(lock_unpoisoned(&self.state), item);
     }
 
@@ -361,6 +358,16 @@ impl Delivery {
                 }
             }
             self.wake.notified().await;
+        }
+    }
+
+    pub(super) fn end_remaining(&self) {
+        let mut state = lock_unpoisoned(&self.state);
+        let interests = std::mem::take(&mut state.interests);
+        for (key, enabled) in interests {
+            if enabled {
+                state.queue.push_back(Item::End(key, "disconnected"));
+            }
         }
     }
 
@@ -606,6 +613,18 @@ struct Done(Item);
 #[cfg(feature = "python")]
 #[pymethods]
 impl Done {
+    fn route(&self) -> Option<(u64, u64, PyNetworkHandle, interception::Offer)> {
+        let Item::Route(_, call) = &self.0 else {
+            return None;
+        };
+        Some((
+            call.id,
+            call.page_key,
+            PyNetworkHandle(call.handle.clone()),
+            (**call).clone(),
+        ))
+    }
+
     fn invoke(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         let Item::Locator(callback, slot) = &self.0 else {
             return Ok(None);
@@ -672,6 +691,7 @@ fn encode(items: Vec<Item>) -> Batch {
             Item::Event(key, payload) => ("event", key, payload.to_string(), None, None),
             Item::End(key, reason) => ("end", key, reason.to_owned(), None, None),
             Item::Done(_) => ("done", 0, String::new(), Some(Done(item)), None),
+            Item::Route(key, _) => ("route", key, String::new(), Some(Done(item)), None),
             Item::Locator(..) => ("locator", 0, String::new(), Some(Done(item)), None),
             Item::Network {
                 page,

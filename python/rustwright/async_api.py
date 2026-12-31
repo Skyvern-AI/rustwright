@@ -46,6 +46,7 @@ from .sync_api import (
     APIResponse as SyncAPIResponse,
     BackendMarker,
     BrowserBindResult,
+    ConnectLaunchOptions,
     Browser as SyncBrowser,
     BrowserContext as SyncBrowserContext,
     BrowserType as SyncBrowserType,
@@ -585,12 +586,11 @@ def _native_page_hot_path_supported(page: Any) -> bool:
     context = page._context
     return bool(
         not any(page._event_handlers.values())
-        and not page._routes
+        and not page._route_callbacks
         and not page._bindings
         and not page._har_recordings
-        and not page._fetch_enabled
         and not page._slow_mo_ms
-        and (context is None or (not context._options and not context.tracing._recording))
+        and (context is None or (not context._options and not context._route_callbacks and not context.tracing._recording))
     )
 
 
@@ -954,6 +954,20 @@ class AsyncBrowserType(_AsyncBrowserTypeGeneratedMixin, _AsyncWrapper):
     @property
     def executable_path(self) -> str:
         return self._sync.executable_path
+
+    async def connect(
+        self,
+        endpoint: str,
+        *,
+        headers: Optional[dict[str, str]] = None,
+        slow_mo: Optional[_Milliseconds] = None,
+        timeout: Optional[_Milliseconds] = None,
+        expose_network: Optional[str] = None,
+        launch_options: Optional[ConnectLaunchOptions] = None,
+    ) -> "AsyncBrowser":
+        args, options = self._sync._connect_args(endpoint, headers, slow_mo, timeout, expose_network, launch_options)
+        core = await _await_native_method("BrowserType.connect", _rustwright.connect_async(*args))
+        return _wrap_async(SyncBrowser(core, browser_type=self._sync, launch_options=options))
 
     async def launch(
         self,
@@ -1545,61 +1559,13 @@ def _wrap_async_websocket_route_handler(handler: Any, owner: Any = None) -> Any:
     return wrapper
 
 
-def _wrap_async_route_handler(handler: Any, owner: Any = None) -> Any:
-    owner_loop = getattr(owner, "_loop", None)
+def _wrap_async_route_handler(handler):
+    def wrapper(route, request):
+        args = _event_handler_positional_args(handler, (_wrap_async(route), _wrap_async(request)))
+        return handler(*args)
 
-    def wrapper(route: SyncRoute, request: SyncRequest) -> None:
-        def call_handler() -> Any:
-            async_route = _wrap_async(route)
-            async_request = _wrap_async(request)
-            try:
-                parameters = inspect.signature(handler).parameters
-            except (TypeError, ValueError):
-                return handler(async_route, async_request)
-            positional = [
-                parameter
-                for parameter in parameters.values()
-                if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
-            ]
-            if len(positional) <= 1 and not any(
-                parameter.kind == parameter.VAR_POSITIONAL for parameter in parameters.values()
-            ):
-                return handler(async_route)
-            return handler(async_route, async_request)
-
-        try:
-            _run_callback_on_owner_loop(owner_loop, call_handler)
-        except asyncio.CancelledError:
-            return
-
+    wrapper._route_original = handler
     return wrapper
-
-
-def _remember_async_route_handler(owner: Any, url: Any, handler: Any) -> Any:
-    wrapped = _wrap_async_route_handler(handler, owner)
-    wrappers = getattr(owner, "_route_handler_wrappers", None)
-    if wrappers is None:
-        wrappers = []
-        setattr(owner, "_route_handler_wrappers", wrappers)
-    wrappers.append((url, handler, wrapped))
-    return wrapped
-
-
-def _forget_async_route_handler(owner: Any, url: Any, handler: Any = None) -> Any:
-    wrappers = getattr(owner, "_route_handler_wrappers", [])
-    if handler is None:
-        setattr(owner, "_route_handler_wrappers", [item for item in wrappers if item[0] != url])
-        return None
-    for index in range(len(wrappers) - 1, -1, -1):
-        route_url, original, wrapped = wrappers[index]
-        if route_url == url and original == handler:
-            wrappers.pop(index)
-            return wrapped
-    return handler
-
-
-def _forget_all_async_route_handlers(owner: Any) -> None:
-    setattr(owner, "_route_handler_wrappers", [])
 
 
 class AsyncRequest(_AsyncRequestGeneratedMixin, _AsyncWrapper):
@@ -2101,7 +2067,23 @@ def _run_on_thread(call: Callable[[], None], name: str) -> asyncio.Future[None]:
     return finished
 
 
+async def _finish_managed_disconnect(browser: SyncBrowser) -> None:
+    loop = asyncio.get_running_loop()
+    delivery = for_owner(browser, loop)
+    reader = getattr(delivery, "reader", None)
+    if reader is not None and reader is not asyncio.current_task():
+        await asyncio.gather(reader, return_exceptions=True)
+    try:
+        await loop.run_in_executor(None, browser._finish_cdp_disconnect, False)
+    finally:
+        # Let the coroutines rejected by page and context close run first.
+        await delivery.reactions()
+        browser._emit_disconnected()
+
+
 def _finish_cdp_disconnect(browser: SyncBrowser) -> asyncio.Future[None]:
+    if browser._managed:
+        return asyncio.ensure_future(_finish_managed_disconnect(browser))
     return _run_on_thread(browser._finish_cdp_disconnect, "rustwright-disconnect")
 
 
@@ -2135,6 +2117,9 @@ async def _create_browser_context(browser: SyncBrowser, options: dict[str, Any],
 
 
 class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
+    def _peer_closed(self) -> None:
+        self._loop.create_task(self.close())
+
     async def new_browser_cdp_session(self) -> "AsyncCDPSession":
         from ._delivery import check_loop
 
@@ -2377,7 +2362,7 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
                     raise Error(f"{method}: {error}") from None
                 raise
             page = SyncPage(core, context=context, _start_event_pump=False)
-            if (context._routes or context._bindings or context._websocket_routes
+            if (context._bindings or context._websocket_routes
                     or context._record_video_dir or context._tracing._started
                     or context._default_context or context._service_workers_policy == "block"
                     or context._options.get("client_certificates")
@@ -2534,14 +2519,13 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
         await _run_sync_call(self._sync.expose_binding, name, _wrap_async_binding_callback(callback), handle=handle)
 
     async def route(self, url: Any, handler: Any, *, times: Optional[int] = None) -> None:
-        wrapped_handler = _remember_async_route_handler(self, url, handler)
+        wrapped_handler = _wrap_async_route_handler(handler)
         await _run_sync_call(self._sync.route, url, wrapped_handler, times=times)
 
     async def unroute(self, url: Any, handler: Any = None) -> None:
-        await _run_sync_call(self._sync.unroute, url, _forget_async_route_handler(self, url, handler))
+        await _run_sync_call(self._sync.unroute, url, handler)
 
     async def unroute_all(self, *, behavior: Optional[str] = None) -> None:
-        _forget_all_async_route_handlers(self)
         await _run_sync_call(self._sync.unroute_all, behavior=behavior)
 
     def expect_page(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
@@ -3120,13 +3104,12 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         )
 
     async def route(self, url: Any, handler: Any, *, times: Optional[int] = None) -> None:
-        await _run_sync_call(self._sync.route, url, _remember_async_route_handler(self, url, handler), times=times)
+        await _run_sync_call(self._sync.route, url, _wrap_async_route_handler(handler), times=times)
 
     async def unroute(self, url: Any, handler: Any = None) -> None:
-        await _run_sync_call(self._sync.unroute, url, _forget_async_route_handler(self, url, handler))
+        await _run_sync_call(self._sync.unroute, url, handler)
 
     async def unroute_all(self, *, behavior: Optional[str] = None) -> None:
-        _forget_all_async_route_handlers(self)
         await _run_sync_call(self._sync.unroute_all, behavior=behavior)
 
     async def route_web_socket(self, url: Any, handler: Any) -> None:
@@ -3241,11 +3224,6 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         if (
             self._sync._video is not None
             or self._sync._har_recordings
-            # The first route can still be waiting for Fetch.enable to finish.
-            or self._sync._routes
-            or self._sync._fetch_enabled
-            or self._sync._fetch_auth_enabled
-            or self._sync._fetch_cache_disabled
             or self._sync._binding_dispatch_waiter is not None
             or self._sync._crash_session is not None
         ):
@@ -3835,6 +3813,7 @@ __all__ = [
     "CDPSession",
     "ChromiumBrowserContext",
     "ConsoleMessage",
+    "ConnectLaunchOptions",
     "Cookie",
     "DebuggerLocation",
     "DebuggerPausedDetails",

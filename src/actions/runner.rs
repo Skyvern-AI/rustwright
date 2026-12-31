@@ -29,11 +29,16 @@ async fn preflight(
     plan: &ActionPlan,
     attempt: usize,
     deadline: OperationDeadline,
-) -> RwResult<(Value, tokio::sync::OwnedMutexGuard<InputState>)> {
+    already_locked: bool,
+) -> RwResult<(Value, Option<tokio::sync::OwnedMutexGuard<InputState>>)> {
     if pin.is_none() {
         *pin = Some(Pin::resolve(page.clone(), plan, deadline).await?);
     }
-    let lock = page.lock_input(deadline).await?;
+    let lock = if already_locked {
+        None
+    } else {
+        Some(page.lock_input(deadline).await?)
+    };
     let target = pin.as_mut().unwrap();
     let reply = target.prepare(plan, attempt, deadline).await?;
     target.check_documents()?;
@@ -51,18 +56,48 @@ fn reason(status: &str) -> Option<&'static str> {
     })
 }
 
+type Prepared = (
+    Pin,
+    [f64; 2],
+    Option<tokio::sync::OwnedMutexGuard<InputState>>,
+);
+
+// A drag owns the input lock from the source press through destination preparation.
+pub(crate) async fn prepare_point(
+    page: &Arc<PageInner>,
+    mut plan: ActionPlan,
+    destination: bool,
+    cancel: Option<CancelToken>,
+) -> RwResult<Prepared> {
+    plan.name = if destination { "drag target" } else { "drag" };
+    let mut point = None;
+    let mut committed = false;
+    Box::pin(execute(
+        page.clone(),
+        Arc::new(plan),
+        cancel,
+        &mut CallLog::default(),
+        &mut committed,
+        Some((&mut point, destination)),
+    ))
+    .await?;
+    point.ok_or(RwError::LocatorMissing)
+}
+
 async fn execute(
     page: Arc<PageInner>,
     plan: Arc<ActionPlan>,
     cancel: Option<CancelToken>,
     log: &mut CallLog<'_>,
     committed: &mut bool,
+    mut point: Option<(&mut Option<Prepared>, bool)>,
 ) -> RwResult<bool> {
     let deadline = OperationDeadline::new(plan.timeout);
     let frame = plan.options.frame_id.as_deref();
     let handle = plan.target.handle.is_some();
     let hover = matches!(plan.operation, Operation::Hover);
     let scroll = matches!(plan.operation, Operation::ScrollIntoView);
+    let destination = point.as_ref().is_some_and(|(_, destination)| *destination);
     let mut pin = None;
     let mut attempt = 0;
     let mut losses = 0;
@@ -83,10 +118,10 @@ async fn execute(
         deadline.remaining()?;
         let prepared = {
             let work = std::pin::pin!(async {
-                if !plan.options.force {
+                if !plan.options.force && !destination {
                     checkpoint::check(&page, Some(deadline), cancel.as_ref(), log).await?;
                 }
-                Ok(preflight(&page, &mut pin, &plan, attempt, deadline).await)
+                Ok(preflight(&page, &mut pin, &plan, attempt, deadline, destination).await)
             });
             cancelable(cancel.clone(), page.until_frame_end(frame, work)).await?
         };
@@ -218,6 +253,12 @@ async fn execute(
         }
         let target = pin.take().unwrap();
         deadline.remaining()?;
+        if let Some((output, _)) = point.take() {
+            let xy = crate::input::drag::page_point([x, y], target.page_offset);
+            *output = Some((target, xy, state));
+            return Ok(true);
+        }
+        let state = state.expect("pointer action owns input");
         log.push(Event::Performing(plan.name));
         let guard = cancel
             .as_ref()
@@ -308,6 +349,7 @@ pub(crate) async fn run(
         cancel,
         &mut log,
         &mut committed,
+        None,
     ))
     .await
     .map_err(|e| {

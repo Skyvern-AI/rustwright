@@ -32,7 +32,10 @@ fn napi_error(error: impl ToString) -> Error {
 /// message. Navigation errors already contain their call log and need only the JS method name.
 fn engine_error(error: rw::RwError) -> Error {
     match error {
-        rw::RwError::Timeout(milliseconds) => tagged_error(&format!("timeout:{milliseconds}"), ""),
+        rw::RwError::Timeout(milliseconds)
+        | rw::RwError::Connection(rw::ConnectionError::Timeout {
+            ms: milliseconds, ..
+        }) => tagged_error(&format!("timeout:{milliseconds}"), ""),
         rw::RwError::Navigation { message, cause, .. } => {
             let kind = if matches!(
                 *cause,
@@ -279,6 +282,52 @@ pub async fn launch_chromium(options_json: String) -> Result<Browser> {
     Ok(Browser { inner })
 }
 
+#[derive(Default)]
+#[napi]
+pub struct RemoteConnect {
+    cancel: rw::CancelToken,
+}
+
+#[napi]
+impl RemoteConnect {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            cancel: rw::CancelToken::new(),
+        }
+    }
+
+    #[napi]
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    #[napi]
+    pub async fn connect(&self, endpoint: String, options: String) -> Result<Browser> {
+        let options =
+            serde_json::from_str(&options).map_err(|_| napi_error("Invalid connection options"))?;
+        let inner = rw::rustwright_connect_async(endpoint, options, Some(self.cancel.clone()))
+            .await
+            .map_err(engine_error)?;
+        Ok(Browser { inner })
+    }
+}
+
+#[napi]
+pub struct Disconnect {
+    alive: tokio::sync::watch::Receiver<bool>,
+}
+
+#[napi]
+impl Disconnect {
+    #[napi]
+    pub async fn wait(&self) -> Result<()> {
+        let mut alive = self.alive.clone();
+        let _ = alive.wait_for(|connected| !*connected).await;
+        Ok(())
+    }
+}
+
 #[napi(js_name = "connectOverCdp")]
 pub async fn connect_over_cdp(
     endpoint: String,
@@ -299,6 +348,13 @@ pub struct Browser {
 
 #[napi]
 impl Browser {
+    #[napi]
+    pub fn disconnect_signal(&self) -> Disconnect {
+        Disconnect {
+            alive: self.inner.connection_signal(),
+        }
+    }
+
     #[napi]
     pub async fn close(&self) -> Result<()> {
         let browser = self.inner.clone();

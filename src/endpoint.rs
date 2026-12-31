@@ -63,7 +63,7 @@ fn sensitive(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some() || url.query().is_some()
 }
 
-fn address(url: &Url) -> String {
+pub(super) fn address(url: &Url) -> String {
     let mut url = url.clone();
     let _ = url.set_password(None);
     let _ = url.set_username("");
@@ -72,7 +72,7 @@ fn address(url: &Url) -> String {
     url.into()
 }
 
-fn transport(url: &Url, step: ConnectionStep, cause: &'static str) -> RwError {
+pub(super) fn transport(url: &Url, step: ConnectionStep, cause: &'static str) -> RwError {
     ConnectionError::Transport {
         address: address(url),
         step,
@@ -105,7 +105,7 @@ fn request_error(url: &Url, error: std::io::Error) -> RwError {
 }
 
 // Do not quote peer text if the peer could be echoing credentials.
-fn peer_text(text: &str) -> Option<String> {
+pub(super) fn peer_text(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty()
         || text.contains(['<', '>'])
@@ -310,7 +310,7 @@ pub(super) fn active_port(profile: &Path, launch: bool) -> std::io::Result<Strin
     ))
 }
 
-fn parse(input: &str) -> RwResult<Url> {
+pub(super) fn parse(input: &str) -> RwResult<Url> {
     let mut url = if !channel_binary_names(input).is_empty() {
         Url::parse(&format!("remote-debugging://{input}"))
     } else if input.contains("://") {
@@ -397,7 +397,7 @@ async fn channel_url(url: &Url, env: &Environment) -> RwResult<Url> {
 pub(super) struct Dialer {
     pub(super) env: Environment,
     headers: HeaderMap,
-    allow_text: bool,
+    pub(super) allow_text: bool,
     private_discovery: Option<String>,
 }
 
@@ -591,6 +591,22 @@ impl Dialer {
         direct: bool,
         close: oneshot::Sender<String>,
     ) -> RwResult<Arc<CdpClient>> {
+        let stream = self.websocket(url).await?;
+        CdpClient::from_websocket_stream(stream, direct, Some((close, self.allow_text))).await
+    }
+
+    pub(super) fn default_header(&mut self, key: &'static str, value: &str) -> RwResult<()> {
+        self.headers.entry(key).or_insert(
+            HeaderValue::from_str(value)
+                .map_err(|_| RwError::InvalidInput("Invalid connection header".into()))?,
+        );
+        Ok(())
+    }
+
+    pub(super) async fn websocket(
+        &mut self,
+        url: &Url,
+    ) -> RwResult<tokio_tungstenite::WebSocketStream<http::Socket>> {
         let key = generate_key();
         let mut response = self.get(url, Some(&key)).await?;
         let status = StatusCode::from_u16(response.head.status).map_err(|_| invalid())?;
@@ -642,7 +658,7 @@ impl Dialer {
             Some(websocket_config()),
         )
         .await;
-        CdpClient::from_websocket_stream(stream, direct, Some((close, self.allow_text))).await
+        Ok(stream)
     }
 }
 

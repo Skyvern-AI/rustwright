@@ -7,8 +7,8 @@ use crate::{url_without_fragment, RustwrightNetworkRecord};
 use crate::{RwError, RwResult};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -158,7 +158,7 @@ struct Hop {
     promised: bool,
     extra: [Option<HeaderEvidence>; 2],
     pause: Option<Box<Pause>>,
-    route_turn: Weak<crate::delivery::Operation>,
+    preflight: Option<bool>,
     deadline: Option<Instant>,
     timestamp: Option<f64>,
     wall_time: Option<f64>,
@@ -210,7 +210,7 @@ impl Hop {
             promised: false,
             extra: [None, None],
             pause: None,
-            route_turn: Weak::new(),
+            preflight: None,
             deadline: None,
             timestamp: p["timestamp"].as_f64(),
             wall_time: p["wallTime"].as_f64(),
@@ -302,6 +302,13 @@ impl Hop {
             }
             .sizes(),
         )
+    }
+
+    fn visible<'a>(&'a self, field: &str, original: &'a str) -> &'a str {
+        self.pause
+            .as_ref()
+            .and_then(|p| p.plan[field].as_str())
+            .unwrap_or(original)
     }
 
     fn headers(&self, revision: u64) -> &HeaderList {
@@ -545,10 +552,20 @@ impl Chain {
             let mut value = json!({
                 "request_id": &*self.wire,
                 "loader_id": hop.loader, "frame_id": hop.frame, "resource_type": head.resource,
-                "url": head.url, "method": head.method, "redirect_hop": i,
+                "url": hop.visible("url", &head.url), "method": hop.visible("method", &head.method), "redirect_hop": i,
                 "timestamp": hop.timestamp, "wall_time": hop.wall_time,
                 "is_navigation_request": head.resource == "Document",
             });
+            if let Some(pause) = &hop.pause {
+                if let Some(method) = pause.plan.get("method") {
+                    value["method"] = method.clone();
+                }
+                if !navigation {
+                    if let Some(headers) = pause.plan.get("headers") {
+                        value["route_headers"] = headers.clone();
+                    }
+                }
+            }
             if hop.before_popup_commit {
                 value["frame_id"] = Value::Null;
             }
@@ -588,7 +605,7 @@ impl Chain {
         let mut value = json!({
             "request_id": &*self.wire,
             "redirect_hop": index, "frame_id": hop.frame, "loader_id": hop.loader,
-            "resource_type": hop.head.resource, "url": r.url, "status": r.status,
+            "resource_type": hop.head.resource, "url": hop.visible("url", &r.url), "status": r.status,
             "status_text": r.status_text, "protocol": r.protocol, "remote_ip_address": r.remote_ip,
             "remote_port": r.port, "security_details": r.security,
             "from_disk_cache": r.disk, "from_service_worker": r.worker,
@@ -629,9 +646,50 @@ impl Handle {
     }
 
     #[cfg(feature = "python")]
-    pub(crate) fn route_turn(&self) -> Option<Arc<crate::delivery::Operation>> {
+    pub(crate) fn next_handle(&self, revision: u64) -> Option<Self> {
+        let chain = self.chain.lock().unwrap();
+        let index = self.index + 1;
+        (chain.hops.get(index)?.id - 1 <= revision)
+            .then(|| chain.handle(&self.chain, index, "request"))
+    }
+
+    pub(crate) fn route_info(&self) -> (Option<bool>, Option<Value>) {
+        let chain = self.chain.lock().unwrap();
+        let headers = self
+            .index
+            .checked_sub(1)
+            .and_then(|i| chain.hops[i].pause.as_ref())
+            .and_then(|p| p.plan.get("headers"))
+            .cloned();
+        (chain.hops[self.index].preflight, headers)
+    }
+
+    pub(crate) fn route_plan(&self, plan: &Value) {
         let mut chain = self.chain.lock().unwrap();
-        std::mem::take(&mut chain.hops[self.index].route_turn).upgrade()
+        let Some(pause) = &mut chain.hops[self.index].pause else {
+            return;
+        };
+        if !plan.is_null() {
+            pause.plan = plan.clone();
+            if let Some(fields) = pause.plan.as_object_mut() {
+                fields.remove("postData");
+            }
+            if let Some(headers) = plan["headers"].as_array() {
+                let mut list = HeaderList::default();
+                list.pairs = headers
+                    .iter()
+                    .filter_map(|h| Some((text(&h["name"])?, text(&h["value"])?)))
+                    .collect();
+                pause.headers = list;
+            }
+            if let Some(post) = plan["postData"].as_str() {
+                pause.post = STANDARD.decode(post).ok();
+            }
+        }
+        pause.user = true;
+        if let Some(changed) = chain.changed.take() {
+            changed.notify_waiters();
+        }
     }
 
     pub(crate) fn before_popup_commit(&self) {
@@ -703,7 +761,9 @@ impl Handle {
     }
 
     pub(crate) fn url(&self) -> String {
-        self.chain.lock().unwrap().hops[self.index].head.url.clone()
+        let chain = self.chain.lock().unwrap();
+        let hop = &chain.hops[self.index];
+        hop.visible("url", &hop.head.url).to_owned()
     }
 
     pub(crate) async fn native_headers(&self, payload: &mut Value, deadline: Instant) {
@@ -807,8 +867,8 @@ impl Handle {
         RustwrightNetworkRecord {
             index,
             navigation_epoch,
-            url: hop.head.url.clone(),
-            method: hop.head.method.clone(),
+            url: hop.visible("url", &hop.head.url).into(),
+            method: hop.visible("method", &hop.head.method).into(),
             resource_type: hop.head.resource.to_ascii_lowercase(),
             request_headers: hop.raw(0, true).unwrap().pairs.clone(),
             request_body: hop
@@ -939,11 +999,12 @@ impl Handle {
 struct Pause {
     #[cfg(feature = "python")]
     decision: Option<Box<Value>>,
+    plan: Value,
     session: SessionKey,
     fetch: String,
     predecessor: Option<String>,
     user: bool,
-    pin: Weak<OnceLock<Handle>>,
+    intercept_options: bool,
     joined: Option<tokio::sync::oneshot::Sender<Handle>>,
     raw: HeaderList,
     alias: u64,
@@ -969,6 +1030,7 @@ impl Input {
 impl Pause {
     fn bytes(&self) -> usize {
         self.headers.bytes()
+            + value_bytes(&self.plan)
             + self.raw.bytes()
             + self.post.as_ref().map_or(0, Vec::capacity)
             + self.fetch.len()
@@ -1003,7 +1065,8 @@ pub(crate) struct NetworkStore {
     disconnected: bool,
     // Wire IDs can collide across sessions. Never select a chain by ID alone.
     active: HashMap<Arc<str>, Vec<(SessionKey, Shared)>>,
-    pub(crate) routes: HashSet<String>,
+    pub(crate) client: Weak<crate::CdpClient>,
+    pub(crate) routers: HashMap<String, Arc<crate::interception::Router>>,
     retired: HashMap<SessionKey, HashMap<Arc<str>, u64>>,
     retirement_order: VecDeque<(u64, SessionKey, Arc<str>)>,
     retained: BTreeMap<u64, Retained>,
@@ -1072,12 +1135,10 @@ impl NetworkStore {
         });
     }
 
-    #[cfg(any(feature = "python", test))]
     pub(crate) fn handle(&self, id: u64) -> Option<Handle> {
         self.by_id.get(&id)?.pin()
     }
 
-    #[cfg(feature = "python")]
     pub(crate) fn join_route(
         &mut self,
         alias: u64,
@@ -1089,31 +1150,6 @@ impl NetworkStore {
         let (tx, rx) = tokio::sync::oneshot::channel();
         pause.joined = Some(tx);
         Some((early.expires, rx))
-    }
-
-    #[cfg(any(feature = "python", test))]
-    pub(crate) fn user_route(&mut self, alias: u64) -> Arc<OnceLock<Handle>> {
-        let pin = Arc::new(OnceLock::new());
-        if let Some(handle) = self.handle(alias) {
-            let mut chain = handle.chain.lock().unwrap();
-            if let Some(pause) = chain.hops[handle.index]
-                .pause
-                .as_mut()
-                .filter(|p| p.alias == alias)
-            {
-                pause.user = true;
-                chain.notify(&mut self.wake);
-                let _ = pin.set(handle.clone());
-            }
-        } else if let Some(Early {
-            input: Input::Pause(p),
-            ..
-        }) = self.early.get_mut(&alias)
-        {
-            p.user = true;
-            p.pin = Arc::downgrade(&pin);
-        }
-        pin
     }
 
     fn remove(&mut self, wire: &str, chain: &Shared) {
@@ -1181,7 +1217,7 @@ impl NetworkStore {
     fn buffer(&mut self, seq: u64, session: &SessionKey, wire: &str, mut input: Input) {
         let overhead = wire.len() + session.id.len() + std::mem::size_of::<Early>();
         if let Input::Pause(pause) = &mut input {
-            // Keep the Fetch identity and route pin even when the payload cannot fit.
+            // Keep the Fetch identity even when the payload cannot fit.
             if pause.bytes() + overhead > EARLY_BYTES {
                 pause.post_len = pause.post.take().map(|body| body.len());
                 if pause.bytes() + overhead > EARLY_BYTES {
@@ -1277,6 +1313,21 @@ impl NetworkStore {
         }
     }
 
+    fn end_pauses(&self, chain: &Chain) {
+        if matches!(&chain.hops[..], [h] if h.pause.is_none() && h.preflight.is_none()) {
+            return;
+        }
+        if let Some(router) = self.routers.get(&*chain.origin.page) {
+            for hop in &chain.hops {
+                if let Some(pause) = &hop.pause {
+                    router.cancel(pause.alias);
+                } else if hop.preflight == Some(true) {
+                    router.cancel(hop.id);
+                }
+            }
+        }
+    }
+
     pub(crate) fn abandon(&mut self, seq: u64, handle: &Handle) -> Option<Handle> {
         let mut chain = handle.chain.lock().unwrap();
         let hop = &chain.hops[handle.index];
@@ -1317,6 +1368,7 @@ impl NetworkStore {
         }
         chain.queued = Default::default();
         chain.queued_bytes = 0;
+        self.end_pauses(&chain);
         let failed = chain.handle(&handle.chain, handle.index, "requestfailed");
         failed.kind?;
         self.account(seq, &mut chain, &handle.chain);
@@ -1335,7 +1387,9 @@ impl NetworkStore {
             self.har.close_socket(id);
         }
         self.retired.retain(|key, _| &*key.id != session);
-        self.routes.remove(session);
+        if let Some(router) = self.routers.remove(session) {
+            router.close(session);
+        }
         self.live.close(session, reason);
         self.finish_open(seq, Some(session));
         self.release_page(session);
@@ -1343,6 +1397,11 @@ impl NetworkStore {
 
     pub(crate) fn finish_open(&mut self, seq: u64, session: Option<&str>) {
         self.disconnected |= session.is_none();
+        if session.is_none() {
+            for (id, router) in self.routers.drain() {
+                router.close(&id);
+            }
+        }
         self.active.retain(|_, bucket| {
             bucket.retain(|(_, shared)| {
                 let mut chain = crate::lock_unpoisoned(shared);
@@ -1430,11 +1489,16 @@ impl NetworkStore {
                 Some(Input::Pause(Pause {
                     #[cfg(feature = "python")]
                     decision: None,
+                    plan: Value::Null,
                     session: owner.key.clone(),
                     fetch: text(&p["requestId"]).unwrap_or_default(),
                     predecessor: text(&p["redirectedRequestId"]),
                     user: false,
-                    pin: Weak::new(),
+                    intercept_options: p["request"]["method"] == "OPTIONS"
+                        && self
+                            .routers
+                            .get(&*owner.page)
+                            .is_some_and(|r| r.enabled(&owner.page)),
                     joined: None,
                     alias: seq + 1,
                     raw: HeaderList::from_event(event, "request"),
@@ -1565,14 +1629,30 @@ impl NetworkStore {
             } else if redirect && p["redirectHasExtraInfo"] == true {
                 chain.slots.push(None);
             }
-            let hop = Hop::start(seq, event, owner);
+            let mut hop = Hop::start(seq, event, owner);
+            if hop.head.method == "OPTIONS" && p["initiator"]["type"] == "preflight" {
+                // Freeze the policy on the first receipt, in either arrival order.
+                let early = self
+                    .early_index
+                    .get(&owner.key)
+                    .and_then(|w| w.get(wire))
+                    .and_then(|ids| {
+                        ids.iter().find_map(|id| match &self.early[id].input {
+                            Input::Pause(p) => Some(p.intercept_options),
+                            _ => None,
+                        })
+                    });
+                let active = self
+                    .routers
+                    .get(&*owner.page)
+                    .is_some_and(|router| router.preflight(owner, hop.id, early));
+                hop.preflight = Some(active);
+            }
             chain.hidden |= !public
                 || !hop.observed_start
                 || hop.head.url.starts_with("data:")
                 || hop.head.url.ends_with("/favicon.ico")
-                || (hop.head.method == "OPTIONS"
-                    && p["initiator"]["type"] == "preflight"
-                    && self.routes.contains(&*owner.page));
+                || hop.preflight == Some(true);
             chain.hops.push(hop);
             let handle = chain.handle(&shared, chain.hops.len() - 1, "request");
             self.by_id.insert(seq + 1, handle.stored());
@@ -1608,9 +1688,6 @@ impl NetworkStore {
                                 .or_default()
                                 .push_back(id);
                             continue;
-                        }
-                        if let Some(pin) = pause.pin.upgrade() {
-                            let _ = pin.set(handle.clone());
                         }
                     }
                     let mut e = self.early.remove(&id).unwrap();
@@ -1673,6 +1750,7 @@ impl NetworkStore {
                         chain.hops.last_mut()?.extra[0] = surplus;
                     }
                     chain.hops.last_mut()?.finish(seq, failure, event);
+                    self.end_pauses(&chain);
                     chain.queued = Default::default();
                     chain.queued_bytes = 0;
                     if !chain.settled() {
@@ -1695,15 +1773,8 @@ impl NetworkStore {
         if handle.kind.is_some()
             && (kind != "response" || chain.hops.last()?.response.as_ref()?.status.is_some())
         {
-            if self
-                .live
-                .publish(&handle.page, kind, seq, || handle.clone())
-                && kind == "request"
-                && self.routes.contains(&*handle.page)
-            {
-                // Only a matching application route waits for the request's dispatch.
-                chain.hops[handle.index].route_turn = self.live.route_turn();
-            }
+            self.live
+                .publish(&handle.page, kind, seq, || handle.clone());
         }
         Some(handle)
     }
@@ -1875,9 +1946,11 @@ mod tests {
         let pause = json!({"method":"Fetch.requestPaused","params":{
             "networkId":"r","request":{"headers":{"tag":" route \n other "},"postDataEntries":[{"bytes":"YQ=="},{"bytes":"Yg=="}]}}});
         store.apply(0, &pause, &new, true);
-        let pin = store.user_route(1);
+        let (_, mut joined) = store.join_route(1).unwrap();
         let hop = store.apply(1, &start, &new, true).unwrap();
-        assert!(pin.get().unwrap().same(&hop));
+        let pin = joined.try_recv().unwrap();
+        assert!(pin.same(&hop));
+        hop.route_plan(&Value::Null);
         assert!(store.handle(1).unwrap().same(&hop));
         assert_eq!(hop.native(0, 0).request_body.as_deref(), Some("ab"));
         assert_eq!(
@@ -1925,7 +1998,7 @@ mod tests {
 
         drop(hop);
         store.release_page("s");
-        assert!(pin.get().unwrap().native(0, 0).completed);
+        assert!(pin.native(0, 0).completed);
         let second = store.apply(5, &start, &new, true).unwrap();
         let mut pause = pause;
         pause["params"]["requestId"] = json!("a");
@@ -1973,13 +2046,13 @@ mod tests {
         let huge = json!({"method":"Fetch.requestPaused","params":{"requestId":"early","networkId":"r",
             "request":{"postData":"x".repeat(EARLY_BYTES + 1)}}});
         store.apply(0, &huge, &new, true);
-        let route = store.user_route(1);
+        let (_, mut joined) = store.join_route(1).unwrap();
         let started = store.apply(1, &start, &new, true).unwrap();
-        assert!(route.get().unwrap().same(&started));
+        let saved = joined.try_recv().unwrap();
+        assert!(saved.same(&started));
         store.apply(2, &answer, &new, true);
         store.apply(3, &json!({"method":"Network.loadingFailed","params":{"requestId":"r","errorText":"broken"}}), &new, true);
         store.close(4, "s");
-        let saved = route.get().unwrap();
         assert_eq!(saved.failure(u64::MAX).as_deref(), Some("broken"));
         assert_eq!(saved.navigation().unwrap()["status"], 65536);
         assert_eq!(
@@ -2002,7 +2075,9 @@ mod tests {
 
         let mut log = crate::CdpEventLog::new();
         log.documents.register("s", "main");
-        log.network.routes.insert("s".into());
+        let router = Arc::new(crate::interception::Router::default());
+        router.register(crate::interception::Rule::all(1));
+        log.network.routers.insert("s".into(), router);
         for (id, params) in [
             ("d", json!({"request":{"url":"data:,test"}})),
             (
@@ -2028,9 +2103,19 @@ mod tests {
         let seq = log.cursor();
         log.push(json!({"sessionId":"s","method":"Network.responseReceived","params":{"requestId":"orphan","response":{"status":200}}}));
         assert!(log.network_at(seq).unwrap().kind.is_none());
-        log.network.routes.clear();
+        log.network.routers.clear();
+        assert_eq!(log.network.handle(seq).unwrap().route_info().0, Some(true));
         log.push(json!({"sessionId":"s","method":"Network.requestWillBeSent","params":{"requestId":"frameless","request":{"method":"OPTIONS"}}}));
         assert!(log.documents.page("s").unwrap().history.is_empty());
+        let ordinary = json!({"method":"Network.requestWillBeSent","params":{"requestId":"options",
+            "frameId":"main","request":{"method":"OPTIONS","headers":{"Access-Control-Request-Method":"GET"}}}});
+        let mut store = NetworkStore::default();
+        let router = Arc::new(crate::interception::Router::default());
+        router.register(crate::interception::Rule::all(1));
+        store.routers.insert(new.page.to_string(), router);
+        let options = store.apply(1, &ordinary, &new, true).unwrap();
+        assert_eq!(options.route_info().0, None);
+        assert_eq!(options.kind, Some("request"));
 
         let mut log = crate::CdpEventLog::new();
         log.documents.register("s", "main");

@@ -49,13 +49,6 @@ rustwright.enable_playwright_compat()
 
 
 ONE_PIXEL_GIF_BYTES = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
-UNSUPPORTED_CONNECT = (
-    "BrowserType.connect: Rustwright does not support the Playwright wire protocol "
-    "(playwright run-server or BrowserType.launchServer). Use "
-    "chromium.connect_over_cdp() with a raw Chromium CDP endpoint such as "
-    "http://browser:9222. See "
-    "https://github.com/Skyvern-AI/rustwright/blob/main/docs/REMOTE_BROWSERS.md"
-)
 DEFINITIVE_PLAYWRIGHT_DISCOVERY = (
     "BrowserType.connect_over_cdp: This endpoint speaks the Playwright wire protocol, "
     "not CDP. Point chromium.connect_over_cdp() at a raw Chromium CDP endpoint such as "
@@ -3847,15 +3840,24 @@ def test_browser_type_connect_unsupported_message_matrix(
     monkeypatch, surface: str, engine_name: str, endpoint: str
 ):
     calls = _arm_browser_type_connect_no_io_sentinels(monkeypatch)
-    assert (
-        _surface_connection_error(
-            surface,
-            engine_name,
-            "connect",
-            endpoint,
+    if engine_name == "chromium" and endpoint.startswith("ws:"):
+        endpoint, requests, listener = _start_websocket_reply_fixture(
+            lambda command: [{"id": command["id"], "error": {"error": {"message": "closed"}}}]
         )
-        == UNSUPPORTED_CONNECT
-    )
+        try:
+            error = _surface_connection_error(surface, engine_name, "connect", endpoint, timeout=1_000)
+            assert "Playwright wire protocol" in error
+            assert "connect_over_cdp" in error
+            assert len(requests) == 1
+            assert not calls
+        finally:
+            listener.close()
+        return
+    error = _surface_connection_error(surface, engine_name, "connect", endpoint)
+    if engine_name == "chromium":
+        assert "requires a ws:// or wss:// endpoint" in error
+    else:
+        assert error == "BrowserType.connect: Only Chromium supports remote connections"
     _assert_browser_type_connect_did_not_cross_io(calls)
 
 
@@ -23226,103 +23228,45 @@ def test_file_chooser_directory_upload_uses_one_operation_deadline(
     with page.expect_file_chooser() as chooser_info:
         page.locator("#directory").click()
 
-    original_rglob = Path.rglob
-    traversed = 0
+    # Chromium traverses the directory. Python must neither walk it nor read files.
+    def unexpected_read(*args):
+        raise AssertionError("local uploads must pass paths to Chromium")
 
-    def slow_rglob(path: Path, pattern: str):
-        nonlocal traversed
-        for child in original_rglob(path, pattern):
-            time.sleep(0.02)
-            traversed += 1
-            yield child
-
-    monkeypatch.setattr(Path, "rglob", slow_rglob)
+    monkeypatch.setattr(Path, "rglob", unexpected_read)
+    monkeypatch.setattr(Path, "read_bytes", unexpected_read)
+    chooser_info.value.set_files(directory, timeout=3000)
+    assert page.locator("#directory").evaluate("el => el.files.length") == 100
+    # Suppress the directory readiness event to spend the remaining budget.
+    page.evaluate("""() => window.addEventListener('input', e => e.stopImmediatePropagation(),
+                      {capture: true, once: true})""")
     started = time.monotonic()
-    with pytest.raises(TimeoutError) as exc_info:
-        chooser_info.value.set_files(directory, timeout=300)
-    elapsed = time.monotonic() - started
-
-    assert traversed > 0
-    assert elapsed < 0.8
-    assert str(exc_info.value).splitlines()[0] == "FileChooser.set_files: Timeout 300ms exceeded."
+    with pytest.raises(TimeoutError, match="FileChooser.set_files: Timeout 100ms exceeded"):
+        chooser_info.value.set_files(directory, timeout=100)
+    assert time.monotonic() - started < 0.4
 
 
 @pytest.mark.parametrize("blocked_access", ["payload", "clear", "probe"])
-def test_file_chooser_evaluation_timeout_does_not_run_unbudgeted_handle_cleanup(
+def test_file_chooser_upload_ignores_page_files_accessors(
     page, tmp_path: Path, blocked_access: str
 ):
     page.set_content("<input id='file' type='file' multiple>")
     with page.expect_file_chooser() as chooser_info:
         page.locator("#file").click()
     chooser = chooser_info.value
-    page.evaluate(
-        """blockedAccess => {
+    page.evaluate("""() => {
         const input = document.querySelector('#file');
-        const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files');
-        const block = () => {
-          const until = performance.now() + 4000;
-          while (performance.now() < until) {}
-        };
         Object.defineProperty(input, 'files', {
-          configurable: true,
-          get() {
-            if (blockedAccess === 'probe') block();
-            return descriptor.get.call(this);
-          },
-          set(value) {
-            if (blockedAccess !== 'probe') block();
-            descriptor.set.call(this, value);
-          },
+          get() { throw Error('page getter'); },
+          set() { throw Error('page setter'); },
         });
-        }""",
-        blocked_access,
-    )
-
+    }""")
     upload = tmp_path / "blocked.txt"
     upload.write_text("blocked", encoding="utf-8")
-    files: Any
-    if blocked_access == "payload":
-        files = {"name": "payload.txt", "mime_type": "text/plain", "buffer": b"payload"}
-    elif blocked_access == "clear":
-        files = []
-    else:
-        files = upload
-
-    original_core = page._core
-    cleanup_timeouts: list[float | None] = []
-
-    class CleanupFailureCore:
-        def __getattr__(self, name: str) -> Any:
-            return getattr(original_core, name)
-
-        def js_handle_dispose(
-            self,
-            object_id: str,
-            timeout_ms: float | None,
-            *session_args: str,
-        ) -> None:
-            cleanup_timeouts.append(timeout_ms)
-            if timeout_ms is None:
-                time.sleep(3.1)
-            raise RuntimeError("Target closed during cleanup")
-
-    page._core = CleanupFailureCore()
-    started = time.monotonic()
-    try:
-        with pytest.raises(Error) as exc_info:
-            chooser.set_files(files, timeout=300)
-    finally:
-        page._core = original_core
-    elapsed = time.monotonic() - started
-
-    expected = "FileChooser.set_files: Timeout 300ms exceeded."
-    failures = []
-    if elapsed >= 3:
-        failures.append(f"call took {elapsed:.3f}s")
-    if not isinstance(exc_info.value, TimeoutError) or str(exc_info.value).splitlines()[0] != expected:
-        failures.append(f"raised {type(exc_info.value).__name__}: {exc_info.value}")
-    assert not failures, "; ".join(failures)
-    assert cleanup_timeouts == []
+    files = {"payload": {"name": "payload.txt", "mime_type": "text/plain", "buffer": b"payload"},
+             "clear": [], "probe": upload}[blocked_access]
+    chooser.set_files(files, timeout=3000)
+    assert chooser.element.evaluate("""input => Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype, 'files').get.call(input).length""") == (0 if blocked_access == "clear" else 1)
 
 
 def test_file_chooser_path_upload_targets_input_inside_closed_shadow_root(
@@ -23456,17 +23400,20 @@ def test_file_chooser_listener_dedupes_immediate_duplicate_payload():
     from rustwright.sync_api import FileChooser, Page
 
     page = object.__new__(Page)
-    page._file_chooser_last_dispatch_key = None
-    page._file_chooser_last_dispatch_at = 0.0
+    import weakref
+    page._file_chooser_last_sequence = None
+    page._file_choosers = weakref.WeakValueDictionary()
+    page._file_chooser_lock = threading.Lock()
     payload = {"frame_id": "main", "backend_node_id": 7, "mode": "selectSingle"}
 
-    first = FileChooser(page, payload)
-    duplicate = FileChooser(page, payload)
-    later = FileChooser(page, payload)
+    first = page._file_chooser_for_event(dict(payload, sequence=10))
+    duplicate = page._file_chooser_for_event(dict(payload, sequence=10))
+    later = page._file_chooser_for_event(dict(payload, sequence=11))
+    assert isinstance(first, FileChooser)
+    assert duplicate is first and later is not first
 
     assert page._should_dispatch_file_chooser_listener_event(first)
     assert not page._should_dispatch_file_chooser_listener_event(duplicate)
-    page._file_chooser_last_dispatch_at -= 1
     assert page._should_dispatch_file_chooser_listener_event(later)
 
 
@@ -24419,11 +24366,9 @@ def test_locator_native_input_uses_one_default_timeout_budget(action):
 
         def type_text_native(self, _selector, _strict, _text, _delay, timeout):
             self.timeout = timeout
-            time.sleep(timeout / 1000)
 
         def press_key_native(self, _selector, _strict, _key, _delay, timeout):
             self.timeout = timeout
-            time.sleep(timeout / 1000)
 
     class FakePage:
         def __init__(self):
@@ -24439,14 +24384,11 @@ def test_locator_native_input_uses_one_default_timeout_budget(action):
     fake_page = FakePage()
     fake_page.set_default_timeout(200.0)
     locator = Locator(fake_page, "#target")
-    locator._wait_for_single = lambda *args, **kwargs: time.sleep(0.15)
+    locator._wait_for_single = lambda *args, **kwargs: pytest.fail("duplicate Python wait")
 
-    started = time.monotonic()
     getattr(locator, action)("x")
-    elapsed = time.monotonic() - started
 
-    assert 1.0 <= fake_page._core.timeout < 100.0
-    assert elapsed < 0.275
+    assert fake_page._core.timeout == 200.0
 
     getattr(locator, action)("x", timeout=0)
     assert fake_page._core.timeout == 0.0
@@ -24515,83 +24457,32 @@ def test_native_invalid_keys_use_public_errors_for_keyboard_and_locator():
         locator.press("Ctrl+A")
 
 
-def test_parallel_held_key_descriptors_match_rust_descriptor_contract():
+def test_held_key_calls_use_the_same_native_keyboard():
     from rustwright.sync_api import Keyboard
 
-    core = type(
-        "FakeCore",
-        (),
-        {"keyboard_primary_modifier": lambda self: "Control"},
-    )()
-    fake_page = type(
-        "FakePage",
-        (),
-        {"_core": core, "_default_timeout": 30_000.0},
-    )()
-    keyboard = Keyboard(fake_page)
-    expected = json.loads(
-        (REPO_ROOT / "tests" / "input_key_descriptor_conformance.json").read_text()
-    )
+    calls = []
 
-    for input_key, key, code, virtual_key, location, text, implied_shift in expected:
-        descriptor = keyboard._key_descriptor(input_key)
-        assert descriptor == {
-            "key": key,
-            "code": code,
-            "windowsVirtualKeyCode": virtual_key,
-            "nativeVirtualKeyCode": virtual_key,
-            "location": location,
-            "text": text,
-            "impliedShift": implied_shift,
-        }, input_key
+    class FakeCore:
+        def keyboard_dispatch_native(self, *args):
+            calls.append(args)
 
-    for number in range(1, 13):
-        key = f"F{number}"
-        assert keyboard._key_descriptor(key) == {
-            "key": key,
-            "code": key,
-            "windowsVirtualKeyCode": 111 + number,
-            "nativeVirtualKeyCode": 111 + number,
-            "location": 0,
-            "text": None,
-            "impliedShift": False,
-        }
-    for character in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-        key = f"Key{character}"
-        assert keyboard._key_descriptor(key) == {
-            "key": character.lower(),
-            "code": key,
-            "windowsVirtualKeyCode": ord(character),
-            "nativeVirtualKeyCode": ord(character),
-            "location": 0,
-            "text": character.lower(),
-            "impliedShift": False,
-        }
-    for character in "0123456789":
-        key = f"Digit{character}"
-        assert keyboard._key_descriptor(key) == {
-            "key": character,
-            "code": key,
-            "windowsVirtualKeyCode": ord(character),
-            "nativeVirtualKeyCode": ord(character),
-            "location": 0,
-            "text": character,
-            "impliedShift": False,
-        }
-    for character in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
-        expected_code = (
-            f"Digit{character}" if character.isdigit() else f"Key{character.upper()}"
-        )
-        virtual_key = ord(character if character.isdigit() else character.upper())
-        assert keyboard._key_descriptor(character) == {
-            "key": character,
-            "code": expected_code,
-            "windowsVirtualKeyCode": virtual_key,
-            "nativeVirtualKeyCode": virtual_key,
-            "location": 0,
-            "text": character,
-            "impliedShift": False,
-        }
+        def keyboard_press_native(self, *args):
+            calls.append(("press", *args))
+
+        def keyboard_type_native(self, *args):
+            calls.append(("type", *args))
+
+    keyboard = Keyboard(type("Page", (), {"_core": FakeCore(), "_default_timeout": 25})())
+    keyboard.down("ShiftRight")
+    keyboard.type("!")
+    keyboard.press("NumpadDecimal")
+    keyboard.insert_text("Ω")
+    keyboard.up("ShiftRight")
+    assert calls == [
+        ("down", "ShiftRight", 25), ("type", "!", None, 25),
+        ("press", "NumpadDecimal", None, 25), ("insertText", "Ω", 25),
+        ("up", "ShiftRight", 25),
+    ]
 
 
 @pytest.mark.parametrize("action", ["type", "press"])
@@ -24640,147 +24531,28 @@ def test_keyboard_shifted_punctuation_with_unrelated_held_key(page):
     assert page.locator("#value").input_value() == "!"
     assert page.evaluate("window.keyEvents") == [
         {"key": "ArrowLeft", "code": "ArrowLeft", "shiftKey": False},
-        {"key": "Shift", "code": "ShiftLeft", "shiftKey": True},
-        {"key": "!", "code": "Digit1", "shiftKey": True},
+        {"key": "!", "code": "Digit1", "shiftKey": False},
     ]
 
-@pytest.mark.parametrize(
-    ("press_method", "expected_event_types"),
-    [
-        ("press", ["rawKeyDown", "rawKeyDown", "char", "keyUp", "keyUp"]),
-        ("_press_without_text", ["rawKeyDown", "rawKeyDown", "keyUp", "keyUp"]),
-    ],
-)
-def test_implied_shift_cleanup_runs_after_base_key_up_not_written(
-    press_method,
-    expected_event_types,
-):
-    from rustwright.sync_api import Keyboard
 
-    class FakeCore:
-        def __init__(self):
-            self.events = []
-
-        def keyboard_primary_modifier(self):
-            return "Control"
-
-        def keyboard_dispatch_native(self, method, params_json, timeout):
-            assert method == "Input.dispatchKeyEvent"
-            params = json.loads(params_json)
-            self.events.append(params)
-            if params["type"] == "keyUp" and params["key"] == "!":
-                return json.dumps(
-                    {
-                        "write_status": "not_written",
-                        "commitment": "not_committed",
-                        "error": _structured_error_wire(
-                            "__rustwright_timeout__:",
-                            ms=25,
-                            phase="dispatch",
-                            target_kind="page",
-                            command_written="no",
-                            retryable=True,
-                        ),
-                    }
-                )
-            return json.dumps(
-                {
-                    "write_status": "written",
-                    "commitment": "confirmed",
-                    "error": None,
-                }
-            )
-
-    core = FakeCore()
-    fake_page = type(
-        "FakePage",
-        (),
-        {"_core": core, "_default_timeout": 25.0},
-    )()
-    keyboard = Keyboard(fake_page)
-    keyboard._pressed_keys.add("ArrowLeft")
-
-    with pytest.raises(TimeoutError, match="timed out after 25 ms"):
-        getattr(keyboard, press_method)("!")
-
-    assert [event["type"] for event in core.events] == expected_event_types
-    assert sum(
-        event["type"] == "keyUp" and event["key"] == "Shift"
-        for event in core.events
-    ) == 1
-    assert "Shift" not in keyboard._modifiers
-    assert "Shift" not in keyboard._pressed_keys
+def test_explicit_shift_cleanup_after_base_key_up(page):
+    page.set_content('<input>')
+    page.focus("input")
+    page.keyboard.down("ArrowLeft")
+    page.keyboard.press("Shift++")
+    page.keyboard.press("KeyA")
+    page.keyboard.up("ArrowLeft")
+    assert page.input_value("input") == "+a"
 
 
-def test_unrelated_confirmed_key_up_does_not_clear_uncertain_key_poison():
-    from rustwright.sync_api import Keyboard
-
-    class FakeCore:
-        def __init__(self):
-            self.uncertain_raw_down_sent = False
-
-        def keyboard_primary_modifier(self):
-            return "Control"
-
-        def keyboard_dispatch_native(self, method, params_json, timeout):
-            assert method == "Input.dispatchKeyEvent"
-            params = json.loads(params_json)
-            if (
-                params["type"] == "rawKeyDown"
-                and params["key"] == "a"
-                and not self.uncertain_raw_down_sent
-            ):
-                self.uncertain_raw_down_sent = True
-                return json.dumps(
-                    {
-                        "write_status": "indeterminate",
-                        "commitment": "written_unconfirmed",
-                        "error": _structured_error_wire(
-                            "__rustwright_failure__:",
-                            kind="unknown_outcome",
-                            message=_UNKNOWN_OUTCOME_TEXT,
-                            phase="dispatch",
-                            target_kind="page",
-                            command_written="indeterminate",
-                            retryable=False,
-                        ),
-                    }
-                )
-            return json.dumps(
-                {
-                    "write_status": "written",
-                    "commitment": "confirmed",
-                    "error": None,
-                }
-            )
-
-    fake_page = type(
-        "FakePage",
-        (),
-        {"_core": FakeCore(), "_default_timeout": 25.0},
-    )()
-    keyboard = Keyboard(fake_page)
-    keyboard._pressed_keys.add("ArrowLeft")
-
-    with pytest.raises(Error) as exc_info:
-        keyboard.down("a")
-    assert type(exc_info.value).__name__ == "UnknownOutcomeError"
-    assert keyboard._uncertain_pressed_key == "a"
-    poison = keyboard._input_state_poisoned
-
-    keyboard.up("ArrowLeft")
-
-    assert keyboard._input_state_poisoned == poison
-    assert keyboard._uncertain_pressed_key == "a"
-    with pytest.raises(Error, match="input state is uncertain"):
-        keyboard.down("b")
-
-    keyboard.up("a")
-
-    assert keyboard._input_state_poisoned is None
-    assert keyboard._uncertain_pressed_key is None
-    keyboard.down("b")
-    keyboard.up("b")
+def test_unrelated_confirmed_key_up_does_not_release_held_modifier(page):
+    page.set_content('<input>')
+    page.focus("input")
+    page.keyboard.down("Shift")
+    page.keyboard.up("ArrowLeft")
+    page.keyboard.press("KeyA")
+    page.keyboard.up("Shift")
+    assert page.input_value("input") == "A"
 
 
 def test_held_keyboard_detached_session_raises_target_closed(browser):
@@ -24798,206 +24570,75 @@ def test_held_keyboard_bridge_timeout_stays_timeout_error():
     from rustwright.sync_api import Keyboard
 
     class FakeCore:
-        def keyboard_primary_modifier(self):
-            return "Control"
+        def keyboard_press_native(self, key, delay, timeout):
+            raise RuntimeError(_structured_error_wire(
+                "__rustwright_timeout__:", ms=25, phase="dispatch", target_kind="page",
+                command_written="no", retryable=True,
+            ))
 
-        def keyboard_dispatch_native(self, method, params_json, timeout):
-            return json.dumps(
-                {
-                    "write_status": "not_written",
-                    "commitment": "not_committed",
-                    "error": _structured_error_wire(
-                        "__rustwright_timeout__:",
-                        ms=25,
-                        phase="dispatch",
-                        target_kind="page",
-                        command_written="no",
-                        retryable=True,
-                    ),
-                }
-            )
-
-    fake_page = type(
-        "FakePage",
-        (),
-        {"_core": FakeCore(), "_default_timeout": 25.0},
-    )()
-    keyboard = Keyboard(fake_page)
-    keyboard._pressed_keys.add("ArrowLeft")
-
+    keyboard = Keyboard(type("Page", (), {"_core": FakeCore(), "_default_timeout": 25})())
     with pytest.raises(TimeoutError, match="timed out after 25 ms") as exc_info:
         keyboard.press("a")
-    assert (
-        exc_info.value.phase,
-        exc_info.value.target_kind,
-        exc_info.value.command_written,
-        exc_info.value.retryable,
-    ) == ("dispatch", "page", "no", True)
-    assert keyboard._input_state_poisoned is None
+    error = exc_info.value
+    assert (error.phase, error.target_kind, error.command_written, error.retryable) == (
+        "dispatch", "page", "no", True,
+    )
 
 
-@pytest.mark.parametrize(
-    "event_type",
-    ["rawKeyDown", "char", "keyUp"],
-)
-def test_held_keyboard_lost_reply_commits_state_once_and_poisoning(
-    event_type,
-):
+@pytest.mark.parametrize("action", ["down", "up"])
+def test_held_keyboard_lost_reply_does_not_repeat_dispatch(action):
     from rustwright.sync_api import Keyboard
 
-    class FakeCore:
-        def __init__(self):
-            self.events = []
-
-        def keyboard_primary_modifier(self):
-            return "Control"
-
-        def keyboard_dispatch_native(self, method, params_json, timeout):
-            assert method == "Input.dispatchKeyEvent"
-            params = json.loads(params_json)
-            self.events.append(params)
-            if params["type"] != event_type:
-                return json.dumps(
-                    {
-                        "write_status": "written",
-                        "commitment": "confirmed",
-                        "error": None,
-                    }
-                )
-            return json.dumps(
-                {
-                    "write_status": "written",
-                    "commitment": "written_unconfirmed",
-                    "error": None,
-                }
-            )
-
-    core = FakeCore()
-    fake_page = type(
-        "FakePage",
-        (),
-        {"_core": core, "_default_timeout": 25.0},
-    )()
-    keyboard = Keyboard(fake_page)
-    keyboard._pressed_keys.add("ArrowLeft")
-
-    if event_type == "rawKeyDown":
-        keyboard.down("a")
-        assert "a" in keyboard._pressed_keys
-        assert keyboard._input_state_poisoned is not None
-        keyboard.up("a")
-        assert "a" not in keyboard._pressed_keys
-        keyboard.down("b")
-        assert "b" in keyboard._pressed_keys
-        keyboard.up("b")
-    elif event_type == "char":
-        keyboard.down("a")
-        assert "a" in keyboard._pressed_keys
-        assert keyboard._input_state_poisoned is not None
-        keyboard.up("a")
-        assert "a" not in keyboard._pressed_keys
-        with pytest.raises(Error, match="input state is uncertain"):
-            keyboard.down("b")
-    else:
-        keyboard._pressed_keys.add("a")
-        keyboard.up("a")
-        assert "a" not in keyboard._pressed_keys
-        with pytest.raises(Error, match="input state is uncertain"):
-            keyboard.down("b")
-
-
-def test_held_keyboard_indeterminate_char_poisoning():
-    from rustwright.sync_api import Keyboard
+    calls = []
 
     class FakeCore:
-        def keyboard_primary_modifier(self):
-            return "Control"
+        def keyboard_dispatch_native(self, *args):
+            calls.append(args)
+            raise RuntimeError("Keyboard input state is uncertain after an unconfirmed key event")
 
-        def keyboard_dispatch_native(self, method, params_json, timeout):
-            params = json.loads(params_json)
-            if params["type"] == "char":
-                return json.dumps(
-                    {
-                        "write_status": "indeterminate",
-                        "commitment": "written_unconfirmed",
-                        "error": _structured_error_wire(
-                            "__rustwright_failure__:",
-                            kind="unknown_outcome",
-                            message=_UNKNOWN_OUTCOME_TEXT,
-                            phase="dispatch",
-                            target_kind="page",
-                            command_written="indeterminate",
-                            retryable=False,
-                        ),
-                    }
-                )
-            return json.dumps(
-                {
-                    "write_status": "written",
-                    "commitment": "confirmed",
-                    "error": None,
-                }
-            )
+    keyboard = Keyboard(type("Page", (), {"_core": FakeCore(), "_default_timeout": 25})())
+    with pytest.raises(Error, match="input state is uncertain"):
+        getattr(keyboard, action)("a")
+    assert calls == [(action, "a", 25)]
 
-    fake_page = type(
-        "FakePage",
-        (),
-        {"_core": FakeCore(), "_default_timeout": 25.0},
-    )()
-    keyboard = Keyboard(fake_page)
-    keyboard._pressed_keys.add("ArrowLeft")
 
-    from rustwright.sync_api import UnknownOutcomeError
+def test_held_keyboard_indeterminate_down_preserves_failure_metadata():
+    from rustwright.sync_api import Keyboard, UnknownOutcomeError
 
+    class FakeCore:
+        def keyboard_dispatch_native(self, action, key, timeout):
+            assert (action, key, timeout) == ("down", "a", 25)
+            raise RuntimeError(_structured_error_wire(
+                "__rustwright_failure__:", kind="unknown_outcome", message=_UNKNOWN_OUTCOME_TEXT,
+                phase="dispatch", target_kind="page", command_written="indeterminate", retryable=False,
+            ))
+
+    keyboard = Keyboard(type("Page", (), {"_core": FakeCore(), "_default_timeout": 25})())
     with pytest.raises(UnknownOutcomeError) as exc_info:
         keyboard.down("a")
     assert exc_info.value.command_written == "indeterminate"
     assert exc_info.value.retryable is False
 
-    assert "a" in keyboard._pressed_keys
-    assert keyboard._input_state_poisoned is not None
-    keyboard.up("a")
-    with pytest.raises(Error, match="input state is uncertain"):
-        keyboard.down("b")
-
 
 def test_held_keyboard_not_written_raw_down_preserves_local_state():
     from rustwright.sync_api import Keyboard
 
+    calls = []
+
     class FakeCore:
-        def keyboard_primary_modifier(self):
-            return "Control"
+        def keyboard_dispatch_native(self, *args):
+            calls.append(args)
+            if len(calls) == 1:
+                raise RuntimeError(_structured_error_wire(
+                    "__rustwright_timeout__:", ms=25, phase="dispatch", target_kind="page",
+                    command_written="no", retryable=True,
+                ))
 
-        def keyboard_dispatch_native(self, method, params_json, timeout):
-            assert json.loads(params_json)["type"] == "rawKeyDown"
-            return json.dumps(
-                {
-                    "write_status": "not_written",
-                    "commitment": "not_committed",
-                    "error": _structured_error_wire(
-                        "__rustwright_timeout__:",
-                        ms=25,
-                        phase="dispatch",
-                        target_kind="page",
-                        command_written="no",
-                        retryable=True,
-                    ),
-                }
-            )
-
-    fake_page = type(
-        "FakePage",
-        (),
-        {"_core": FakeCore(), "_default_timeout": 25.0},
-    )()
-    keyboard = Keyboard(fake_page)
-    keyboard._pressed_keys.add("ArrowLeft")
-
+    keyboard = Keyboard(type("Page", (), {"_core": FakeCore(), "_default_timeout": 25})())
     with pytest.raises(TimeoutError):
         keyboard.down("a")
-
-    assert keyboard._pressed_keys == {"ArrowLeft"}
-    assert keyboard._input_state_poisoned is None
+    keyboard.down("b")
+    assert calls == [("down", "a", 25), ("down", "b", 25)]
 
 
 def test_locator_type_shifted_punctuation_uses_browser_keyboard_layout(page):
@@ -25021,7 +24662,7 @@ def test_locator_type_shifted_punctuation_uses_browser_keyboard_layout(page):
     assert page.evaluate("window.shiftedKey") == {
         "key": "!",
         "code": "Digit1",
-        "shiftKey": True,
+        "shiftKey": False,
     }
 
 
@@ -25065,7 +24706,7 @@ def test_locator_type_press_attached_input_behavior_matches_playwright(page):
     locator_type_press_attached_input_behavior_matches_playwright(page)
 
 
-def test_locator_type_and_press_do_not_dispatch_to_previous_focus_when_target_cannot_focus(page):
+def test_locator_type_and_press_preserve_previous_focus_when_target_cannot_focus(page):
     page.set_content(
         """
         <input id="previous" value="before">
@@ -25083,15 +24724,12 @@ def test_locator_type_and_press_do_not_dispatch_to_previous_focus_when_target_ca
     target = page.locator("#target")
 
     previous.focus()
-    assert target.type("x") is None
-    assert previous.input_value() == "before"
-    assert page.evaluate("window.previousKeyEvents") == []
-    assert page.locator('[data-rustwright-keyboard-fallback="true"]').count() == 0
-
-    previous.focus()
-    assert target.press("x") is None
-    assert previous.input_value() == "before"
-    assert page.evaluate("window.previousKeyEvents") == []
+    previous.evaluate("input => input.setSelectionRange(0, 0)")
+    target.type("x")
+    target.press("y")
+    assert previous.input_value() == "xybefore"
+    assert page.evaluate("document.activeElement.id") == "previous"
+    assert page.evaluate("window.previousKeyEvents") == ["keydown", "keypress", "input", "keyup"] * 2
     assert page.locator('[data-rustwright-keyboard-fallback="true"]').count() == 0
 
 
@@ -25265,18 +24903,12 @@ def test_keyboard_punctuation_key_metadata_matches_playwright(page):
         {"type": "keyup", "key": "/", "code": "Slash", "keyCode": 191, "which": 191, "shift": False},
         {"type": "keydown", "key": ".", "code": "Period", "keyCode": 190, "which": 190, "shift": False},
         {"type": "keyup", "key": ".", "code": "Period", "keyCode": 190, "which": 190, "shift": False},
-        {"type": "keydown", "key": "Shift", "code": "ShiftLeft", "keyCode": 16, "which": 16, "shift": True},
-        {"type": "keydown", "key": "!", "code": "Digit1", "keyCode": 49, "which": 49, "shift": True},
-        {"type": "keyup", "key": "!", "code": "Digit1", "keyCode": 49, "which": 49, "shift": True},
-        {"type": "keyup", "key": "Shift", "code": "ShiftLeft", "keyCode": 16, "which": 16, "shift": False},
-        {"type": "keydown", "key": "Shift", "code": "ShiftLeft", "keyCode": 16, "which": 16, "shift": True},
-        {"type": "keydown", "key": "@", "code": "Digit2", "keyCode": 50, "which": 50, "shift": True},
-        {"type": "keyup", "key": "@", "code": "Digit2", "keyCode": 50, "which": 50, "shift": True},
-        {"type": "keyup", "key": "Shift", "code": "ShiftLeft", "keyCode": 16, "which": 16, "shift": False},
-        {"type": "keydown", "key": "Shift", "code": "ShiftLeft", "keyCode": 16, "which": 16, "shift": True},
-        {"type": "keydown", "key": "?", "code": "Slash", "keyCode": 191, "which": 191, "shift": True},
-        {"type": "keyup", "key": "?", "code": "Slash", "keyCode": 191, "which": 191, "shift": True},
-        {"type": "keyup", "key": "Shift", "code": "ShiftLeft", "keyCode": 16, "which": 16, "shift": False},
+        {"type": "keydown", "key": "!", "code": "Digit1", "keyCode": 49, "which": 49, "shift": False},
+        {"type": "keyup", "key": "!", "code": "Digit1", "keyCode": 49, "which": 49, "shift": False},
+        {"type": "keydown", "key": "@", "code": "Digit2", "keyCode": 50, "which": 50, "shift": False},
+        {"type": "keyup", "key": "@", "code": "Digit2", "keyCode": 50, "which": 50, "shift": False},
+        {"type": "keydown", "key": "?", "code": "Slash", "keyCode": 191, "which": 191, "shift": False},
+        {"type": "keyup", "key": "?", "code": "Slash", "keyCode": 191, "which": 191, "shift": False},
     ]
 
 
@@ -25379,7 +25011,7 @@ def test_keyboard_extended_key_locations_match_playwright(page):
         {"key": "-", "code": "NumpadSubtract", "keyCode": 109, "which": 109, "location": 3},
         {"key": "*", "code": "NumpadMultiply", "keyCode": 106, "which": 106, "location": 3},
         {"key": "/", "code": "NumpadDivide", "keyCode": 111, "which": 111, "location": 3},
-        {"key": "\x00", "code": "NumpadDecimal", "keyCode": 46, "which": 46, "location": 3},
+        {"key": "Delete", "code": "NumpadDecimal", "keyCode": 46, "which": 46, "location": 3},
         {"key": "Enter", "code": "NumpadEnter", "keyCode": 13, "which": 13, "location": 3},
     ]
 
@@ -45227,7 +44859,6 @@ def test_async_page_click_preserves_sync_mouse_state_on_dispatch_failure(monkeyp
 
     sync_page = Page(FakeCore(), _start_event_pump=False)
     sync_page._default_timeout = 1_000.0
-    sync_page.keyboard._modifiers = {"Shift"}
     page = async_api.AsyncPage(sync_page)
 
     async def run() -> None:

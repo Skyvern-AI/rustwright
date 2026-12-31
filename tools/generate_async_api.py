@@ -70,7 +70,7 @@ GENERATED_METHODS = {
     "AsyncScreencastFrame": ("save_as",),
     "AsyncScreencast": ("stop", "show_overlay", "hide_overlays", "show_overlays", "show_actions", "hide_actions", "show_chapter"),
     "AsyncVideo": ("path", "delete"),
-    "AsyncBrowserType": ("launch_persistent_context", "connect_over_cdp", "connect"),
+    "AsyncBrowserType": ("launch_persistent_context", "connect_over_cdp"),
     "AsyncSelectors": ("register",),
     "AsyncRequest": ("all_headers", "header_value", "header_values", "headers_array", "response", "sizes"),
     "AsyncResponse": ("all_headers", "body", "finished", "header_value", "header_values", "headers_array", "http_version", "json", "security_details", "server_addr", "text"),
@@ -84,7 +84,7 @@ GENERATED_METHODS = {
     "AsyncPage": ("reload", "go_back", "go_forward", "wait_for_timeout", "set_content", "add_init_script", "evaluate_handle", "set_extra_http_headers", "set_viewport_size", "emulate_media", "title", "content", "query_selector", "query_selector_all", "eval_on_selector", "eval_on_selector_all", "dispatch_event", "get_attribute", "inner_html", "text_content", "input_value", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "route_from_har", "pdf", "bring_to_front", "requests", "console_messages", "clear_console_messages", "page_errors", "clear_page_errors", "request_gc", "pick_locator", "cancel_pick_locator", "aria_snapshot", "aria_snapshot_json", "wait_for_function", "dblclick", "type", "press", "hover", "tap", "drag_and_drop", "focus", "check", "uncheck", "select_option", "set_input_files", "set_checked", "opener", "click"),
     "AsyncJSHandle": ("json_value", "get_property", "get_properties", "evaluate", "evaluate_handle", "dispose"),
     "AsyncFrame": ("query_selector", "query_selector_all", "evaluate", "evaluate_handle", "eval_on_selector", "eval_on_selector_all", "dispatch_event", "content", "title", "set_content", "goto", "wait_for_timeout", "add_script_tag", "add_style_tag", "text_content", "inner_text", "inner_html", "get_attribute", "input_value", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "frame_element", "wait_for_selector", "wait_for_function", "click", "dblclick", "fill", "type", "press", "hover", "tap", "focus", "check", "uncheck", "set_checked", "select_option", "set_input_files", "drag_and_drop"),
-    "AsyncLocator": ("count", "evaluate", "evaluate_handle", "evaluate_all", "dispatch_event", "inner_text", "inner_html", "text_content", "get_attribute", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "input_value", "all_inner_texts", "all_text_contents", "all", "element_handles", "bounding_box", "highlight", "aria_snapshot", "aria_snapshot_json", "element_handle", "normalize", "click", "dblclick", "fill", "type", "press", "hover", "tap", "focus", "blur", "clear", "check", "uncheck", "set_checked", "select_option", "set_input_files", "scroll_into_view_if_needed", "select_text", "press_sequentially", "screenshot", "wait_for"),
+    "AsyncLocator": ("count", "evaluate", "evaluate_handle", "evaluate_all", "dispatch_event", "inner_text", "inner_html", "text_content", "get_attribute", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_checked", "is_editable", "input_value", "all_inner_texts", "all_text_contents", "all", "element_handles", "bounding_box", "highlight", "aria_snapshot", "aria_snapshot_json", "element_handle", "normalize", "click", "dblclick", "fill", "type", "press", "hover", "tap", "focus", "blur", "clear", "check", "uncheck", "set_checked", "select_option", "set_input_files", "scroll_into_view_if_needed", "select_text", "press_sequentially", "drop", "screenshot", "wait_for"),
     "AsyncElementHandle": ("dispatch_event", "evaluate", "evaluate_handle", "eval_on_selector", "eval_on_selector_all", "query_selector", "query_selector_all", "focus", "text_content", "inner_text", "inner_html", "get_attribute", "is_visible", "is_hidden", "is_enabled", "is_disabled", "is_editable", "input_value", "is_checked", "bounding_box", "get_property", "get_properties", "json_value", "content_frame", "owner_frame", "dispose", "click", "dblclick", "fill", "type", "press", "hover", "tap", "wait_for_selector", "check", "uncheck", "set_checked", "select_option", "set_input_files", "scroll_into_view_if_needed", "select_text", "wait_for_element_state", "screenshot"),
     "AsyncKeyboard": ("type", "insert_text", "press", "down", "up"),
     "AsyncMouse": ("move", "click", "dblclick", "down", "up", "wheel"),
@@ -103,7 +103,7 @@ HAND_METHODS = {
     "_AsyncEventContextManager": ("__aenter__", "__aexit__"),
     "AsyncScreencast": ("start",),
     "AsyncVideo": ("save_as",),
-    "AsyncBrowserType": ("launch",),
+    "AsyncBrowserType": ("launch", "connect"),
     "AsyncPlaywright": ("stop",),
     "_AsyncPlaywrightContextManager": ("__aenter__", "__aexit__", "start", "_stop"),
     "_AsyncAssertionAdapter": ("_dispatch",),
@@ -138,6 +138,7 @@ HAND_ASYNC_HELPERS = (
     "_single_flight_close.owned_cleanup",
     "_wait_for_page_creations",
     "_create_browser_context",
+    "_finish_managed_disconnect",
     "_run_awaitable_on_loop.runner",
     "_async_negated.alias",
     "_make_async_assertion_impl_method.method",
@@ -201,7 +202,7 @@ SINGLE_DISPATCH_METHODS = {
         "fill", "type", "press",
         "focus", "blur", "clear", "wait_for", "element_handle",
         "select_option", "set_input_files",
-        "select_text", "press_sequentially",
+        "select_text", "press_sequentially", "drop",
     ),
     "AsyncElementHandle": (
         "fill", "type", "press",
@@ -235,7 +236,6 @@ SIGNATURE_OVERRIDES = {
     "AsyncScreencast.show_actions": "async def show_actions(self, **kwargs: Any) -> None: ...",
     "AsyncScreencast.show_chapter": "async def show_chapter(self, title: str, **kwargs: Any) -> None: ...",
     "AsyncBrowserType.launch_persistent_context": "async def launch_persistent_context(self, user_data_dir: Any, *, channel: Optional[str] = None, executable_path: Optional[Any] = None, args: Optional[Any] = None, ignore_default_args: Optional[Any] = None, handle_sigint: Optional[bool] = None, handle_sigterm: Optional[bool] = None, handle_sighup: Optional[bool] = None, timeout: Optional[_Milliseconds] = None, env: Optional[dict[str, Any]] = None, headless: Optional[bool] = None, proxy: Optional[dict[str, Any]] = None, downloads_path: Optional[Any] = None, slow_mo: Optional[_Milliseconds] = None, viewport: Optional[dict[str, Any]] = None, screen: Optional[dict[str, Any]] = None, no_viewport: Optional[bool] = None, ignore_https_errors: Optional[bool] = None, java_script_enabled: Optional[bool] = None, bypass_csp: Optional[bool] = None, user_agent: Optional[str] = None, locale: Optional[str] = None, timezone_id: Optional[str] = None, geolocation: Optional[dict[str, Any]] = None, permissions: Optional[Any] = None, extra_http_headers: Optional[dict[str, str]] = None, offline: Optional[bool] = None, http_credentials: Optional[dict[str, Any]] = None, device_scale_factor: Optional[float] = None, is_mobile: Optional[bool] = None, has_touch: Optional[bool] = None, color_scheme: Optional[str] = None, reduced_motion: Optional[str] = None, forced_colors: Optional[str] = None, contrast: Optional[str] = None, accept_downloads: Optional[bool] = None, traces_dir: Optional[Any] = None, artifacts_dir: Optional[Any] = None, chromium_sandbox: Optional[bool] = None, firefox_user_prefs: Optional[dict[str, Any]] = None, record_har_path: Optional[Any] = None, record_har_omit_content: Optional[bool] = None, record_video_dir: Optional[Any] = None, record_video_size: Optional[dict[str, Any]] = None, record_video_fps: Optional[float] = None, base_url: Optional[str] = None, strict_selectors: Optional[bool] = None, service_workers: Optional[str] = None, record_har_url_filter: Optional[Any] = None, record_har_mode: Optional[str] = None, record_har_content: Optional[str] = None, client_certificates: Optional[list[Any]] = None) -> 'AsyncBrowserContext': ...",
-    "AsyncBrowserType.connect": "async def connect(self, endpoint: str, *, timeout: Optional[_Milliseconds] = None, slow_mo: Optional[_Milliseconds] = None, headers: Optional[dict[str, str]] = None, expose_network: Optional[str] = None) -> 'AsyncBrowser': ...",
     "AsyncSelectors.register": "async def register(self, name: str, script: Optional[str] = None, *, path: Any = None, content_script: Optional[bool] = None) -> None: ...",
     "AsyncDownload.save_as": "async def save_as(self, path: Any) -> None: ...",
     "AsyncAccessibility.snapshot": "async def snapshot(self, *, interesting_only: Optional[bool] = None, root: Any = None) -> Optional[dict[str, Any]]: ...",
@@ -445,7 +445,7 @@ def _delegating_call(
         runner = "_generated_network_call"
     elif method.name in {"aria_snapshot", "aria_snapshot_json"}:
         runner = "_generated_snapshot"
-    elif method.name in {
+    elif (async_class == "AsyncKeyboard" and method.name in {"type", "press"}) or key == "AsyncFileChooser.set_files" or method.name in {
         "evaluate", "evaluate_handle", "evaluate_all", "eval_on_selector", "eval_on_selector_all",
         "get_property", "get_properties", "json_value", "dispatch_event", "connect_over_cdp", "screenshot",
     }:
@@ -715,10 +715,10 @@ async def _generated_network_call(func: Any, /, *args: Any) -> Any:
     if method == "response":
         return func()
     if method == "sizes":
-        handle = owner._transfer_handle()
+        handle = owner._handle
         field = "sizes"
     else:
-        handle = owner._field_handle(raw=True) if isinstance(owner, Request) else owner._handle
+        handle = owner._field_handle() if isinstance(owner, Request) else owner._handle
         field = "request" if isinstance(owner, Request) else "response"
     if handle is None:
         return func(*args)

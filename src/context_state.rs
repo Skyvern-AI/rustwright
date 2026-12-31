@@ -141,7 +141,6 @@ impl BrowserContextOptions {
         plan
     }
 
-    #[cfg(feature = "python")]
     fn auth(&self) -> Option<Auth> {
         let http = self
             .http_credentials
@@ -167,26 +166,16 @@ impl BrowserContextOptions {
     }
 }
 
-#[cfg(feature = "python")]
 pub(super) type Auth = (
     Option<(String, String, Option<String>)>,
     Option<(String, String)>,
 );
 
-#[cfg(feature = "python")]
-pub(super) struct PendingAuth(pub Auth, pub broadcast::Receiver<Value>);
-
-#[cfg(feature = "python")]
-impl std::fmt::Debug for PendingAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PendingAuth")
-    }
-}
-
 #[derive(Default)]
 pub(super) struct ContextState {
     network_key: std::sync::OnceLock<u64>,
     pub options: BrowserContextOptions,
+    pub routes: Arc<interception::Router>,
     pub closing: Arc<AtomicBool>,
     pub dialogs: Arc<AtomicUsize>,
     pub pages: HashMap<String, Weak<PageInner>>,
@@ -251,11 +240,9 @@ impl ContextState {
         state.context_revision = self.revision;
         state.closing = self.closing.clone();
         state.context_submission = self.submission.clone();
-        #[cfg(feature = "python")]
-        if let Some(auth) = self.options.auth() {
-            state.auth = Some(PendingAuth(auth, page.browser.client.subscribe()));
-            state.settings.push(PageCommand::auth());
-        }
+        let auth = self.options.auth();
+        let enabled = self.routes.enroll(page, auth.clone(), self.closing.clone());
+        state.set_fetch(enabled, auth.is_some());
         state.attach(
             &page.session_id,
             &page.target_id,

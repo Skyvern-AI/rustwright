@@ -47,6 +47,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream};
 
 mod actions;
+mod files;
+mod input;
+use input::{
+    native_key_descriptor, native_key_event_params, native_modifier_mask, parse_key_chord,
+};
 pub mod api_request;
 mod aria;
 mod call_log;
@@ -75,7 +80,7 @@ mod expect;
 #[cfg(any(feature = "python", test))]
 #[cfg_attr(not(feature = "python"), allow(dead_code))]
 mod har;
-#[cfg(any(feature = "python", test))]
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 mod interception;
 mod network;
 use network::headers::{self, HeaderList};
@@ -87,6 +92,8 @@ mod page_history;
 mod page_state;
 use page_state::{PageCommand, PageState, SessionKind, SessionPhase};
 mod recording;
+mod remote;
+pub use remote::{rustwright_connect, rustwright_connect_async, ManagedConnectOptions};
 mod screenshot;
 mod selector;
 pub use selector::build as selector_builder;
@@ -95,7 +102,8 @@ mod startup_timing;
 #[cfg(feature = "python")]
 mod storage;
 mod telemetry;
-#[cfg(any(feature = "python", test))]
+mod transport;
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 mod url_glob;
 mod user_session;
 mod webmcp;
@@ -1295,26 +1303,6 @@ if (!info.target_focused) {
   if (guard && typeof guard.cleanup === 'function') guard.cleanup();
 }
 return { ok: false, type: 'insert-text', value, info };
-"#;
-
-#[cfg(feature = "python")]
-const LOCATOR_SET_INPUT_FILES: &str = r#"
-if (!el) throw new Error('No element matches locator');
-if (!(el instanceof HTMLInputElement) || el.type !== 'file') throw new Error('Element is not a file input');
-const payloads = __PAYLOADS__;
-if (el.webkitdirectory) throw new Error('[webkitdirectory] input requires passing a path to a directory');
-if (!el.multiple && payloads.length > 1) throw new Error('Non-multiple file input can only accept single file');
-const transfer = new DataTransfer();
-for (const payload of payloads) {
-  const binary = atob(payload.buffer || '');
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-  transfer.items.add(new File([bytes], payload.name || 'file', { type: payload.mime_type || '' }));
-}
-el.files = transfer.files;
-el.dispatchEvent(new Event('input', { bubbles: true }));
-el.dispatchEvent(new Event('change', { bubbles: true }));
-return true;
 "#;
 
 const LOCATOR_MATCH_OPTIONS: &str = r#"
@@ -2521,6 +2509,13 @@ fn py_err(error: RwError) -> PyErr {
     if let RwError::Io(io) = &error {
         if let Some(file) = io
             .get_ref()
+            .and_then(|e| e.downcast_ref::<files::ReadError>())
+        {
+            let code = file.source.raw_os_error();
+            return PyOSError::new_err((code, file.source.to_string(), file.path.clone(), code));
+        }
+        if let Some(file) = io
+            .get_ref()
             .and_then(|e| e.downcast_ref::<OutputFileError>())
         {
             let code = file.source.raw_os_error();
@@ -2928,9 +2923,30 @@ where
     let event_loop = asyncio.call_method0("get_running_loop")?.unbind();
     let future = event_loop.call_method0(py, "create_future")?;
     let returned = future.clone_ref(py);
+    let managed = client.as_ref().and_then(|c| {
+        c.delivery
+            .managed_calls
+            .get()
+            .map(|calls| (calls.subscribe(), c.alive_tx.subscribe()))
+    });
     let task = handle.spawn(async move {
-        let result = rust_future.await;
+        let mut managed = managed;
+        let result = if let Some((_, alive)) = &mut managed {
+            tokio::select! {
+                biased;
+                result = rust_future => result,
+                _ = alive.wait_for(|live| !*live) => Err(RwError::Disconnected),
+            }
+        } else {
+            rust_future.await
+        };
+        let result = if managed.is_some() {
+            result.map_err(remote::closed_error)
+        } else {
+            result
+        };
         delivery::settle(client, event_loop, future, result, convert).await;
+        drop(managed);
     });
     let abort_handle = task.abort_handle();
     let aborter = Py::new(
@@ -3064,7 +3080,6 @@ mod tests {
         pointer_replies: VecDeque<Value>,
         drop_mouse_response: Option<String>,
         fill_guard_key: Option<String>,
-        focus_target: bool,
         response_delay: Option<Duration>,
         focus_response_error_after_execution: Option<String>,
         fail_next_delete_after_begin: bool,
@@ -3192,8 +3207,8 @@ mod tests {
                                 json!({"status":"enabled","preview":"<button disabled></button>"})
                             }
                         }
-                    } else if expression.contains("doc.activeElement !== fallback") {
-                        Value::Bool(!self.focus_target)
+                    } else if expression.contains("const focused = active === el") {
+                        Value::Bool(true)
                     } else if let Some(fill_value) = &self.fill_value {
                         if expression
                             .contains("if (!guard || !guard.precursorReceived) return null;")
@@ -3284,7 +3299,7 @@ mod tests {
             let lose_context = (evaluation_source.contains("commitment: 'commencing'")
                 && std::mem::take(&mut self.lose_context_after_commencing_receipt))
                 || result["result"]["value"]["status"] == "destroyed";
-            let response = if evaluation_source.contains("fallback.focus();") {
+            let response = if evaluation_source.contains("el.setSelectionRange(0, 0)") {
                 self.focus_response_error_after_execution
                     .take()
                     .map_or_else(
@@ -3398,7 +3413,6 @@ mod tests {
                 pointer_replies: VecDeque::new(),
                 drop_mouse_response: None,
                 fill_guard_key: None,
-                focus_target: true,
                 response_delay: None,
                 focus_response_error_after_execution: None,
                 fail_next_delete_after_begin: false,
@@ -4472,8 +4486,9 @@ multiline-compatible = """4.5.6"""
     #[tokio::test]
     async fn input_protocol_type_a_dispatches_key_down_with_text_then_key_up() {
         let (client, mut peer) = input_cdp_transport();
+        let mut state = actions::InputState::default();
         let (result, commands) = tokio::join!(
-            dispatch_typed_character(
+            state.type_char(
                 &client,
                 "test-session",
                 'a',
@@ -4481,6 +4496,7 @@ multiline-compatible = """4.5.6"""
                 OperationDeadline::new(Duration::from_secs(1)),
                 InputDispatchPolicy::ActionDeadline,
                 BrowserKeyboardPlatform::Control,
+                None,
             ),
             peer.commands(2),
         );
@@ -4515,14 +4531,16 @@ multiline-compatible = """4.5.6"""
     async fn input_protocol_type_newline_presses_enter() {
         for text in ["a\n", "a\r"] {
             let (client, mut peer) = input_cdp_transport();
+            let mut state = actions::InputState::default();
             let (result, commands) = tokio::join!(
-                dispatch_direct_keyboard_text(
+                state.type_direct(
                     &client,
                     "test-session",
                     text,
                     None,
                     Duration::from_secs(1),
                     BrowserKeyboardPlatform::Control,
+                    None,
                 ),
                 peer.commands(4),
             );
@@ -4551,10 +4569,11 @@ multiline-compatible = """4.5.6"""
     }
 
     #[tokio::test]
-    async fn input_protocol_type_uppercase_letter_holds_shift() {
+    async fn input_protocol_type_uppercase_letter_without_implied_shift() {
         let (client, mut peer) = input_cdp_transport();
+        let mut state = actions::InputState::default();
         let (result, commands) = tokio::join!(
-            dispatch_typed_character(
+            state.type_char(
                 &client,
                 "test-session",
                 'A',
@@ -4562,42 +4581,16 @@ multiline-compatible = """4.5.6"""
                 OperationDeadline::new(Duration::from_secs(1)),
                 InputDispatchPolicy::ActionDeadline,
                 BrowserKeyboardPlatform::Control,
+                None
             ),
-            peer.commands(4),
+            peer.commands(2)
         );
         result.unwrap();
-        assert_eq!(
-            commands
-                .iter()
-                .map(|command| command["params"].clone())
-                .collect::<Vec<_>>(),
-            vec![
-                json!({
-                    "type": "rawKeyDown", "key": "Shift", "code": "ShiftLeft",
-                    "modifiers": 8, "windowsVirtualKeyCode": 16,
-                    "nativeVirtualKeyCode": 16, "location": 1,
-                }),
-                json!({
-                    "type": "keyDown", "key": "A", "code": "KeyA",
-                    "modifiers": 8, "windowsVirtualKeyCode": 65,
-                    "nativeVirtualKeyCode": 65, "location": 0,
-                    "text": "A", "unmodifiedText": "A",
-                }),
-                json!({
-                    "type": "keyUp", "key": "A", "code": "KeyA",
-                    "modifiers": 8, "windowsVirtualKeyCode": 65,
-                    "nativeVirtualKeyCode": 65, "location": 0,
-                }),
-                json!({
-                    "type": "keyUp", "key": "Shift", "code": "ShiftLeft",
-                    "modifiers": 0, "windowsVirtualKeyCode": 16,
-                    "nativeVirtualKeyCode": 16, "location": 1,
-                }),
-            ]
-        );
-        assert!(commands
-            .iter()
-            .all(|command| command["method"] == "Input.dispatchKeyEvent"));
+        assert_eq!(commands[0]["params"]["text"], "A");
+        for command in commands {
+            assert_eq!(command["params"]["code"], "KeyA");
+            assert_eq!(command["params"]["modifiers"], 0);
+        }
     }
 
     #[tokio::test]
@@ -4614,7 +4607,7 @@ multiline-compatible = """4.5.6"""
                 None,
                 BrowserKeyboardPlatform::Control,
             ),
-            peer.commands(3),
+            peer.commands(2),
         );
         result.unwrap();
 
@@ -4623,7 +4616,7 @@ multiline-compatible = """4.5.6"""
                 .iter()
                 .map(|command| command["params"]["type"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["rawKeyDown", "char", "keyUp"]
+            ["keyDown", "keyUp"]
         );
         for command in &commands {
             assert_eq!(command["params"]["key"], "Enter");
@@ -4631,8 +4624,8 @@ multiline-compatible = """4.5.6"""
             assert_eq!(command["params"]["windowsVirtualKeyCode"], 13);
             assert_eq!(command["params"]["location"], 0);
         }
-        assert_eq!(commands[1]["params"]["text"], "\r");
-        assert_eq!(commands[1]["params"]["unmodifiedText"], "\r");
+        assert_eq!(commands[0]["params"]["text"], "\r");
+        assert_eq!(commands[0]["params"]["unmodifiedText"], "\r");
     }
 
     #[tokio::test]
@@ -4737,8 +4730,9 @@ multiline-compatible = """4.5.6"""
 
     #[tokio::test]
     async fn input_protocol_shifted_punctuation_uses_us_layout_descriptor() {
-        for key in ["Shift+1", "!"] {
+        for (key, mask) in [("Shift+Digit1", 8), ("!", 0), ("Shift++", 8)] {
             let (client, mut peer) = input_cdp_transport();
+            let count = if mask == 0 { 2 } else { 4 };
             let (result, commands) = tokio::join!(
                 dispatch_key_press(
                     &client,
@@ -4748,48 +4742,16 @@ multiline-compatible = """4.5.6"""
                     OperationDeadline::new(Duration::from_secs(1)),
                     InputDispatchPolicy::ActionDeadline,
                     None,
-                    BrowserKeyboardPlatform::Control,
+                    BrowserKeyboardPlatform::Control
                 ),
-                peer.commands(5),
+                peer.commands(count)
             );
             result.unwrap();
-            assert_eq!(
-                commands
-                    .iter()
-                    .map(|command| command["params"].clone())
-                    .collect::<Vec<_>>(),
-                vec![
-                    json!({
-                        "type": "rawKeyDown", "key": "Shift", "code": "ShiftLeft",
-                        "modifiers": 8, "windowsVirtualKeyCode": 16,
-                        "nativeVirtualKeyCode": 16, "location": 1,
-                    }),
-                    json!({
-                        "type": "rawKeyDown", "key": "!", "code": "Digit1",
-                        "modifiers": 8, "windowsVirtualKeyCode": 49,
-                        "nativeVirtualKeyCode": 49, "location": 0,
-                    }),
-                    json!({
-                        "type": "char", "key": "!", "code": "Digit1",
-                        "modifiers": 8, "windowsVirtualKeyCode": 49,
-                        "nativeVirtualKeyCode": 49, "location": 0,
-                        "text": "!", "unmodifiedText": "!",
-                    }),
-                    json!({
-                        "type": "keyUp", "key": "!", "code": "Digit1",
-                        "modifiers": 8, "windowsVirtualKeyCode": 49,
-                        "nativeVirtualKeyCode": 49, "location": 0,
-                    }),
-                    json!({
-                        "type": "keyUp", "key": "Shift", "code": "ShiftLeft",
-                        "modifiers": 0, "windowsVirtualKeyCode": 16,
-                        "nativeVirtualKeyCode": 16, "location": 1,
-                    }),
-                ]
-            );
-            assert!(commands
-                .iter()
-                .all(|command| command["method"] == "Input.dispatchKeyEvent"));
+            let params = &commands[count / 2 - 1]["params"];
+            assert_eq!(params["type"], "keyDown");
+            assert_eq!(params["modifiers"], mask);
+            assert_eq!(params["text"], if key == "Shift++" { "+" } else { "!" });
+            assert_eq!(commands[count - 1]["params"]["modifiers"], 0);
         }
     }
 
@@ -4887,14 +4849,16 @@ multiline-compatible = """4.5.6"""
         let (client, mut peer) = input_cdp_transport();
         peer.response_delay = Some(Duration::from_millis(20));
         let started = tokio::time::Instant::now();
+        let mut state = actions::InputState::default();
         let (result, commands) = tokio::join!(
-            dispatch_direct_keyboard_text(
+            state.type_direct(
                 &client,
                 "test-session",
                 "ab",
                 Some(Duration::from_millis(50)),
                 Duration::from_millis(30),
                 BrowserKeyboardPlatform::Control,
+                None,
             ),
             peer.commands(4),
         );
@@ -4920,10 +4884,10 @@ multiline-compatible = """4.5.6"""
                 None,
                 BrowserKeyboardPlatform::Control,
             ),
-            peer.commands(3),
+            peer.commands(2),
         );
         result.unwrap();
-        assert_eq!(commands.len(), 3);
+        assert_eq!(commands.len(), 2);
         assert!(
             started.elapsed() >= Duration::from_millis(50),
             "press must not return before its requested delay"
@@ -5027,51 +4991,21 @@ multiline-compatible = """4.5.6"""
     }
 
     #[tokio::test]
-    async fn public_page_type_focus_failure_uses_and_cleans_safe_fallback_before_dispatch() {
+    async fn public_page_type_leaves_focus_on_the_previous_element() {
         let (page, mut peer) = input_protocol_page(None);
-        peer.focus_target = false;
         let operation = std::thread::spawn(move || {
             page.type_text_with_timeout_and_cancel("#nonfocusable", "x", None, Some(1_000.0), None)
         });
-        let commands = peer.commands(6).await;
+        let commands = peer.commands(5).await;
         operation.join().unwrap().unwrap();
-
-        let focus_index = commands
-            .iter()
-            .position(|command| {
-                command["method"] == "Runtime.callFunctionOn"
-                    && input_command_expression(command)
-                        .is_some_and(|expression| expression.contains("fallback.focus();"))
-            })
-            .expect("focus failure must install and focus the safe fallback");
-        let input_indexes = commands
-            .iter()
-            .enumerate()
-            .filter_map(|(index, command)| {
-                (command["method"] == "Input.dispatchKeyEvent").then_some(index)
-            })
-            .collect::<Vec<_>>();
-        let cleanup_index = commands
-            .iter()
-            .position(|command| {
-                command["method"] == "Runtime.callFunctionOn"
-                    && input_command_expression(command).is_some_and(|expression| {
-                        expression
-                            .contains("for (const fallback of Array.from(doc.querySelectorAll")
-                    })
-            })
-            .expect("safe fallback must be cleaned up");
-
-        assert_eq!(input_indexes.len(), 2);
-        assert!(input_indexes
-            .iter()
-            .all(|index| commands[*index]["params"]["type"] != "char"));
-        assert!(input_indexes.iter().all(|index| focus_index < *index));
-        assert!(input_indexes.iter().all(|index| *index < cleanup_index));
+        let focus = input_command_expression(&commands[2]).unwrap();
+        assert!(focus.contains("el.setSelectionRange(0, 0)"));
+        assert_eq!(commands[3]["params"]["text"], "x");
+        assert_eq!(commands[4]["params"]["type"], "keyUp");
     }
 
     #[tokio::test]
-    async fn cancelled_focus_preparation_sweeps_fallback_before_subsequent_input() {
+    async fn cancelled_focus_preparation_stops_before_subsequent_input() {
         #[derive(Clone, Copy, Debug)]
         enum EntryPath {
             PageType,
@@ -5080,7 +5014,6 @@ multiline-compatible = """4.5.6"""
 
         for entry_path in [EntryPath::PageType, EntryPath::PagePress] {
             let (page, mut peer) = input_protocol_page(None);
-            peer.focus_target = false;
             let token = CancelToken::new();
             let operation_page = page.clone();
             let operation_token = token.clone();
@@ -5122,7 +5055,7 @@ multiline-compatible = """4.5.6"""
             assert_eq!(focus["method"], "Runtime.callFunctionOn", "{entry_path:?}");
             assert!(
                 input_command_expression(&focus)
-                    .is_some_and(|expression| expression.contains("fallback.focus();")),
+                    .is_some_and(|expression| expression.contains("el.setSelectionRange(0, 0)")),
                 "{entry_path:?}"
             );
 
@@ -5135,7 +5068,7 @@ multiline-compatible = """4.5.6"""
                 }
                 assert!(
                     tokio::time::Instant::now() < deadline,
-                    "cancelled focus fallback sweep must be bounded"
+                    "cancelled focus operation must be bounded"
                 );
                 if let Ok(command) =
                     tokio::time::timeout(Duration::from_millis(25), peer.next_command()).await
@@ -5143,16 +5076,7 @@ multiline-compatible = """4.5.6"""
                     sweep.push(command);
                 }
             };
-            assert!(
-                sweep.iter().any(|command| {
-                    matches!(
-                        command["method"].as_str(),
-                        Some("Runtime.evaluate" | "Runtime.callFunctionOn")
-                    ) && input_command_expression(command)
-                        .is_some_and(|expression| expression.contains("fallback.remove();"))
-                }),
-                "{entry_path:?}: {sweep:?}"
-            );
+            assert!(sweep.is_empty(), "{entry_path:?}: {sweep:?}");
             assert!(
                 matches!(result, Err(RwError::Cancelled)),
                 "{entry_path:?}: {result:?}"
@@ -5162,7 +5086,7 @@ multiline-compatible = """4.5.6"""
             let subsequent = std::thread::spawn(move || {
                 subsequent_page.press_key_with_timeout_and_cancel(None, "a", Some(1_000.0), None)
             });
-            let input = peer.commands(3).await;
+            let input = peer.commands(2).await;
             subsequent.join().unwrap().unwrap();
             assert!(
                 input
@@ -5174,17 +5098,16 @@ multiline-compatible = """4.5.6"""
     }
 
     #[tokio::test]
-    async fn locator_focus_error_sweeps_fallback_before_subsequent_input() {
+    async fn locator_focus_error_stops_before_subsequent_input() {
         #[derive(Clone, Copy, Debug)]
         enum EntryPath {
             LocatorType,
             LocatorPress,
         }
 
-        const FOCUS_ERROR: &str = "injected error after fallback focus execution";
+        const FOCUS_ERROR: &str = "injected error after focus execution";
         for entry_path in [EntryPath::LocatorType, EntryPath::LocatorPress] {
             let (page, mut peer) = input_protocol_page(None);
-            peer.focus_target = false;
             peer.focus_response_error_after_execution = Some(FOCUS_ERROR.to_string());
             let operation_page = page.clone();
             let (result_tx, result_rx) = std::sync::mpsc::channel();
@@ -5196,7 +5119,7 @@ multiline-compatible = """4.5.6"""
                     EntryPath::LocatorType => browser.block_on_raw(type_locator_for_native_input(
                         &page,
                         &locator_json,
-                        0,
+                        true,
                         "x",
                         None,
                         OperationDeadline::new(Duration::from_secs(1)),
@@ -5207,7 +5130,7 @@ multiline-compatible = """4.5.6"""
                         browser.block_on_raw(press_locator_for_native_input(
                             &page,
                             Some(&locator_json),
-                            0,
+                            true,
                             "a",
                             None,
                             OperationDeadline::new(Duration::from_secs(1)),
@@ -5230,7 +5153,7 @@ multiline-compatible = """4.5.6"""
             assert_eq!(focus["method"], "Runtime.callFunctionOn", "{entry_path:?}");
             assert!(
                 input_command_expression(&focus)
-                    .is_some_and(|expression| expression.contains("fallback.focus();")),
+                    .is_some_and(|expression| expression.contains("el.setSelectionRange(0, 0)")),
                 "{entry_path:?}"
             );
 
@@ -5242,7 +5165,7 @@ multiline-compatible = """4.5.6"""
                 }
                 assert!(
                     tokio::time::Instant::now() < deadline,
-                    "failed locator focus fallback sweep must be bounded"
+                    "failed locator focus operation must be bounded"
                 );
                 if let Ok(command) =
                     tokio::time::timeout(Duration::from_millis(25), peer.next_command()).await
@@ -5250,16 +5173,7 @@ multiline-compatible = """4.5.6"""
                     sweep.push(command);
                 }
             };
-            assert!(
-                sweep.iter().any(|command| {
-                    matches!(
-                        command["method"].as_str(),
-                        Some("Runtime.evaluate" | "Runtime.callFunctionOn")
-                    ) && input_command_expression(command)
-                        .is_some_and(|expression| expression.contains("fallback.remove();"))
-                }),
-                "{entry_path:?}: {sweep:?}"
-            );
+            assert!(sweep.is_empty(), "{entry_path:?}: {sweep:?}");
             assert!(
                 matches!(
                     &result,
@@ -5273,7 +5187,7 @@ multiline-compatible = """4.5.6"""
             let subsequent = std::thread::spawn(move || {
                 subsequent_page.press_key_with_timeout_and_cancel(None, "a", Some(1_000.0), None)
             });
-            let input = peer.commands(3).await;
+            let input = peer.commands(2).await;
             subsequent.join().unwrap().unwrap();
             assert!(
                 input
@@ -5808,7 +5722,7 @@ multiline-compatible = """4.5.6"""
                     let key_up =
                         method == "Input.dispatchKeyEvent" && command["params"]["type"] == "keyUp";
                     if method == "Input.dispatchKeyEvent"
-                        && command["params"]["type"] == "rawKeyDown"
+                        && command["params"]["type"] == "keyDown"
                         && command["params"]["key"] == "a"
                     {
                         cancellation_won = Some(dispatch_token.try_cancel());
@@ -6477,8 +6391,9 @@ multiline-compatible = """4.5.6"""
             alive_tx,
         };
 
+        let mut state = actions::InputState::default();
         let (result, command) = tokio::join!(
-            dispatch_typed_character(
+            state.type_char(
                 &client,
                 "test-session",
                 'é',
@@ -6486,6 +6401,7 @@ multiline-compatible = """4.5.6"""
                 OperationDeadline::new(Duration::from_millis(25)),
                 InputDispatchPolicy::ActionDeadline,
                 BrowserKeyboardPlatform::Control,
+                None,
             ),
             async {
                 tokio::time::timeout(Duration::from_secs(5), async {
@@ -6760,6 +6676,16 @@ multiline-compatible = """4.5.6"""
             written.commitment,
             InputActionCommitment::WrittenUnconfirmed
         );
+        let mut state = actions::InputState::default();
+        let key = |name| native_key_descriptor(name, BrowserKeyboardPlatform::Control).unwrap();
+        state.record_key(key("a"), true, 0, rejected.commitment);
+        assert!(state.keys.is_empty());
+        state.record_key(key("a"), true, 0, written.commitment);
+        assert_eq!(state.keys["KeyA"], "a");
+        state.record_key(key("ArrowLeft"), false, 0, InputActionCommitment::Confirmed);
+        assert_eq!(state.uncertain_key.as_deref(), Some("KeyA"));
+        state.record_key(key("KeyA"), false, 0, InputActionCommitment::Confirmed);
+        assert!(state.uncertain_key.is_none() && state.keys.is_empty());
     }
 
     #[test]
@@ -6920,10 +6846,7 @@ multiline-compatible = """4.5.6"""
         );
         // `+` is the chord separator, so a bare `+` has to stay addressable as a
         // base key rather than parsing as two empty parts.
-        assert_eq!(
-            chord_shape("+"),
-            (vec!["Shift".to_owned()], 8, "+".to_owned())
-        );
+        assert_eq!(chord_shape("+"), (Vec::new(), 0, "+".to_owned()));
         assert_eq!(
             chord_shape("Control+Shift+Alt+Meta+a"),
             (
@@ -6934,19 +6857,19 @@ multiline-compatible = """4.5.6"""
                     "Meta".to_owned(),
                 ],
                 2 | 8 | 1 | 4,
-                "A".to_owned()
+                "a".to_owned()
             )
         );
     }
 
     #[test]
-    fn native_key_table_matches_parallel_held_state_descriptors_entry_for_entry() {
-        type ExpectedDescriptor = (String, String, String, u32, u8, Option<String>, bool);
+    fn native_key_table_matches_us_layout() {
+        type ExpectedDescriptor = (String, String, String, u32, u8, Option<String>);
         let expected: Vec<ExpectedDescriptor> = serde_json::from_str(include_str!(
             "../tests/input_key_descriptor_conformance.json"
         ))
         .unwrap();
-        for (input, key, code, virtual_key, location, text, implied_shift) in expected {
+        for (input, key, code, virtual_key, location, text) in expected {
             let actual = native_key_descriptor(&input, BrowserKeyboardPlatform::Control)
                 .unwrap_or_else(|error| panic!("{input:?}: {error}"));
             assert_eq!(
@@ -6956,13 +6879,26 @@ multiline-compatible = """4.5.6"""
                     actual.virtual_key,
                     actual.location,
                     actual.text,
-                    actual.implied_shift,
                 ),
-                (key, code, virtual_key, location, text, implied_shift),
+                (key, code, virtual_key, location, text),
                 "{input:?}"
             );
         }
 
+        for (key, name, vk) in [
+            ("Shift+NumpadDecimal", ".", 110),
+            ("Shift+Numpad1", "1", 97),
+            ("Shift++", "+", 187),
+            ("Shift+KeyA", "A", 65),
+            ("Shift+a", "a", 65),
+            ("\r", "Enter", 13),
+            ("\n", "Enter", 13),
+        ] {
+            let base = parse_key_chord(key, BrowserKeyboardPlatform::Control)
+                .unwrap()
+                .base;
+            assert_eq!((base.key.as_str(), base.virtual_key), (name, vk));
+        }
         for number in 1..=12 {
             let input = format!("F{number}");
             let actual = native_key_descriptor(&input, BrowserKeyboardPlatform::Control).unwrap();
@@ -6971,7 +6907,6 @@ multiline-compatible = """4.5.6"""
                 (input.clone(), input, 111 + number, 0)
             );
             assert_eq!(actual.text, None);
-            assert!(!actual.implied_shift);
         }
         for character in 'A'..='Z' {
             let input = format!("Key{character}");
@@ -6984,7 +6919,6 @@ multiline-compatible = """4.5.6"""
                 actual.text,
                 Some(character.to_ascii_lowercase().to_string())
             );
-            assert!(!actual.implied_shift);
         }
         for character in '0'..='9' {
             let input = format!("Digit{character}");
@@ -6994,7 +6928,6 @@ multiline-compatible = """4.5.6"""
             assert_eq!(actual.virtual_key, u32::from(character));
             assert_eq!(actual.location, 0);
             assert_eq!(actual.text, Some(character.to_string()));
-            assert!(!actual.implied_shift);
         }
         for character in ('a'..='z').chain('A'..='Z').chain('0'..='9') {
             let input = character.to_string();
@@ -7016,7 +6949,6 @@ multiline-compatible = """4.5.6"""
             );
             assert_eq!(actual.location, 0);
             assert_eq!(actual.text, Some(character.to_string()));
-            assert!(!actual.implied_shift);
         }
     }
 
@@ -7070,7 +7002,7 @@ multiline-compatible = """4.5.6"""
         // dedup, a caller-supplied string scales that work linearly.
         let (names, mask, base) = chord_shape("Control+Control+Control+Shift+Shift+a");
         assert_eq!(names, vec!["Control".to_owned(), "Shift".to_owned()]);
-        assert_eq!(base, "A");
+        assert_eq!(base, "a");
         // The mask a repeated modifier produces is the mask it produces once, so
         // deduplicating cannot change what the page sees.
         assert_eq!(mask, chord_shape("Control+Shift+a").1);
@@ -7212,107 +7144,29 @@ multiline-compatible = """4.5.6"""
 
     #[test]
     fn actionability_terminal_states_have_distinct_errors() {
-        let actionable = ActionabilityState {
-            count: 1,
-            strict_violation: false,
-            attached: true,
-            visible: true,
-            enabled: true,
-            stable: true,
-            receives_events: true,
-            point_x: None,
-            point_y: None,
-            rect_x: None,
-            rect_y: None,
-        };
-        let cases = [
-            (
-                ActionabilityState {
-                    attached: false,
-                    ..actionable
-                },
-                ActionabilityError::Detached,
-            ),
-            (
-                ActionabilityState {
-                    visible: false,
-                    ..actionable
-                },
-                ActionabilityError::NotVisible,
-            ),
-            (
-                ActionabilityState {
-                    enabled: false,
-                    ..actionable
-                },
-                ActionabilityError::Disabled,
-            ),
-            (
-                ActionabilityState {
-                    stable: false,
-                    ..actionable
-                },
-                ActionabilityError::NotStable,
-            ),
-            (
-                ActionabilityState {
-                    receives_events: false,
-                    ..actionable
-                },
-                ActionabilityError::NotReceivingEvents,
-            ),
-        ];
-
-        for (state, expected) in cases {
-            assert!(matches!(
-                terminal_actionability_error(Some(&state), Duration::from_millis(10), true),
-                RwError::Actionability(actual) if actual == expected
-            ));
+        let mut descriptions = HashSet::new();
+        for error in [
+            ActionabilityError::Detached,
+            ActionabilityError::NotVisible,
+            ActionabilityError::Disabled,
+            ActionabilityError::NotStable,
+            ActionabilityError::NotReceivingEvents,
+        ] {
+            let error = RwError::from(error);
+            assert!(descriptions.insert(error.to_string()));
+            assert_eq!(
+                error.failure_metadata().command_written,
+                Some(CommandWritten::No)
+            );
         }
-        assert!(matches!(
-            terminal_actionability_error(None, Duration::from_millis(10), true),
-            RwError::Timeout(10)
-        ));
-        assert!(matches!(
-            terminal_actionability_error(
-                Some(&ActionabilityState {
-                    enabled: false,
-                    ..actionable
-                }),
-                Duration::from_millis(10),
-                false,
-            ),
-            RwError::Timeout(10)
-        ));
     }
 
     #[test]
     fn hit_tested_point_translation_preserves_clamping_and_frame_offsets() {
-        let partially_offscreen = HitTestedLocatorPoint {
-            point: ActionabilityPoint { x: 0.0, y: 142.0 },
-            rect: ActionabilityRect {
-                x: -1000.0,
-                y: 120.0,
-            },
-        };
-        assert_eq!(
-            translate_hit_tested_point(-1000.0, 120.0, partially_offscreen),
-            (0.0, 142.0)
-        );
-
-        let same_process_frame = HitTestedLocatorPoint {
-            point: ActionabilityPoint { x: 190.0, y: 104.0 },
-            rect: ActionabilityRect { x: 110.0, y: 80.0 },
-        };
-        assert_eq!(
-            translate_hit_tested_point(250.0, 170.0, same_process_frame),
-            (330.0, 194.0)
-        );
-
-        assert_eq!(
-            translate_hit_tested_point(110.0, 80.0, same_process_frame),
-            (190.0, 104.0)
-        );
+        use input::drag::page_point;
+        assert_eq!(page_point([0., 142.], [0., 0.]), [0., 142.]);
+        assert_eq!(page_point([190., 104.], [140., 90.]), [330., 194.]);
+        assert_eq!(page_point([190., 104.], [0., 0.]), [190., 104.]);
     }
 
     #[test]
@@ -9451,6 +9305,7 @@ multiline-compatible = """4.5.6"""
             1,
             0.,
             2,
+            "right",
             8,
             OperationDeadline::new(Duration::from_secs(1)),
             None,
@@ -9467,7 +9322,7 @@ multiline-compatible = """4.5.6"""
                 .collect::<Vec<_>>(),
             ["mouseMoved", "mousePressed", "mouseReleased"]
         );
-        assert_eq!(events[0]["button"], "none");
+        assert_eq!(events[0]["button"], "right");
         assert_eq!(events[0]["buttons"], 2);
         assert_eq!(events[0]["clickCount"], 0);
         assert_eq!(events[1]["button"], "left");
@@ -9495,6 +9350,7 @@ multiline-compatible = """4.5.6"""
             1,
             0.,
             0,
+            "none",
             0,
             OperationDeadline::new(Duration::from_secs(1)),
             None,
@@ -10278,83 +10134,34 @@ multiline-compatible = """4.5.6"""
 
     #[tokio::test]
     async fn drag_interception_timeout_still_disables_and_releases_mouse() {
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
-        let pending = Arc::new(Mutex::new(HashMap::new()));
-        let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let (alive_tx, _) = watch::channel(true);
-        let client = CdpClient {
-            write_tx,
-            pending: Arc::clone(&pending),
-            outstanding: Arc::new(Mutex::new(HashMap::new())),
-            events: events.clone(),
-            event_log: Arc::clone(&event_log),
-            traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
-            runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
-            delivery: Arc::default(),
-            next_id: Arc::new(AtomicU64::new(1)),
-            sent_runtime_enable_count: AtomicU64::new(0),
-            sent_target_close_count: AtomicU64::new(0),
-            sent_context_dispose_count: AtomicU64::new(0),
-            sent_get_frame_tree_count: AtomicU64::new(0),
-            alive: Arc::new(AtomicBool::new(true)),
-            alive_tx,
-        };
-        let mut drag_events = client.subscribe();
-        let respond_pending = Arc::clone(&pending);
-        let respond_events = events.clone();
-        let respond_event_log = Arc::clone(&event_log);
-
-        let (result, cleanup_commands) = tokio::join!(
-            run_drag_with_cleanup(
-                &client,
-                "root-session",
-                "pointer-session",
-                30.0,
-                40.0,
-                0,
-                0,
-                async {
-                    wait_for_drag_intercepted(
-                        &mut drag_events,
-                        "pointer-session",
-                        OperationDeadline::new(Duration::from_millis(20)),
-                    )
-                    .await
-                    .map(Some)
-                },
-                |_| async { Ok(DragOutcome::NoInterceptedDrop) },
-            ),
+        let (client, mut rx) = new_drag_test_client();
+        let mut state = actions::InputState::default();
+        let deadline = OperationDeadline::new(Duration::from_millis(50));
+        let (result, commands) = tokio::join!(
             async {
-                let mut commands = Vec::new();
-                for _ in 0..2 {
-                    let command = match write_rx.recv().await.unwrap() {
-                        CdpOutgoing::Text { payload, .. } => {
-                            serde_json::from_str::<Value>(&payload).unwrap()
-                        }
-                        CdpOutgoing::Close => panic!("unexpected transport close"),
-                    };
-                    dispatch_cdp_payload(
-                        json!({ "id": command["id"], "result": {} }),
-                        Arc::clone(&respond_pending),
-                        respond_events.clone(),
-                        Arc::clone(&respond_event_log),
-                    );
-                    commands.push(command);
-                }
-                commands
+                state
+                    .begin_drag(&client, "root", [10., 20.], deadline)
+                    .await?;
+                state
+                    .move_to(&client, "root", [30., 40.], 1, 0, deadline)
+                    .await
             },
+            async {
+                let mut commands = collect_drag_test_commands(&client, &mut rx, 2).await;
+                let Some(CdpOutgoing::Text { payload, .. }) = rx.recv().await else {
+                    panic!("expected interception")
+                };
+                commands.push(serde_json::from_str(&payload).unwrap());
+                commands.extend(collect_drag_test_commands(&client, &mut rx, 2).await);
+                commands
+            }
         );
-
-        assert!(matches!(result, Err(RwError::Timeout(20))));
-        assert_eq!(cleanup_commands[0]["method"], "Input.setInterceptDrags");
-        assert_eq!(cleanup_commands[0]["params"]["enabled"], false);
-        assert_eq!(cleanup_commands[0]["sessionId"], "root-session");
-        assert_eq!(cleanup_commands[1]["method"], "Input.dispatchMouseEvent");
-        assert_eq!(cleanup_commands[1]["params"]["type"], "mouseReleased");
-        assert_eq!(cleanup_commands[1]["params"]["buttons"], 0);
-        assert_eq!(cleanup_commands[1]["sessionId"], "pointer-session");
-        assert!(write_rx.try_recv().is_err());
+        assert!(matches!(result, Err(RwError::Timeout(_))));
+        assert_eq!(commands[2]["params"]["enabled"], true);
+        assert_eq!(commands[3]["method"], "Input.setInterceptDrags");
+        assert_eq!(commands[3]["params"]["enabled"], false);
+        assert_eq!(commands[4]["params"]["type"], "mouseReleased");
+        assert_eq!(state.buttons, 0);
     }
 
     const SCREENSHOT_NO_FRAME_MESSAGE: &str = "Unable to capture screenshot";
@@ -10806,258 +10613,167 @@ multiline-compatible = """4.5.6"""
 
     #[tokio::test]
     async fn intercepted_drag_success_skips_mouse_release() {
-        let (client, mut write_rx) = new_drag_test_client();
-        let client_for_completion = &client;
+        let (client, mut rx) = new_drag_test_client();
+        let mut state = actions::InputState::default();
+        let deadline = OperationDeadline::new(Duration::from_secs(1));
+        let data = json!({"items":[{"mimeType":"custom-type","data":"Hello World"}],"dragOperationsMask":1});
         let (result, commands) = tokio::join!(
-            run_drag_with_cleanup(
-                &client,
-                "root-session",
-                "pointer-session",
-                30.0,
-                40.0,
-                0,
-                0,
-                async { Ok(Some(json!({ "items": [] }))) },
-                |drag_data| async move {
-                    assert!(drag_data.is_some());
-                    client_for_completion
-                        .send(
-                            "Input.dispatchDragEvent",
-                            json!({ "type": "drop" }),
-                            Some("pointer-session"),
-                            Duration::from_secs(1),
-                        )
-                        .await?;
-                    Ok(DragOutcome::InterceptedDrop)
-                },
-            ),
-            collect_drag_test_commands(&client, &mut write_rx, 2),
+            async {
+                state
+                    .begin_drag(&client, "root", [10., 20.], deadline)
+                    .await?;
+                state
+                    .move_to(&client, "root", [30., 40.], 2, 0, deadline)
+                    .await?;
+                state
+                    .mouse_event(
+                        &client,
+                        "root",
+                        json!({"type":"mouseReleased","button":"left"}),
+                        deadline,
+                    )
+                    .await
+            },
+            async {
+                let mut commands = collect_drag_test_commands(&client, &mut rx, 4).await;
+                client.events.send(json!({"sessionId":"other","method":"Input.dragIntercepted","params":{"data":{}}})).unwrap();
+                client.events.send(json!({"sessionId":"root","method":"Input.dragIntercepted","params":{"data":data}})).unwrap();
+                commands.extend(collect_drag_test_commands(&client, &mut rx, 4).await);
+                commands
+            }
         );
-
         result.unwrap();
-        assert_eq!(commands[0]["method"], "Input.setInterceptDrags");
-        assert_eq!(commands[0]["params"]["enabled"], false);
-        assert_eq!(commands[1]["method"], "Input.dispatchDragEvent");
-        assert_eq!(commands[1]["params"]["type"], "drop");
-        assert!(write_rx.try_recv().is_err());
+        for (command, kind) in commands[5..].iter().zip(["dragEnter", "dragOver", "drop"]) {
+            assert_eq!(command["params"]["type"], kind);
+            assert_eq!(command["params"]["data"], data);
+        }
+        assert!(state.drag.is_none());
+        assert_eq!(state.buttons, 0);
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn drag_without_intercepted_start_releases_mouse() {
-        let (client, mut write_rx) = new_drag_test_client();
+        let (client, mut rx) = new_drag_test_client();
+        let mut state = actions::InputState::default();
+        let deadline = OperationDeadline::new(Duration::from_secs(1));
         let (result, commands) = tokio::join!(
-            run_drag_with_cleanup(
-                &client,
-                "root-session",
-                "pointer-session",
-                30.0,
-                40.0,
-                0,
-                0,
-                async { Ok(None) },
-                |_| async { Ok(DragOutcome::NoInterceptedDrop) },
-            ),
-            collect_drag_test_commands(&client, &mut write_rx, 2),
+            async {
+                state
+                    .begin_drag(&client, "root", [10., 20.], deadline)
+                    .await?;
+                state
+                    .move_to(&client, "root", [30., 40.], 1, 0, deadline)
+                    .await?;
+                state
+                    .mouse_event(
+                        &client,
+                        "root",
+                        json!({"type":"mouseReleased","button":"left"}),
+                        deadline,
+                    )
+                    .await
+            },
+            collect_drag_test_commands(&client, &mut rx, 6)
         );
-
         result.unwrap();
-        assert_eq!(commands[0]["method"], "Input.setInterceptDrags");
-        assert_eq!(commands[0]["params"]["enabled"], false);
-        assert_eq!(commands[1]["method"], "Input.dispatchMouseEvent");
-        assert_eq!(commands[1]["params"]["type"], "mouseReleased");
-        assert_eq!(commands[1]["params"]["x"], 30.0);
-        assert_eq!(commands[1]["params"]["y"], 40.0);
-        assert!(write_rx.try_recv().is_err());
+        assert_eq!(commands[4]["params"]["enabled"], false);
+        assert_eq!(commands[5]["params"]["type"], "mouseReleased");
+        assert_eq!(commands[5]["params"]["x"], 30.);
+        assert_eq!(state.buttons, 0);
     }
 
     #[tokio::test]
     async fn drag_completion_error_releases_mouse() {
-        let (client, mut write_rx) = new_drag_test_client();
+        let (client, mut rx) = new_drag_test_client();
+        let mut state = actions::InputState::default();
+        state.buttons = 1;
+        state.drag = Some(json!({"items":[]}));
         let (result, commands) = tokio::join!(
-            run_drag_with_cleanup(
-                &client,
-                "root-session",
-                "pointer-session",
-                30.0,
-                40.0,
-                0,
-                0,
-                async { Ok(Some(json!({ "items": [] }))) },
-                |_| async { Err(RwError::Message("completion failed".to_string())) },
-            ),
-            collect_drag_test_commands(&client, &mut write_rx, 2),
+            state.drop_drag(&client, "root", OperationDeadline::new(Duration::ZERO)),
+            collect_drag_test_commands(&client, &mut rx, 2)
         );
-
-        assert!(matches!(
-            result,
-            Err(RwError::Message(message)) if message == "completion failed"
-        ));
-        assert_eq!(commands[0]["method"], "Input.setInterceptDrags");
-        assert_eq!(commands[0]["params"]["enabled"], false);
-        assert_eq!(commands[1]["method"], "Input.dispatchMouseEvent");
+        assert!(result.is_err());
+        assert_eq!(commands[0]["params"]["type"], "dragCancel");
         assert_eq!(commands[1]["params"]["type"], "mouseReleased");
-        assert!(write_rx.try_recv().is_err());
+        assert_eq!(state.buttons, 0);
+        assert!(state.drag.is_none());
     }
 
     #[tokio::test]
     async fn physical_drag_emits_move_press_stepped_moves_and_release_in_order() {
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
-        let pending = Arc::new(Mutex::new(HashMap::new()));
-        let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let (alive_tx, _) = watch::channel(true);
-        let client = CdpClient {
-            write_tx,
-            pending: Arc::clone(&pending),
-            outstanding: Arc::new(Mutex::new(HashMap::new())),
-            events: events.clone(),
-            event_log: Arc::clone(&event_log),
-            traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
-            runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
-            delivery: Arc::default(),
-            next_id: Arc::new(AtomicU64::new(1)),
-            sent_runtime_enable_count: AtomicU64::new(0),
-            sent_target_close_count: AtomicU64::new(0),
-            sent_context_dispose_count: AtomicU64::new(0),
-            sent_get_frame_tree_count: AtomicU64::new(0),
-            alive: Arc::new(AtomicBool::new(true)),
-            alive_tx,
-        };
-
-        let mut input = actions::InputState::default();
+        let (client, mut rx) = new_drag_test_client();
+        let mut state = actions::InputState::default();
+        let deadline = OperationDeadline::new(Duration::from_secs(1));
         let (result, commands) = tokio::join!(
-            dispatch_physical_drag_sequence_in_session(
-                &client,
-                "root-session",
-                "pointer-session",
-                10.0,
-                20.0,
-                110.0,
-                220.0,
-                &mut input,
-                OperationDeadline::new(Duration::from_millis(500)),
-            ),
             async {
-                let mut commands = Vec::new();
-                for _ in 0..14 {
-                    let command = match write_rx.recv().await.unwrap() {
-                        CdpOutgoing::Text { payload, .. } => {
-                            serde_json::from_str::<Value>(&payload).unwrap()
-                        }
-                        CdpOutgoing::Close => panic!("unexpected transport close"),
-                    };
-                    dispatch_cdp_payload(
-                        json!({ "id": command["id"], "result": {} }),
-                        Arc::clone(&pending),
-                        events.clone(),
-                        Arc::clone(&event_log),
-                    );
-                    commands.push(command);
-                }
-                commands
+                state
+                    .begin_drag(&client, "root", [50., 50.], deadline)
+                    .await?;
+                state
+                    .move_to(&client, "root", [150., 150.], 4, 0, deadline)
+                    .await?;
+                state
+                    .mouse_event(
+                        &client,
+                        "root",
+                        json!({"type":"mouseReleased","button":"left"}),
+                        deadline,
+                    )
+                    .await
             },
+            collect_drag_test_commands(&client, &mut rx, 15)
         );
-
         result.unwrap();
-        assert_eq!(commands[0]["method"], "Input.setInterceptDrags");
-        assert_eq!(commands[0]["params"]["enabled"], false);
         let mouse = commands
             .iter()
-            .skip(1)
-            .map(|command| {
-                assert_eq!(command["method"], "Input.dispatchMouseEvent");
-                command["params"].clone()
-            })
+            .filter(|c| c["method"] == "Input.dispatchMouseEvent")
+            .map(|c| &c["params"])
             .collect::<Vec<_>>();
-        assert_eq!(mouse.len(), 13);
+        assert_eq!(mouse.len(), 7);
         assert_eq!(mouse[0]["type"], "mouseMoved");
-        assert_eq!(mouse[0]["x"], 10.0);
-        assert_eq!(mouse[0]["y"], 20.0);
         assert_eq!(mouse[1]["type"], "mousePressed");
-        assert_eq!(mouse[1]["buttons"], 1);
-        assert!(mouse[2..12]
-            .iter()
-            .all(|params| params["type"] == "mouseMoved" && params["buttons"] == 1));
-        assert_eq!(mouse[11]["x"], 110.0);
-        assert_eq!(mouse[11]["y"], 220.0);
-        assert_eq!(mouse[12]["type"], "mouseReleased");
-        assert_eq!(mouse[12]["buttons"], 0);
-        assert_eq!(mouse[12]["x"], 110.0);
-        assert_eq!(mouse[12]["y"], 220.0);
-        assert!(write_rx.try_recv().is_err());
+        for (event, v) in mouse[2..6].iter().zip([75., 100., 125., 150.]) {
+            assert_eq!(event["x"], v);
+            assert_eq!(event["y"], v);
+            assert_eq!(event["button"], "left");
+            assert_eq!(event["buttons"], 1);
+        }
+        assert_eq!(mouse[6]["type"], "mouseReleased");
+        assert_eq!(mouse[6]["buttons"], 0);
     }
 
     #[tokio::test]
     async fn physical_drag_target_move_timeout_still_releases_mouse() {
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
-        let pending = Arc::new(Mutex::new(HashMap::new()));
-        let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let (alive_tx, _) = watch::channel(true);
-        let client = CdpClient {
-            write_tx,
-            pending: Arc::clone(&pending),
-            outstanding: Arc::new(Mutex::new(HashMap::new())),
-            events: events.clone(),
-            event_log: Arc::clone(&event_log),
-            traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
-            runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
-            delivery: Arc::default(),
-            next_id: Arc::new(AtomicU64::new(1)),
-            sent_runtime_enable_count: AtomicU64::new(0),
-            sent_target_close_count: AtomicU64::new(0),
-            sent_context_dispose_count: AtomicU64::new(0),
-            sent_get_frame_tree_count: AtomicU64::new(0),
-            alive: Arc::new(AtomicBool::new(true)),
-            alive_tx,
-        };
-
-        let mut input = actions::InputState::default();
+        let (client, mut rx) = new_drag_test_client();
+        let mut state = actions::InputState::default();
+        let deadline = OperationDeadline::new(Duration::from_millis(50));
         let (result, commands) = tokio::join!(
-            dispatch_physical_drag_sequence_in_session(
-                &client,
-                "root-session",
-                "pointer-session",
-                10.0,
-                20.0,
-                110.0,
-                220.0,
-                &mut input,
-                OperationDeadline::new(Duration::from_millis(20)),
-            ),
             async {
-                let mut commands = Vec::new();
-                for index in 0..5 {
-                    let command = match write_rx.recv().await.unwrap() {
-                        CdpOutgoing::Text { payload, .. } => {
-                            serde_json::from_str::<Value>(&payload).unwrap()
-                        }
-                        CdpOutgoing::Close => panic!("unexpected transport close"),
-                    };
-                    if index != 3 {
-                        dispatch_cdp_payload(
-                            json!({ "id": command["id"], "result": {} }),
-                            Arc::clone(&pending),
-                            events.clone(),
-                            Arc::clone(&event_log),
-                        );
-                    }
-                    commands.push(command);
-                }
-                commands
+                state
+                    .begin_drag(&client, "root", [10., 20.], deadline)
+                    .await?;
+                state
+                    .move_to(&client, "root", [110., 220.], 1, 0, deadline)
+                    .await
             },
+            async {
+                let mut commands = collect_drag_test_commands(&client, &mut rx, 3).await;
+                let Some(CdpOutgoing::Text { payload, .. }) = rx.recv().await else {
+                    panic!("expected move")
+                };
+                commands.push(serde_json::from_str(&payload).unwrap());
+                commands.extend(collect_drag_test_commands(&client, &mut rx, 2).await);
+                commands
+            }
         );
-
         assert!(matches!(result, Err(RwError::Timeout(_))));
-        assert_eq!(commands[3]["method"], "Input.dispatchMouseEvent");
         assert_eq!(commands[3]["params"]["type"], "mouseMoved");
-        assert_eq!(commands[3]["params"]["buttons"], 1);
-        assert_eq!(commands[4]["method"], "Input.dispatchMouseEvent");
-        assert_eq!(commands[4]["params"]["type"], "mouseReleased");
-        assert_eq!(commands[4]["params"]["buttons"], 0);
-        assert_eq!(commands[4]["params"]["x"], 110.0);
-        assert_eq!(commands[4]["params"]["y"], 220.0);
-        assert!(write_rx.try_recv().is_err());
+        assert_eq!(commands[4]["params"]["enabled"], false);
+        assert_eq!(commands[5]["params"]["type"], "mouseReleased");
+        assert_eq!(commands[5]["params"]["x"], 110.);
+        assert_eq!(commands[5]["params"]["y"], 220.);
+        assert_eq!(state.buttons, 0);
     }
 
     #[test]
@@ -11394,7 +11110,7 @@ multiline-compatible = """4.5.6"""
         let (events, _) = broadcast::channel(4);
         let (alive_tx, _) = watch::channel(true);
         let browser = Arc::new(BrowserInner {
-            runtime: OwnedRuntime(None),
+            runtime: OwnedRuntime::Local(None),
             client: Arc::new(CdpClient {
                 write_tx,
                 pending: Arc::new(Mutex::new(HashMap::new())),
@@ -13555,6 +13271,65 @@ multiline-compatible = """4.5.6"""
         one.release();
         client.mark_closed();
         assert_eq!(first.await.unwrap()["answer"], 1);
+    }
+
+    #[tokio::test]
+    async fn deferred_routes_end_with_the_page_in_either_receipt_order() {
+        use delivery::Item;
+        for early in [false, true] {
+            let mut h = navigation_test_harness(2);
+            let router = Arc::new(interception::Router::default());
+            let port = h.page.browser.client.delivery.clone();
+            let key = port.object();
+            router.register(interception::Rule::all(key));
+            router.enroll(&h.page, None, Arc::default());
+            {
+                let mut log = h.event_log.lock().unwrap();
+                log.network.client = Arc::downgrade(&h.page.browser.client);
+                log.network
+                    .routers
+                    .insert(h.page.session_id.clone(), router);
+                log.network.live.bind(&port, &h.page.session_id, key);
+                log.network.live.set_mask(key, 1);
+            }
+            port.interest(key, true);
+            let start = goto_document_request("r");
+            let pause = json!({"sessionId":"page-session","method":"Fetch.requestPaused",
+                "params":{"networkId":"r","requestId":"f","request":start["params"]["request"]}});
+            for event in if early {
+                [pause, start]
+            } else {
+                [start, pause]
+            } {
+                h.user_frame(event);
+            }
+            let mut items = port.take().await;
+            if items.len() == 1 {
+                items.extend(
+                    tokio::time::timeout(Duration::from_secs(1), port.take())
+                        .await
+                        .unwrap(),
+                );
+            }
+            let [Item::Network { handle, .. }, Item::Route(_, call)] = &items[..] else {
+                panic!()
+            };
+            assert!(handle.same(&call.handle));
+            assert!(call.accept(true));
+            call.complete(false);
+            assert!(h.try_next_command_any().is_none());
+            h.user_frame(
+                json!({"method":"Target.detachedFromTarget","params":{"sessionId":"page-session"}}),
+            );
+            call.decide("continue", json!({}), Duration::ZERO).unwrap();
+            assert_eq!(
+                call.decide("abort", json!({}), Duration::ZERO)
+                    .unwrap_err()
+                    .to_string(),
+                "Route is already handled!"
+            );
+            assert!(h.try_next_command_any().is_none());
+        }
     }
 
     #[tokio::test]
@@ -30982,6 +30757,7 @@ struct DialogInterest {
 }
 
 struct CdpRuntimeState {
+    remote: Option<Box<remote::Session>>,
     #[cfg(feature = "python")]
     performance: Option<recording::performance::Performance>,
     users: UserSessions,
@@ -31042,6 +30818,7 @@ impl CdpRuntimeState {
         Self {
             #[cfg(feature = "python")]
             performance: None,
+            remote: None,
             users: UserSessions::default(),
             browser: Weak::new(),
             contexts: HashMap::from([(None, ContextState::default())]),
@@ -32354,6 +32131,11 @@ impl CdpEventLog {
             }
             "Target.detachedFromTarget" => {
                 if let Some(session) = event["params"]["sessionId"].as_str() {
+                    if let Some(owner) = self.documents.network_owner(session) {
+                        if let Some(router) = self.network.routers.get(&*owner.page) {
+                            router.detach(&owner.key);
+                        }
+                    }
                     if !self.documents.frame_session(session) {
                         self.network.close(seq, session);
                     }
@@ -32362,6 +32144,11 @@ impl CdpEventLog {
             }
             "Inspector.detached" => {
                 if let Some(session) = event["sessionId"].as_str() {
+                    if let Some(owner) = self.documents.network_owner(session) {
+                        if let Some(router) = self.network.routers.get(&*owner.page) {
+                            router.detach(&owner.key);
+                        }
+                    }
                     if !self.documents.frame_session(session) {
                         self.network.close(seq, session);
                     }
@@ -32531,6 +32318,10 @@ impl CdpEventLog {
                     }
                 }
             }
+        }
+        if matches!(method, Some("Fetch.requestPaused" | "Fetch.authRequired")) {
+            let owner = self.documents.network_owner(session).cloned();
+            self.network.intercept(seq + 1, owner, &event);
         }
         if is_frame_cache_invalidation_method(method) {
             self.newest_frame_cache_event_seq = Some(seq);
@@ -33080,303 +32871,6 @@ impl CdpClient {
         Self::from_websocket_stream(stream, false, None).await
     }
 
-    async fn from_websocket_stream<S>(
-        stream: tokio_tungstenite::WebSocketStream<S>,
-        detect_playwright_like_first_reply: bool,
-        close_reason: Option<(oneshot::Sender<String>, bool)>,
-    ) -> RwResult<Arc<Self>>
-    where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    {
-        let (mut write, mut read) = stream.split();
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<CdpOutgoing>();
-        let pending: CdpPendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let pending_reader = Arc::clone(&pending);
-        let outstanding: CdpOutstandingMap = Arc::new(Mutex::new(HashMap::new()));
-        let outstanding_writer = Arc::clone(&outstanding);
-        let outstanding_reader = Arc::clone(&outstanding);
-        let (events, _) = broadcast::channel(4096);
-        let events_reader = events.clone();
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let event_log_writer = Arc::clone(&event_log);
-        let event_log_reader = Arc::clone(&event_log);
-        let traffic_log = Arc::new(Mutex::new(CdpTrafficLog::new()));
-        let traffic_log_writer = Arc::clone(&traffic_log);
-        let traffic_log_reader = Arc::clone(&traffic_log);
-        let playwright_like_first_reply =
-            detect_playwright_like_first_reply.then(|| Arc::new(AtomicBool::new(true)));
-        let playwright_like_first_reply_reader = playwright_like_first_reply.clone();
-        let (serializer_release_tx, serializer_release_rx) = mpsc::unbounded_channel();
-        let runtime_state = Arc::new(Mutex::new(CdpRuntimeState::new(Some(
-            serializer_release_tx,
-        ))));
-        let runtime_state_reader = Arc::clone(&runtime_state);
-        let next_id = Arc::new(AtomicU64::new(1));
-        spawn_serializer_release_pump(serializer_release_rx, write_tx.clone(), next_id.clone());
-        let alive = Arc::new(AtomicBool::new(true));
-        let (alive_tx, _) = watch::channel(true);
-        let client = Arc::new(Self {
-            write_tx,
-            pending,
-            outstanding,
-            events,
-            event_log,
-            traffic_log,
-            runtime_state,
-            delivery: Arc::default(),
-            next_id,
-            sent_runtime_enable_count: AtomicU64::new(0),
-            sent_target_close_count: AtomicU64::new(0),
-            sent_context_dispose_count: AtomicU64::new(0),
-            sent_get_frame_tree_count: AtomicU64::new(0),
-            alive,
-            alive_tx,
-        });
-        let writer = Arc::downgrade(&client);
-        let reader = Arc::downgrade(&client);
-
-        tokio::spawn(async move {
-            while let Some(message) = write_rx.recv().await {
-                match message {
-                    CdpOutgoing::Text {
-                        payload,
-                        tracker,
-                        diagnostic_id,
-                    } => {
-                        let diagnostic = diagnostic_id
-                            .and_then(|id| outstanding_writer.lock().unwrap().get(&id).cloned());
-                        // The sender abandons a command whose deadline expired; skipping it here is
-                        // what makes "not written" a promise rather than a guess.
-                        if let Some(tracker) = &tracker {
-                            if !tracker.begin_write() {
-                                continue;
-                            }
-                        } else if let Some(diagnostic) = &diagnostic {
-                            let _ = diagnostic.write_state.begin_write();
-                        }
-                        let written = write.send(Message::Text(payload.into())).await.is_ok();
-                        if let Some(tracker) = tracker {
-                            tracker.finish(written);
-                        } else if let Some(diagnostic) = &diagnostic {
-                            diagnostic.write_state.finish(written);
-                        }
-                        if written {
-                            if let Some(diagnostic) = diagnostic {
-                                let retention_gate =
-                                    event_log_writer.lock().unwrap().retention_gate.clone();
-                                if let Some(_retention_guard) = retention_gate.lock_for_write() {
-                                    traffic_log_writer
-                                        .lock()
-                                        .unwrap()
-                                        .push(diagnostic.traffic_entry("sent"));
-                                };
-                            }
-                        }
-                        if !written {
-                            if let Some(client) = writer.upgrade() {
-                                client.mark_closed();
-                            }
-                            break;
-                        }
-                    }
-                    CdpOutgoing::Close => {
-                        let _ = write.send(Message::Close(None)).await;
-                        break;
-                    }
-                }
-            }
-        });
-
-        tokio::spawn(async move {
-            while let Some(next) = read.next().await {
-                let Ok(message) = next else {
-                    break;
-                };
-                if let Message::Close(frame) = message {
-                    if let Some((sender, allow_text)) = close_reason {
-                        let reason = frame
-                            .filter(|_| allow_text)
-                            .map(|frame| frame.reason.to_string())
-                            .unwrap_or_default();
-                        let _ = sender.send(reason);
-                    }
-                    break;
-                }
-                let Ok(text) = message.into_text() else {
-                    continue;
-                };
-                let Some(payload) = cdp_frame(text.as_bytes()) else {
-                    continue;
-                };
-
-                dispatch_cdp_payload_with_diagnostics(
-                    payload,
-                    Arc::clone(&pending_reader),
-                    Arc::clone(&outstanding_reader),
-                    events_reader.clone(),
-                    Arc::clone(&event_log_reader),
-                    Arc::clone(&traffic_log_reader),
-                    Arc::clone(&runtime_state_reader),
-                    playwright_like_first_reply_reader.as_deref(),
-                );
-            }
-            if let Some(client) = reader.upgrade() {
-                client.mark_closed();
-            }
-        });
-
-        Ok(client)
-    }
-
-    #[cfg(unix)]
-    async fn connect_pipe(
-        mut pipe_read: fs::File,
-        mut pipe_write: fs::File,
-    ) -> RwResult<Arc<Self>> {
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<CdpOutgoing>();
-        let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel::<Value>();
-        let pending: CdpPendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let pending_dispatcher = Arc::clone(&pending);
-        let outstanding: CdpOutstandingMap = Arc::new(Mutex::new(HashMap::new()));
-        let outstanding_writer = Arc::clone(&outstanding);
-        let outstanding_dispatcher = Arc::clone(&outstanding);
-        let (events, _) = broadcast::channel(4096);
-        let events_dispatcher = events.clone();
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let event_log_writer = Arc::clone(&event_log);
-        let event_log_dispatcher = Arc::clone(&event_log);
-        let traffic_log = Arc::new(Mutex::new(CdpTrafficLog::new()));
-        let traffic_log_writer = Arc::clone(&traffic_log);
-        let traffic_log_dispatcher = Arc::clone(&traffic_log);
-        let (serializer_release_tx, serializer_release_rx) = mpsc::unbounded_channel();
-        let runtime_state = Arc::new(Mutex::new(CdpRuntimeState::new(Some(
-            serializer_release_tx,
-        ))));
-        let runtime_state_dispatcher = Arc::clone(&runtime_state);
-        let next_id = Arc::new(AtomicU64::new(1));
-        spawn_serializer_release_pump(serializer_release_rx, write_tx.clone(), next_id.clone());
-        let alive = Arc::new(AtomicBool::new(true));
-        let (alive_tx, _) = watch::channel(true);
-        let client = Arc::new(Self {
-            write_tx,
-            pending,
-            outstanding,
-            events,
-            event_log,
-            traffic_log,
-            runtime_state,
-            delivery: Arc::default(),
-            next_id,
-            sent_runtime_enable_count: AtomicU64::new(0),
-            sent_target_close_count: AtomicU64::new(0),
-            sent_context_dispose_count: AtomicU64::new(0),
-            sent_get_frame_tree_count: AtomicU64::new(0),
-            alive,
-            alive_tx,
-        });
-        let writer = Arc::downgrade(&client);
-        let reader = Arc::downgrade(&client);
-
-        tokio::task::spawn_blocking(move || {
-            while let Some(message) = write_rx.blocking_recv() {
-                match message {
-                    CdpOutgoing::Text {
-                        payload,
-                        tracker,
-                        diagnostic_id,
-                    } => {
-                        let diagnostic = diagnostic_id
-                            .and_then(|id| outstanding_writer.lock().unwrap().get(&id).cloned());
-                        // The sender abandons a command whose deadline expired; skipping it here is
-                        // what makes "not written" a promise rather than a guess.
-                        if let Some(tracker) = &tracker {
-                            if !tracker.begin_write() {
-                                continue;
-                            }
-                        } else if let Some(diagnostic) = &diagnostic {
-                            let _ = diagnostic.write_state.begin_write();
-                        }
-                        let written = pipe_write.write_all(payload.as_bytes()).is_ok()
-                            && pipe_write.write_all(&[0]).is_ok();
-                        if let Some(tracker) = tracker {
-                            tracker.finish(written);
-                        } else if let Some(diagnostic) = &diagnostic {
-                            diagnostic.write_state.finish(written);
-                        }
-                        if written {
-                            if let Some(diagnostic) = diagnostic {
-                                let retention_gate =
-                                    event_log_writer.lock().unwrap().retention_gate.clone();
-                                if let Some(_retention_guard) = retention_gate.lock_for_write() {
-                                    traffic_log_writer
-                                        .lock()
-                                        .unwrap()
-                                        .push(diagnostic.traffic_entry("sent"));
-                                };
-                            }
-                        }
-                        if !written {
-                            if let Some(client) = writer.upgrade() {
-                                client.mark_closed();
-                            }
-                            break;
-                        }
-                    }
-                    CdpOutgoing::Close => break,
-                }
-            }
-        });
-
-        tokio::task::spawn_blocking(move || {
-            let mut buffer = Vec::new();
-            let mut chunk = [0_u8; 8192];
-            'read_loop: loop {
-                let bytes_read = match pipe_read.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(size) => size,
-                    Err(_) => break,
-                };
-                let mut remaining = &chunk[..bytes_read];
-                while let Some(index) = remaining.iter().position(|byte| *byte == 0) {
-                    buffer.extend_from_slice(&remaining[..index]);
-                    remaining = &remaining[index + 1..];
-                    if buffer.is_empty() {
-                        continue;
-                    }
-                    let payload = cdp_frame(&buffer);
-                    buffer.clear();
-                    let Some(payload) = payload else {
-                        continue;
-                    };
-                    if incoming_tx.send(payload).is_err() {
-                        break 'read_loop;
-                    }
-                }
-                buffer.extend_from_slice(remaining);
-            }
-        });
-
-        tokio::spawn(async move {
-            while let Some(payload) = incoming_rx.recv().await {
-                dispatch_cdp_payload_with_diagnostics(
-                    payload,
-                    Arc::clone(&pending_dispatcher),
-                    Arc::clone(&outstanding_dispatcher),
-                    events_dispatcher.clone(),
-                    Arc::clone(&event_log_dispatcher),
-                    Arc::clone(&traffic_log_dispatcher),
-                    Arc::clone(&runtime_state_dispatcher),
-                    None,
-                );
-            }
-            if let Some(client) = reader.upgrade() {
-                client.mark_closed();
-            }
-        });
-
-        Ok(client)
-    }
-
     fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
     }
@@ -33482,7 +32976,7 @@ impl CdpClient {
         for signal in wake {
             signal.notify_waiters();
         }
-        {
+        let managed = {
             let mut state = lock_unpoisoned(&self.runtime_state);
             state.attached_target_tx = None;
             state.held.clear();
@@ -33496,7 +32990,8 @@ impl CdpClient {
             {
                 state.performance = None;
             }
-        }
+            state.remote.is_some()
+        };
         let pending_commands = {
             let mut pending = lock_unpoisoned(&self.pending);
             pending.drain().collect::<Vec<_>>()
@@ -33519,6 +33014,9 @@ impl CdpClient {
                 command.disconnected();
             }
             let _ = sender.send(Err(RwError::Disconnected));
+        }
+        if managed {
+            self.delivery.end_remaining();
         }
         self.delivery.finish();
         self.alive_tx.send_replace(false);
@@ -34225,11 +33723,14 @@ impl AttachedPageRegistry {
     }
 }
 
-struct OwnedRuntime(Option<tokio::runtime::Runtime>);
+enum OwnedRuntime {
+    Local(Option<tokio::runtime::Runtime>),
+    Shared(&'static tokio::runtime::Runtime),
+}
 
 impl OwnedRuntime {
     fn new(runtime: tokio::runtime::Runtime) -> Self {
-        Self(Some(runtime))
+        Self::Local(Some(runtime))
     }
 }
 
@@ -34237,13 +33738,17 @@ impl Deref for OwnedRuntime {
     type Target = tokio::runtime::Runtime;
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_ref().expect("browser runtime is available")
+        match self {
+            Self::Local(rt) => rt.as_ref().expect("browser runtime is available"),
+            Self::Shared(rt) => rt,
+        }
     }
 }
 
 impl Drop for OwnedRuntime {
     fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
+        if let Self::Local(slot) = self {
+            let Some(runtime) = slot.take() else { return };
             // A system resolver or file read can outlive its cancelled request.
             runtime.shutdown_background();
         }
@@ -34333,6 +33838,9 @@ impl BrowserInner {
     }
 
     fn ensure_open(&self) -> RwResult<()> {
+        if matches!(&self.runtime, OwnedRuntime::Shared(_)) && !self.client.is_connected() {
+            return Err(RwError::TargetClosed(TargetClosedKind::Browser));
+        }
         if self.lifecycle.is_closing_or_closed() {
             return Err(RwError::Closed);
         }
@@ -34360,7 +33868,12 @@ impl BrowserInner {
             .delivery
             .before_call()
             .map_err(RwError::Listener)?;
-        self.block_internal(self.ordered(future))
+        let result = self.block_internal(self.ordered(future));
+        if matches!(&self.runtime, OwnedRuntime::Shared(_)) {
+            result.map_err(remote::closed_error)
+        } else {
+            result
+        }
     }
 
     fn block_internal<T, Fut>(&self, future: Fut) -> RwResult<T>
@@ -34829,16 +34342,23 @@ async fn create_browser_context_inner(
                     RwError::Message("CDP did not return a browserContextId".to_string())
                 })?
                 .to_string();
-            browser
-                .state()
-                .contexts
-                .insert(Some(context_id.clone()), ContextState::new(options));
-            Ok(Arc::new(ContextInner {
+            {
+                let mut state = browser.state();
+                if !browser.client.is_connected() {
+                    return Err(RwError::Disconnected);
+                }
+                state
+                    .contexts
+                    .insert(Some(context_id.clone()), ContextState::new(options));
+            }
+            let context = Arc::new(ContextInner {
                 browser,
                 context_id: Some(context_id),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 dispose_on_drop: AtomicBool::new(true),
-            }))
+            });
+            context.browser.pace().await?;
+            Ok(context)
         },
     )
     .await
@@ -35427,8 +34947,8 @@ impl PageInner {
             Err(_) => false,
         };
         if !sessions_cleared {
-            if let Some(runtime) = self.browser.runtime.0.as_ref() {
-                runtime.spawn(async move {
+            if !matches!(&self.browser.runtime, OwnedRuntime::Local(None)) {
+                self.browser.runtime.spawn(async move {
                     enabled_sessions.lock().await.clear();
                 });
             }
@@ -37708,6 +37228,11 @@ impl PyNetworkHandle {
         self.0.previous_handle().map(Self)
     }
 
+    #[pyo3(signature = (revision=None))]
+    fn redirected_to(&self, revision: Option<u64>) -> Option<Self> {
+        self.0.next_handle(revision.unwrap_or(u64::MAX)).map(Self)
+    }
+
     fn recording_body(&self) -> bool {
         self.0.capture().is_some()
     }
@@ -37743,18 +37268,6 @@ impl PyNetworkHandle {
     #[pyo3(signature = (revision=None))]
     fn timing(&self, revision: Option<u64>) -> String {
         self.0.timing(revision.unwrap_or(u64::MAX)).to_string()
-    }
-}
-
-#[cfg(feature = "python")]
-#[pyclass(name = "_RoutePin")]
-struct PyRoutePin(Arc<OnceLock<NetworkHandle>>);
-
-#[cfg(feature = "python")]
-#[pymethods]
-impl PyRoutePin {
-    fn handle(&self) -> Option<PyNetworkHandle> {
-        self.0.get().cloned().map(PyNetworkHandle)
     }
 }
 
@@ -38153,22 +37666,6 @@ impl PageEventStreamState {
 }
 
 #[cfg(feature = "python")]
-#[pyclass(name = "_RouteEventWaiter")]
-struct PyRouteEventWaiter {
-    browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
-    session_id: String,
-}
-
-#[cfg(feature = "python")]
-#[pyclass(name = "_AuthEventWaiter")]
-struct PyAuthEventWaiter {
-    browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
-    session_id: String,
-}
-
-#[cfg(feature = "python")]
 #[pyclass(name = "_DialogEventWaiter")]
 struct PyDialogEventWaiter {
     browser: Arc<BrowserInner>,
@@ -38295,10 +37792,14 @@ impl PyBrowser {
 
     fn on_disconnect(&self, callback: Py<PyAny>) {
         let mut alive = self.inner.client.alive_tx.subscribe();
+        let calls = self.inner.client.delivery.managed_calls.get().cloned();
         self.inner.runtime.spawn(async move {
             let connected = *alive.borrow_and_update();
             if connected && alive.changed().await.is_err() {
                 return;
+            }
+            if let Some(calls) = calls {
+                calls.closed().await;
             }
             tokio::task::spawn_blocking(move || {
                 let Some(_activity) = PythonSettlementActivity::begin() else {
@@ -38391,8 +37892,16 @@ impl PyBrowser {
     fn close_async(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let browser = Arc::clone(&self.inner);
         let runtime = browser.runtime.handle().clone();
-        let client = delivery::async_client(&self.inner.client)?;
-        let cleanup = runtime.spawn(close_browser_async(browser));
+        // Closing cannot wait for its own delivery.
+        let calls = browser.client.delivery.managed_calls.get().cloned();
+        let client = delivery::async_client(&self.inner.client)?.filter(|_| calls.is_none());
+        let cleanup = runtime.spawn(async move {
+            close_browser_async(browser).await?;
+            if let Some(calls) = calls {
+                calls.closed().await;
+            }
+            Ok::<(), RwError>(())
+        });
         python_future_on(
             py,
             client,
@@ -38591,6 +38100,10 @@ impl PyBrowserContext {
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyBrowserContext {
+    fn route_registry(&self) -> PyResult<interception::Registry> {
+        interception::registry(&self.inner.browser, &self.inner.context_id, None)
+    }
+
     fn network_key(&self) -> PyResult<u64> {
         let browser = &self.inner.browser;
         let state = browser.state();
@@ -38945,6 +38458,9 @@ impl PyCdpSession {
         params_json: Option<&str>,
         timeout_ms: Option<f64>,
     ) -> PyResult<String> {
+        if method.starts_with("Rustwright.") {
+            return Err(PyValueError::new_err("Reserved remote control method"));
+        }
         let deadline = UserSession::deadline(timeout_ms.unwrap_or_default());
         let params = serde_json::from_str(params_json.unwrap_or("{}"))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -39066,7 +38582,7 @@ impl PyCdpEventWaiter {
         let method = self.method.clone();
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let (result, receiver) = py.detach(move || {
-            let result = browser.block_on_raw(wait_for_cdp_event(
+            let result = browser.block_on_event(wait_for_cdp_event(
                 &mut receiver,
                 session_id.as_deref(),
                 &method,
@@ -39309,175 +38825,6 @@ impl OperationDeadline {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-struct ActionabilityState {
-    count: usize,
-    strict_violation: bool,
-    attached: bool,
-    visible: bool,
-    enabled: bool,
-    stable: bool,
-    receives_events: bool,
-    point_x: Option<f64>,
-    point_y: Option<f64>,
-    rect_x: Option<f64>,
-    rect_y: Option<f64>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-struct ActionabilityPoint {
-    x: f64,
-    y: f64,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-struct ActionabilityRect {
-    x: f64,
-    y: f64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct HitTestedLocatorPoint {
-    point: ActionabilityPoint,
-    rect: ActionabilityRect,
-}
-
-fn actionability_probe_body(
-    strict: bool,
-    position_x: Option<f64>,
-    position_y: Option<f64>,
-) -> String {
-    let strict = if strict { "true" } else { "false" };
-    let position_x = position_x.map_or_else(|| "null".to_owned(), |value| value.to_string());
-    let position_y = position_y.map_or_else(|| "null".to_owned(), |value| value.to_string());
-    format!(
-        r#"
-const strict = {strict};
-const positionX = {position_x};
-const positionY = {position_y};
-if (strict && matches.length > 1) {{
-  return {{
-    count: matches.length,
-    strict_violation: true,
-    attached: false,
-    visible: false,
-    enabled: false,
-    stable: false,
-    receives_events: false,
-  }};
-}}
-const ownerDocument = el ? (el.ownerDocument || document) : document;
-const ownerWindow = ownerDocument.defaultView || window;
-const deepElementFromPoint = (x, y) => {{
-  let hit = ownerDocument.elementFromPoint(x, y);
-  while (hit) {{
-    const nested = shadow(hit)?.elementFromPoint(x, y);
-    if (!nested || nested === hit) break;
-    hit = nested;
-  }}
-  return hit;
-}};
-const targetContains = node => {{
-  let current = node;
-  while (current) {{
-    if (current === el) return true;
-    current = slotOf(current) ?? parentOf(current);
-  }}
-  return false;
-}};
-const snapshot = () => {{
-  const attached = !!el && el.isConnected;
-  const rect = attached ? el.getBoundingClientRect() : null;
-  const shown = visible(el, rect);
-  const enabled = attached && !disabledState(el);
-  const point = shown ? {{
-    x: Math.min(
-      Math.max(rect.left + (positionX === null ? rect.width / 2 : positionX), 0),
-      Math.max(ownerWindow.innerWidth - 1, 0)
-    ),
-    y: Math.min(
-      Math.max(rect.top + (positionY === null ? rect.height / 2 : positionY), 0),
-      Math.max(ownerWindow.innerHeight - 1, 0)
-    ),
-  }} : null;
-  const hit = point ? deepElementFromPoint(point.x, point.y) : null;
-  return {{
-    count: matches.length,
-    strict_violation: false,
-    attached,
-    visible: shown,
-    enabled,
-    stable: false,
-    receives_events: !!(shown && hit && targetContains(hit)),
-    point_x: point ? point.x : null,
-    point_y: point ? point.y : null,
-    rect_x: rect ? Number(rect.left) : null,
-    rect_y: rect ? Number(rect.top) : null,
-    rect: rect ? {{
-      x: Number(rect.left),
-      y: Number(rect.top),
-      width: Number(rect.width),
-      height: Number(rect.height),
-    }} : null,
-  }};
-}};
-if (el && el.isConnected) {{
-  el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
-}}
-const first = snapshot();
-if (!first.attached) return first;
-return new Promise(resolve => {{
-  let settled = false;
-  const settle = () => {{
-    if (settled) return;
-    settled = true;
-    resetObservation();
-    const second = snapshot();
-    const left = first.rect;
-    const right = second.rect;
-    second.stable = !!left && !!right && ['x', 'y', 'width', 'height'].every(
-      key => Math.abs(Number(left[key] || 0) - Number(right[key] || 0)) <= 0.5
-    );
-    resolve(second);
-  }};
-  // Two animation frames detect motion between samples on a live page and win this race
-  // in ~one frame there. But Chromium pauses requestAnimationFrame on hidden/occluded
-  // pages, which would otherwise hang this probe until the operation deadline; a timer
-  // still fires there (throttled at worst), so it bounds the wait and lets a static
-  // element on a background page be judged stable instead of stalling actionability.
-  ownerWindow.requestAnimationFrame(() => ownerWindow.requestAnimationFrame(settle));
-  ownerWindow.setTimeout(settle, 300);
-}});
-"#
-    )
-}
-
-fn terminal_actionability_error(
-    state: Option<&ActionabilityState>,
-    timeout: Duration,
-    requires_enabled: bool,
-) -> RwError {
-    let Some(state) = state else {
-        return RwError::Timeout(duration_millis_u64(timeout));
-    };
-    if !state.attached {
-        return ActionabilityError::Detached.into();
-    }
-    if !state.visible {
-        return ActionabilityError::NotVisible.into();
-    }
-    if requires_enabled && !state.enabled {
-        return ActionabilityError::Disabled.into();
-    }
-    if !state.stable {
-        return ActionabilityError::NotStable.into();
-    }
-    if !state.receives_events {
-        return ActionabilityError::NotReceivingEvents.into();
-    }
-    RwError::Timeout(duration_millis_u64(timeout))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_mouse_click_sequence_in_session(
     client: &CdpClient,
@@ -39492,6 +38839,7 @@ async fn dispatch_mouse_click_sequence_in_session(
     click_count: i64,
     delay_ms: f64,
     initial_buttons: i64,
+    move_button: &str,
     modifiers: i64,
     deadline: OperationDeadline,
     mut queued: Option<oneshot::Sender<()>>,
@@ -39501,7 +38849,15 @@ async fn dispatch_mouse_click_sequence_in_session(
         let fraction = index as f64 / steps as f64;
         let x = start_x + (target_x - start_x) * fraction;
         let y = start_y + (target_y - start_y) * fraction;
-        mouse_event_payload("mouseMoved", x, y, "none", initial_buttons, 0, modifiers)
+        mouse_event_payload(
+            "mouseMoved",
+            x,
+            y,
+            move_button,
+            initial_buttons,
+            0,
+            modifiers,
+        )
     };
     let press_payload = |count: i64| {
         mouse_event_payload(
@@ -39696,187 +39052,6 @@ fn committed_click_dispatch_result(
     }
 }
 
-struct ResolvedLocatorPoint {
-    resolution: LocatorSessionResolution,
-    index: usize,
-    x: f64,
-    y: f64,
-}
-
-async fn resolve_locator_point(
-    page: Arc<PageInner>,
-    locator_json: &str,
-    index: usize,
-    position_x: Option<f64>,
-    position_y: Option<f64>,
-    hit_tested: Option<HitTestedLocatorPoint>,
-    strict: bool,
-    action: &str,
-    deadline: OperationDeadline,
-) -> RwResult<ResolvedLocatorPoint> {
-    let body = if strict {
-        "return matches.length > 1 ? matches.length : el;"
-    } else {
-        "return el;"
-    };
-    let (resolution, remote) =
-        run_evaluation(&page, EvaluationKind::EngineRead, deadline, || async {
-            let resolution =
-                resolve_locator_action_session(Arc::clone(&page), locator_json, deadline).await?;
-            let expression = resolution.node_script(index, body);
-            let remote =
-                evaluate_handle_locator_resolution(&page, &resolution, expression, None, deadline)
-                    .await?;
-            Ok((resolution, remote))
-        })
-        .await?;
-    if let Some(count) = remote["value"].as_u64().filter(|&n| n > 1) {
-        return Err(RwError::AmbiguousLocator {
-            count,
-            action: action.into(),
-        });
-    }
-    let object_id = remote
-        .get("objectId")
-        .and_then(Value::as_str)
-        .ok_or(RwError::LocatorMissing)?
-        .to_string();
-    // The release goes out directly after the measurement, without a wait for the
-    // answer. The renderer runs the commands of one session in order. So the
-    // measurement still finds the object, and the release adds no round trip.
-    let client = &page.browser.client;
-    let remaining = deadline.remaining()?;
-    let box_model = client.enqueue(
-        "DOM.getBoxModel",
-        json!({ "objectId": object_id }),
-        Some(&resolution.session_id),
-        remaining,
-    )?;
-    let release = client
-        .enqueue(
-            "Runtime.releaseObject",
-            json!({ "objectId": object_id }),
-            Some(&resolution.session_id),
-            remaining.min(Duration::from_secs(1)),
-        )
-        .ok();
-    // Both waits start now, so the cleanup cannot add time after a late measurement.
-    let (box_model, _) = tokio::join!(box_model.wait(), async {
-        if let Some(release) = release {
-            let _ = release.wait().await;
-        }
-    });
-    let box_model = box_model?;
-    // The quad already includes every local frame within this target.
-    let quad = box_model
-        .pointer("/model/border")
-        .and_then(Value::as_array)
-        .filter(|quad| quad.len() >= 8)
-        .ok_or_else(|| RwError::Message("locator element has no layout box".to_string()))?;
-    let xs = [0, 2, 4, 6]
-        .into_iter()
-        .map(|index| quad[index].as_f64())
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| RwError::Message("locator element has an invalid layout box".to_string()))?;
-    let ys = [1, 3, 5, 7]
-        .into_iter()
-        .map(|index| quad[index].as_f64())
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| RwError::Message("locator element has an invalid layout box".to_string()))?;
-    let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let (x, y) = hit_tested.map_or_else(
-        || {
-            (
-                position_x.map_or((min_x + max_x) / 2.0, |offset| min_x + offset),
-                position_y.map_or((min_y + max_y) / 2.0, |offset| min_y + offset),
-            )
-        },
-        |hit_tested| translate_hit_tested_point(min_x, min_y, hit_tested),
-    );
-    let layout = resolution.owner_layout(&page, false, deadline).await?;
-    Ok(ResolvedLocatorPoint {
-        resolution,
-        index,
-        x: x + layout.page_x,
-        y: y + layout.page_y,
-    })
-}
-
-fn translate_hit_tested_point(
-    target_min_x: f64,
-    target_min_y: f64,
-    hit_tested: HitTestedLocatorPoint,
-) -> (f64, f64) {
-    // The probe runs in the element's owner frame. DOM.getBoxModel uses the
-    // owning CDP target's coordinates, which include the frame-owner offset
-    // for an in-process iframe but remain frame-local for an OOPIF. Applying
-    // the box-vs-client-rect delta preserves the exact point that passed hit
-    // testing in both cases instead of recomputing another point.
-    (
-        hit_tested.point.x + (target_min_x - hit_tested.rect.x),
-        hit_tested.point.y + (target_min_y - hit_tested.rect.y),
-    )
-}
-
-async fn evaluate_resolved_locator_body(
-    kind: EvaluationKind,
-    page: &Arc<PageInner>,
-    resolved: &ResolvedLocatorPoint,
-    body: &str,
-    deadline: OperationDeadline,
-) -> RwResult<Value> {
-    let expression = resolved.resolution.utility_script(resolved.index, body);
-    let json = evaluate_locator_resolution(
-        kind,
-        page,
-        &resolved.resolution,
-        expression,
-        deadline,
-        Duration::ZERO,
-    )
-    .await
-    .map_err(|error| {
-        if kind == EvaluationKind::EngineRead && kind.can_retry(&error) {
-            RwError::ExecutionContextDestroyed
-        } else {
-            error
-        }
-    })?;
-    Ok(serde_json::from_str(&json)?)
-}
-
-async fn evaluate_actionability_probe(
-    page: &Arc<PageInner>,
-    locator_json: &str,
-    index: usize,
-    position_x: Option<f64>,
-    position_y: Option<f64>,
-    strict: bool,
-    deadline: OperationDeadline,
-) -> RwResult<ActionabilityState> {
-    let resolution =
-        resolve_locator_action_session(Arc::clone(page), locator_json, deadline).await?;
-    let expression = resolution.script(
-        index,
-        &actionability_probe_body(strict, position_x, position_y),
-    );
-    let value = evaluate_locator_resolution(
-        EvaluationKind::EngineRead,
-        page,
-        &resolution,
-        expression,
-        deadline,
-        Duration::ZERO,
-    )
-    .await?;
-    let value = serde_json::from_str::<Value>(&value)?;
-    let state = value.get("entries").cloned().unwrap_or(value);
-    Ok(serde_json::from_value(state)?)
-}
-
 /// The resolution of an action target failed before the action's own code ran,
 /// so the action may resolve its target again.
 ///
@@ -39918,140 +39093,6 @@ fn is_transient_actionability_target_error(error: &RwError) -> bool {
     .any(|fragment| message.contains(fragment))
 }
 
-async fn wait_for_actionable_locator_point(
-    page: Arc<PageInner>,
-    locator_json: &str,
-    index: usize,
-    position_x: Option<f64>,
-    position_y: Option<f64>,
-    timeout: Duration,
-    strict: bool,
-    deadline: OperationDeadline,
-    source: bool,
-) -> RwResult<ResolvedLocatorPoint> {
-    let mut last_state = None;
-    let mut losses = 0;
-    let requires_enabled = true;
-
-    loop {
-        if tokio::time::Instant::now() >= deadline.at {
-            return Err(terminal_actionability_error(
-                last_state.as_ref(),
-                timeout,
-                requires_enabled,
-            ));
-        }
-
-        if source {
-            let lookup = last_state.is_none().then_some((locator_json, strict));
-            checkpoint::before_action(&page, deadline, &mut call_log::CallLog::default(), lookup)
-                .await?;
-        }
-        let state = match evaluate_actionability_probe(
-            &page,
-            locator_json,
-            index,
-            position_x,
-            position_y,
-            strict,
-            deadline,
-        )
-        .await
-        {
-            Ok(state) => state,
-            Err(RwError::Timeout(_)) if last_state.is_some() => {
-                return Err(terminal_actionability_error(
-                    last_state.as_ref(),
-                    timeout,
-                    requires_enabled,
-                ));
-            }
-            Err(error)
-                if losses < ACTION_RESOLUTION_RETRY_LIMIT && is_transient_probe_error(&error) =>
-            {
-                losses += 1;
-                rearm_locator_action_resolution(&page, deadline).await?;
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-
-        if state.strict_violation {
-            return Err(RwError::AmbiguousLocator {
-                count: state.count as u64,
-                action: "drag".into(),
-            });
-        }
-
-        let hit_tested = match (state.point_x, state.point_y, state.rect_x, state.rect_y) {
-            (Some(point_x), Some(point_y), Some(rect_x), Some(rect_y)) => {
-                Some(HitTestedLocatorPoint {
-                    point: ActionabilityPoint {
-                        x: point_x,
-                        y: point_y,
-                    },
-                    rect: ActionabilityRect {
-                        x: rect_x,
-                        y: rect_y,
-                    },
-                })
-            }
-            _ => None,
-        };
-        let actionable = state.attached
-            && state.visible
-            && (!requires_enabled || state.enabled)
-            && state.stable
-            && state.receives_events
-            && hit_tested.is_some();
-        last_state = Some(state);
-        if !actionable {
-            losses = 0;
-        }
-        if actionable {
-            match resolve_locator_point(
-                Arc::clone(&page),
-                locator_json,
-                index,
-                position_x,
-                position_y,
-                hit_tested,
-                strict,
-                "drag",
-                deadline,
-            )
-            .await
-            {
-                Ok(resolved) => return Ok(resolved),
-                Err(error) if is_transient_actionability_target_error(&error) => {
-                    if is_transient_probe_error(&error) {
-                        if losses >= ACTION_RESOLUTION_RETRY_LIMIT {
-                            return Err(error);
-                        }
-                        losses += 1;
-                    }
-                    if let Some(state) = last_state.as_mut() {
-                        state.attached = false;
-                    }
-                }
-                Err(error) => return Err(error),
-            };
-        }
-
-        let remaining = match deadline.remaining() {
-            Ok(remaining) => remaining,
-            Err(_) => {
-                return Err(terminal_actionability_error(
-                    last_state.as_ref(),
-                    timeout,
-                    requires_enabled,
-                ));
-            }
-        };
-        tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
-    }
-}
-
 async fn page_drag_and_drop_actionable_async(
     page: Arc<PageInner>,
     start_selector: &str,
@@ -40059,68 +39100,15 @@ async fn page_drag_and_drop_actionable_async(
     timeout: Duration,
     cancel: Option<CancelToken>,
 ) -> RwResult<()> {
-    let start_locator_json = compile_selector(start_selector, None)?;
-    let end_locator_json = compile_selector(end_selector, None)?;
-    let deadline = OperationDeadline::new(timeout);
-    let (start, end) = cancelable(cancel.clone(), async {
-        let start = wait_for_actionable_locator_point(
-            Arc::clone(&page),
-            start_locator_json.wire(true),
-            0,
-            None,
-            None,
-            timeout,
-            true,
-            deadline,
-            true,
-        )
-        .await
-        .map_err(|e| named_strict_error(e, start_selector))?;
-        let end = wait_for_actionable_locator_point(
-            Arc::clone(&page),
-            end_locator_json.wire(true),
-            0,
-            None,
-            None,
-            timeout,
-            true,
-            deadline,
-            false,
-        )
-        .await
-        .map_err(|e| named_strict_error(e, end_selector))?;
-        if start.resolution.session_id != end.resolution.session_id {
-            return Err(RwError::Message(
-                "drag source and target must belong to the same CDP target".to_string(),
-            ));
-        }
-        Ok((start, end))
-    })
-    .await?;
-
-    let mut input = cancelable(cancel.clone(), page.lock_input(deadline)).await?;
-    input.reconcile(&page, deadline).await?;
-    // Both endpoints and the physical input sequence share one deadline.
-    // Cancellation is too late once this owned mouse phase commits: the helper
-    // disables drag interception and releases the button on every exit.
-    dispatch_committed_physical_action(cancel.as_ref(), async {
-        let mut events = page.browser.client.subscribe();
-        start.resolution.check(&page)?;
-        end.resolution.check(&page)?;
-        dispatch_physical_drag_sequence_in_session(
-            &page.browser.client,
-            &page.session_id,
-            &page.session_id,
-            start.x,
-            start.y,
-            end.x,
-            end.y,
-            &mut input,
-            deadline,
-        )
-        .await?;
-        settle_after_pointer_action(&page, &page.session_id, &mut events, deadline).await
-    })
+    input::drag::run(
+        page,
+        compile_selector(start_selector, None)?,
+        compile_selector(end_selector, None)?,
+        true,
+        json!({}),
+        timeout,
+        cancel,
+    )
     .await
 }
 
@@ -40132,7 +39120,7 @@ async fn wait_for_drag_intercepted(
     loop {
         match tokio::time::timeout(deadline.remaining()?, events.recv()).await {
             Ok(Ok(event)) => {
-                if event.get("method").and_then(Value::as_str) == Some("Input.dragIntercepted") {
+                if event["method"] == "Input.dragIntercepted" && event["sessionId"] == session_id {
                     return event.pointer("/params/data").cloned().ok_or_else(|| {
                         RwError::Message("drag interception did not include data".to_string())
                     });
@@ -40152,183 +39140,6 @@ async fn wait_for_drag_intercepted(
             }
             Err(_) => return Err(RwError::Timeout(deadline.timeout.as_millis() as u64)),
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DragOutcome {
-    InterceptedDrop,
-    NoInterceptedDrop,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_drag_with_cleanup<Start, Complete, Completion>(
-    client: &CdpClient,
-    interception_session_id: &str,
-    pointer_session_id: &str,
-    release_x: f64,
-    release_y: f64,
-    release_buttons: i64,
-    modifiers: i64,
-    start: Start,
-    complete: Complete,
-) -> RwResult<()>
-where
-    Start: Future<Output = RwResult<Option<Value>>>,
-    Complete: FnOnce(Option<Value>) -> Completion,
-    Completion: Future<Output = RwResult<DragOutcome>>,
-{
-    const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
-
-    let start_result = start.await;
-    let _ = client
-        .send(
-            "Input.setInterceptDrags",
-            json!({ "enabled": false }),
-            Some(interception_session_id),
-            CLEANUP_TIMEOUT,
-        )
-        .await;
-    let result = match start_result {
-        Ok(drag_data) => complete(drag_data).await,
-        Err(error) => Err(error),
-    };
-    let release_mouse = !matches!(result, Ok(DragOutcome::InterceptedDrop));
-    if release_mouse {
-        if let Err(error) = client
-            .send(
-                "Input.dispatchMouseEvent",
-                mouse_event_payload(
-                    "mouseReleased",
-                    release_x,
-                    release_y,
-                    "left",
-                    release_buttons,
-                    1,
-                    modifiers,
-                ),
-                Some(pointer_session_id),
-                CLEANUP_TIMEOUT,
-            )
-            .await
-        {
-            eprintln!(
-                "rustwright: mouse release cleanup received no confirmation after committed drag: {error}"
-            );
-        }
-    }
-    result.map(|_| ())
-}
-
-const PHYSICAL_DRAG_STEPS: u32 = 10;
-
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_physical_drag_sequence_in_session(
-    client: &CdpClient,
-    interception_session_id: &str,
-    pointer_session_id: &str,
-    start_x: f64,
-    start_y: f64,
-    target_x: f64,
-    target_y: f64,
-    input: &mut actions::InputState,
-    deadline: OperationDeadline,
-) -> RwResult<()> {
-    let modifiers = input.modifiers;
-    let release_buttons = input.buttons & !1;
-    let drag = async {
-        input
-            .begin_drag(client, pointer_session_id, [start_x, start_y], deadline)
-            .await?;
-        input
-            .move_to(
-                client,
-                pointer_session_id,
-                [target_x, target_y],
-                PHYSICAL_DRAG_STEPS,
-                modifiers,
-                deadline,
-            )
-            .await?;
-        Ok(DragOutcome::NoInterceptedDrop)
-    };
-    let result = run_drag_with_cleanup(
-        client,
-        interception_session_id,
-        pointer_session_id,
-        target_x,
-        target_y,
-        release_buttons,
-        modifiers,
-        async { Ok(None) },
-        |_| drag,
-    )
-    .await;
-    input.finish_drag(target_x, target_y);
-    result
-}
-
-async fn pointer_action_ordering_barrier(
-    client: &CdpClient,
-    session_id: &str,
-    events: &mut broadcast::Receiver<Value>,
-    deadline: OperationDeadline,
-) -> RwResult<()> {
-    let barrier = client.send(
-        "Runtime.evaluate",
-        json!({
-            "expression": "void 0",
-            "awaitPromise": true,
-            "returnByValue": true,
-            "userGesture": true,
-        }),
-        Some(session_id),
-        deadline.remaining()?,
-    );
-    tokio::pin!(barrier);
-    loop {
-        tokio::select! {
-            biased;
-            event = events.recv() => match event {
-                Ok(event) => {
-                    if event.get("method").and_then(Value::as_str) == Some("Target.detachedFromTarget")
-                        && event.pointer("/params/sessionId").and_then(Value::as_str) == Some(session_id)
-                    {
-                        return Ok(());
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(RwError::Message("CDP event stream closed".to_string()));
-                }
-            },
-            result = &mut barrier => return result.map(|_| ()),
-        }
-    }
-}
-
-async fn settle_after_pointer_action(
-    page: &Arc<PageInner>,
-    session_id: &str,
-    events: &mut broadcast::Receiver<Value>,
-    deadline: OperationDeadline,
-) -> RwResult<()> {
-    match pointer_action_ordering_barrier(&page.browser.client, session_id, events, deadline).await
-    {
-        Ok(()) => Ok(()),
-        Err(error)
-            if session_id == page.session_id
-                && (is_locator_wait_context_loss(&error) || is_page_not_attached_error(&error)) =>
-        {
-            wait_for_document_state(page, None, LoadState::DomContentLoaded, deadline).await
-        }
-        // An OOPIF can replace its target session synchronously from the click
-        // handler. Context loss proves the input reached that renderer; the page
-        // frame-session listener owns the remap and subsequent locator actions.
-        Err(error) if session_id != page.session_id && is_locator_wait_context_loss(&error) => {
-            Ok(())
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -40800,6 +39611,7 @@ enum EvaluationKind {
     User,
     EngineRead,
     EngineWrite,
+    Dispatch,
 }
 
 impl EvaluationKind {
@@ -41175,7 +39987,8 @@ async fn evaluate_in_world(
         .iter()
         .any(|h| h["objectId"].is_string() && h["subtype"] != "node");
     // A wait predicate is caller code, even though the polling operation is a read.
-    let user_code = request.kind == EvaluationKind::User || request.polling.is_some();
+    let dispatch = request.kind == EvaluationKind::Dispatch;
+    let user_code = dispatch || request.kind == EvaluationKind::User || request.polling.is_some();
     let user_lookup = single && (user_code || page_argument);
     let mut probe = user_lookup && request.probe;
     let mut losses = 0;
@@ -41235,7 +40048,9 @@ async fn evaluate_in_world(
             }
             None => false,
         };
-        let paired = user_lookup && !isolated;
+        // A selector can schedule a microtask that changes the node or its handlers.
+        // Dispatch in the same call as the final lookup.
+        let paired = user_lookup && !isolated && !dispatch;
         probe &= paired;
         let unresolved = resolution.as_ref().is_some_and(|r| r.chain.missing);
         if unresolved && single {
@@ -45966,6 +44781,14 @@ impl PyPage {
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyPage {
+    fn route_registry(&self) -> PyResult<interception::Registry> {
+        interception::registry(
+            &self.inner.browser,
+            &self.inner.context_id,
+            Some(self.inner.session_id.clone()),
+        )
+    }
+
     fn network_key(&self) -> PyResult<u64> {
         let browser = &self.inner.browser;
         let state = browser.state();
@@ -46354,19 +45177,6 @@ impl PyPage {
         self.inner.frame_state.lock().unwrap().page.emulation()
     }
 
-    fn take_auth(&self) -> Option<(context_state::Auth, PyAuthEventWaiter)> {
-        let context_state::PendingAuth(auth, events) =
-            self.inner.frame_state.lock().unwrap().page.auth.take()?;
-        Some((
-            auth,
-            PyAuthEventWaiter {
-                browser: self.inner.browser.clone(),
-                receiver: Mutex::new(Some(events)),
-                session_id: self.inner.session_id.clone(),
-            },
-        ))
-    }
-
     #[getter]
     fn target_id(&self) -> String {
         self.inner.target_id.clone()
@@ -46505,63 +45315,6 @@ impl PyPage {
                 .map_err(py_err)?;
         }
         Ok(())
-    }
-
-    // Fetch can pause before Network announces the request. Join the two
-    // receipts before releasing the application route callback.
-    fn route_handle(&self, py: Python<'_>, alias: u64) -> PyResult<Option<PyNetworkHandle>> {
-        let browser = &self.inner.browser;
-        let client = &browser.client;
-        let (handle, pending) = {
-            let mut log = client.event_log.lock().unwrap();
-            (log.network.handle(alias), log.network.join_route(alias))
-        };
-        py.detach(|| {
-            browser.block_on_raw(async move {
-                let handle = match pending {
-                    Some((expires, rx)) => {
-                        self.inner
-                            .until_closed(async move {
-                                Ok(tokio::time::timeout_at(expires, rx)
-                                    .await
-                                    .ok()
-                                    .and_then(Result::ok))
-                            })
-                            .await?
-                    }
-                    None => handle,
-                };
-                let Some(handle) = handle else {
-                    return Ok(None);
-                };
-                if let Some(turn) = handle.route_turn() {
-                    turn.wait_for_page(&self.inner).await?;
-                }
-                Ok(Some(PyNetworkHandle(handle)))
-            })
-        })
-        .map_err(py_err)
-    }
-
-    fn set_network_routes(&self, enabled: bool) {
-        let page = &self.inner;
-        let mut log = page.browser.client.event_log.lock().unwrap();
-        if enabled {
-            log.network.routes.insert(page.session_id.clone());
-        } else {
-            log.network.routes.remove(&page.session_id);
-        }
-    }
-
-    fn network_user_route(&self, alias: u64) -> PyRoutePin {
-        let mut log = self.inner.browser.client.event_log.lock().unwrap();
-        let pin = log.network.user_route(alias);
-        let wake = std::mem::take(&mut log.network.wake);
-        drop(log);
-        for notify in wake {
-            notify.notify_waiters();
-        }
-        PyRoutePin(pin)
     }
 
     fn page_requests(&self) -> PyResult<Vec<(String, PyNetworkHandle)>> {
@@ -46725,207 +45478,23 @@ impl PyPage {
         frame: Option<FrameScope>,
     ) -> PyResult<()> {
         let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
-        let locator_json = compiled.wire(strict);
-        let action = serde_json::from_str::<Value>(action_json)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let page = Arc::clone(&self.inner);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
+        let action: Value =
+            serde_json::from_str(action_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let target = action["targetLocator"]
+            .as_str()
+            .ok_or_else(|| PyValueError::new_err("Missing drag target"))?;
+        let target_frame: Option<FrameScope> =
+            serde_json::from_value(action["targetFrame"].clone())
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let target = compile_selector(target, target_frame.as_ref()).map_err(py_err)?;
+        let page = self.inner.clone();
         let timeout = BrowserInner::command_timeout(timeout_ms);
-        let cancel = cancel.map(|cancel| cancel.token.clone());
-
+        let cancel = cancel.map(|v| v.token.clone());
+        let browser = page.browser.clone();
         py.detach(move || {
-            browser.block_on(async move {
-                let deadline = OperationDeadline::new(timeout);
-                let mut input = cancelable(cancel.clone(), page.lock_input(deadline)).await?;
-                input.reconcile(&page, deadline).await?;
-                let integer = |name: &str, default: i64| {
-                    action.get(name).and_then(Value::as_i64).unwrap_or(default)
-                };
-                let position = action.get("position").and_then(Value::as_object);
-                let resolved = cancelable(cancel.clone(), resolve_locator_point(
-                    Arc::clone(&page),
-                    locator_json,
-                    0,
-                    position.and_then(|value| value.get("x")).and_then(Value::as_f64),
-                    position.and_then(|value| value.get("y")).and_then(Value::as_f64),
-                    None,
-                    strict,
-                    "drag",
-                    deadline,
-                ))
-                .await.map_err(|e| named_strict_error(e, selector))?;
-                let steps = integer("steps", 1).max(1) as u32;
-                let modifiers = input.modifiers;
-                let mut detach_events = client.subscribe();
-
-                {
-                    let target_selector = action
-                        .get("targetLocator")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| RwError::Message("drag action is missing target locator".to_string()))?;
-                    let target_frame: Option<FrameScope> = serde_json::from_value(action["targetFrame"].clone())?;
-                    let target_compiled = compile_selector(target_selector, target_frame.as_ref())?;
-                    let target_position = action.get("targetPosition").and_then(Value::as_object);
-                    let target = cancelable(cancel.clone(), resolve_locator_point(
-                        Arc::clone(&page),
-                        target_compiled.wire(strict),
-                        0,
-                        target_position.and_then(|value| value.get("x")).and_then(Value::as_f64),
-                        target_position.and_then(|value| value.get("y")).and_then(Value::as_f64),
-                        None,
-                        strict,
-                        "drag target",
-                        deadline,
-                    ))
-                    .await.map_err(|e| named_strict_error(e, target_selector))?;
-                    let session = &page.session_id;
-                    if target.resolution.session_id != resolved.resolution.session_id {
-                        return Err(RwError::Message(
-                            "drag source and target must belong to the same CDP target".to_string(),
-                        ));
-                    }
-                    let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
-                    resolved.resolution.check(&page)?;
-                    target.resolution.check(&page)?;
-                    input
-                        .begin_drag(&client, session, [resolved.x, resolved.y], deadline)
-                        .await?;
-                    let result = run_drag_with_cleanup(
-                        &client,
-                        &page.session_id,
-                        &page.session_id,
-                        target.x,
-                        target.y,
-                        input.buttons & !1,
-                        modifiers,
-                        async {
-                            evaluate_resolved_locator_body(
-                                EvaluationKind::EngineWrite,
-                                &page,
-                                &resolved,
-                                r#"
-if (!el) throw new Error('No element matches locator');
-const win = el.ownerDocument.defaultView || window;
-let dragEvent = null;
-let didStartDrag = Promise.resolve(false);
-const dragListener = event => dragEvent = event;
-const mouseListener = () => {
-  didStartDrag = new Promise(callback => {
-    win.addEventListener('dragstart', dragListener, { once: true, capture: true });
-    setTimeout(() => callback(dragEvent ? !dragEvent.defaultPrevented : false), 0);
-  });
-};
-win.addEventListener('mousemove', mouseListener, { once: true, capture: true });
-win.__rustwrightCleanupDrag = async () => {
-  const value = await didStartDrag;
-  win.removeEventListener('mousemove', mouseListener, { capture: true });
-  win.removeEventListener('dragstart', dragListener, { capture: true });
-  delete win.__rustwrightCleanupDrag;
-  return value;
-};
-return true;
-"#,
-                                deadline,
-                            )
-                            .await?;
-                            let mut drag_events = client.subscribe();
-                            client
-                                .send(
-                                    "Input.setInterceptDrags",
-                                    json!({ "enabled": true }),
-                                    Some(&page.session_id),
-                                    deadline.remaining()?,
-                                )
-                                .await?;
-                            let first_fraction = 1.0 / f64::from(steps);
-                            let first_x =
-                                resolved.x + (target.x - resolved.x) * first_fraction;
-                            let first_y =
-                                resolved.y + (target.y - resolved.y) * first_fraction;
-                            input
-                                .move_to(&client, session, [first_x, first_y], 1, modifiers, deadline)
-                                .await?;
-                            let started = evaluate_resolved_locator_body(
-                                EvaluationKind::EngineWrite,
-                                &page,
-                                &resolved,
-                                r#"
-if (!el) return false;
-const win = el.ownerDocument.defaultView || window;
-return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
-"#,
-                                deadline,
-                            )
-                            .await?
-                            .as_bool()
-                            .unwrap_or(false);
-                            if started {
-                                wait_for_drag_intercepted(
-                                    &mut drag_events,
-                                    &page.session_id,
-                                    deadline,
-                                )
-                                .await
-                                .map(Some)
-                            } else {
-                                Ok(None)
-                            }
-                        },
-                        |drag_data| async {
-                            if let Some(drag_data) = drag_data {
-                                for index in 1..=steps {
-                                    let fraction = f64::from(index) / f64::from(steps);
-                                    let x = resolved.x + (target.x - resolved.x) * fraction;
-                                    let y = resolved.y + (target.y - resolved.y) * fraction;
-                                    client
-                                        .send(
-                                            "Input.dispatchDragEvent",
-                                            json!({
-                                                "type": if index == 1 { "dragEnter" } else { "dragOver" },
-                                                "x": x,
-                                                "y": y,
-                                                "data": drag_data,
-                                                "modifiers": modifiers,
-                                            }),
-                                            Some(&page.session_id),
-                                            deadline.remaining()?,
-                                        )
-                                        .await?;
-                                }
-                                client
-                                    .send(
-                                        "Input.dispatchDragEvent",
-                                        json!({
-                                            "type": "drop",
-                                            "x": target.x,
-                                            "y": target.y,
-                                            "data": drag_data,
-                                            "modifiers": modifiers,
-                                        }),
-                                        Some(&page.session_id),
-                                        deadline.remaining()?,
-                                    )
-                                    .await?;
-                                Ok(DragOutcome::InterceptedDrop)
-                            } else {
-                                Ok(DragOutcome::NoInterceptedDrop)
-                            }
-                        },
-                    )
-                    .await;
-                    input.finish_drag(target.x, target.y);
-                    result?;
-                }
-
-                settle_after_pointer_action(
-                    &page,
-                    &page.session_id,
-                    &mut detach_events,
-                    deadline,
-                )
-                .await
-            })
+            browser.block_on(input::drag::run(
+                page, compiled, target, strict, action, timeout, cancel,
+            ))
         })
         .map_err(py_err)
     }
@@ -46937,7 +45506,6 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         button,
         click_count,
         delay_ms,
-        modifiers,
         timeout_ms=None
     ))]
     fn dispatch_mouse_click_sequence(
@@ -46949,7 +45517,6 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         button: &str,
         click_count: i64,
         delay_ms: Option<f64>,
-        modifiers: i64,
         timeout_ms: Option<f64>,
     ) -> PyResult<()> {
         let page = Arc::clone(&self.inner);
@@ -46963,7 +45530,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 let deadline = OperationDeadline::new(timeout);
                 let mut state = page.lock_input(deadline).await?;
                 state.reconcile(&page, deadline).await?;
-                let (start_x, start_y, initial_buttons) =
+                let (start_x, start_y, initial_buttons, move_button) =
                     state.begin_click(target_x, target_y, button_mask, click_count);
                 dispatch_mouse_click_sequence_in_session(
                     &page.browser.client,
@@ -46978,7 +45545,8 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                     click_count,
                     delay_after_press,
                     initial_buttons,
-                    modifiers,
+                    move_button,
+                    state.modifiers,
                     deadline,
                     None,
                 )
@@ -48168,37 +46736,49 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .primary_modifier()
     }
 
-    #[pyo3(signature = (text, delay_ms=None, timeout_ms=None))]
+    #[pyo3(signature = (text, delay_ms=None, timeout_ms=None, cancel=None))]
     fn keyboard_type_native(
         &self,
         text: &str,
         delay_ms: Option<f64>,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<()> {
+        let cancel = cancel.map(|c| c.token.clone());
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
         let text = text.to_string();
         let transport_timeout = native_input_timeout(timeout_ms);
         let delay = native_input_delay(delay_ms);
         browser
-            .block_on(dispatch_direct_keyboard_text(
-                &page.browser.client,
-                &page.session_id,
-                &text,
-                delay,
-                transport_timeout,
-                page.browser.keyboard_platform.get(),
-            ))
+            .block_on(async {
+                let deadline = OperationDeadline::new(transport_timeout);
+                let mut state = cancelable(cancel.clone(), page.lock_input(deadline)).await?;
+                state.reconcile(&page, deadline).await?;
+                state
+                    .type_direct(
+                        &page.browser.client,
+                        &page.session_id,
+                        &text,
+                        delay,
+                        transport_timeout,
+                        page.browser.keyboard_platform.get(),
+                        cancel.as_ref(),
+                    )
+                    .await
+            })
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (key, delay_ms=None, timeout_ms=None))]
+    #[pyo3(signature = (key, delay_ms=None, timeout_ms=None, cancel=None))]
     fn keyboard_press_native(
         &self,
         key: &str,
         delay_ms: Option<f64>,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<()> {
+        let cancel = cancel.map(|c| c.token.clone());
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
         let key = key.to_string();
@@ -48209,75 +46789,66 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .block_on(press_locator_for_native_input(
                 &page,
                 None,
-                0,
+                true,
                 &key,
                 delay,
                 deadline,
                 InputDispatchPolicy::Direct { transport_timeout },
-                None,
+                cancel.as_ref(),
             ))
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (method, params_json, timeout_ms=None))]
+    #[pyo3(signature = (action, value, timeout_ms=None))]
     fn keyboard_dispatch_native(
         &self,
-        py: Python<'_>,
-        method: &str,
-        params_json: &str,
+        action: &str,
+        value: &str,
         timeout_ms: Option<f64>,
-    ) -> PyResult<String> {
-        let params: Value = serde_json::from_str(params_json)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let action_name = params
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or(method)
-            .to_string();
-        let method = method.to_string();
-        let page = Arc::clone(&self.inner);
-        let browser = Arc::clone(&page.browser);
+    ) -> PyResult<()> {
+        let page = &self.inner;
         let timeout = native_input_timeout(timeout_ms);
-        browser.client.delivery.before_call()?;
-        let send_outcome = py.detach(move || {
-            browser.block_on_raw(browser.ordered(async move {
-                let mut input = page.input.lock().await;
-                let outcome = page
-                    .browser
-                    .client
-                    .send_with_write_status(
-                        &method,
-                        params.clone(),
-                        Some(&page.session_id),
-                        timeout,
-                    )
-                    .await;
-                if method == "Input.dispatchKeyEvent"
-                    && outcome.write_status != TransportWriteStatus::NotWritten
-                {
-                    input.key(&params);
-                }
-                outcome
-            }))
-        });
-        let write_status = match send_outcome.write_status {
-            TransportWriteStatus::NotWritten => "not_written",
-            TransportWriteStatus::Written => "written",
-            TransportWriteStatus::Indeterminate => "indeterminate",
-        };
-        let resolution = resolve_input_action_send(send_outcome, &action_name);
-        let commitment = match resolution.commitment {
-            InputActionCommitment::NotCommitted => "not_committed",
-            InputActionCommitment::Confirmed => "confirmed",
-            InputActionCommitment::WrittenUnconfirmed => "written_unconfirmed",
-        };
-        let error = resolution.result.err().map(ffi_error_message);
-        Ok(json!({
-            "write_status": write_status,
-            "commitment": commitment,
-            "error": error,
-        })
-        .to_string())
+        page.browser
+            .block_on(async {
+                let deadline = OperationDeadline::new(timeout);
+                let mut state = page.lock_input(deadline).await?;
+                state.reconcile(page, deadline).await?;
+                state.keyboard_event(page, action, value, timeout).await
+            })
+            .map_err(py_err)
+    }
+
+    fn input_modifiers(&self) -> PyResult<i64> {
+        self.inner
+            .browser
+            .block_on(async { Ok(self.inner.input.lock().await.modifiers) })
+            .map_err(py_err)
+    }
+
+    #[pyo3(signature = (selector, strict, timeout_ms, cancel=None, *, frame=None))]
+    fn focus_native(
+        &self,
+        selector: &str,
+        strict: bool,
+        timeout_ms: f64,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+        frame: Option<FrameScope>,
+    ) -> PyResult<()> {
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
+        let deadline = OperationDeadline::new(native_input_timeout(Some(timeout_ms)));
+        let cancel = cancel.map(|c| c.token.clone());
+        self.inner
+            .browser
+            .block_on(focus_locator_for_native_input(
+                &self.inner,
+                compiled.wire(strict),
+                strict,
+                false,
+                deadline,
+                cancel.as_ref(),
+            ))
+            .map(|_| ())
+            .map_err(py_err)
     }
 
     #[pyo3(signature = (selector, strict, text, delay_ms=None, timeout_ms=None, cancel=None, *, frame=None))]
@@ -48303,7 +46874,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .block_on(type_locator_for_native_input(
                 &page,
                 locator_json,
-                0,
+                strict,
                 &text,
                 delay,
                 deadline,
@@ -48336,7 +46907,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .block_on(press_locator_for_native_input(
                 &page,
                 Some(locator_json),
-                0,
+                strict,
                 &key,
                 delay,
                 deadline,
@@ -48643,14 +47214,6 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             active_wait: Arc::new(Mutex::new(None)),
         };
         Ok(stream)
-    }
-
-    fn route_event_waiter(&self) -> PyRouteEventWaiter {
-        PyRouteEventWaiter {
-            browser: Arc::clone(&self.inner.browser),
-            receiver: Mutex::new(Some(self.inner.browser.client.subscribe())),
-            session_id: self.inner.session_id.clone(),
-        }
     }
 
     fn dialog_event_waiter(&self) -> PyDialogEventWaiter {
@@ -48988,26 +47551,43 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (backend_node_id, files_json, timeout_ms=None, session_id=None))]
-    fn set_file_input_files(
+    #[pyo3(signature = (selector, strict, items, timeout_ms, cancel=None, *, frame=None, chooser=None, drop_options=None))]
+    fn set_input_files_native(
         &self,
-        backend_node_id: u64,
-        files_json: &str,
-        timeout_ms: Option<f64>,
-        session_id: Option<&str>,
+        selector: &str,
+        strict: bool,
+        items: &str,
+        timeout_ms: f64,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+        frame: Option<FrameScope>,
+        chooser: Option<(String, String, u64)>,
+        drop_options: Option<&str>,
     ) -> PyResult<()> {
-        let files: Value = serde_json::from_str(files_json)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let page = Arc::clone(&self.inner);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
+        let deadline = OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms)));
+        let page = &self.inner;
+        let compiled = if chooser.is_some() {
+            None
+        } else {
+            Some(compile_selector(selector, frame.as_ref()).map_err(py_err)?)
+        };
+        let chooser = chooser
+            .as_ref()
+            .map(|(session, frame, backend)| files::Chooser {
+                session,
+                frame,
+                backend: *backend,
+            });
+        let items =
+            serde_json::from_str(items).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let drop = drop_options
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let cancel = cancel.map(|c| c.token.clone());
         page.browser
-            .block_on(set_file_input_files_for_session(
-                &page,
-                session_id.unwrap_or(&page.session_id),
-                backend_node_id,
-                files,
-                timeout,
-            ))
+            .block_on(Box::pin(files::run(
+                page, compiled, strict, chooser, items, drop, deadline, cancel,
+            )))
             .map_err(py_err)
     }
 
@@ -49041,296 +47621,6 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         Some(&session_id),
                         timeout,
                     )
-                    .await?;
-                Ok(())
-            })
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (patterns_json, timeout_ms=None, handle_auth_requests=false, cache_disabled=None, defer=false))]
-    fn enable_fetch(
-        &self,
-        patterns_json: &str,
-        timeout_ms: Option<f64>,
-        handle_auth_requests: bool,
-        cache_disabled: Option<bool>,
-        defer: bool,
-    ) -> PyResult<bool> {
-        let mut params = json!({});
-        if !patterns_json.trim().is_empty() {
-            params["patterns"] = serde_json::from_str(patterns_json)
-                .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        }
-        if handle_auth_requests {
-            params["handleAuthRequests"] = Value::Bool(true);
-        }
-        if defer {
-            let browser = &self.inner.browser;
-            let timeout = BrowserInner::command_timeout(timeout_ms);
-            let enqueue = |method, params| {
-                let command = browser
-                    .client
-                    .enqueue(method, params, Some(&self.inner.session_id), timeout)
-                    .map_err(py_err)?;
-                browser.runtime.spawn(command.wait());
-                Ok::<(), PyErr>(())
-            };
-            if let Some(disabled) = cache_disabled {
-                enqueue(
-                    "Network.setCacheDisabled",
-                    json!({"cacheDisabled":disabled}),
-                )?;
-            }
-            enqueue("Fetch.enable", params)?;
-            return Ok(true);
-        }
-        self.update_fetch("Fetch.enable", params, timeout_ms, cache_disabled)
-    }
-
-    #[pyo3(signature = (timeout_ms=None, cache_disabled=None))]
-    fn disable_fetch(&self, timeout_ms: Option<f64>, cache_disabled: Option<bool>) -> PyResult<()> {
-        self.update_fetch("Fetch.disable", json!({}), timeout_ms, cache_disabled)
-            .map(|_| ())
-    }
-
-    #[pyo3(signature = (request_id, url=None, method=None, headers_json=None, post_data_base64=None, timeout_ms=None, original_headers=None, har=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn fetch_continue(
-        &self,
-        request_id: &str,
-        url: Option<&str>,
-        method: Option<&str>,
-        headers_json: Option<&str>,
-        post_data_base64: Option<&str>,
-        timeout_ms: Option<f64>,
-        original_headers: Option<Vec<(String, String)>>,
-        har: Option<(u64, String)>,
-    ) -> PyResult<()> {
-        let overrides: Option<Vec<Value>> = headers_json
-            .map(|value| {
-                serde_json::from_str(value)
-                    .map_err(|error| PyValueError::new_err(error.to_string()))
-            })
-            .transpose()?;
-        let headers = interception::continue_headers(
-            original_headers.as_deref().unwrap_or(&[]),
-            overrides.as_deref(),
-        );
-        let page = Arc::clone(&self.inner);
-        let request_id = request_id.to_string();
-        let url = url.map(ToString::to_string);
-        let method = method.map(ToString::to_string);
-        let post_data_base64 = post_data_base64.map(ToString::to_string);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                let mut params = json!({ "requestId": request_id });
-                if let Some(url) = url {
-                    params["url"] = Value::String(url);
-                }
-                if let Some(method) = method {
-                    params["method"] = Value::String(method);
-                }
-                if let Some(headers) = headers {
-                    params["headers"] = headers;
-                }
-                if let Some(post_data_base64) = post_data_base64 {
-                    params["postData"] = Value::String(post_data_base64);
-                }
-                client.record_decision(har, &params);
-                client
-                    .send("Fetch.continueRequest", params, Some(&session_id), timeout)
-                    .await?;
-                Ok(())
-            })
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (request_id, username, password, timeout_ms=None))]
-    fn fetch_continue_with_auth(
-        &self,
-        request_id: &str,
-        username: &str,
-        password: &str,
-        timeout_ms: Option<f64>,
-    ) -> PyResult<()> {
-        let page = Arc::clone(&self.inner);
-        let request_id = request_id.to_string();
-        let username = username.to_string();
-        let password = password.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_internal(async move {
-                client
-                    .send(
-                        "Fetch.continueWithAuth",
-                        json!({
-                            "requestId": request_id,
-                            "authChallengeResponse": {
-                                "response": "ProvideCredentials",
-                                "username": username,
-                                "password": password,
-                            }
-                        }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                Ok(())
-            })
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (request_id, response=None, timeout_ms=None))]
-    fn fetch_continue_auth_response(
-        &self,
-        request_id: &str,
-        response: Option<&str>,
-        timeout_ms: Option<f64>,
-    ) -> PyResult<()> {
-        let page = Arc::clone(&self.inner);
-        let request_id = request_id.to_string();
-        let response = response.unwrap_or("Default").to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_internal(async move {
-                client
-                    .send(
-                        "Fetch.continueWithAuth",
-                        json!({
-                            "requestId": request_id,
-                            "authChallengeResponse": {
-                                "response": response,
-                            }
-                        }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                Ok(())
-            })
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (request_id, error_reason=None, timeout_ms=None, har=None))]
-    fn fetch_fail(
-        &self,
-        request_id: &str,
-        error_reason: Option<&str>,
-        timeout_ms: Option<f64>,
-        har: Option<(u64, String)>,
-    ) -> PyResult<()> {
-        let page = Arc::clone(&self.inner);
-        let request_id = request_id.to_string();
-        let error_reason = error_reason.unwrap_or("Failed").to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                client.record_decision(har, &Value::Null);
-                client
-                    .send(
-                        "Fetch.failRequest",
-                        json!({ "requestId": request_id, "errorReason": error_reason }),
-                        Some(&session_id),
-                        timeout,
-                    )
-                    .await?;
-                Ok(())
-            })
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (request_id, method, request_headers, timeout_ms=None))]
-    fn fetch_fulfill_preflight(
-        &self,
-        request_id: &str,
-        method: &str,
-        request_headers: Vec<(String, String)>,
-        timeout_ms: Option<f64>,
-    ) -> PyResult<bool> {
-        if !interception::is_preflight(method, &request_headers)
-            || !self
-                .inner
-                .browser
-                .client
-                .event_log
-                .lock()
-                .unwrap()
-                .network
-                .routes
-                .contains(&self.inner.session_id)
-        {
-            return Ok(false);
-        }
-        let params = interception::preflight_response(request_id, &request_headers);
-        let page = Arc::clone(&self.inner);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_internal(async move {
-                client
-                    .send("Fetch.fulfillRequest", params, Some(&session_id), timeout)
-                    .await?;
-                Ok(true)
-            })
-            .map_err(py_err)
-    }
-
-    #[pyo3(signature = (request_id, status, headers_json, body_base64, phrase=None, timeout_ms=None, request_url=None, request_origin=None, har=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn fetch_fulfill(
-        &self,
-        request_id: &str,
-        status: i64,
-        headers_json: &str,
-        body_base64: &str,
-        phrase: Option<&str>,
-        timeout_ms: Option<f64>,
-        request_url: Option<&str>,
-        request_origin: Option<&str>,
-        har: Option<(u64, String)>,
-    ) -> PyResult<()> {
-        let mut headers: Vec<Value> = serde_json::from_str(headers_json)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        if let Some(url) = request_url {
-            interception::add_fulfill_cors_headers(url, request_origin, &mut headers);
-        }
-        let page = Arc::clone(&self.inner);
-        let request_id = request_id.to_string();
-        let body = body_base64.to_string();
-        let phrase = phrase.map(ToString::to_string);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                let mut params = json!({
-                    "requestId": request_id,
-                    "responseCode": status,
-                    "responseHeaders": headers,
-                    "body": body,
-                });
-                if let Some(phrase) = phrase {
-                    params["responsePhrase"] = Value::String(phrase);
-                }
-                client.record_decision(har, &Value::Null);
-                client
-                    .send("Fetch.fulfillRequest", params, Some(&session_id), timeout)
                     .await?;
                 Ok(())
             })
@@ -49836,54 +48126,6 @@ impl PyPageEventStream {
 
 #[cfg(feature = "python")]
 #[pymethods]
-impl PyRouteEventWaiter {
-    #[pyo3(signature = (timeout_ms=None))]
-    fn wait(&self, py: Python<'_>, timeout_ms: Option<f64>) -> PyResult<String> {
-        let mut receiver = self
-            .receiver
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| PyRuntimeError::new_err("route waiter is already waiting"))?;
-        let browser = Arc::clone(&self.browser);
-        let session_id = self.session_id.clone();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let (result, receiver) = py.detach(move || {
-            let result =
-                browser.block_on_raw(wait_for_route_event(&mut receiver, &session_id, timeout));
-            (result, receiver)
-        });
-        *self.receiver.lock().unwrap() = Some(receiver);
-        result.map_err(py_err)
-    }
-}
-
-#[cfg(feature = "python")]
-#[pymethods]
-impl PyAuthEventWaiter {
-    #[pyo3(signature = (timeout_ms=None))]
-    fn wait(&self, py: Python<'_>, timeout_ms: Option<f64>) -> PyResult<String> {
-        let mut receiver = self
-            .receiver
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| PyRuntimeError::new_err("auth waiter is already waiting"))?;
-        let browser = Arc::clone(&self.browser);
-        let session_id = self.session_id.clone();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let (result, receiver) = py.detach(move || {
-            let result =
-                browser.block_on_raw(wait_for_auth_event(&mut receiver, &session_id, timeout));
-            (result, receiver)
-        });
-        *self.receiver.lock().unwrap() = Some(receiver);
-        result.map_err(py_err)
-    }
-}
-
-#[cfg(feature = "python")]
-#[pymethods]
 impl PyDialogEventWaiter {
     #[pyo3(signature = (timeout_ms=None))]
     fn wait(&self, py: Python<'_>, timeout_ms: Option<f64>) -> PyResult<String> {
@@ -49898,7 +48140,7 @@ impl PyDialogEventWaiter {
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let (result, receiver) = py.detach(move || {
             let result =
-                browser.block_on_raw(wait_for_dialog_event(&mut receiver, &session_id, timeout));
+                browser.block_on_event(wait_for_dialog_event(&mut receiver, &session_id, timeout));
             (result, receiver)
         });
         *self.receiver.lock().unwrap() = Some(receiver);
@@ -49933,22 +48175,27 @@ impl PyConsoleEventWaiter {
         let page = self.page.clone();
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let (result, receiver, event_cursor, page_state) = py.detach(move || {
-            let result = browser.block_on_raw(wait_for_console_event(
-                &mut receiver,
-                event_log,
-                Arc::clone(&browser),
-                &session_id,
-                event_cursor,
-                &replay_until,
-                &replay_clock_samples,
-                &event_kind,
-                page,
-                &mut page_state,
-                event_type.as_deref(),
-                text.as_deref(),
-                exact_text,
-                timeout,
-            ));
+            let result = browser
+                .block_on_event(async {
+                    Ok(wait_for_console_event(
+                        &mut receiver,
+                        event_log,
+                        Arc::clone(&browser),
+                        &session_id,
+                        event_cursor,
+                        &replay_until,
+                        &replay_clock_samples,
+                        &event_kind,
+                        page,
+                        &mut page_state,
+                        event_type.as_deref(),
+                        text.as_deref(),
+                        exact_text,
+                        timeout,
+                    )
+                    .await)
+                })
+                .unwrap_or_else(|e| (Err(e), event_cursor));
             (result, receiver, event_cursor, page_state)
         });
         *self.receiver.lock().unwrap() = Some(receiver);
@@ -50002,7 +48249,7 @@ impl PyWebSocketEventWaiter {
         let request_id = self.request_id.clone();
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let (result, receiver) = py.detach(move || {
-            let result = browser.block_on_raw(wait_for_websocket_event(
+            let result = browser.block_on_event(wait_for_websocket_event(
                 &mut receiver,
                 &session_id,
                 &kind,
@@ -50044,7 +48291,7 @@ impl PyBindingEventWaiter {
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let (result, receiver) = py.detach(move || {
             let browser = Arc::clone(&page.browser);
-            let result = browser.block_on_raw(wait_for_binding_event_for_page(
+            let result = browser.block_on_event(wait_for_binding_event_for_page(
                 &mut receiver,
                 &page,
                 &name,
@@ -50073,7 +48320,7 @@ impl PyDownloadEventWaiter {
         let download_path = self.download_path.clone();
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let (result, receiver, active_downloads) = py.detach(move || {
-            let result = browser.block_on_raw(wait_for_download_event(
+            let result = browser.block_on_event(wait_for_download_event(
                 &mut receiver,
                 &download_path,
                 &mut active_downloads,
@@ -50103,7 +48350,7 @@ impl PyFileChooserEventWaiter {
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let (result, receiver) = py.detach(move || {
             let result =
-                browser.block_on_raw(wait_for_file_chooser_event(&mut receiver, &page, timeout));
+                browser.block_on_event(wait_for_file_chooser_event(&mut receiver, &page, timeout));
             (result, receiver)
         });
         *self.receiver.lock().unwrap() = Some(receiver);
@@ -50258,62 +48505,6 @@ impl PyBackgroundPageEventWaiter {
 
 #[cfg(feature = "python")]
 impl PyPage {
-    fn update_fetch(
-        &self,
-        method: &str,
-        params: Value,
-        timeout_ms: Option<f64>,
-        cache_disabled: Option<bool>,
-    ) -> PyResult<bool> {
-        let page = Arc::clone(&self.inner);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        browser
-            .block_on(async move {
-                if let Some(disabled) = cache_disabled {
-                    let cache = client.enqueue(
-                        "Network.setCacheDisabled",
-                        json!({ "cacheDisabled": disabled }),
-                        Some(&session_id),
-                        timeout,
-                    );
-                    let fetch = client.enqueue(method, params, Some(&session_id), timeout);
-                    // Wait for both replies even if one command failed to queue.
-                    let wait =
-                        |command: RwResult<QueuedCdpCommand>| async move { command?.wait().await };
-                    let (cache_result, fetch_result) = tokio::join!(wait(cache), wait(fetch));
-                    let cache_ok = cache_result.is_ok();
-                    if method == "Fetch.enable" {
-                        // Report cache failures separately because authentication may already need Fetch.
-                        if fetch_result.is_err() && cache_ok {
-                            let _ = client
-                                .send(
-                                    "Network.setCacheDisabled",
-                                    json!({ "cacheDisabled": !disabled }),
-                                    Some(&session_id),
-                                    timeout,
-                                )
-                                .await;
-                        }
-                    } else {
-                        // A failed cache reset is an error even when Fetch went off: Python keeps
-                        // its flag and sends the reset again at the next transition.
-                        cache_result?;
-                    }
-                    fetch_result?;
-                    Ok(cache_ok)
-                } else {
-                    client
-                        .send(method, params, Some(&session_id), timeout)
-                        .await?;
-                    Ok(true)
-                }
-            })
-            .map_err(py_err)
-    }
-
     fn navigate_history(
         &self,
         py: Python<'_>,
@@ -51095,6 +49286,7 @@ impl RustwrightDialog {
 /// A pending file chooser that can receive local host paths or be cancelled.
 #[derive(Clone)]
 pub struct RustwrightFileChooser {
+    frame_id: String,
     page: Weak<PageInner>,
     session_id: String,
     backend_node_id: u64,
@@ -51115,22 +49307,26 @@ impl std::fmt::Debug for RustwrightFileChooser {
 impl RustwrightFileChooser {
     /// Supply local host paths to the intercepted file input.
     pub fn set_files(&self, paths: &[PathBuf]) -> RwResult<()> {
-        let files = paths
+        let items = paths
             .iter()
-            .map(|path| {
-                path.to_str()
-                    .map(ToString::to_string)
-                    .ok_or_else(|| RwError::Message("file path is not valid UTF-8".to_string()))
-            })
-            .collect::<RwResult<Vec<_>>>()?;
+            .map(|p| serde_json::to_value(p).map(|path| json!({"path":path})))
+            .collect::<Result<Vec<_>, _>>()?;
         let page = self.page.upgrade().ok_or(RwError::Closed)?;
-        page.browser.block_on_raw(set_file_input_files_for_session(
+        let chooser = files::Chooser {
+            session: &self.session_id,
+            frame: &self.frame_id,
+            backend: self.backend_node_id,
+        };
+        page.browser.block_on_raw(Box::pin(files::run(
             &page,
-            &self.session_id,
-            self.backend_node_id,
-            Value::Array(files.into_iter().map(Value::String).collect()),
-            Duration::from_secs(30),
-        ))
+            None,
+            true,
+            Some(chooser),
+            items,
+            None,
+            OperationDeadline::new(Duration::from_secs(30)),
+            None,
+        )))
     }
 
     /// Cancel the chooser through Chromium's supported empty-file-list path.
@@ -51595,7 +49791,8 @@ impl RustwrightBrowser {
 
     pub fn new_page_with_cancel(&self, cancel: Option<&CancelToken>) -> RwResult<RustwrightPage> {
         self.inner.ensure_open()?;
-        let page = create_page_raw_cancelable(Arc::clone(&self.inner), None, false, cancel)?;
+        let context = self.managed_context(true, cancel)?;
+        let page = create_page_raw_cancelable(Arc::clone(&self.inner), context, false, cancel)?;
         deliver_context_page(page)
     }
 
@@ -51605,7 +49802,8 @@ impl RustwrightBrowser {
 
     pub fn pages(&self, timeout: Duration) -> RwResult<Vec<RustwrightPage>> {
         self.inner.ensure_open()?;
-        list_pages_raw(Arc::clone(&self.inner), None, timeout).map(|pages| {
+        let context = self.managed_context(false, None)?;
+        list_pages_raw(Arc::clone(&self.inner), context, timeout).map(|pages| {
             pages
                 .into_iter()
                 .map(|inner| RustwrightPage { inner })
@@ -51615,6 +49813,7 @@ impl RustwrightBrowser {
 
     pub fn target_lifecycle(&self) -> RustwrightTargetLifecycleReceiver {
         let state = self.inner.client.runtime_state.clone();
+        let mut alive = self.connection_signal();
         let mut sessions = HashMap::<String, String>::new();
         let mut events = self.inner.client.subscribe();
         let (sender, receiver) = std::sync::mpsc::sync_channel(NATIVE_PAGE_EVENT_QUEUE_CAPACITY);
@@ -51622,6 +49821,7 @@ impl RustwrightBrowser {
         self.inner.runtime.handle().spawn(async move {
             loop {
                 let received = tokio::select! {
+                    _ = alive.wait_for(|live| !*live) => break,
                     event = events.recv() => event,
                     changed = close_rx.changed() => {
                         if changed.is_err() || *close_rx.borrow() {
@@ -52072,11 +50272,16 @@ impl RustwrightPage {
             }
             (client.subscribe(), count)
         };
+        let mut alive = client.alive_tx.subscribe();
         let task_queue = Arc::clone(&queue);
         let (close_tx, mut close_rx) = watch::channel(false);
         self.inner.browser.runtime.handle().spawn(async move {
             loop {
                 let received = tokio::select! {
+                    _ = alive.wait_for(|live| !*live) => {
+                        task_queue.close();
+                        break;
+                    }
                     event = events.recv() => event,
                     changed = close_rx.changed() => {
                         if changed.is_err() || *close_rx.borrow() {
@@ -52380,7 +50585,7 @@ impl RustwrightPage {
         let browser = Arc::clone(&page.browser);
         let client = Arc::clone(&browser.client);
         let session_id = page.session_id.clone();
-        browser.block_on_raw(cancelable_navigation(
+        browser.block_on_action(cancelable_navigation(
             client.clone(),
             session_id,
             cancel.cloned(),
@@ -52409,7 +50614,7 @@ impl RustwrightPage {
         let browser = Arc::clone(&page.browser);
         let client = Arc::clone(&browser.client);
         let session_id = page.session_id.clone();
-        browser.block_on_raw(cancelable_navigation(
+        browser.block_on_action(cancelable_navigation(
             client,
             session_id,
             cancel.cloned(),
@@ -52533,7 +50738,7 @@ impl RustwrightPage {
         let session_id = page.session_id.clone();
         let operation_client = Arc::clone(&client);
         let operation_session_id = session_id.clone();
-        browser.block_on_raw(cancelable_navigation(
+        browser.block_on_action(cancelable_navigation(
             client,
             session_id,
             cancel.cloned(),
@@ -52700,7 +50905,7 @@ impl RustwrightPage {
         )?;
         self.inner
             .browser
-            .block_on_raw(actions::run(self.inner.clone(), plan, cancel.cloned()))
+            .block_on_action(actions::run(self.inner.clone(), plan, cancel.cloned()))
             .map(|_| ())
     }
 
@@ -52738,7 +50943,7 @@ impl RustwrightPage {
         let page = Arc::clone(&self.inner);
         let timeout = self.action_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
-        browser.block_on_raw(page_drag_and_drop_actionable_async(
+        browser.block_on_action(page_drag_and_drop_actionable_async(
             page,
             start_selector,
             end_selector,
@@ -52764,7 +50969,7 @@ impl RustwrightPage {
         let browser = Arc::clone(&page.browser);
         let fill_script = native_fill_body(value, true, false)?;
         let guard_key = fill_script.guard_key.clone();
-        let result = browser.block_on_raw(cancelable(
+        let result = browser.block_on_action(cancelable(
             cancel.cloned(),
             Box::pin(page_fill_actionable_with_script_async(
                 Arc::clone(&page),
@@ -52823,55 +51028,19 @@ impl RustwrightPage {
         let text = text.to_string();
         let timeout = native_input_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
-        let keyboard_platform = page.browser.keyboard_platform.get();
-        browser.block_on_raw(async move {
+        browser.block_on_action(async move {
             let deadline = OperationDeadline::new(timeout);
-            checkpoint::check(
+            type_locator_for_native_input(
                 &page,
-                Some(deadline),
+                &locator_json,
+                true,
+                &text,
+                delay,
+                deadline,
+                InputDispatchPolicy::ActionDeadline,
                 cancel,
-                &mut call_log::CallLog::default(),
             )
-            .await?;
-            let (resolution, fallback_focused) =
-                focus_locator_for_native_input(&page, &locator_json, 0, deadline, cancel.cloned())
-                    .await?;
-            let result = async {
-                ensure_not_cancelled(cancel)?;
-                for character in text.chars() {
-                    ensure_not_cancelled(cancel)?;
-                    resolution.check(&page)?;
-                    if fallback_focused {
-                        dispatch_typed_character_without_text(
-                            &page.browser.client,
-                            &resolution.session_id,
-                            character,
-                            delay,
-                            deadline,
-                            InputDispatchPolicy::ActionDeadline,
-                            keyboard_platform,
-                        )
-                        .await?;
-                    } else {
-                        dispatch_typed_character(
-                            &page.browser.client,
-                            &resolution.session_id,
-                            character,
-                            delay,
-                            deadline,
-                            InputDispatchPolicy::ActionDeadline,
-                            keyboard_platform,
-                        )
-                        .await?;
-                    }
-                }
-                Ok(())
-            }
-            .await;
-            if fallback_focused {
-                cleanup_keyboard_fallback_focus(&page, &resolution, 0).await;
-            }
-            result
+            .await
         })
     }
 
@@ -52899,78 +51068,24 @@ impl RustwrightPage {
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
         let locator_json = selector.map(selector_to_locator_json).transpose()?;
-        // Reject an unusable key before anything touches the page. Focusing the
-        // target runs the page's focus/blur handlers, so validating afterwards
-        // would mutate page state on a call that then returns InvalidInput. The
-        // parse is pure and cheap, and `dispatch_key_press` re-derives the same
-        // chord through the same parser, so there is one definition of valid.
-        let keyboard_platform = self.inner.browser.keyboard_platform.get();
-        parse_key_chord(key, keyboard_platform)?;
         let timeout_ms = self.resolve_timeout(timeout_ms, false);
         let page = Arc::clone(&self.inner);
         let key = key.to_string();
         let timeout = native_input_timeout(timeout_ms);
         let browser = Arc::clone(&page.browser);
-        browser.block_on_raw(async move {
+        browser.block_on_action(async move {
             let deadline = OperationDeadline::new(timeout);
-            let (session_id, focus) = match locator_json.as_deref() {
-                Some(locator_json) => {
-                    checkpoint::check(
-                        &page,
-                        Some(deadline),
-                        cancel,
-                        &mut call_log::CallLog::default(),
-                    )
-                    .await?;
-                    let focus = focus_locator_for_native_input(
-                        &page,
-                        locator_json,
-                        0,
-                        deadline,
-                        cancel.cloned(),
-                    )
-                    .await?;
-                    (focus.0.session_id.clone(), Some(focus))
-                }
-                None => {
-                    ensure_not_cancelled(cancel)?;
-                    (page.session_id.clone(), None)
-                }
-            };
-            let result = if let Err(error) = focus
-                .as_ref()
-                .map_or(Ok(()), |(route, _)| route.check(&page))
-            {
-                Err(error)
-            } else if focus.as_ref().is_some_and(|(_, fallback)| *fallback) {
-                dispatch_key_press_without_text(
-                    &page.browser.client,
-                    &session_id,
-                    &key,
-                    None,
-                    deadline,
-                    InputDispatchPolicy::ActionDeadline,
-                    cancel,
-                    keyboard_platform,
-                )
-                .await
-            } else {
-                dispatch_key_press(
-                    &page.browser.client,
-                    &session_id,
-                    &key,
-                    None,
-                    deadline,
-                    InputDispatchPolicy::ActionDeadline,
-                    cancel,
-                    keyboard_platform,
-                )
-                .await
-            };
-            if let Some((resolution, true)) = focus {
-                cleanup_keyboard_fallback_focus(&page, &resolution, 0).await;
-            }
-            result
+            press_locator_for_native_input(
+                &page,
+                locator_json.as_deref(),
+                true,
+                &key,
+                None,
+                deadline,
+                InputDispatchPolicy::ActionDeadline,
+                cancel,
+            )
+            .await
         })
     }
 
@@ -53375,7 +51490,7 @@ return waitForScrollSettle();
         let session_id = page.session_id.clone();
         let operation_client = Arc::clone(&client);
         let operation_session_id = session_id.clone();
-        browser.block_on_raw(cancelable_navigation(
+        browser.block_on_action(cancelable_navigation(
             client,
             session_id,
             cancel.cloned(),
@@ -53508,6 +51623,7 @@ fn native_page_event_from_cdp(
                 RustwrightPageEvent::FileChooser {
                     multiple,
                     chooser: RustwrightFileChooser {
+                        frame_id: event["params"]["frameId"].as_str()?.into(),
                         page: Arc::downgrade(page),
                         session_id: session_id.to_string(),
                         backend_node_id,
@@ -53622,417 +51738,56 @@ fn native_navigation_detail_from_cdp(
 async fn focus_locator_for_native_input(
     page: &Arc<PageInner>,
     locator_json: &str,
-    index: usize,
+    strict: bool,
+    reset: bool,
     deadline: OperationDeadline,
-    cancel: Option<CancelToken>,
-) -> RwResult<(LocatorSessionResolution, bool)> {
-    let focus = cancelable(
-        cancel,
-        focus_locator_for_native_input_before(page, locator_json, index, deadline),
-    )
-    .await;
-    match focus {
-        Ok(focus) => Ok(focus),
-        Err(error) => {
-            // The page-side evaluation may have focused the fallback even when its
-            // response loses a cancellation or timeout race. Sweep independently.
-            let cleanup =
-                cleanup_keyboard_fallback_focus_for_locator(page, locator_json, index).await;
-            Err(attach_keyboard_fallback_cleanup_error(error, cleanup))
-        }
-    }
-}
-
-async fn focus_locator_for_native_input_before(
-    page: &Arc<PageInner>,
-    locator_json: &str,
-    index: usize,
-    deadline: OperationDeadline,
-) -> RwResult<(LocatorSessionResolution, bool)> {
-    let focus_body = r#"if (!el) throw new Error('No element matches locator');
-el.scrollIntoView({ block: 'center', inline: 'center' });
-if (typeof el.focus === 'function') el.focus({ preventScroll: true });
-const doc = el.ownerDocument || document;
-const deepActiveElement = () => {
-  let active = doc.activeElement;
-  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
-    active = active.shadowRoot.activeElement;
-  }
-  return active;
-};
-if (deepActiveElement() === el) return false;
-let fallback = doc.querySelector('[data-rustwright-keyboard-fallback="true"]');
-if (!fallback) {
-  fallback = doc.createElement('div');
-  fallback.setAttribute('data-rustwright-keyboard-fallback', 'true');
-  fallback.setAttribute('aria-hidden', 'true');
-  fallback.tabIndex = -1;
-  fallback.style.cssText = 'position:fixed;left:-10000px;top:-10000px;width:1px;height:1px;opacity:0;pointer-events:none;';
-  (doc.body || doc.documentElement).appendChild(fallback);
-}
-fallback.focus();
-if (doc.activeElement !== fallback) throw new Error('Element could not be focused');
-return true;"#;
-    let (focus_json, resolution) = evaluate_locator_action_with_deadline(
-        EvaluationKind::EngineWrite,
-        page,
-        locator_json,
-        index,
-        focus_body,
-        deadline,
-    )
-    .await?;
-    let fallback_focused = serde_json::from_str::<Value>(&focus_json)?
-        .as_bool()
-        .unwrap_or(false);
-    Ok((resolution, fallback_focused))
-}
-
-async fn cleanup_keyboard_fallback_focus(
-    page: &Arc<PageInner>,
-    resolution: &LocatorSessionResolution,
-    index: usize,
-) {
-    let _ = cleanup_keyboard_fallback_focus_before(
-        page,
-        resolution,
-        index,
-        OperationDeadline::new(Duration::from_secs(1)),
-    )
-    .await;
-}
-
-async fn cleanup_keyboard_fallback_focus_for_locator(
-    page: &Arc<PageInner>,
-    locator_json: &str,
-    index: usize,
-) -> RwResult<()> {
-    let deadline = OperationDeadline::new(Duration::from_secs(1));
-    let resolution =
-        resolve_locator_action_session(Arc::clone(page), locator_json, deadline).await?;
-    cleanup_keyboard_fallback_focus_before(page, &resolution, index, deadline).await
-}
-
-async fn cleanup_keyboard_fallback_focus_before(
-    page: &Arc<PageInner>,
-    resolution: &LocatorSessionResolution,
-    index: usize,
-    deadline: OperationDeadline,
-) -> RwResult<()> {
-    let expression = resolution.script(index,
-        r#"const doc = (el && el.ownerDocument) || document;
-for (const fallback of Array.from(doc.querySelectorAll('[data-rustwright-keyboard-fallback="true"]'))) {
-  fallback.remove();
-}
-return true;"#,
-    );
-    evaluate_locator_resolution(
-        EvaluationKind::EngineWrite,
-        page,
-        resolution,
-        expression,
-        deadline,
-        Duration::ZERO,
-    )
-    .await
-    .map(|_| ())
-}
-
-fn attach_keyboard_fallback_cleanup_error(error: RwError, cleanup: RwResult<()>) -> RwError {
-    match cleanup {
-        Ok(()) => error,
-        Err(cleanup_error) => RwError::Message(format!(
-            "{error}; additionally, keyboard fallback cleanup failed: {cleanup_error}"
-        )),
-    }
-}
-
-#[derive(Clone)]
-struct NativeKeyDescriptor {
-    key: String,
-    code: String,
-    virtual_key: u32,
-    location: u8,
-    text: Option<String>,
-    implied_shift: bool,
-}
-
-fn native_key_descriptor(
-    key: &str,
-    platform: BrowserKeyboardPlatform,
-) -> RwResult<NativeKeyDescriptor> {
-    let key = if key == "ControlOrMeta" {
-        platform.primary_modifier()
-    } else {
-        key
-    };
-    let named = match key {
-        "Alt" | "AltLeft" => Some(("Alt", "AltLeft", 18, 1)),
-        "AltRight" => Some(("Alt", "AltRight", 18, 2)),
-        "Backspace" => Some(("Backspace", "Backspace", 8, 0)),
-        "CapsLock" => Some(("CapsLock", "CapsLock", 20, 0)),
-        "ContextMenu" => Some(("ContextMenu", "ContextMenu", 93, 0)),
-        "Control" | "ControlLeft" => Some(("Control", "ControlLeft", 17, 1)),
-        "ControlRight" => Some(("Control", "ControlRight", 17, 2)),
-        "Delete" => Some(("Delete", "Delete", 46, 0)),
-        "End" => Some(("End", "End", 35, 0)),
-        "Enter" => Some(("Enter", "Enter", 13, 0)),
-        "Escape" => Some(("Escape", "Escape", 27, 0)),
-        "Home" => Some(("Home", "Home", 36, 0)),
-        "Insert" => Some(("Insert", "Insert", 45, 0)),
-        "Meta" | "MetaLeft" => Some(("Meta", "MetaLeft", 91, 1)),
-        "MetaRight" => Some(("Meta", "MetaRight", 92, 2)),
-        "NumLock" => Some(("NumLock", "NumLock", 144, 0)),
-        "Pause" => Some(("Pause", "Pause", 19, 0)),
-        "PageDown" => Some(("PageDown", "PageDown", 34, 0)),
-        "PageUp" => Some(("PageUp", "PageUp", 33, 0)),
-        "PrintScreen" => Some(("PrintScreen", "PrintScreen", 44, 0)),
-        "ScrollLock" => Some(("ScrollLock", "ScrollLock", 145, 0)),
-        "Shift" | "ShiftLeft" => Some(("Shift", "ShiftLeft", 16, 1)),
-        "ShiftRight" => Some(("Shift", "ShiftRight", 16, 2)),
-        "Tab" => Some(("Tab", "Tab", 9, 0)),
-        "ArrowDown" => Some(("ArrowDown", "ArrowDown", 40, 0)),
-        "ArrowLeft" => Some(("ArrowLeft", "ArrowLeft", 37, 0)),
-        "ArrowRight" => Some(("ArrowRight", "ArrowRight", 39, 0)),
-        "ArrowUp" => Some(("ArrowUp", "ArrowUp", 38, 0)),
-        " " | "Space" => Some((" ", "Space", 32, 0)),
-        "Numpad0" => Some(("Insert", "Numpad0", 45, 3)),
-        "Numpad1" => Some(("End", "Numpad1", 35, 3)),
-        "Numpad2" => Some(("ArrowDown", "Numpad2", 40, 3)),
-        "Numpad3" => Some(("PageDown", "Numpad3", 34, 3)),
-        "Numpad4" => Some(("ArrowLeft", "Numpad4", 37, 3)),
-        "Numpad5" => Some(("Clear", "Numpad5", 12, 3)),
-        "Numpad6" => Some(("ArrowRight", "Numpad6", 39, 3)),
-        "Numpad7" => Some(("Home", "Numpad7", 36, 3)),
-        "Numpad8" => Some(("ArrowUp", "Numpad8", 38, 3)),
-        "Numpad9" => Some(("PageUp", "Numpad9", 33, 3)),
-        "NumpadAdd" => Some(("+", "NumpadAdd", 107, 3)),
-        "NumpadSubtract" => Some(("-", "NumpadSubtract", 109, 3)),
-        "NumpadMultiply" => Some(("*", "NumpadMultiply", 106, 3)),
-        "NumpadDivide" => Some(("/", "NumpadDivide", 111, 3)),
-        "NumpadDecimal" => Some(("\0", "NumpadDecimal", 46, 3)),
-        "NumpadEnter" => Some(("Enter", "NumpadEnter", 13, 3)),
-        _ => None,
-    };
-    if let Some((normalized, code, virtual_key, location)) = named {
-        return Ok(NativeKeyDescriptor {
-            key: normalized.to_string(),
-            code: code.to_string(),
-            virtual_key,
-            location,
-            text: match key {
-                // Chromium's native Enter default action is driven by the character
-                // event, whose text payload uses a carriage return.
-                "Enter" | "NumpadEnter" => Some("\r".to_string()),
-                " " | "Space" => Some(" ".to_string()),
-                "NumpadAdd" => Some("+".to_string()),
-                "NumpadSubtract" => Some("-".to_string()),
-                "NumpadMultiply" => Some("*".to_string()),
-                "NumpadDivide" => Some("/".to_string()),
-                _ => None,
-            },
-            implied_shift: false,
-        });
-    }
-    if let Some(number) = key
-        .strip_prefix('F')
-        .and_then(|value| value.parse::<u32>().ok())
-    {
-        if (1..=12).contains(&number) {
-            return Ok(NativeKeyDescriptor {
-                key: key.to_string(),
-                code: key.to_string(),
-                virtual_key: 111 + number,
-                location: 0,
-                text: None,
-                implied_shift: false,
-            });
-        }
-    }
-    if (key.len() == 4 && key.starts_with("Key")) || (key.len() == 6 && key.starts_with("Digit")) {
-        let character = key.as_bytes()[key.len() - 1] as char;
-        if (key.starts_with("Key") && character.is_ascii_uppercase())
-            || (key.starts_with("Digit") && character.is_ascii_digit())
-        {
-            let text = character.to_ascii_lowercase().to_string();
-            return Ok(NativeKeyDescriptor {
-                key: text.clone(),
-                code: key.to_string(),
-                virtual_key: u32::from(character),
-                location: 0,
-                text: Some(text),
-                implied_shift: false,
-            });
-        }
-    }
-    let physical_punctuation = match key {
-        "Backquote" => Some(('`', '~', 192)),
-        "Minus" => Some(('-', '_', 189)),
-        "Equal" => Some(('=', '+', 187)),
-        "BracketLeft" => Some(('[', '{', 219)),
-        "BracketRight" => Some((']', '}', 221)),
-        "Backslash" => Some(('\\', '|', 220)),
-        "Semicolon" => Some((';', ':', 186)),
-        "Quote" => Some(('\'', '"', 222)),
-        "Comma" => Some((',', '<', 188)),
-        "Period" => Some(('.', '>', 190)),
-        "Slash" => Some(('/', '?', 191)),
-        _ => None,
-    };
-    if let Some((normal, _, virtual_key)) = physical_punctuation {
-        return Ok(NativeKeyDescriptor {
-            key: normal.to_string(),
-            code: key.to_string(),
-            virtual_key,
-            location: 0,
-            text: Some(normal.to_string()),
-            implied_shift: false,
-        });
-    }
-    let mut characters = key.chars();
-    let Some(character) = characters.next() else {
-        return Err(RwError::InvalidInput("key must not be empty".to_string()));
-    };
-    if characters.next().is_some() || !character.is_ascii() {
-        return Err(RwError::InvalidInput(format!("unsupported key: {key}")));
-    }
-    let punctuation = match character {
-        '`' | '~' => Some(("Backquote", 192, character == '~')),
-        '-' | '_' => Some(("Minus", 189, character == '_')),
-        '=' | '+' => Some(("Equal", 187, character == '+')),
-        '[' | '{' => Some(("BracketLeft", 219, character == '{')),
-        ']' | '}' => Some(("BracketRight", 221, character == '}')),
-        '\\' | '|' => Some(("Backslash", 220, character == '|')),
-        ';' | ':' => Some(("Semicolon", 186, character == ':')),
-        '\'' | '"' => Some(("Quote", 222, character == '"')),
-        ',' | '<' => Some(("Comma", 188, character == '<')),
-        '.' | '>' => Some(("Period", 190, character == '>')),
-        '/' | '?' => Some(("Slash", 191, character == '?')),
-        '!' => Some(("Digit1", 49, true)),
-        '@' => Some(("Digit2", 50, true)),
-        '#' => Some(("Digit3", 51, true)),
-        '$' => Some(("Digit4", 52, true)),
-        '%' => Some(("Digit5", 53, true)),
-        '^' => Some(("Digit6", 54, true)),
-        '&' => Some(("Digit7", 55, true)),
-        '*' => Some(("Digit8", 56, true)),
-        '(' => Some(("Digit9", 57, true)),
-        ')' => Some(("Digit0", 48, true)),
-        _ => None,
-    };
-    let implied_shift = punctuation.is_some_and(|(_, _, shifted)| shifted);
-    let (code, virtual_key) = if let Some((code, virtual_key, _)) = punctuation {
-        (code.to_string(), virtual_key)
-    } else if character.is_ascii_alphabetic() {
-        (
-            format!("Key{}", character.to_ascii_uppercase()),
-            u32::from(character.to_ascii_uppercase()),
+    cancel: Option<&CancelToken>,
+) -> RwResult<LocatorSessionResolution> {
+    let body = format!("const strict = {strict}, reset = {reset};{}", input::FOCUS);
+    loop {
+        checkpoint::check(
+            page,
+            Some(deadline),
+            cancel,
+            &mut call_log::CallLog::default(),
         )
-    } else if character.is_ascii_digit() {
-        (format!("Digit{character}"), u32::from(character))
-    } else {
-        return Err(RwError::InvalidInput(format!("unsupported key: {key}")));
-    };
-    Ok(NativeKeyDescriptor {
-        key: character.to_string(),
-        code,
-        virtual_key,
-        location: 0,
-        text: Some(character.to_string()),
-        implied_shift,
-    })
-}
-
-fn shift_native_key_descriptor(descriptor: &mut NativeKeyDescriptor) {
-    if descriptor.implied_shift {
-        return;
-    }
-    let shifted = if descriptor.code.starts_with("Key") {
-        descriptor
-            .key
-            .chars()
-            .next()
-            .map(|value| value.to_ascii_uppercase())
-    } else {
-        match descriptor.code.as_str() {
-            "Digit1" => Some('!'),
-            "Digit2" => Some('@'),
-            "Digit3" => Some('#'),
-            "Digit4" => Some('$'),
-            "Digit5" => Some('%'),
-            "Digit6" => Some('^'),
-            "Digit7" => Some('&'),
-            "Digit8" => Some('*'),
-            "Digit9" => Some('('),
-            "Digit0" => Some(')'),
-            "Backquote" => Some('~'),
-            "Minus" => Some('_'),
-            "Equal" => Some('+'),
-            "BracketLeft" => Some('{'),
-            "BracketRight" => Some('}'),
-            "Backslash" => Some('|'),
-            "Semicolon" => Some(':'),
-            "Quote" => Some('"'),
-            "Comma" => Some('<'),
-            "Period" => Some('>'),
-            "Slash" => Some('?'),
-            _ => None,
+        .await?;
+        let route = cancelable(
+            cancel.cloned(),
+            resolve_locator_action_session(page.clone(), locator_json, deadline),
+        )
+        .await?;
+        if !route.chain.missing {
+            let script = route.utility_script(0, &body);
+            let result = cancelable(
+                cancel.cloned(),
+                evaluate_locator_resolution(
+                    EvaluationKind::EngineWrite,
+                    page,
+                    &route,
+                    script,
+                    deadline,
+                    Duration::ZERO,
+                ),
+            )
+            .await?;
+            match serde_json::from_str::<Value>(&result)? {
+                Value::Null => {}
+                Value::Number(n) => {
+                    return Err(RwError::AmbiguousLocator {
+                        count: n.as_u64().unwrap_or_default(),
+                        action: "focus".into(),
+                    })
+                }
+                _ => return Ok(route),
+            }
         }
-    };
-    if let Some(shifted) = shifted {
-        descriptor.key = shifted.to_string();
-        descriptor.text = Some(shifted.to_string());
+        cancelable(
+            cancel.cloned(),
+            wait_before_rearming_locator_wait(page, deadline),
+        )
+        .await?;
     }
-}
-
-fn native_modifier_mask(key: &str) -> Option<i64> {
-    match key {
-        "Alt" | "AltLeft" | "AltRight" => Some(1),
-        "Control" | "ControlLeft" | "ControlRight" => Some(2),
-        "Meta" | "MetaLeft" | "MetaRight" => Some(4),
-        "Shift" | "ShiftLeft" | "ShiftRight" => Some(8),
-        _ => None,
-    }
-}
-
-fn native_key_event_params(
-    descriptor: &NativeKeyDescriptor,
-    event_type: &str,
-    modifiers: i64,
-) -> Value {
-    let mut params = json!({
-        "type": event_type,
-        "key": descriptor.key,
-        "code": descriptor.code,
-        "modifiers": modifiers,
-        "windowsVirtualKeyCode": descriptor.virtual_key,
-        "nativeVirtualKeyCode": descriptor.virtual_key,
-        "location": descriptor.location,
-    });
-    if descriptor.location == 3 {
-        params["isKeypad"] = Value::Bool(true);
-    }
-    if matches!(event_type, "keyDown" | "char") {
-        if let Some(text) = &descriptor.text {
-            params["text"] = Value::String(text.clone());
-            params["unmodifiedText"] = Value::String(text.clone());
-        }
-    }
-    params
-}
-
-/// Return the Chromium editing command that accompanies a platform select-all chord.
-///
-/// macOS uses Command (`Meta+A`); Windows and Linux use `Control+A`. Modifier flags
-/// alone do not ask Chromium to perform the editing operation, so the command must be
-/// present on the base raw-key-down event.
-fn native_editing_commands(
-    descriptor: &NativeKeyDescriptor,
-    modifiers: i64,
-    platform: BrowserKeyboardPlatform,
-) -> Option<Value> {
-    (descriptor.key.eq_ignore_ascii_case("a") && modifiers == platform.primary_mask())
-        .then(|| json!(["selectAll"]))
 }
 
 #[derive(Clone, Copy)]
@@ -54078,156 +51833,38 @@ fn ensure_not_cancelled(cancel: Option<&CancelToken>) -> RwResult<()> {
     }
 }
 
-fn typed_key(character: char) -> Option<String> {
-    match character {
-        '\n' | '\r' => Some("Enter".to_string()),
-        _ if !character.is_ascii() || character.is_ascii_control() => None,
-        'A'..='Z' => Some(format!("Shift+{}", character.to_ascii_lowercase())),
-        _ => Some(character.to_string()),
-    }
-}
-
-async fn dispatch_typed_character(
-    client: &CdpClient,
-    session_id: &str,
-    character: char,
-    delay: Option<Duration>,
-    deadline: OperationDeadline,
-    delay_policy: InputDispatchPolicy,
-    platform: BrowserKeyboardPlatform,
-) -> RwResult<()> {
-    let Some(key) = typed_key(character) else {
-        let dispatch_timeout = input_transport_timeout(deadline, delay_policy)?;
-        let action = resolve_input_action_send(
-            client
-                .send_with_write_status(
-                    "Input.insertText",
-                    json!({ "text": character.to_string() }),
-                    Some(session_id),
-                    dispatch_timeout,
-                )
-                .await,
-            "insertText",
-        );
-        action.result?;
-        if let Err(error) = wait_input_delay(delay, deadline, delay_policy).await {
-            debug_assert!(action.commitment.is_committed());
-            eprintln!("rustwright: input delay failed after committed insertText: {error}");
-        }
-        return Ok(());
-    };
-    dispatch_key_press_impl(
-        client,
-        session_id,
-        &key,
-        delay,
-        deadline,
-        delay_policy,
-        None,
-        platform,
-        KeyTextDispatch::OnKeyDown,
-    )
-    .await
-}
-
-async fn dispatch_typed_character_without_text(
-    client: &CdpClient,
-    session_id: &str,
-    character: char,
-    delay: Option<Duration>,
-    deadline: OperationDeadline,
-    delay_policy: InputDispatchPolicy,
-    platform: BrowserKeyboardPlatform,
-) -> RwResult<()> {
-    let Some(key) = typed_key(character) else {
-        return wait_input_delay(delay, deadline, delay_policy).await;
-    };
-    dispatch_key_press_without_text(
-        client,
-        session_id,
-        &key,
-        delay,
-        deadline,
-        delay_policy,
-        None,
-        platform,
-    )
-    .await
-}
-
-async fn dispatch_direct_keyboard_text(
-    client: &CdpClient,
-    session_id: &str,
-    text: &str,
-    delay: Option<Duration>,
-    transport_timeout: Duration,
-    platform: BrowserKeyboardPlatform,
-) -> RwResult<()> {
-    for character in text.chars() {
-        dispatch_typed_character(
-            client,
-            session_id,
-            character,
-            delay,
-            OperationDeadline::new(transport_timeout),
-            InputDispatchPolicy::Direct { transport_timeout },
-            platform,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 async fn type_locator_for_native_input(
     page: &Arc<PageInner>,
     locator_json: &str,
-    index: usize,
+    strict: bool,
     text: &str,
     delay: Option<Duration>,
     deadline: OperationDeadline,
-    delay_policy: InputDispatchPolicy,
+    policy: InputDispatchPolicy,
     cancel: Option<&CancelToken>,
 ) -> RwResult<()> {
-    let (resolution, fallback_focused) =
-        focus_locator_for_native_input(page, locator_json, index, deadline, cancel.cloned())
-            .await?;
-    let keyboard_platform = page.browser.keyboard_platform.get();
-    let result = async {
+    let resolution =
+        focus_locator_for_native_input(page, locator_json, strict, true, deadline, cancel).await?;
+    let mut state = cancelable(cancel.cloned(), page.lock_input(deadline)).await?;
+    state.reconcile(page, deadline).await?;
+    ensure_not_cancelled(cancel)?;
+    for character in text.chars() {
         ensure_not_cancelled(cancel)?;
-        for character in text.chars() {
-            ensure_not_cancelled(cancel)?;
-            resolution.check(page)?;
-            if fallback_focused {
-                dispatch_typed_character_without_text(
-                    &page.browser.client,
-                    &resolution.session_id,
-                    character,
-                    delay,
-                    deadline,
-                    delay_policy,
-                    keyboard_platform,
-                )
-                .await?;
-            } else {
-                dispatch_typed_character(
-                    &page.browser.client,
-                    &resolution.session_id,
-                    character,
-                    delay,
-                    deadline,
-                    delay_policy,
-                    keyboard_platform,
-                )
-                .await?;
-            }
-        }
-        Ok(())
+        resolution.check(page)?;
+        state
+            .type_char(
+                &page.browser.client,
+                &resolution.session_id,
+                character,
+                delay,
+                deadline,
+                policy,
+                page.browser.keyboard_platform.get(),
+                cancel,
+            )
+            .await?;
     }
-    .await;
-    if fallback_focused {
-        cleanup_keyboard_fallback_focus(page, &resolution, index).await;
-    }
-    result
+    Ok(())
 }
 
 async fn commit_fill_text(
@@ -54268,61 +51905,41 @@ async fn commit_fill_text(
 async fn press_locator_for_native_input(
     page: &Arc<PageInner>,
     locator_json: Option<&str>,
-    index: usize,
+    strict: bool,
     key: &str,
     delay: Option<Duration>,
     deadline: OperationDeadline,
     delay_policy: InputDispatchPolicy,
     cancel: Option<&CancelToken>,
 ) -> RwResult<()> {
-    // Validate before focusing so an invalid key cannot fire page focus handlers.
-    let keyboard_platform = page.browser.keyboard_platform.get();
-    parse_key_chord(key, keyboard_platform)?;
+    let platform = page.browser.keyboard_platform.get();
+    let chord = parse_key_chord(key, platform)?;
     let focus = match locator_json {
-        Some(locator_json) => Some(
-            focus_locator_for_native_input(page, locator_json, index, deadline, cancel.cloned())
-                .await?,
+        Some(locator) => Some(
+            focus_locator_for_native_input(page, locator, strict, true, deadline, cancel).await?,
         ),
         None => None,
     };
-    let session_id = focus.as_ref().map_or_else(
-        || page.session_id.as_str(),
-        |(resolution, _)| resolution.session_id.as_str(),
-    );
-    let result = if let Err(error) = focus
-        .as_ref()
-        .map_or(Ok(()), |(route, _)| route.check(page))
-    {
-        Err(error)
-    } else if focus.as_ref().is_some_and(|(_, fallback)| *fallback) {
-        dispatch_key_press_without_text(
-            &page.browser.client,
-            session_id,
-            key,
-            delay,
-            deadline,
-            delay_policy,
-            cancel,
-            keyboard_platform,
-        )
-        .await
+    let mut state = cancelable(cancel.cloned(), page.lock_input(deadline)).await?;
+    state.reconcile(page, deadline).await?;
+    let session = if let Some(route) = &focus {
+        route.check(page)?;
+        &route.session_id
     } else {
-        dispatch_key_press(
+        &page.session_id
+    };
+    state
+        .press(
             &page.browser.client,
-            session_id,
-            key,
+            session,
+            chord,
             delay,
             deadline,
             delay_policy,
             cancel,
-            keyboard_platform,
+            platform,
         )
         .await
-    };
-    if let Some((resolution, true)) = focus {
-        cleanup_keyboard_fallback_focus(page, &resolution, index).await;
-    }
-    result
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54452,307 +52069,22 @@ fn resolve_input_action_send(
     }
 }
 
-struct KeyChord {
-    modifiers: Vec<(NativeKeyDescriptor, i64)>,
-    base: NativeKeyDescriptor,
-}
-
-// Parsing a chord is pure string work with no page effect, which is what lets
-// callers validate a key BEFORE resolving or focusing a target. Doing it after
-// focus would let `press_key(target, "Nonsense")` fire the target's focus/blur
-// handlers and only then report InvalidInput, mutating the page on a call that
-// is reported as rejected.
-fn parse_key_chord(key: &str, platform: BrowserKeyboardPlatform) -> RwResult<KeyChord> {
-    let parts = if key == "+" {
-        vec![key]
-    } else {
-        key.split('+').collect::<Vec<_>>()
-    };
-    if parts.iter().any(|part| part.is_empty()) {
-        return Err(RwError::InvalidInput(format!("unsupported key: {key}")));
-    }
-    let (modifier_names, base_name) = parts.split_at(parts.len().saturating_sub(1));
-    let base_name = base_name
-        .first()
-        .copied()
-        .ok_or_else(|| RwError::InvalidInput("key must not be empty".to_string()))?;
-    let mut modifiers: Vec<(NativeKeyDescriptor, i64)> = Vec::new();
-    for modifier_name in modifier_names {
-        let resolved_name = if *modifier_name == "ControlOrMeta" {
-            platform.primary_modifier()
-        } else {
-            modifier_name
-        };
-        let mask = native_modifier_mask(resolved_name).ok_or_else(|| {
-            RwError::InvalidInput(format!("unsupported key modifier: {modifier_name}"))
-        })?;
-        let descriptor = native_key_descriptor(resolved_name, platform)?;
-        // Holding a modifier that is already held is a no-op, so a repeat adds
-        // nothing but another key-down to dispatch and another key-up to clean
-        // up. Without this, "Control+Control+...+a" scales both the dispatch
-        // work and the post-commit cleanup wait linearly with a caller-supplied
-        // string.
-        //
-        // Deduplicate on the physical key code, not the modifier mask:
-        // ControlLeft and ControlRight share a mask but are distinct keys a page
-        // can tell apart through `event.code`, so collapsing them by mask would
-        // drop a key-down the caller asked for. There are only eight modifier
-        // codes, so the chord stays bounded either way.
-        if modifiers
-            .iter()
-            .any(|(held, _)| held.code == descriptor.code)
-        {
-            continue;
-        }
-        modifiers.push((descriptor, mask));
-    }
-    let mut base = native_key_descriptor(base_name, platform)?;
-    if base.implied_shift && modifiers.iter().all(|(_, mask)| *mask != 8) {
-        modifiers.push((native_key_descriptor("Shift", platform)?, 8));
-    } else if modifiers.iter().any(|(_, mask)| *mask == 8) {
-        shift_native_key_descriptor(&mut base);
-    }
-    Ok(KeyChord { modifiers, base })
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum KeyTextDispatch {
-    OnKeyDown,
-    SeparateChar,
-    Suppress,
-}
-
 async fn dispatch_key_press(
     client: &CdpClient,
     session_id: &str,
     key: &str,
     delay: Option<Duration>,
     deadline: OperationDeadline,
-    delay_policy: InputDispatchPolicy,
+    policy: InputDispatchPolicy,
     cancel: Option<&CancelToken>,
     platform: BrowserKeyboardPlatform,
 ) -> RwResult<()> {
-    dispatch_key_press_impl(
-        client,
-        session_id,
-        key,
-        delay,
-        deadline,
-        delay_policy,
-        cancel,
-        platform,
-        KeyTextDispatch::SeparateChar,
-    )
-    .await
-}
-
-async fn dispatch_key_press_without_text(
-    client: &CdpClient,
-    session_id: &str,
-    key: &str,
-    delay: Option<Duration>,
-    deadline: OperationDeadline,
-    delay_policy: InputDispatchPolicy,
-    cancel: Option<&CancelToken>,
-    platform: BrowserKeyboardPlatform,
-) -> RwResult<()> {
-    dispatch_key_press_impl(
-        client,
-        session_id,
-        key,
-        delay,
-        deadline,
-        delay_policy,
-        cancel,
-        platform,
-        KeyTextDispatch::Suppress,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_key_press_impl(
-    client: &CdpClient,
-    session_id: &str,
-    key: &str,
-    delay: Option<Duration>,
-    deadline: OperationDeadline,
-    delay_policy: InputDispatchPolicy,
-    cancel: Option<&CancelToken>,
-    platform: BrowserKeyboardPlatform,
-    text_dispatch: KeyTextDispatch,
-) -> RwResult<()> {
-    let KeyChord {
-        modifiers: resolved_modifiers,
-        base,
-    } = parse_key_chord(key, platform)?;
-    let first_dispatch_timeout = input_transport_timeout(deadline, delay_policy)?;
-
-    // All validation and timeout checks that can fail without input happen
-    // before this boundary. From the first key-down attempt onward, Chromium
-    // may have accepted an irreversible event, so cancellation loses and every
-    // attempted key-down receives an independent-budget key-up cleanup.
-    dispatch_committed_physical_action(cancel, async {
-        let mut modifiers = 0_i64;
-        let mut attempted_modifiers = Vec::new();
-        let mut base_attempted = false;
-        let mut base_commitment = InputActionCommitment::NotCommitted;
-        let mut action_result = Ok(());
-
-        for (index, (descriptor, mask)) in resolved_modifiers.iter().enumerate() {
-            let dispatch_timeout = if index == 0 {
-                first_dispatch_timeout
-            } else {
-                match input_transport_timeout(deadline, delay_policy) {
-                    Ok(remaining) => remaining,
-                    Err(error) => {
-                        action_result = Err(error);
-                        break;
-                    }
-                }
-            };
-            modifiers |= mask;
-            attempted_modifiers.push((descriptor, *mask));
-            // A failed modifier stops before the base event and cleanup releases every
-            // attempted modifier, so retrying only repeats a page-level no-op pair.
-            if let Err(error) = client
-                .send(
-                    "Input.dispatchKeyEvent",
-                    native_key_event_params(descriptor, "rawKeyDown", modifiers),
-                    Some(session_id),
-                    dispatch_timeout,
-                )
-                .await
-            {
-                action_result = Err(error);
-                break;
-            }
-        }
-
-        let base_modifier_mask = native_modifier_mask(&base.key).unwrap_or(0);
-        let base_down_modifiers = modifiers | base_modifier_mask;
-        let text_dispatch = if base.text.is_some() && base_down_modifiers & (1 | 2 | 4) == 0 {
-            text_dispatch
-        } else {
-            KeyTextDispatch::Suppress
-        };
-        if action_result.is_ok() {
-            let dispatch_timeout = if resolved_modifiers.is_empty() {
-                Ok(first_dispatch_timeout)
-            } else {
-                input_transport_timeout(deadline, delay_policy)
-            };
-            match dispatch_timeout {
-                Ok(dispatch_timeout) => {
-                    base_attempted = true;
-                    // Let Chromium skip the text when the page cancels keydown.
-                    let down_type = if text_dispatch == KeyTextDispatch::OnKeyDown {
-                        "keyDown"
-                    } else {
-                        "rawKeyDown"
-                    };
-                    let mut key_down =
-                        native_key_event_params(&base, down_type, base_down_modifiers);
-                    if let Some(commands) =
-                        native_editing_commands(&base, base_down_modifiers, platform)
-                    {
-                        key_down["commands"] = commands;
-                    }
-                    let action = resolve_input_action_send(
-                        client
-                            .send_with_write_status(
-                                "Input.dispatchKeyEvent",
-                                key_down,
-                                Some(session_id),
-                                dispatch_timeout,
-                            )
-                            .await,
-                        "key-down",
-                    );
-                    base_commitment = action.commitment;
-                    action_result = action.result;
-                }
-                Err(error) => action_result = Err(error),
-            }
-        }
-
-        if action_result.is_ok() && text_dispatch == KeyTextDispatch::SeparateChar {
-            let char_timeout = match input_transport_timeout(deadline, delay_policy) {
-                Ok(remaining) => Ok(remaining),
-                // Once rawKeyDown reached the transport, complete the character
-                // exactly once even if waiting for its reply spent the action budget.
-                Err(_) if base_commitment.is_committed() => Ok(KEY_RELEASE_CLEANUP_TIMEOUT),
-                Err(error) => Err(error),
-            };
-            match char_timeout {
-                Ok(dispatch_timeout) => {
-                    let action = resolve_input_action_send(
-                        client
-                            .send_with_write_status(
-                                "Input.dispatchKeyEvent",
-                                native_key_event_params(&base, "char", base_down_modifiers),
-                                Some(session_id),
-                                dispatch_timeout,
-                            )
-                            .await,
-                        "char",
-                    );
-                    if action.commitment.is_committed() {
-                        base_commitment = action.commitment;
-                    }
-                    action_result = action.result;
-                }
-                Err(error) => action_result = Err(error),
-            }
-        }
-
-        if action_result.is_ok() {
-            let delay_result = wait_input_delay(delay, deadline, delay_policy).await;
-            // A spent delay budget cannot make an already-committed chord safe to retry.
-            if base_commitment.is_committed() {
-                if let Err(error) = delay_result {
-                    eprintln!("rustwright: input delay failed after committed key press: {error}");
-                }
-            } else {
-                action_result = delay_result;
-            }
-        }
-
-        let mut cleanup_errors = Vec::new();
-        if base_attempted {
-            if let Err(error) = client
-                .send(
-                    "Input.dispatchKeyEvent",
-                    native_key_event_params(
-                        &base,
-                        "keyUp",
-                        base_down_modifiers & !base_modifier_mask,
-                    ),
-                    Some(session_id),
-                    KEY_RELEASE_CLEANUP_TIMEOUT,
-                )
-                .await
-            {
-                cleanup_errors.push(error);
-            }
-        }
-        for (descriptor, mask) in attempted_modifiers.into_iter().rev() {
-            modifiers &= !mask;
-            if let Err(error) = client
-                .send(
-                    "Input.dispatchKeyEvent",
-                    native_key_event_params(descriptor, "keyUp", modifiers),
-                    Some(session_id),
-                    KEY_RELEASE_CLEANUP_TIMEOUT,
-                )
-                .await
-            {
-                cleanup_errors.push(error);
-            }
-        }
-        committed_key_dispatch_result(action_result, cleanup_errors)
-    })
-    .await
+    let chord = parse_key_chord(key, platform)?;
+    actions::InputState::default()
+        .press(
+            client, session_id, chord, delay, deadline, policy, cancel, platform,
+        )
+        .await
 }
 
 const KEY_RELEASE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -55249,7 +52581,7 @@ async fn attach_existing_page_unregistered(
     });
     let owner = Arc::downgrade(&page_inner);
     let held = hold.is_some();
-    let (session, dialogs) = {
+    let (session, dialogs, routes) = {
         let mut state = browser.state();
         if !browser.client.is_connected() {
             return Err(RwError::Disconnected);
@@ -55260,10 +52592,11 @@ async fn attach_existing_page_unregistered(
             .get_mut(&page_inner.context_id)
             .ok_or(RwError::TargetClosed(TargetClosedKind::Context))?;
         let entry = context.enroll(&page_inner, kind, size);
-        (entry, context.dialogs.clone())
+        (entry, context.dialogs.clone(), context.routes.clone())
     };
     {
         let mut log = browser.client.event_log.lock().unwrap();
+        log.network.routers.insert(session_id.clone(), routes);
         let docs = log.documents.page(&session_id)?;
         docs.dialogs = Some(DialogInterest {
             client: Arc::downgrade(&browser.client),
@@ -55421,29 +52754,6 @@ fn enqueue_action_dispatch_binding(
     PageCommand::binding()
         .enqueue(client, session_id, timeout)
         .map(ActionDispatchBindingRegistration)
-}
-
-async fn set_file_input_files_for_session(
-    page: &PageInner,
-    session_id: &str,
-    backend_node_id: u64,
-    files: Value,
-    timeout: Duration,
-) -> RwResult<()> {
-    page.check_route(session_id)?;
-    page.browser
-        .client
-        .send(
-            "DOM.setFileInputFiles",
-            json!({
-                "backendNodeId": backend_node_id,
-                "files": files,
-            }),
-            Some(session_id),
-            timeout,
-        )
-        .await
-        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -57479,7 +54789,7 @@ mod native_console_record_tests {
         let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let browser = Arc::new(BrowserInner {
-            runtime: OwnedRuntime(None),
+            runtime: OwnedRuntime::Local(None),
             client: Arc::new(CdpClient {
                 write_tx,
                 pending: Arc::clone(&pending),
@@ -58834,64 +56144,7 @@ fn start_browser_auto_attach_cancelable(
     // The queue must exist before the command. The browser reports the targets
     // that exist already before it answers.
     let attached_targets = client.attached_targets();
-    let result = runtime.block_on(cancelable(cancel, async {
-        let auto_attach = client.enqueue(
-            "Target.setAutoAttach",
-            json!({
-                "autoAttach": true,
-                "waitForDebuggerOnStart": true,
-                "flatten": true,
-                // The first entry that matches a target decides. The entry
-                // without a type excludes every other target type.
-                "filter": [
-                    { "type": "page", "exclude": false },
-                    { "type": "service_worker", "exclude": false },
-                    { "type": "shared_worker", "exclude": false },
-                    { "exclude": true },
-                ],
-            }),
-            None,
-            timeout,
-        )?;
-        // Target tracking starts in the same round trip, after the command
-        // above. It is complete before the engine resumes a page and before a
-        // caller gets the browser, so no popup can start a download unseen.
-        let (attached, tracking, version, contexts) = tokio::join!(
-            auto_attach.wait(),
-            track_page_targets(&client, timeout),
-            client.send("Browser.getVersion", json!({}), None, timeout),
-            client.send("Target.getBrowserContexts", json!({}), None, timeout),
-        );
-        if let Ok(reply) = contexts {
-            let mut state = client.runtime_state.lock().unwrap();
-            state.default_context = reply["defaultBrowserContextId"].as_str().map(str::to_owned);
-            state.foreign_contexts = reply["browserContextIds"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-        }
-        tracking?;
-        attached?;
-        let reply = version?;
-        let keyboard = BrowserKeyboardPlatformState::default();
-        keyboard.set_once_from_version(&reply);
-        let product = reply["product"].as_str().unwrap_or_default();
-        let identity = BrowserIdentity {
-            webmcp_enabled: false,
-            version: product
-                .split_once('/')
-                .map_or(product, |(_, version)| version)
-                .into(),
-            user_agent_override: reply["userAgent"]
-                .as_str()
-                .map(stealth_identity_override)
-                .unwrap_or_default(),
-        };
-        Ok((identity, keyboard))
-    }));
+    let result = runtime.block_on(cancelable(cancel, setup_browser(&client, timeout)));
     let phase_timing = phase_started.map(|started| (started, started.elapsed()));
     let identity = result.inspect_err(|_| {
         if let (Some(probe), Some((started, duration))) = (startup_probe, phase_timing) {
@@ -58915,6 +56168,68 @@ fn start_browser_auto_attach_cancelable(
         );
     }
     Ok((identity.0, identity.1, attached_targets))
+}
+
+async fn setup_browser(
+    client: &CdpClient,
+    timeout: Duration,
+) -> RwResult<(BrowserIdentity, BrowserKeyboardPlatformState)> {
+    let auto_attach = client.enqueue(
+        "Target.setAutoAttach",
+        json!({
+            "autoAttach": true,
+            "waitForDebuggerOnStart": true,
+            "flatten": true,
+            // The first entry that matches a target decides. The entry
+            // without a type excludes every other target type.
+            "filter": [
+                { "type": "page", "exclude": false },
+                { "type": "service_worker", "exclude": false },
+                { "type": "shared_worker", "exclude": false },
+                { "exclude": true },
+            ],
+        }),
+        None,
+        timeout,
+    )?;
+    // Target tracking starts in the same round trip, after the command
+    // above. It is complete before the engine resumes a page and before a
+    // caller gets the browser, so no popup can start a download unseen.
+    let (attached, tracking, version, contexts) = tokio::join!(
+        auto_attach.wait(),
+        track_page_targets(client, timeout),
+        client.send("Browser.getVersion", json!({}), None, timeout),
+        client.send("Target.getBrowserContexts", json!({}), None, timeout),
+    );
+    if let Ok(reply) = contexts {
+        let mut state = client.runtime_state.lock().unwrap();
+        state.default_context = reply["defaultBrowserContextId"].as_str().map(str::to_owned);
+        state.foreign_contexts = reply["browserContextIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    tracking?;
+    attached?;
+    let reply = version?;
+    let keyboard = BrowserKeyboardPlatformState::default();
+    keyboard.set_once_from_version(&reply);
+    let product = reply["product"].as_str().unwrap_or_default();
+    let identity = BrowserIdentity {
+        webmcp_enabled: false,
+        version: product
+            .split_once('/')
+            .map_or(product, |(_, version)| version)
+            .into(),
+        user_agent_override: reply["userAgent"]
+            .as_str()
+            .map(stealth_identity_override)
+            .unwrap_or_default(),
+    };
+    Ok((identity, keyboard))
 }
 
 fn process_attachments(
@@ -60945,42 +58260,6 @@ async fn wait_for_page_event_batch(
     }
 }
 
-async fn wait_for_route_event(
-    events: &mut broadcast::Receiver<Value>,
-    session_id: &str,
-    timeout: Duration,
-) -> RwResult<String> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(RwError::Timeout(timeout.as_millis() as u64));
-        }
-        let remaining = deadline - now;
-        match tokio::time::timeout(remaining, events.recv()).await {
-            Ok(Ok(event)) => {
-                let matches_session = event
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(|value| value == session_id)
-                    .unwrap_or(false);
-                if !matches_session {
-                    continue;
-                }
-                if event.get("method").and_then(Value::as_str) != Some("Fetch.requestPaused") {
-                    continue;
-                }
-                if let Some(route) = route_from_event(&event) {
-                    return Ok(route.to_string());
-                }
-            }
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(_)) => return Err(RwError::Message("CDP event stream closed".to_string())),
-            Err(_) => return Err(RwError::Timeout(timeout.as_millis() as u64)),
-        }
-    }
-}
-
 async fn wait_for_dialog_event(
     events: &mut broadcast::Receiver<Value>,
     session_id: &str,
@@ -61010,59 +58289,6 @@ async fn wait_for_dialog_event(
                 }
                 if let Some(dialog) = dialog_from_event(&event) {
                     return Ok(dialog.to_string());
-                }
-            }
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(_)) => return Err(RwError::Message("CDP event stream closed".to_string())),
-            Err(_) => return Err(RwError::Timeout(timeout.as_millis() as u64)),
-        }
-    }
-}
-
-async fn wait_for_auth_event(
-    events: &mut broadcast::Receiver<Value>,
-    session_id: &str,
-    timeout: Duration,
-) -> RwResult<String> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(RwError::Timeout(timeout.as_millis() as u64));
-        }
-        let remaining = deadline - now;
-        match tokio::time::timeout(remaining, events.recv()).await {
-            Ok(Ok(event)) => {
-                let matches_session = event
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(|value| value == session_id)
-                    .unwrap_or(false);
-                if !matches_session {
-                    continue;
-                }
-                let method = event.get("method").and_then(Value::as_str);
-                if !matches!(
-                    method,
-                    Some("Fetch.authRequired") | Some("Fetch.requestPaused")
-                ) {
-                    continue;
-                }
-                if let Some(params) = event.get("params") {
-                    let mut payload = params.clone();
-                    if let Some(object) = payload.as_object_mut() {
-                        object.insert(
-                            "_event".to_string(),
-                            Value::String(
-                                method
-                                    .unwrap_or("")
-                                    .strip_prefix("Fetch.")
-                                    .unwrap_or("")
-                                    .to_string(),
-                            ),
-                        );
-                    }
-                    return Ok(payload.to_string());
                 }
             }
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
@@ -62803,6 +60029,7 @@ fn websocket_frame_from_event(event: &Value, request_id: Option<&str>) -> Option
 fn file_chooser_from_event(event: &Value) -> Option<Value> {
     let params = event.get("params")?;
     Some(json!({
+        "sequence":event["__rustwright_cdp_event_seq"],
         "session_id": event.get("sessionId").cloned().unwrap_or(Value::Null),
         "frame_id": params.get("frameId").cloned().unwrap_or(Value::Null),
         "backend_node_id": params.get("backendNodeId").cloned().unwrap_or(Value::Null),
@@ -62943,26 +60170,6 @@ fn console_value_text(value: &Value, arg: &Value) -> String {
         Value::Number(value) => value.to_string(),
         other => other.to_string(),
     }
-}
-
-fn route_from_event(event: &Value) -> Option<Value> {
-    let params = event.get("params")?;
-    let request = params.get("request")?;
-    let mut payload = json!({
-        "route_request_id": params.get("requestId").cloned().unwrap_or(Value::Null),
-        "pause_id": cdp_event_sequence(event).map(|seq| seq + 1),
-        "original_headers": request.get("headers").cloned().unwrap_or_else(|| json!({})),
-        "redirected_request_id": params.get("redirectedRequestId").cloned().unwrap_or(Value::Null),
-        "network_id": params.get("networkId").cloned().unwrap_or(Value::Null),
-        "frame_id": params.get("frameId").cloned().unwrap_or(Value::Null),
-        "resource_type": params.get("resourceType").cloned().unwrap_or(Value::Null),
-        "url": request.get("url").cloned().unwrap_or(Value::Null),
-        "method": request.get("method").cloned().unwrap_or(Value::Null),
-        "post_data": request.get("postData").cloned().unwrap_or(Value::Null),
-        "post_data_entries": request.get("postDataEntries").cloned().unwrap_or(Value::Null),
-    });
-    HeaderList::project_pause(event, &mut payload);
-    Some(payload)
 }
 
 fn url_without_fragment(url: &str) -> &str {
@@ -64906,7 +62113,7 @@ const DISPATCH_EVENT: &str = r#"(el, [type, init]) => {
     const view = el.ownerDocument.defaultView;
     const options = {bubbles:true, cancelable:true, composed:true, ...init};
     const events = {__proto__: null,
-        Mouse: "auxclick click dblclick mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup mousewheel",
+        Mouse: "auxclick click dblclick mousedown mouseenter mouseeenter mouseleave mousemove mouseout mouseover mouseup mousewheel",
         Keyboard: "keydown keyup keypress textInput",
         Touch: "touchstart touchmove touchend touchcancel",
         Pointer: "pointerover pointerout pointerenter pointerleave pointerdown pointerup pointermove pointercancel gotpointercapture lostpointercapture",
@@ -64916,6 +62123,7 @@ const DISPATCH_EVENT: &str = r#"(el, [type, init]) => {
     let kind = "";
     for (const key in events) if (events[key].split(" ").includes(type)) kind = key;
     if (kind === "Touch") {
+        options.target ??= el;
         for (const key of ["touches","targetTouches","changedTouches"]) {
             if (options[key]) options[key] = options[key].map(t => t instanceof view.Touch ? t : new view.Touch({...t,target:t.target ?? el}));
         }
@@ -67335,10 +64543,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyNavigationWaiter>()?;
     module.add_class::<PyWorker>()?;
     module.add_class::<PyNetworkHandle>()?;
-    module.add_class::<PyRoutePin>()?;
     module.add_class::<PyPageEventStream>()?;
-    module.add_class::<PyRouteEventWaiter>()?;
-    module.add_class::<PyAuthEventWaiter>()?;
     module.add_class::<PyDialogEventWaiter>()?;
     module.add_class::<PyConsoleEventWaiter>()?;
     module.add_class::<PyWebSocketEventWaiter>()?;
@@ -67362,6 +64567,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(clean_evaluation_stack, module)?)?;
     module.add_function(wrap_pyfunction!(launch_chromium, module)?)?;
     module.add_function(wrap_pyfunction!(launch_chromium_async, module)?)?;
+    remote::register(module)?;
     module.add_function(wrap_pyfunction!(connect_over_cdp, module)?)?;
     #[cfg(feature = "test-support")]
     module.add_function(wrap_pyfunction!(test_connect_over_cdp, module)?)?;
@@ -67387,7 +64593,6 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("_INDEXED_DB_SNAPSHOT", storage::snapshot())?;
     module.add("_INDEXED_DB_RESTORE", storage::restore())?;
     module.add("_OPTION_INDEX", "(option) => option.index")?;
-    module.add("_LOCATOR_SET_INPUT_FILES", LOCATOR_SET_INPUT_FILES)?;
     module.add("_LOCATOR_INNER_TEXT", LOCATOR_INNER_TEXT)?;
     module.add("_DISPATCH_EVENT", DISPATCH_EVENT)?;
     Ok(())

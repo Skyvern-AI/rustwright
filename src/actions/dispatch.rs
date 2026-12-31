@@ -6,9 +6,11 @@ pub(crate) struct InputState {
     pub x: f64,
     pub y: f64,
     pub buttons: i64,
-    last_button: Option<&'static str>,
+    pub(crate) drag: Option<Value>,
+    pub(crate) last_button: Option<&'static str>,
     pub modifiers: i64,
     pub keys: HashMap<String, String>,
+    pub(crate) uncertain_key: Option<String>,
     uncertain: i64,
 }
 
@@ -21,8 +23,19 @@ impl InputState {
         }
     }
 
-    pub fn begin_click(&mut self, x: f64, y: f64, mask: i64, count: i64) -> (f64, f64, i64) {
-        let start = (self.x, self.y, self.buttons);
+    pub fn begin_click(
+        &mut self,
+        x: f64,
+        y: f64,
+        mask: i64,
+        count: i64,
+    ) -> (f64, f64, i64, &'static str) {
+        let start = (
+            self.x,
+            self.y,
+            self.buttons,
+            self.last_button.unwrap_or("none"),
+        );
         self.x = x;
         self.y = y;
         self.last_button = None;
@@ -42,28 +55,20 @@ impl InputState {
         deadline: OperationDeadline,
     ) -> RwResult<()> {
         let (sx, sy) = (self.x, self.y);
-        self.x = x;
-        self.y = y;
-        let steps = steps.max(1);
+        if steps == 0 {
+            (self.x, self.y) = (x, y);
+            return Ok(());
+        }
         for step in 1..=steps {
             let fraction = f64::from(step) / f64::from(steps);
-            let payload = mouse_event_payload(
-                "mouseMoved",
-                sx + (x - sx) * fraction,
-                sy + (y - sy) * fraction,
-                self.last_button.unwrap_or("none"),
-                self.buttons,
-                0,
-                modifiers,
-            );
-            client
-                .send(
-                    "Input.dispatchMouseEvent",
-                    payload,
-                    Some(session),
-                    deadline.remaining()?,
-                )
-                .await?;
+            self.x = sx + (x - sx) * fraction;
+            self.y = sy + (y - sy) * fraction;
+            if let Err(error) = self.move_step(client, session, modifiers, deadline).await {
+                if self.buttons & 1 != 0 {
+                    self.abort_drag(client, session).await;
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -80,7 +85,10 @@ impl InputState {
         let wheel = event["type"] == "mouseWheel";
         // Keep the initial wheel nudge under the same lock as the wheel itself.
         if moving || (wheel && self.x == 0.0 && self.y == 0.0) {
-            let steps = event["steps"].as_u64().unwrap_or(1) as u32;
+            let steps = event["steps"]
+                .as_i64()
+                .unwrap_or(1)
+                .clamp(0, u32::MAX.into()) as u32;
             let xy = [
                 event["x"].as_f64().unwrap_or(1.0),
                 event["y"].as_f64().unwrap_or(1.0),
@@ -90,6 +98,12 @@ impl InputState {
             if moving {
                 return Ok(());
             }
+        }
+        if self.drag.is_some() && !wheel {
+            if event["type"] == "mouseReleased" {
+                return self.drop_drag(client, session, deadline).await;
+            }
+            return Ok(());
         }
         let mut buttons = self.buttons;
         let mut last = self.last_button;
@@ -108,6 +122,7 @@ impl InputState {
         event["x"] = json!(self.x);
         event["y"] = json!(self.y);
         event["buttons"] = json!(buttons);
+        event["modifiers"] = json!(modifiers);
         client
             .send(
                 "Input.dispatchMouseEvent",
@@ -132,7 +147,12 @@ impl InputState {
         self.move_to(client, session, start, 1, self.modifiers, deadline)
             .await?;
         let press = json!({"type":"mousePressed","button":"left","clickCount":1,"modifiers":self.modifiers});
-        self.mouse_event(client, session, press, deadline).await
+        let result = self.mouse_event(client, session, press, deadline).await;
+        if result.is_err() {
+            // A lost reply can leave Chromium holding the button.
+            self.abort_drag(client, session).await;
+        }
+        result
     }
 
     pub fn finish_drag(&mut self, x: f64, y: f64) {
@@ -140,20 +160,6 @@ impl InputState {
         self.y = y;
         self.buttons &= !1;
         self.last_button = None;
-    }
-
-    #[cfg(feature = "python")]
-    pub fn key(&mut self, params: &Value) {
-        let Some(key) = params["key"].as_str() else {
-            return;
-        };
-        self.modifiers = params["modifiers"].as_i64().unwrap_or(self.modifiers);
-        if params["type"] == "keyUp" {
-            self.keys.remove(key);
-        } else if params["type"] == "rawKeyDown" {
-            self.keys
-                .insert(key.into(), params["code"].as_str().unwrap_or(key).into());
-        }
     }
 
     pub async fn reconcile(
@@ -187,7 +193,12 @@ impl InputState {
             if changed & bit == 0 {
                 continue;
             }
-            let code = self.keys.get(key).map(String::as_str).unwrap_or(key);
+            let code = self
+                .keys
+                .iter()
+                .find(|(_, name)| name.as_str() == key)
+                .map(|(code, _)| code.as_str())
+                .unwrap_or(key);
             let descriptor = native_key_descriptor(code, page.browser.keyboard_platform.get())?;
             let event = if desired & bit == 0 {
                 "keyUp"
@@ -270,12 +281,19 @@ async fn input(
     }
     if matches!(plan.operation, Operation::Hover) {
         return state
-            .move_to(client, session, [x, y], steps, modifiers, deadline)
+            .move_to(
+                client,
+                &pin.page.session_id,
+                crate::input::drag::page_point([x, y], pin.page_offset),
+                steps,
+                modifiers,
+                deadline,
+            )
             .await;
     }
     let (button, mask) = InputState::button(o.button.as_deref().unwrap_or("left"));
     let count = o.click_count.unwrap_or(1);
-    let (sx, sy, buttons) = state.begin_click(x, y, mask, count);
+    let (sx, sy, buttons, move_button) = state.begin_click(x, y, mask, count);
     dispatch_mouse_click_sequence_in_session(
         client,
         session,
@@ -289,6 +307,7 @@ async fn input(
         count,
         o.delay.max(0.0),
         buttons,
+        move_button,
         modifiers,
         deadline,
         queued,

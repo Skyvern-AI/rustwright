@@ -60,7 +60,8 @@ def test_every_class_async_method_has_one_owner() -> None:
 
     assert actual_hand == expected_hand
     assert actual_hand.isdisjoint(expected_generated)
-    assert len(actual_hand | expected_generated) == 407
+    assert ("AsyncLocator", "drop") in expected_generated
+    assert len(actual_hand | expected_generated) == 408
 
 
 def test_only_restartable_waits_use_sliced_runner() -> None:

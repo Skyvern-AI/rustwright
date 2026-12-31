@@ -408,12 +408,13 @@ fn runtime(spec: &Value) -> (&'static LocatorRuntime, usize) {
     (runtime, kind)
 }
 
-pub(super) struct Pin {
+pub(crate) struct Pin {
     pub page: Arc<PageInner>,
     pub resolution: LocatorSessionResolution,
     world: World,
     codec: String,
     id: String,
+    pub page_offset: [f64; 2],
     pub cleanup: bool,
     first: bool,
 }
@@ -480,9 +481,29 @@ impl Pin {
             world,
             codec,
             id: new_action_dispatch_token()?,
+            page_offset: [0., 0.],
             cleanup: false,
             first: true,
         })
+    }
+
+    pub(crate) async fn node(&self, deadline: OperationDeadline) -> RwResult<Value> {
+        self.check_documents()?;
+        let id = self
+            .call(
+                "function(id){return this.pointer.node(id)}",
+                None,
+                json!([{"value":self.id}]),
+                false,
+                deadline,
+            )
+            .await?;
+        if !id.is_string() {
+            return Err(RwError::LocatorMissing);
+        }
+        Ok(
+            json!({"objectId":id,"subtype":"node","__rustwright_session_id":self.resolution.session_id}),
+        )
     }
 
     pub fn check_documents(&self) -> RwResult<()> {
@@ -611,6 +632,7 @@ impl Pin {
             .resolution
             .owner_layout(&self.page, o.scroll.is_none(), deadline)
             .await?;
+        self.page_offset = [layout.page_x, layout.page_y];
         if layout.hidden && !o.force {
             return Ok(json!({"status":"frame"}));
         }
