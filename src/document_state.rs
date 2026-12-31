@@ -637,6 +637,16 @@ impl PageDocuments {
             || (root != frame && stalled(root))
     }
 
+    #[cfg(any(feature = "python", test))]
+    pub fn pending_navigation_url(&self) -> Option<String> {
+        self.frames
+            .get(&self.main_frame)?
+            .pending
+            .as_ref()?
+            .selected()
+            .map(|hop| hop.url())
+    }
+
     pub fn frame_url(&self, id: &str) -> Option<&String> {
         self.frames.get(id).filter(|f| !f.takeover)?.url.get()
     }

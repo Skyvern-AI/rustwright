@@ -24,6 +24,7 @@ DEFAULT_OUTPUT = ROOT / "python" / "rustwright" / "_async_generated.py"
 
 
 ASYNC_TO_SYNC_CLASS = {
+    "AsyncExpectation": "_Expectation",
     "AsyncClock": "Clock",
     "AsyncDebugger": "Debugger",
     "AsyncScreencastFrame": "ScreencastFrame",
@@ -63,6 +64,7 @@ ASYNC_TO_SYNC_CLASS = {
 # tables. Keeping the boundary here makes async-specific behavior a deliberate
 # choice rather than a heuristic made by the generator.
 GENERATED_METHODS = {
+    "AsyncExpectation": ("to_have_text", "to_contain_text", "to_be_visible", "to_be_hidden", "to_be_enabled", "to_be_disabled", "to_be_editable", "to_be_checked", "to_be_attached", "to_be_empty", "to_be_focused", "to_have_count", "to_have_value", "to_have_values", "to_have_attribute", "to_have_id", "to_have_class", "to_contain_class", "to_have_role", "to_have_accessible_name", "to_have_accessible_description", "to_have_accessible_error_message", "to_match_aria_snapshot", "to_have_css", "to_have_js_property", "to_be_in_viewport", "to_be_ok", "to_have_title", "to_have_url"),
     "AsyncClock": ("install", "set_fixed_time", "set_system_time", "pause_at", "resume", "fast_forward", "run_for"),
     "AsyncDebugger": ("request_pause", "resume", "next", "run_to"),
     "AsyncScreencastFrame": ("save_as",),
@@ -105,7 +107,6 @@ HAND_METHODS = {
     "AsyncPlaywright": ("stop",),
     "_AsyncPlaywrightContextManager": ("__aenter__", "__aexit__", "start", "_stop"),
     "_AsyncAssertionAdapter": ("_dispatch",),
-    "AsyncExpectation": ("to_have_text", "to_contain_text", "to_be_visible", "to_be_hidden", "to_be_enabled", "to_be_disabled", "to_be_editable", "to_be_checked", "to_be_attached", "to_be_empty", "to_be_focused", "to_have_count", "to_have_value", "to_have_values", "to_have_attribute", "to_have_id", "to_have_class", "to_contain_class", "to_have_role", "to_have_accessible_name", "to_have_accessible_description", "to_have_accessible_error_message", "to_match_aria_snapshot", "to_have_css", "to_have_js_property", "to_be_in_viewport", "to_be_ok", "to_have_title", "to_have_url"),
     "AsyncCDPSession": ("send", "detach"),
     "AsyncBrowser": ("new_browser_cdp_session", "__aenter__", "__aexit__", "new_page", "new_context", "close", "_close_native"),
     "AsyncBrowserContext": ("new_cdp_session", "__aenter__", "__aexit__", "new_page", "close", "_close_for_browser_close", "_close_native", "_close_native_impl", "expose_function", "expose_binding", "route", "unroute", "unroute_all", "wait_for_event", "route_web_socket"),
@@ -118,8 +119,6 @@ HAND_METHODS = {
 
 
 # Non-class async defs are all hand-maintained infrastructure or factories.
-# The duplicate alias entry represents the two branch-local definitions in
-# _install_async_expectation_negated_aliases.make_alias.
 HAND_ASYNC_HELPERS = (
     "_run_sync_call",
     "_run_cancellable_call",
@@ -140,9 +139,7 @@ HAND_ASYNC_HELPERS = (
     "_finish_native_page",
     "_run_sync_wait_sliced",
     "_run_awaitable_on_loop.runner",
-    "_install_async_expectation_negated_aliases.make_alias.alias",
-    "_install_async_expectation_negated_aliases.make_alias.alias",
-    "_call_async_assertion_impl_method",
+    "_async_negated.alias",
     "_make_async_assertion_impl_method.method",
     "_wrap_async_event_handler.wrapper.run_awaitable_with_state.await_result",
     "_wrap_async_event_predicate.wrapper.call_predicate.evaluate",
@@ -563,6 +560,13 @@ def _generated_body(
     }:
         name = f"{ASYNC_TO_SYNC_CLASS[async_class]}.{method.name}"
         return ast.parse(f"await _generated_pointer(self._sync, {name!r}, locals())").body
+    if async_class == "AsyncExpectation":
+        args = [arg.arg for arg in method.args.args[1:]]
+        args.extend(f"{arg.arg}={arg.arg}" for arg in method.args.kwonlyargs)
+        call = ", ".join([repr(method.name), *args])
+        return ast.parse(
+            f"__tracebackhide__ = True\nresult = self._run_assertion({call})\nif result is not None: await result"
+        ).body
     call = _delegating_call(async_class, method)
     if _is_none_return(sync_return):
         return [ast.Expr(value=call)]

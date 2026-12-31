@@ -337,67 +337,14 @@ pub(super) fn _render_agent_snapshot(
 }
 
 #[cfg(any(feature = "python", test))]
-pub(crate) fn diagnostic(wire: &str, deadline: OperationDeadline) -> RwResult<String> {
+pub(crate) fn diagnostic(
+    wire: &str,
+    depth: Option<usize>,
+    deadline: OperationDeadline,
+) -> RwResult<String> {
     let limits = Limits {
         deadline: Some(deadline),
         cancel: None,
     };
-    tree::Tree::decode(wire, false, limits)?.write_tree(false, None, limits, |_, _| {})
-}
-
-// Keep the caller's indentation, including leading and trailing blank lines.
-#[cfg(feature = "python")]
-pub(crate) fn failure(
-    input: &serde_json::Value,
-    selector: Option<&str>,
-    negated: bool,
-    ms: f64,
-    received: Option<&str>,
-    error: Option<&str>,
-    count: usize,
-) -> String {
-    let subject = if selector.is_some() {
-        "Locator"
-    } else {
-        "Page"
-    };
-    let negative = if negated { "not " } else { "" };
-    let method = if negated {
-        "not_to_match_aria_snapshot"
-    } else {
-        "to_match_aria_snapshot"
-    };
-    let expected = input["expected"].as_str().unwrap_or_default();
-    let mut message = if let Some(custom) = input["custom"].as_str().filter(|s| !s.is_empty()) {
-        format!("{custom}\nExpected value: '{expected}'")
-    } else {
-        format!("{subject} expected {negative}to match Aria snapshot '{expected}'")
-    };
-    message.push_str("\nActual value: ");
-    message.push_str(received.unwrap_or("None"));
-    if let Some(reason) = error {
-        message.push_str("\nError: ");
-        message.push_str(reason);
-    } else if count > 1 {
-        message.push_str(&format!(
-            "\nError: strict mode violation: locator resolved to {count} elements"
-        ));
-    }
-    message.push_str(&format!(" \nCall log:\n  - Expect \"{method}\""));
-    if ms > 0.0 {
-        message.push_str(&format!(" with timeout {ms}ms"));
-    }
-    message.push('\n');
-    if let Some(selector) = selector {
-        message.push_str(&format!(
-            "  - waiting for {}\n",
-            crate::selector::render(selector)
-        ));
-    }
-    if let Some(raw) = received {
-        message.push_str("    - unexpected value \"");
-        message.push_str(raw);
-        message.push_str("\"\n");
-    }
-    message
+    tree::Tree::decode(wire, false, limits)?.write_tree(false, depth, limits, |_, _| {})
 }

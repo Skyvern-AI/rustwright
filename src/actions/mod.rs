@@ -7,6 +7,8 @@ mod probe;
 mod runner;
 
 pub(super) use dispatch::InputState;
+#[cfg(any(feature = "python", test))]
+pub(super) use probe::PREVIEW;
 pub(super) use runner::run;
 
 #[derive(Clone, Copy, Debug)]

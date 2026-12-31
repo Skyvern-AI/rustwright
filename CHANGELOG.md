@@ -8,6 +8,10 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 - AI accessibility snapshots now show focused elements, clickable targets and
   child frames. Use `page.get_by_ref()` to locate an element from its snapshot reference.
+- Failed Python assertions now show the actual value, a call log and an ARIA
+  snapshot when available. Use `expect.soft()` to collect failures until the
+  end of a pytest test. `to_be_ok()` now requires an `APIResponse` and shows
+  request headers and up to 1,000 characters of response text on failure.
 - Python page and locator assertions now match ARIA snapshot templates with
   regular expressions, state filters and exact or partial child lists.
   A failed match shows the expected template and the received snapshot.

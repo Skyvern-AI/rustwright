@@ -28,6 +28,7 @@ _CORE_ALIASES = (
     ("playwright.__main__", "rustwright._compat.playwright.__main__"),
     ("playwright._impl", "rustwright._compat.playwright._impl"),
     ("playwright._impl._api_structures", "rustwright._compat.playwright._impl._api_structures"),
+    ("playwright._impl._assertions", "rustwright._compat.playwright._impl._assertions"),
     ("playwright._impl._errors", "rustwright._compat.playwright._impl._errors"),
     ("playwright.async_api", "rustwright._compat.playwright.async_api"),
     ("playwright.async_api._generated", "rustwright._compat.playwright.async_api._generated"),

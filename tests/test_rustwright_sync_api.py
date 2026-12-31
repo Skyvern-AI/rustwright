@@ -7351,7 +7351,7 @@ def test_expect_api_response_to_be_ok(playwright, http_server):
     request = playwright.request.new_context(base_url=http_server)
     try:
         expect(request.get("/json")).to_be_ok()
-        with pytest.raises(AssertionError, match="got status 404"):
+        with pytest.raises(AssertionError, match=r"Response status expected to be within \[200\.\.299\] range, was '404'"):
             expect(request.get("/missing")).to_be_ok()
     finally:
         request.dispose()
@@ -13821,7 +13821,8 @@ def test_expect_helpers_for_page_locator_and_response(page, http_server):
     with pytest.raises(Error) as invalid_url:
         expect(page).to_have_url(True, timeout=100)
     assert str(invalid_url.value).splitlines()[0] == "value must be a string or regular expression"
-    expect(response).to_be_ok()
+    with pytest.raises(ValueError, match="Unsupported type"):
+        expect(response)
     expect(page.locator("button")).to_have_count(1)
     expect(page.locator("button")).to_have_count(count=1)
     expect(page.locator("button")).to_have_count(1.0)
@@ -13914,26 +13915,26 @@ def test_expect_native_locator_failure_messages_match_legacy(page):
     cases = (
         (
             lambda: expect(page.locator("#box")).to_have_text("Expected", timeout=60),
-            "expected: text 'Expected'; text 'Expected', got 'Actual'",
+            "Locator expected to have text 'Expected'\nActual value: Actual",
         ),
         (
             lambda: expect(page.locator("#box")).to_have_attribute("data-state", "done", timeout=60),
-            "expected: attribute 'data-state'; attribute 'data-state' 'done', got 'ready'",
+            "Locator expected to have attribute 'done'\nActual value: ready",
         ),
         (
             lambda: expect(page.locator("button")).to_have_count(3, timeout=60),
-            "Locator expected to have count '3'",
+            "Locator expected to have count '3'\nActual value: 2",
         ),
         (
             lambda: expect(page.locator("#box")).not_to_be_visible(timeout=60),
-            "expected not: locator visible state to be True; visible state is True",
+            "Locator expected not to be visible\nActual value: visible",
         ),
     )
 
     for assertion, expected_message in cases:
         with pytest.raises(AssertionError) as exc_info:
             assertion()
-        assert str(exc_info.value) == expected_message
+        assert str(exc_info.value).startswith(expected_message + " \nCall log:\n")
 
 
 def test_expect_negation_aliases_use_native_locator_polling(page):
@@ -14003,7 +14004,7 @@ def test_expect_negation_aliases_use_native_locator_polling(page):
             check()
     assert hidden.count() == 0
 
-    with pytest.raises(AssertionError, match="no element matched"):
+    with pytest.raises(AssertionError, match=r"element\(s\) not found"):
         missing.not_to_have_js_property("x", re.compile("x"))
     with pytest.raises(AssertionError, match="strict mode violation: .*resolved to 2 elements"):
         expect(buttons, timeout=250).not_to_have_js_property("x", re.compile("x"))
@@ -14039,7 +14040,7 @@ def test_expect_negation_aliases_use_native_locator_polling(page):
         expect_page=lambda matcher, negated, ms: {"reason": "last error", "value": '"Ready"'},
     )
     popup = Page(core, _start_event_pump=False)
-    with pytest.raises(AssertionError, match="got 'Ready'; last error"):
+    with pytest.raises(AssertionError, match="Actual value: Ready\nError: last error"):
         expect(popup).not_to_have_title("Ready", timeout=250)
     for reason in ("Page crashed", "target or browser is closed", "Target page, context or browser has been closed"):
         core.expect_page = lambda *args, reason=reason: {"reason": reason}
@@ -14097,7 +14098,7 @@ def test_expect_native_js_property_preserves_python_value_equivalence(page):
     expect(locator).to_have_js_property("ready", True, timeout=500)
     expect(locator).not_to_have_js_property("v", [2], timeout=500)
     expect(locator).not_to_have_js_property("objectValue", {"items": [2, True, None]}, timeout=500)
-    with pytest.raises(AssertionError, match="got .*1"):
+    with pytest.raises(AssertionError, match=r"Actual value: \[1\]"):
         expect(locator).to_have_js_property("v", [2], timeout=50)
 
 
@@ -14588,7 +14589,7 @@ def test_expect_is_playwright_style_callable_object(page):
         with pytest.raises(AssertionError) as custom_message_error:
             compat_expect(page, "custom title failed").to_have_title("Missing", timeout=100)
         assert str(custom_message_error.value).splitlines()[0] == "custom title failed"
-        assert "expected: title 'Missing'" in str(custom_message_error.value)
+        assert "Expected value: 'Missing'" in str(custom_message_error.value)
     finally:
         compat_expect.set_options(timeout=None)
 
@@ -42812,7 +42813,7 @@ def test_async_api_request_context_response_methods(http_server):
             assert await response.text() == '{"ok": true, "path": "/json"}'
             assert (await response.body()).startswith(b"{")
             await async_expect(response).to_be_ok()
-            with pytest.raises(AssertionError, match="got status 404"):
+            with pytest.raises(AssertionError, match=r"Response status expected to be within \[200\.\.299\] range, was '404'"):
                 await async_expect(await request.get("/missing")).to_be_ok()
             await response.dispose()
             with pytest.raises(Error, match="Response has been disposed"):
@@ -44216,7 +44217,7 @@ def test_async_expect_is_playwright_style_callable_object():
                 with pytest.raises(AssertionError) as custom_async_message_error:
                     await compat_expect(page, "async title failed").to_have_title("Missing", timeout=100)
                 assert str(custom_async_message_error.value).splitlines()[0] == "async title failed"
-                assert "expected: title 'Missing'" in str(custom_async_message_error.value)
+                assert "Expected value: 'Missing'" in str(custom_async_message_error.value)
                 await page.set_content(
                     """
                     <title>Async Assertions</title>
@@ -44318,7 +44319,9 @@ def test_async_expect_is_playwright_style_callable_object():
                 try:
                     await asyncio.sleep(0.2)
                     await asyncio.wait_for(page.close(reason="end of test"), 2)
-                    for wait, message in zip(waits, ("got 'Go'; .*end of test", "Async Assertions.*end of test", "end of test")):
+                    for wait, message in zip(
+                        waits, ("(?s)Actual value: Go .*end of test", "(?s)Actual value: Async Assertions .*end of test", "end of test")
+                    ):
                         with pytest.raises(AssertionError, match=message):
                             await asyncio.wait_for(wait, 2)
                 finally:

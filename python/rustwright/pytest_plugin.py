@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, Literal, Optional, Pattern, Protocol, Se
 
 import pytest
 
+from . import _assertions
 from .sync_api import (
     Browser,
     BrowserContext,
@@ -145,6 +146,24 @@ def delete_output_dir(pytestconfig: pytest.Config) -> None:
                     entry.unlink()
                 except FileNotFoundError:
                     pass
+
+
+@pytest.hookimpl(wrapper=True, trylast=True)
+def pytest_runtest_call(item: pytest.Item) -> Any:
+    __tracebackhide__ = True
+    # A compatibility alias or pytest-playwright may already own this test.
+    if _assertions._errors is not None:
+        return (yield)
+    with _assertions._soft_scope() as errors:
+        try:
+            result = yield
+        except BaseException:
+            if errors:
+                item.add_report_section("call", "Soft assertions", "\n\n".join(map(str, errors)))
+            raise
+    if errors:
+        pytest.fail("\n\n".join(f"{i}. {error}" for i, error in enumerate(errors, 1)), pytrace=False)
+    return result
 
 
 @pytest.hookimpl(hookwrapper=True)
