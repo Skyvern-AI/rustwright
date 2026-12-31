@@ -2238,25 +2238,6 @@ def _url_matches(
     return not pattern or _compile_url_glob(base_url, pattern, web_socket).matches(url)
 
 
-def _url_assertion_matches(expected: Any, current: str, ignore_case: Optional[bool]) -> bool:
-    if not isinstance(expected, str):
-        if ignore_case is True:
-            return bool(re.search(expected.pattern, current, expected.flags | re.IGNORECASE))
-        if ignore_case is False:
-            return bool(re.search(expected.pattern, current, expected.flags & ~re.IGNORECASE))
-        return _url_matches(None, expected, current)
-    if ignore_case is True:
-        expected, current = expected.lower(), current.lower()
-    if expected == current:
-        return True
-    if "*" not in expected and "{" not in expected:
-        return False
-    try:
-        return _url_matches(None, expected, current)
-    except Error:
-        return False
-
-
 def _validate_wait_for_url_matcher(expected: Any, *, allow_none: bool = False) -> None:
     if expected is None:
         if allow_none:
@@ -2313,17 +2294,6 @@ def _file_chooser_directory_inventory(
                 expected_files.append(f"{directory.name}/{child.relative_to(directory).as_posix()}")
     _file_chooser_remaining_ms(deadline, timeout_ms)
     return expected_files
-
-
-def _resolve_url_assertion_base(base_url: Optional[str], expected: Any) -> Any:
-    if not base_url or not isinstance(expected, str):
-        return expected
-    if expected.startswith(("about:", "data:", "chrome:", "edge:", "file:")):
-        return expected
-    try:
-        return url_parse.urljoin(base_url, expected)
-    except Exception:
-        return expected
 
 
 def _url_origin(value: str) -> str:
@@ -23538,16 +23508,17 @@ class _PreparedEvaluateArgument:
     value: Any
     handles: list[Any] = field(default_factory=list)
     wire: bool = False
+    as_data: InitVar[bool] = False
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, as_data: bool) -> None:
         arg = self.value
         if arg is None:
-            self.value = "null"
+            self.value = None if as_data else "null"
             return
         self._seen: dict[int, tuple[Any, int]] = {}
         try:
             graph = self._encode(arg, "", 0)
-            self.value = json_module_dumps(graph)
+            self.value = graph if as_data else json_module_dumps(graph)
         except RecursionError:
             raise Error("Cannot serialize argument: object reference chain is too long.") from None
 
@@ -25272,19 +25243,10 @@ def _is_regex_like(value: Any) -> bool:
     return hasattr(value, "search") and hasattr(value, "pattern")
 
 
-def _normalize_expected_text_values(items: Any) -> list[Any]:
-    assert isinstance(items, (list, tuple))
-    normalized: list[Any] = []
-    for item in items:
-        if isinstance(item, str) or _is_regex_like(item):
-            normalized.append(item)
-            continue
+def _expect_text(value: Any) -> Any:
+    if not isinstance(value, str) and not _is_regex_like(value):
         raise Error("value must be a string or regular expression")
-    return normalized
-
-
-def _normalize_expected_text_value(value: Any) -> Any:
-    return _normalize_expected_text_values([value])[0]
+    return _text_matcher(value)
 
 
 class _Expectation:
@@ -25325,9 +25287,15 @@ class _Expectation:
             raise AssertionError(detail)
 
     def _timeout_ms(self, timeout: Optional[float], api_method: str) -> float:
-        effective_timeout = timeout if timeout is not None else self._timeout if self._timeout is not None else 5_000.0
-        return _normalize_float_option(effective_timeout, method=api_method, name="timeout")
+        value = timeout if timeout is not None else self._timeout or 5_000.0
+        if isinstance(value, timedelta):
+            value = value.total_seconds() * 1000
+        ms = _normalize_float_option(value, method=api_method, name="timeout")
+        if not math.isfinite(ms):
+            raise Error("Out of range float values are not JSON compliant")
+        return ms
 
+    # _poll remains only for ARIA snapshots.
     def _poll(
         self,
         check: Callable[[float], tuple[bool, str]],
@@ -25337,21 +25305,18 @@ class _Expectation:
         api_method: str,
     ) -> None:
         timeout_ms = self._timeout_ms(timeout, api_method)
-        deadline = time.monotonic() + timeout_ms / 1000
-        remaining_ms = max(1.0, timeout_ms)
-        page = self.actual._page if isinstance(self.actual, Locator) else self.actual
+        deadline = time.monotonic() + timeout_ms / 1000 if timeout_ms else math.inf
+        page = self.actual._page
         context = page.context
         owners = (page, context, context.browser) if context is not None else (page,)
+        remaining_ms = timeout_ms
         while True:
+            _check_action_cancelled()
             if any(_owner_is_closed(owner) for owner in owners):
                 last_detail = _TARGET_CLOSED_MESSAGE
                 break
-            if page._crashed:
-                last_detail = _PAGE_CRASHED_MESSAGE
-                break
-            terminal_error = page._core._assertion_terminal_error()
-            if terminal_error:
-                last_detail = terminal_error
+            last_detail = _PAGE_CRASHED_MESSAGE if page._crashed else page._core._assertion_terminal_error()
+            if last_detail:
                 break
             try:
                 condition, last_detail = check(remaining_ms)
@@ -25364,9 +25329,10 @@ class _Expectation:
             if remaining <= 0:
                 break
             _sleep(min(0.05, remaining))
-            remaining_ms = (deadline - time.monotonic()) * 1000
-            if remaining_ms <= 0:
-                break
+            if timeout_ms:
+                remaining_ms = (deadline - time.monotonic()) * 1000
+                if remaining_ms <= 0:
+                    break
 
         prefix = "expected not: " if self._negate else "expected: "
         suffix = f"; {last_detail}" if last_detail else ""
@@ -25375,124 +25341,194 @@ class _Expectation:
             raise AssertionError(f"{self._custom_message}\n{detail}")
         raise AssertionError(detail)
 
-    def _native_locator_poll(
-        self,
-        matcher: dict[str, Any],
-        message: str,
-        detail_for_actual: Callable[[Any], str],
-        timeout: Optional[float],
-        *,
-        api_method: str,
-        timeout_message: Optional[str] = None,
-    ) -> None:
-        if not isinstance(self.actual, Locator):
-            raise AssertionError("native locator polling requires a Locator")
-        timeout_ms = self._timeout_ms(timeout, api_method)
-        try:
-            self.actual._validate_selector(api_method)
-        except Error as exc:
-            raise AssertionError(str(exc)) from None
-        payload = dict(matcher)
-        payload["negated"] = self._negate
-        try:
-            result_json = _call_with_method_prefix(
-                api_method,
-                self.actual._page._core.assert_locator,
-                self.actual._selector, bool(matcher.get("strict")),
-                json.dumps(payload, separators=(",", ":")),
-                timeout_ms,
-                50.0,
-                **self.actual._frame_args(),
-            )
-        except TimeoutError as exc:
-            # Assertion probe timeouts are retry-budget exhaustion only when the native
-            # boundary attached the structured timeout kind. Deliberately do not infer
-            # timeout classification from user-visible prose.
-            if getattr(exc, _WIRE_ERROR_KIND_ATTRIBUTE, None) != "timeout":
-                raise
-            result: dict[str, Any] = {"passed": False, "actual": None, "log": ""}
-        else:
-            decoded = _decode_json_result_json(result_json)
-            if not isinstance(decoded, dict):
-                raise Error(f"{api_method}: native assertion returned an invalid result")
-            result = decoded
+    def _expect(self, method: str, timeout: Optional[float], kind: str, want: Any = _MISSING, **matcher: Any) -> Any:
+        locator = self.actual if isinstance(self.actual, Locator) else None
+        api = ("LocatorAssertions." if locator is not None else "PageAssertions.") + method
+        ms = self._timeout_ms(timeout, api)
+        matcher["kind"] = kind
+        if kind == "property":
+            matcher["path"] = matcher.pop("name").split(".")
+            if self._supports_property(want):
+                simple = want is None or isinstance(want, (bool, str, int))
+                matcher["expected"] = want if simple else _PreparedEvaluateArgument(want, as_data=True).value
+            else:
+                matcher.update(kind="read_property", attempt=0)
+        elif kind == "count":
+            matcher["expected"] = want
+        elif kind == "values" or (kind in ("text", "class") and _is_text_expectation_sequence(want)):
+            if not isinstance(want, (list, tuple)):
+                raise Error("Expected a list or tuple of strings or patterns")
+            if kind == "class" and matcher["contains"] and any(map(_is_regex_like, want)):
+                raise Error('"expected" argument in to_contain_class cannot contain RegExp values')
+            matcher["expected"] = [_expect_text(item) for item in want]
+        elif want is not _MISSING:
+            if kind == "class" and matcher["contains"] and _is_regex_like(want):
+                raise Error('"expected" argument in to_contain_class cannot be a RegExp value')
+            matcher["expected"] = _expect_text(want)
 
+        if kind in ("count", "viewport"):
+            number = want if kind == "count" else matcher["ratio"]
+            if number is not None and not math.isfinite(number):
+                raise Error("Out of range float values are not JSON compliant")
+
+        scope = {}
+        if locator is not None:
+            try:
+                locator._check_selector_input(api)
+                frame = locator._frame
+                if isinstance(frame, Frame) and not frame._is_main and frame._frame_id:
+                    scope = {"frame_id": frame._frame_id}
+                else:
+                    scope = locator._frame_args()
+            except Error as exc:
+                raise AssertionError(str(exc)) from None
+        return self._dispatch(api, matcher, want, ms, scope)
+
+    def _dispatch(self, api, matcher, want, ms, scope):
+        # Only the async adapter yields a future. Both paths resume the same comparison.
+        next(self._checks(api, matcher, want, ms, scope, asynchronous=False), None)
+
+    def _checks(self, api, matcher, want, ms, scope, *, asynchronous):
+        locator = self.actual if isinstance(self.actual, Locator) else None
+        page = locator._page if locator is not None else self.actual
+        if locator is None:
+            call = page._core.expect_page_async if asynchronous else page._core.expect_page
+            args = ()
+        else:
+            call = page._core.expect_locator_async if asynchronous else page._core.expect_locator
+            args = (locator._selector,)
+        fallback = matcher["kind"] == "read_property"
+        deadline = time.monotonic() + ms / 1000 if fallback and ms else None
+        previous = None
+        while True:
+            try:
+                result = _call_with_method_prefix(
+                    api, call, *args, matcher, self._negate, ms, **scope, **_action_cancel_kwargs()
+                )
+                if asynchronous:
+                    result = yield result
+            except TimeoutError as exc:
+                if getattr(exc, _WIRE_ERROR_KIND_ATTRIBUTE, None) != "timeout":
+                    raise
+                result = {"timed_out": True}
+            except Error as exc:
+                if getattr(exc, _WIRE_ERROR_KIND_ATTRIBUTE, None) == "selector":
+                    raise AssertionError(str(exc)) from None
+                raise
+            if result is None:
+                return
+            if not fallback:
+                break
+            # The driver handles missing targets and lost contexts. All other errors are terminal.
+            if result.get("value") is None or result.get("reason"):
+                if previous is not None and "count" not in result:
+                    result["value"] = previous
+                break
+            previous = result["value"]
+            if self._js_property_values_equal(want, _decode_evaluation(previous)) != self._negate:
+                return
+            if deadline is not None:
+                ms = (deadline - time.monotonic()) * 1000
+                if ms <= 0:
+                    break
+            matcher["attempt"] += 1
+
+        self._fail(api.split(".")[-1], matcher, want, result, page, locator)
+
+    def _fail(self, method, matcher, want, result, page, locator):
+        kind = matcher["kind"]
         if result.get("selector_error"):
-            detail = result["log"]
-            name = api_method.split(".")[-1]
             raise AssertionError(
-                f"Locator expected {name.replace('_', ' ')}\nActual value: None\nError: {detail} \n"
-                f'Call log:\n  - Expect "{name}" {self.actual._render()}'
+                f"Locator expected {method.replace('_', ' ')}\nActual value: None\nError: {result['message']} \n"
+                f'Call log:\n  - Expect "{method}" {locator._render()}'
             ) from None
-        if bool(result.get("passed")):
-            return
-        if timeout_message is not None and not result.get("terminal"):
-            detail = timeout_message
+        actual = _decode_evaluation(result["value"]) if result.get("value") is not None else None
+        message, detail, action = self._describe(method, matcher, want, actual)
+        reason = result.get("reason")
+        if result.get("closed"):
+            context = page.context
+            close_reason = page._closed_reason or getattr(context, "_closed_reason", None) or getattr(
+                getattr(context, "browser", None), "_closed_reason", None
+            )
+            if close_reason:
+                reason = f"{reason}: {close_reason}"
+        if result.get("strict") and not result.get("message"):
+            detail = (f"strict mode violation: {locator._render()} resolved to {result['count']} elements "
+                      f"while trying to {action}")
+        elif result.get("message"):
+            detail = result["message"]
+        elif reason and result.get("value") is None:
+            detail = ""
+        if reason:
+            detail = f"{detail}; {reason}" if detail else reason
+        if kind == "count" and result.get("timed_out"):
+            error = "Locator expected to have count"
+            if want is not None:
+                error += f" '{_format_timeout_value(want)}'"
         else:
             prefix = "expected not: " if self._negate else "expected: "
-            log = result.get("log")
-            if count := result.get("strict_count"):
-                action = matcher.get("strict_action", "assert")
-                log = f"strict mode violation: {self.actual._render()} resolved to {count} elements while trying to {action}"
-            actual = result.get("actual")
-            if log and actual is not None:
-                last_detail = f"{detail_for_actual(actual)}; {log}"
-            else:
-                last_detail = str(log) if log else detail_for_actual(actual)
-            suffix = f"; {last_detail}" if last_detail else ""
-            detail = prefix + message + suffix
+            error = f"{prefix}{message}; {detail}"
         if self._custom_message:
-            raise AssertionError(f"{self._custom_message}\n{detail}")
-        raise AssertionError(detail)
-
-    def _native_matcher_base(self, kind: str, *, strict: bool = True, strict_action: str = "assert") -> dict[str, Any]:
-        return {
-            "kind": kind,
-            "strict": strict,
-            "strict_action": strict_action,
-        }
+            error = f"{self._custom_message}\n{error}"
+        raise AssertionError(error)
 
     @staticmethod
-    def _native_text_matcher(value: Any) -> Any:
-        return _text_matcher(value)
+    def _describe(method: str, matcher: dict[str, Any], want: Any, actual: Any) -> tuple[str, str, str]:
+        kind = matcher["kind"]
+        if method in ("to_be_visible", "to_be_enabled", "to_be_editable", "to_be_attached"):
+            state = method[6:]
+            action = {"visible": "check visibility", "enabled": "check enabled state",
+                      "editable": "check editable state", "attached": "assert"}[state]
+            detail = f"{state} state is {actual == state!r}"
+            if state == "attached":
+                detail += f", count {int(actual == state)}"
+            return f"locator {state} state to be {kind == state!r}", detail, action
+        if kind == "hidden":
+            return "locator to be hidden", f"locator is {actual}", "check visibility"
+        if kind == "disabled":
+            detail = "locator is disabled" if actual == "disabled" else "locator is not disabled"
+            return "locator to be disabled", detail, "check enabled state"
+        if kind == "checked":
+            state = "indeterminate" if matcher["indeterminate"] else "unchecked" if matcher["checked"] is False else "checked"
+            return f"locator checked state to be {state}", f"checked state is {actual!r}", "check checked state"
+        if kind == "empty":
+            detail = "element is empty" if actual == "empty" else "element is not empty"
+            return "locator to be empty", detail, "assert empty"
+        if kind == "focused":
+            detail = "locator is focused" if actual == "focused" else "locator is not focused"
+            return "locator to be focused", detail, "assert focused"
+        if kind == "viewport":
+            return "locator to be in viewport", f"viewport ratio {actual!r} < {matcher['ratio']!r}", "assert viewport"
+        if kind in ("attribute", "id"):
+            label = f"attribute {matcher.get('name', 'id')!r}"
+            return label, f"{label} {want!r}, got {actual!r}", "get attribute"
+        label = kind
+        action = "assert " + label
+        if kind == "accessible":
+            label = method[8:].replace("_", " ")
+            action = "assert " + label
+        elif kind in ("css", "property", "read_property"):
+            name = matcher["name"] if kind == "css" else ".".join(matcher["path"])
+            label = ("css" if kind == "css" else "js property") + f" {name!r}"
+            action = "assert CSS" if kind == "css" else "assert JavaScript property"
+        elif kind == "value":
+            action = "read input value"
+        suffix = " containing" if matcher.get("contains") else ""
+        message = f"{label}{suffix} {want!r}"
+        if kind in ("text", "class") and isinstance(want, (tuple, list)):
+            label = "texts" if kind == "text" else "classes"
+            want = list(want)
+        return message, f"{label}{suffix} {want!r}, got {actual!r}", action
 
     @classmethod
-    def _native_js_property_expected(cls, value: Any) -> dict[str, Any]:
-        if value is None:
-            return {"type": "none"}
-        if isinstance(value, bool):
-            return {"type": "boolean", "value": value}
-        if isinstance(value, int):
-            return {"type": "integer", "value": str(value)}
-        if isinstance(value, float):
-            if math.isnan(value):
-                encoded_number: Any = "NaN"
-            elif math.isinf(value):
-                encoded_number = "Infinity" if value > 0 else "-Infinity"
-            else:
-                encoded_number = value
-            return {"type": "number", "value": encoded_number}
-        if isinstance(value, str):
-            return {"type": "string", "value": value}
+    def _supports_property(cls, value: Any) -> bool:
         if type(value) in (list, tuple):
-            return {"type": "array", "value": [cls._native_js_property_expected(item) for item in value]}
-        if isinstance(value, dict) and all(isinstance(key, str) for key in value):
-            return {
-                "type": "object",
-                "value": {key: cls._native_js_property_expected(item) for key, item in value.items()},
-            }
-        return {"type": "unsupported"}
-
-    @classmethod
-    def _native_js_property_expected_supported(cls, expected: dict[str, Any]) -> bool:
-        expected_type = expected.get("type")
-        if expected_type == "unsupported":
-            return False
-        if expected_type == "array":
-            return all(cls._native_js_property_expected_supported(item) for item in expected["value"])
-        if expected_type == "object":
-            return all(cls._native_js_property_expected_supported(item) for item in expected["value"].values())
-        return True
+            return all(cls._supports_property(item) for item in value)
+        if isinstance(value, dict):
+            return all(isinstance(k, str) and k != "__proto__" and cls._supports_property(v) for k, v in value.items())
+        if isinstance(value, int):
+            return abs(value) <= 2**53
+        return value is None or isinstance(value, (str, float))
 
     @classmethod
     def _js_property_values_equal(cls, expected: Any, actual: Any) -> bool:
@@ -25502,37 +25538,15 @@ class _Expectation:
             if isinstance(expected, float) and isinstance(actual, float) and math.isnan(expected) and math.isnan(actual):
                 return True
             return expected == actual
-        if expected is None or actual is None:
-            return expected is None and actual is None
-        if isinstance(expected, str) or isinstance(actual, str):
-            return isinstance(expected, str) and isinstance(actual, str) and expected == actual
-        if isinstance(expected, (list, tuple)) or isinstance(actual, (list, tuple)):
-            if not isinstance(expected, (list, tuple)) or not isinstance(actual, (list, tuple)):
-                return False
+        if isinstance(expected, (list, tuple)) and isinstance(actual, (list, tuple)):
             return len(expected) == len(actual) and all(
                 cls._js_property_values_equal(want, got) for want, got in zip(expected, actual)
             )
-        if isinstance(expected, dict) or isinstance(actual, dict):
-            if not isinstance(expected, dict) or not isinstance(actual, dict):
-                return False
-            if set(expected) != set(actual):
-                return False
-            return all(cls._js_property_values_equal(expected[key], actual[key]) for key in expected)
+        if isinstance(expected, dict) and isinstance(actual, dict):
+            return expected.keys() == actual.keys() and all(
+                cls._js_property_values_equal(item, actual[key]) for key, item in expected.items()
+            )
         return type(expected) is type(actual) and expected == actual
-
-    def _matches(self, expected: Any, actual: Any, *, contains: bool = False, ignore_case: Optional[bool] = None) -> bool:
-        actual_text = "" if actual is None else str(actual)
-        if hasattr(expected, "search"):
-            if ignore_case is True:
-                return bool(re.search(expected.pattern, actual_text, expected.flags | re.IGNORECASE))  # type: ignore[union-attr]
-            return bool(expected.search(actual_text))  # type: ignore[union-attr]
-        expected_text = str(expected)
-        if ignore_case is True:
-            actual_text = actual_text.lower()
-            expected_text = expected_text.lower()
-        if contains:
-            return expected_text in actual_text
-        return actual == expected or actual_text == expected_text
 
     def to_have_text(
         self,
@@ -25542,34 +25556,9 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         use_inner_text: Optional[bool] = None,
     ) -> None:
-        expected_arg = _required_expectation_arg(expected, "to_have_text", "expected")
-        if _is_text_expectation_sequence(expected_arg):
-            expected_values = _normalize_expected_text_values(expected_arg)
-            native_expected: Any = [self._native_text_matcher(value) for value in expected_values]
-        else:
-            expected_value = _normalize_expected_text_value(expected_arg)
-            native_expected = self._native_text_matcher(expected_value)
-
-        is_array = _is_text_expectation_sequence(expected_arg)
-        display_expected = expected_values if is_array else expected_value
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("text", strict=not is_array, strict_action="assert text"),
-                "expected": native_expected,
-                "array": is_array,
-                "contains": False,
-                "ignore_case": ignore_case,
-                "use_inner_text": bool(use_inner_text),
-            },
-            f"text {expected_arg!r}",
-            lambda actual: (
-                f"texts {display_expected!r}, got {actual!r}"
-                if is_array
-                else f"text {display_expected!r}, got {actual!r}"
-            ),
-            timeout,
-            api_method="LocatorAssertions.to_have_text",
-        )
+        value = _required_expectation_arg(expected, "to_have_text", "expected")
+        return self._expect("to_have_text", timeout, "text", value, contains=False,
+                            ignore_case=ignore_case, inner=bool(use_inner_text))
 
     def to_contain_text(
         self,
@@ -25579,82 +25568,24 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         use_inner_text: Optional[bool] = None,
     ) -> None:
-        expected_arg = _required_expectation_arg(expected, "to_contain_text", "expected")
-        if _is_text_expectation_sequence(expected_arg):
-            expected_values = _normalize_expected_text_values(expected_arg)
-            native_expected: Any = [self._native_text_matcher(value) for value in expected_values]
-        else:
-            expected_value = _normalize_expected_text_value(expected_arg)
-            native_expected = self._native_text_matcher(expected_value)
-
-        is_array = _is_text_expectation_sequence(expected_arg)
-        display_expected = expected_values if is_array else expected_value
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("text", strict=not is_array, strict_action="assert text"),
-                "expected": native_expected,
-                "array": is_array,
-                "contains": True,
-                "ignore_case": ignore_case,
-                "use_inner_text": bool(use_inner_text),
-            },
-            f"text containing {expected_arg!r}",
-            lambda actual: (
-                f"texts containing {display_expected!r}, got {actual!r}"
-                if is_array
-                else f"text containing {display_expected!r}, got {actual!r}"
-            ),
-            timeout,
-            api_method="LocatorAssertions.to_contain_text",
-        )
+        value = _required_expectation_arg(expected, "to_contain_text", "expected")
+        return self._expect("to_contain_text", timeout, "text", value, contains=True,
+                            ignore_case=ignore_case, inner=bool(use_inner_text))
 
     def to_be_visible(self, *, visible: Optional[bool] = None, timeout: Optional[float] = None) -> None:
-        expected_visible = True if visible is None else bool(visible)
-        self._native_locator_poll(
-            {**self._native_matcher_base("visible", strict_action="check visibility"), "expected": expected_visible},
-            f"locator visible state to be {expected_visible!r}",
-            lambda actual: f"visible state is {bool(actual)!r}",
-            timeout,
-            api_method="LocatorAssertions.to_be_visible",
-        )
+        return self._expect("to_be_visible", timeout, "visible" if visible is None or visible else "hidden")
 
     def to_be_hidden(self, *, timeout: Optional[float] = None) -> None:
-        self._native_locator_poll(
-            self._native_matcher_base("hidden", strict_action="check visibility"),
-            "locator to be hidden",
-            lambda actual: "locator is visible",
-            timeout,
-            api_method="LocatorAssertions.to_be_hidden",
-        )
+        return self._expect("to_be_hidden", timeout, "hidden")
 
     def to_be_enabled(self, *, enabled: Optional[bool] = None, timeout: Optional[float] = None) -> None:
-        expected_enabled = True if enabled is None else bool(enabled)
-        self._native_locator_poll(
-            {**self._native_matcher_base("enabled", strict_action="check enabled state"), "expected": expected_enabled},
-            f"locator enabled state to be {expected_enabled!r}",
-            lambda actual: f"enabled state is {bool(actual)!r}",
-            timeout,
-            api_method="LocatorAssertions.to_be_enabled",
-        )
+        return self._expect("to_be_enabled", timeout, "enabled" if enabled is None or enabled else "disabled")
 
     def to_be_disabled(self, *, timeout: Optional[float] = None) -> None:
-        self._native_locator_poll(
-            {**self._native_matcher_base("disabled", strict_action="check enabled state"), "expected": True},
-            "locator to be disabled",
-            lambda actual: "locator is not disabled",
-            timeout,
-            api_method="LocatorAssertions.to_be_disabled",
-        )
+        return self._expect("to_be_disabled", timeout, "disabled")
 
     def to_be_editable(self, *, editable: Optional[bool] = None, timeout: Optional[float] = None) -> None:
-        expected_editable = True if editable is None else bool(editable)
-        self._native_locator_poll(
-            {**self._native_matcher_base("editable", strict_action="check editable state"), "expected": expected_editable},
-            f"locator editable state to be {expected_editable!r}",
-            lambda actual: f"editable state is {bool(actual)!r}",
-            timeout,
-            api_method="LocatorAssertions.to_be_editable",
-        )
+        return self._expect("to_be_editable", timeout, "editable" if editable is None or editable else "readonly")
 
     def to_be_checked(
         self,
@@ -25663,103 +25594,29 @@ class _Expectation:
         indeterminate: Optional[bool] = None,
         timeout: Optional[float] = None,
     ) -> None:
-        expected_indeterminate = bool(indeterminate) if indeterminate is not None else False
-
-        if expected_indeterminate:
-            expected = "indeterminate"
-            expected_checked = checked
-        else:
-            expected_checked = False if checked is False else True
-            expected = "checked" if expected_checked else "unchecked"
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("checked", strict_action="check checked state"),
-                "checked": expected_checked,
-                "indeterminate": expected_indeterminate,
-            },
-            f"locator checked state to be {expected}",
-            lambda actual: f"checked state is {actual!r}",
-            timeout,
-            api_method="LocatorAssertions.to_be_checked",
-        )
+        return self._expect("to_be_checked", timeout, "checked", checked=None if checked is None else checked is not False,
+                            indeterminate=bool(indeterminate))
 
     def to_be_attached(self, *, attached: Optional[bool] = None, timeout: Optional[float] = None) -> None:
-        expected_attached = True if attached is None else bool(attached)
-        self._native_locator_poll(
-            {**self._native_matcher_base("attached"), "expected": expected_attached},
-            f"locator attached state to be {expected_attached!r}",
-            lambda actual: (
-                f"attached state is {bool((actual or {}).get('attached'))!r}, count {int((actual or {}).get('count') or 0)}"
-            ),
-            timeout,
-            api_method="LocatorAssertions.to_be_attached",
-        )
+        return self._expect("to_be_attached", timeout, "attached" if attached is None or attached else "detached")
 
     def to_be_empty(self, *, timeout: Optional[float] = None) -> None:
-        self._native_locator_poll(
-            self._native_matcher_base("empty", strict_action="assert empty"),
-            "locator to be empty",
-            lambda actual: f"element is not empty: {actual!r}",
-            timeout,
-            api_method="LocatorAssertions.to_be_empty",
-        )
+        return self._expect("to_be_empty", timeout, "empty")
 
     def to_be_focused(self, *, timeout: Optional[float] = None) -> None:
-        self._native_locator_poll(
-            self._native_matcher_base("focused", strict_action="assert focused"),
-            "locator to be focused",
-            lambda actual: "locator is not focused",
-            timeout,
-            api_method="LocatorAssertions.to_be_focused",
-        )
+        return self._expect("to_be_focused", timeout, "focused")
 
     def to_have_count(self, count: Any, *, timeout: Optional[float] = None) -> None:
-        expected_arg = _required_expectation_arg(count, "to_have_count", "count")
-        if expected_arg is None:
-            expected = None
-            timeout_message = "Locator expected to have count"
-        else:
-            expected = _normalize_float_option(
-                expected_arg,
-                method="LocatorAssertions.to_have_count",
-                name="expected_number",
-            )
-            timeout_message = f"Locator expected to have count '{_format_timeout_value(expected)}'"
-
-        self._native_locator_poll(
-            {**self._native_matcher_base("count", strict=False), "expected": expected},
-            f"count {expected}",
-            lambda actual: f"count {expected}, got {actual}",
-            timeout,
-            api_method="LocatorAssertions.to_have_count",
-            timeout_message=timeout_message,
-        )
+        value = _required_expectation_arg(count, "to_have_count", "count")
+        if value is not None:
+            value = _normalize_float_option(value, method="LocatorAssertions.to_have_count", name="expected_number")
+        return self._expect("to_have_count", timeout, "count", value)
 
     def to_have_value(self, value: Any, *, timeout: Optional[float] = None) -> None:
-        expected = _normalize_expected_text_value(_required_expectation_arg(value, "to_have_value", "value"))
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("value", strict_action="read input value"),
-                "expected": self._native_text_matcher(expected),
-            },
-            f"value {expected!r}",
-            lambda actual: f"value {expected!r}, got {actual!r}",
-            timeout,
-            api_method="LocatorAssertions.to_have_value",
-        )
+        return self._expect("to_have_value", timeout, "value", _required_expectation_arg(value, "to_have_value", "value"))
 
     def to_have_values(self, values: Any, *, timeout: Optional[float] = None) -> None:
-        expected = _normalize_expected_text_values(_required_expectation_arg(values, "to_have_values", "values"))
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("values", strict_action="assert values"),
-                "expected": [self._native_text_matcher(value) for value in expected],
-            },
-            f"values {expected!r}",
-            lambda actual: f"values {expected!r}, got {actual!r}",
-            timeout,
-            api_method="LocatorAssertions.to_have_values",
-        )
+        return self._expect("to_have_values", timeout, "values", _required_expectation_arg(values, "to_have_values", "values"))
 
     def to_have_attribute(
         self,
@@ -25769,99 +25626,24 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[float] = None,
     ) -> None:
-        expected = _normalize_expected_text_value(value)
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("attribute", strict_action="get attribute"),
-                "name": name,
-                "expected": self._native_text_matcher(expected),
-                "ignore_case": ignore_case,
-            },
-            f"attribute {name!r}",
-            lambda actual: f"attribute {name!r} {expected!r}, got {actual!r}",
-            timeout,
-            api_method="LocatorAssertions.to_have_attribute",
-        )
+        return self._expect("to_have_attribute", timeout, "attribute", value, name=name, ignore_case=ignore_case)
 
     def to_have_id(self, id: Any, *, timeout: Optional[float] = None) -> None:
-        expected = _required_expectation_arg(id, "to_have_id", "id")
-        self.to_have_attribute("id", expected, timeout=timeout)
+        return self._expect("to_have_id", timeout, "id", _required_expectation_arg(id, "to_have_id", "id"))
 
     def to_have_class(self, expected: Any, *, timeout: Optional[float] = None) -> None:
-        expected_arg = _required_expectation_arg(expected, "to_have_class", "expected")
-        if _is_text_expectation_sequence(expected_arg):
-            expected_values = _normalize_expected_text_values(expected_arg)
-            native_expected: Any = [self._native_text_matcher(value) for value in expected_values]
-        else:
-            expected_value = _normalize_expected_text_value(expected_arg)
-            native_expected = self._native_text_matcher(expected_value)
-        is_array = _is_text_expectation_sequence(expected_arg)
-        display_expected = expected_values if is_array else expected_value
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("class", strict=not is_array, strict_action="assert class"),
-                "expected": native_expected,
-                "array": is_array,
-            },
-            f"class {expected_arg!r}",
-            lambda actual: (
-                f"classes {display_expected!r}, got {actual!r}"
-                if is_array
-                else f"class {display_expected!r}, got {actual!r}"
-            ),
-            timeout,
-            api_method="LocatorAssertions.to_have_class",
-        )
+        value = _required_expectation_arg(expected, "to_have_class", "expected")
+        return self._expect("to_have_class", timeout, "class", value, contains=False)
 
     def to_contain_class(self, expected: Any, *, timeout: Optional[float] = None) -> None:
-        expected_arg = _required_expectation_arg(expected, "to_contain_class", "expected")
-        if _is_text_expectation_sequence(expected_arg):
-            expected_values = _normalize_expected_text_values(expected_arg)
-        else:
-            expected_value = _normalize_expected_text_value(expected_arg)
-        is_array = _is_text_expectation_sequence(expected_arg)
-        display_expected = expected_values if is_array else expected_value
-        native_tokens: Any = (
-            [str(value).split() for value in expected_values]
-            if is_array
-            else str(expected_value).split()
-        )
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("contain_class", strict=not is_array, strict_action="assert class"),
-                "expected_tokens": native_tokens,
-                "array": is_array,
-            },
-            f"class containing {expected_arg!r}",
-            lambda actual: (
-                f"classes containing {display_expected!r}, got {actual!r}"
-                if is_array
-                else f"class containing {display_expected!r}, got {actual!r}"
-            ),
-            timeout,
-            api_method="LocatorAssertions.to_contain_class",
-        )
+        value = _required_expectation_arg(expected, "to_contain_class", "expected")
+        return self._expect("to_contain_class", timeout, "class", value, contains=True)
 
     def to_have_role(self, role: Any, *, timeout: Optional[float] = None) -> None:
-        role_arg = _required_expectation_arg(role, "to_have_role", "role")
-        if _is_regex_like(role_arg):
+        value = _required_expectation_arg(role, "to_have_role", "role")
+        if _is_regex_like(value):
             raise Error('"role" argument in to_have_role must be a string')
-        expected = _normalize_expected_text_value(role_arg)
-
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("role", strict_action="assert role"),
-                "expected": self._native_text_matcher(expected),
-            },
-            f"role {expected!r}",
-            lambda actual: (
-                f"role {expected!r}, got no matching element"
-                if actual is None
-                else f"role {expected!r}, got {actual!r}"
-            ),
-            timeout,
-            api_method="LocatorAssertions.to_have_role",
-        )
+        return self._expect("to_have_role", timeout, "role", value)
 
     def to_have_accessible_name(
         self,
@@ -25870,18 +25652,9 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[float] = None,
     ) -> None:
-        expected = _normalize_expected_text_value(_required_expectation_arg(name, "to_have_accessible_name", "name"))
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("accessible_name", strict_action="assert accessible name"),
-                "expected": self._native_text_matcher(expected),
-                "ignore_case": ignore_case,
-            },
-            f"accessible name {expected!r}",
-            lambda actual: f"accessible name {expected!r}, got {actual!r}",
-            timeout,
-            api_method="LocatorAssertions.to_have_accessible_name",
-        )
+        value = _required_expectation_arg(name, "to_have_accessible_name", "name")
+        return self._expect("to_have_accessible_name", timeout, "accessible", value,
+                            field="name", ignore_case=ignore_case)
 
     def to_have_accessible_description(
         self,
@@ -25890,18 +25663,9 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[float] = None,
     ) -> None:
-        expected = _normalize_expected_text_value(_required_expectation_arg(description, "to_have_accessible_description", "description"))
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("accessible_description", strict_action="assert accessible description"),
-                "expected": self._native_text_matcher(expected),
-                "ignore_case": ignore_case,
-            },
-            f"accessible description {expected!r}",
-            lambda actual: f"accessible description {expected!r}, got {actual!r}",
-            timeout,
-            api_method="LocatorAssertions.to_have_accessible_description",
-        )
+        value = _required_expectation_arg(description, "to_have_accessible_description", "description")
+        return self._expect("to_have_accessible_description", timeout, "accessible", value,
+                            field="description", ignore_case=ignore_case)
 
     def to_have_accessible_error_message(
         self,
@@ -25910,18 +25674,9 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[float] = None,
     ) -> None:
-        expected = _normalize_expected_text_value(_required_expectation_arg(error_message, "to_have_accessible_error_message", "error_message"))
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("accessible_error", strict_action="assert accessible error message"),
-                "expected": self._native_text_matcher(expected),
-                "ignore_case": ignore_case,
-            },
-            f"accessible error message {expected!r}",
-            lambda actual: f"accessible error message {expected!r}, got {actual!r}",
-            timeout,
-            api_method="LocatorAssertions.to_have_accessible_error_message",
-        )
+        value = _required_expectation_arg(error_message, "to_have_accessible_error_message", "error_message")
+        return self._expect("to_have_accessible_error_message", timeout, "accessible", value,
+                            field="error", ignore_case=ignore_case)
 
     def to_match_aria_snapshot(self, expected: str, *, timeout: Optional[float] = None) -> None:
         if not isinstance(expected, str) and expected not in (None, False, 0):
@@ -25934,73 +25689,16 @@ class _Expectation:
         self._poll(check, "ARIA snapshot to match", timeout, api_method="LocatorAssertions.to_match_aria_snapshot")
 
     def to_have_css(self, name: str, value: Any, *, timeout: Optional[float] = None) -> None:
-        expected = _normalize_expected_text_value(value)
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("css", strict_action="assert CSS"),
-                "name": name,
-                "expected": self._native_text_matcher(expected),
-            },
-            f"css {name!r} {expected!r}",
-            lambda actual: f"css {name!r} {expected!r}, got {actual!r}",
-            timeout,
-            api_method="LocatorAssertions.to_have_css",
-        )
+        return self._expect("to_have_css", timeout, "css", value, name=name)
 
     def to_have_js_property(self, name: str, value: Any, *, timeout: Optional[float] = None) -> None:
-        native_expected = self._native_js_property_expected(value)
-        if not self._native_js_property_expected_supported(native_expected):
-            # Keep the original evaluation wire format for Python values such as datetime.
-            def check(remaining_ms: float) -> tuple[bool, str]:
-                actual = self.actual._evaluate_with_method(
-                    "(el, name) => el[name]", name, method="Locator.evaluate", timeout=remaining_ms, report_miss=True,
-                )
-                return (
-                    self._js_property_values_equal(value, actual),
-                    f"js property {name!r} {value!r}, got {actual!r}",
-                )
-
-            self._poll(
-                check,
-                f"js property {name!r} {value!r}",
-                timeout,
-                api_method="LocatorAssertions.to_have_js_property",
-            )
-            return
-
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("js_property", strict_action="assert JavaScript property"),
-                "name": name,
-                "expected": native_expected,
-            },
-            f"js property {name!r} {value!r}",
-            lambda actual: f"js property {name!r} {value!r}, got {actual!r}",
-            timeout,
-            api_method="LocatorAssertions.to_have_js_property",
-        )
+        return self._expect("to_have_js_property", timeout, "property", value, name=name)
 
     def to_be_in_viewport(self, *, ratio: Optional[float] = None, timeout: Optional[float] = None) -> None:
-        expected_ratio = (
-            0.0
-            if ratio is None
-            else _normalize_float_option(
-                ratio,
-                method="LocatorAssertions.to_be_in_viewport",
-                name="expected_number",
-            )
+        value = 0.0 if ratio is None else _normalize_float_option(
+            ratio, method="LocatorAssertions.to_be_in_viewport", name="expected_number"
         )
-
-        self._native_locator_poll(
-            {
-                **self._native_matcher_base("viewport", strict_action="assert viewport"),
-                "ratio": expected_ratio,
-            },
-            "locator to be in viewport",
-            lambda actual: f"viewport ratio {actual!r} < {expected_ratio!r}",
-            timeout,
-            api_method="LocatorAssertions.to_be_in_viewport",
-        )
+        return self._expect("to_be_in_viewport", timeout, "viewport", ratio=value)
 
     def to_be_ok(self) -> None:
         if not isinstance(self.actual, (Response, APIResponse)):
@@ -26008,15 +25706,8 @@ class _Expectation:
         self._assert(self.actual.ok, f"response to be OK, got status {self.actual.status}")
 
     def to_have_title(self, title_or_reg_exp: Any, *, timeout: Optional[float] = None) -> None:
-        expected = _normalize_expected_text_value(
-            _required_expectation_arg(title_or_reg_exp, "to_have_title", "title_or_reg_exp")
-        )
-
-        def check(remaining_ms: float) -> tuple[bool, str]:
-            actual = _call_with_method_prefix("Page.title", self.actual._core.title, remaining_ms)
-            return self._matches(expected, actual), f"title {expected!r}, got {actual!r}"
-
-        self._poll(check, f"title {expected!r}", timeout, api_method="PageAssertions.to_have_title")
+        value = _required_expectation_arg(title_or_reg_exp, "to_have_title", "title_or_reg_exp")
+        return self._expect("to_have_title", timeout, "title", value)
 
     def to_have_url(
         self,
@@ -26025,17 +25716,10 @@ class _Expectation:
         timeout: Optional[float] = None,
         ignore_case: Optional[bool] = None,
     ) -> None:
-        expected = _normalize_expected_text_value(_required_expectation_arg(url_or_reg_exp, "to_have_url", "url_or_reg_exp"))
-        if isinstance(expected, str):
-            expected = _resolve_url_assertion_base(getattr(self.actual, "_base_url", None), expected)
-
-        def check(remaining_ms: float) -> tuple[bool, str]:
-            # Page.url falls back to the cached address on a failed read.
-            actual = _call(self.actual._core.url, remaining_ms)
-            self.actual._last_url = actual
-            return _url_assertion_matches(expected, actual, ignore_case), f"url {expected!r}, got {actual!r}"
-
-        self._poll(check, f"url {expected!r}", timeout, api_method="PageAssertions.to_have_url")
+        value = _required_expectation_arg(url_or_reg_exp, "to_have_url", "url_or_reg_exp")
+        if isinstance(value, str) and self.actual._base_url:
+            value = url_parse.urljoin(self.actual._base_url, value)
+        return self._expect("to_have_url", timeout, "url", value, ignore_case=ignore_case)
 
 
 def _install_expectation_negated_aliases() -> None:

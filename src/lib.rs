@@ -58,6 +58,8 @@ mod document;
 mod document_state;
 use document_state::{Documents, LoadState, NavigationKind, PageDocuments};
 #[cfg(any(feature = "python", test))]
+mod expect;
+#[cfg(any(feature = "python", test))]
 mod interception;
 mod network;
 use network::headers::{self, HeaderList};
@@ -752,7 +754,7 @@ const snapshot = () => {
     attached,
     visible: visibleState,
     enabled: attached && !disabled,
-    editable: attached && !disabled && readonlyState(target) === false,
+    editable: attached && editability(target, disabled) === 'editable',
     tag_name: tagName,
     input_type: inputType,
     is_select: tagName === 'SELECT',
@@ -802,224 +804,6 @@ return new Promise(resolve => {
   };
   ownerWindow.setTimeout(finish, 20);
 });
-"#;
-const LOCATOR_ASSERTION_PROBE_TEMPLATE: &str = r#"
-const matcher = __MATCHER__;
-const normalizeAssertionText = normalize;
-const expectedValues = matcher.array || matcher.kind === 'values' ? matcher.expected : [matcher.expected];
-for (const value of expectedValues || []) {
-  if (value?.kind === 'regex') regexFor(value, matcher.ignore_case);
-}
-const matchesAssertionValue = (expected, actual, normalizeText = false, contains = false) => {
-  const raw = actual == null ? '' : String(actual);
-  if (expected && typeof expected === 'object' && expected.kind === 'regex') {
-    return regexFor(expected, matcher.ignore_case).test(raw);
-  }
-  let left = raw;
-  let right = String(expected ?? '');
-  if (normalizeText) {
-    left = normalizeAssertionText(left);
-    right = normalizeAssertionText(right);
-  }
-  if (matcher.ignore_case) {
-    left = left.toLowerCase();
-    right = right.toLowerCase();
-  }
-  return contains ? left.includes(right) : left === right;
-};
-const assertionTextFor = current => !current ? null :
-  matcher.use_inner_text ? current.innerText : selectorText(current).full;
-const assertionClassFor = current => current ? current.classList.toString() : null;
-const assertionAccessibleText = (current, kind) => {
-  if (kind === 'accessible_name') return accessibleName(current);
-  if (kind === 'accessible_description') return accessibleDescription(current);
-  return accessibleError(current);
-};
-const assertionJsPropertyEqual = (expected, actual) => {
-  if (!expected || typeof expected !== 'object') return false;
-  if (expected.type === 'unsupported') return false;
-  if (expected.type === 'none') {
-    return actual == null || typeof actual === 'symbol' || typeof actual === 'function';
-  }
-  if (expected.type === 'boolean') return typeof actual === 'boolean' && actual === expected.value;
-  if (expected.type === 'string') return typeof actual === 'string' && actual === expected.value;
-  if (expected.type === 'integer') {
-    try {
-      if (typeof actual === 'bigint') return actual === BigInt(expected.value);
-      return typeof actual === 'number' && Number.isInteger(actual) && BigInt(actual) === BigInt(expected.value);
-    } catch (_) {
-      return false;
-    }
-  }
-  if (expected.type === 'number') {
-    if (typeof actual === 'bigint') {
-      const expectedNumber = Number(expected.value);
-      return Number.isInteger(expectedNumber) && BigInt(expectedNumber) === actual;
-    }
-    if (typeof actual !== 'number') return false;
-    if (expected.value === 'NaN') return Number.isNaN(actual);
-    if (expected.value === 'Infinity') return actual === Infinity;
-    if (expected.value === '-Infinity') return actual === -Infinity;
-    return actual === Number(expected.value);
-  }
-  if (expected.type === 'array') {
-    return Array.isArray(actual) && actual.length === expected.value.length &&
-      expected.value.every((item, index) => assertionJsPropertyEqual(item, actual[index]));
-  }
-  if (expected.type === 'object') {
-    if (!actual || typeof actual !== 'object' || Array.isArray(actual)) return false;
-    const actualKeys = Object.keys(actual);
-    const expectedKeys = Object.keys(expected.value);
-    return actualKeys.length === expectedKeys.length &&
-      expectedKeys.every(key => Object.prototype.hasOwnProperty.call(actual, key) &&
-        assertionJsPropertyEqual(expected.value[key], actual[key]));
-  }
-  return false;
-};
-
-const assertionTargetResult = () => {
-  let log;
-  if (matcher.strict && matches.length > 1) {
-    return { passed: false, terminal: true, strict_count: matches.length, actual: null };
-  } else if (!el && matcher.kind !== 'count' && !matcher.array) {
-    const { kind, expected, negated } = matcher;
-    const state = kind === 'visible' || kind === 'attached';
-    const passed = negated
-      ? kind === 'viewport' || (state && expected !== false)
-      : kind === 'hidden' || (state && expected === false);
-    return { passed, actual: null, log: passed ? '' : 'element(s) not found' };
-  } else if (matcher.kind === 'checked' && matcher.indeterminate && matcher.checked != null) {
-    log = "Can't assert indeterminate and checked at the same time";
-  } else {
-    return null;
-  }
-  return { passed: false, terminal: true, actual: null, log };
-};
-const targetResult = assertionTargetResult();
-if (targetResult) return targetResult;
-
-let condition;
-let actual;
-if (matcher.kind === 'text') {
-  if (matcher.array) {
-    actual = matches.map(assertionTextFor);
-    if (matcher.contains) {
-      let actualIndex = 0;
-      condition = matcher.expected.every(expected => {
-        while (actualIndex < actual.length) {
-          const got = actual[actualIndex++];
-          const contains = !(expected && typeof expected === 'object' && expected.kind === 'regex');
-          if (matchesAssertionValue(expected, got, true, contains)) return true;
-        }
-        return false;
-      });
-    } else {
-      condition = actual.length === matcher.expected.length &&
-        matcher.expected.every((expected, index) => matchesAssertionValue(expected, actual[index], true, false));
-    }
-  } else {
-    actual = assertionTextFor(el);
-    const contains = matcher.contains &&
-      !(matcher.expected && typeof matcher.expected === 'object' && matcher.expected.kind === 'regex');
-    condition = matchesAssertionValue(matcher.expected, actual, true, contains);
-  }
-} else if (matcher.kind === 'visible') {
-  actual = visible(el);
-  condition = actual === matcher.expected;
-} else if (matcher.kind === 'hidden') {
-  actual = visible(el);
-  condition = !actual;
-} else if (matcher.kind === 'enabled' || matcher.kind === 'disabled') {
-  const disabled = disabledState(stateTarget(el));
-  actual = matcher.kind === 'enabled' ? !disabled : disabled;
-  condition = actual === matcher.expected;
-} else if (matcher.kind === 'editable') {
-  actual = editableState(el);
-  if (actual === null) return { passed: false, terminal: true, actual,
-    log: 'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]' };
-  condition = actual === matcher.expected;
-} else if (matcher.kind === 'checked') {
-  actual = checkInfo(el);
-  if (!actual.valid && !(matcher.indeterminate && actual.indeterminate))
-    return { passed: false, terminal: true, actual: null, log: 'Not a checkbox or radio button' };
-  condition = matcher.indeterminate ? actual.indeterminate : actual.checked === matcher.checked;
-} else if (matcher.kind === 'attached') {
-  actual = { attached: true, count: matches.length };
-  condition = matcher.expected;
-} else if (matcher.kind === 'empty') {
-  if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-    actual = { value: el.value || '' };
-    condition = actual.value === '';
-  } else {
-    actual = { text: normalizeAssertionText(el.textContent || '') };
-    condition = actual.text === '';
-  }
-} else if (matcher.kind === 'focused') {
-  actual = (el.ownerDocument || document).activeElement === el;
-  condition = actual;
-} else if (matcher.kind === 'count') {
-  actual = matches.length;
-  condition = actual === matcher.expected;
-} else if (matcher.kind === 'value') {
-  actual = 'value' in el ? el.value : null;
-  condition = matchesAssertionValue(matcher.expected, actual, false, false);
-} else if (matcher.kind === 'values') {
-  const valid = el.tagName === 'SELECT' && !!el.multiple;
-  actual = [...(el.selectedOptions || [])].map(option => option.value);
-  condition = valid && actual.length === matcher.expected.length &&
-    matcher.expected.every((expected, index) => matchesAssertionValue(expected, actual[index], false, false));
-} else if (matcher.kind === 'attribute') {
-  actual = el.getAttribute(String(matcher.name || ''));
-  condition = actual !== null && matchesAssertionValue(matcher.expected, actual, false, false);
-} else if (matcher.kind === 'class') {
-  if (matcher.array) {
-    actual = matches.map(assertionClassFor);
-    condition = actual.length === matcher.expected.length &&
-      matcher.expected.every((expected, index) => matchesAssertionValue(expected, actual[index], false, false));
-  } else {
-    actual = assertionClassFor(el);
-    condition = matchesAssertionValue(matcher.expected, actual, false, false);
-  }
-} else if (matcher.kind === 'contain_class') {
-  const containsTokens = (wanted, got) => {
-    const tokens = String(got ?? '').split(/\s+/).filter(Boolean);
-    return wanted.every(token => tokens.includes(token));
-  };
-  if (matcher.array) {
-    actual = matches.map(assertionClassFor);
-    condition = actual.length === matcher.expected_tokens.length &&
-      matcher.expected_tokens.every((wanted, index) => containsTokens(wanted, actual[index]));
-  } else {
-    actual = assertionClassFor(el);
-    condition = containsTokens(matcher.expected_tokens, actual);
-  }
-} else if (matcher.kind === 'role') {
-  actual = locatorRoleOf(el);
-  condition = matchesAssertionValue(matcher.expected, actual, false, false);
-} else if (
-  matcher.kind === 'accessible_name' ||
-  matcher.kind === 'accessible_description' ||
-  matcher.kind === 'accessible_error'
-) {
-  actual = assertionAccessibleText(el, matcher.kind);
-  condition = matchesAssertionValue(matcher.expected, actual, true, false);
-} else if (matcher.kind === 'css') {
-  actual = String(getComputedStyle(el).getPropertyValue(String(matcher.name || '')) ?? '').trim();
-  condition = matchesAssertionValue(matcher.expected, actual, false, false);
-} else if (matcher.kind === 'js_property') {
-  actual = el[String(matcher.name || '')];
-  condition = assertionJsPropertyEqual(matcher.expected, actual);
-} else if (matcher.kind === 'viewport') {
-  const rect = el.getBoundingClientRect();
-  const left = Math.max(0, rect.left);
-  const top = Math.max(0, rect.top);
-  const right = Math.min(innerWidth, rect.right);
-  const bottom = Math.min(innerHeight, rect.bottom);
-  const visibleArea = Math.max(0, right - left) * Math.max(0, bottom - top);
-  actual = visibleArea / Math.max(1, rect.width * rect.height);
-  condition = actual > 0 && actual >= matcher.ratio;
-}
-return { passed: matcher.negated ? !condition : condition, actual, log: '' };
 "#;
 const LOCATOR_FILL_TEMPLATE: &str = r#"
 const info = {
@@ -2464,6 +2248,10 @@ pub enum RwError {
     InvalidSelector(String),
     #[error("{0}")]
     FrameNotReady(String),
+    #[error("iframe session detached during attachment")]
+    AttachmentLost { frame_id: String, generation: u64 },
+    #[error("Frame was detached")]
+    FrameDetached,
     #[error("{0}")]
     JavaScript(String),
     #[error("CDP connection failed")]
@@ -7349,6 +7137,18 @@ multiline-compatible = """4.5.6"""
             "Execution context was destroyed.".to_string()
         )));
         assert!(!EvaluationKind::EngineRead.can_retry(&RwError::Timeout(100)));
+        for message in [
+            "Could not find object with given id",
+            "No node with given id",
+        ] {
+            assert!(stale_evaluation_object(&RwError::Cdp {
+                method: "DOM.describeNode".into(),
+                message: message.into(),
+            }));
+            assert!(!stale_evaluation_object(&RwError::JavaScript(
+                message.into()
+            )));
+        }
     }
 
     #[test]
@@ -9561,7 +9361,9 @@ multiline-compatible = """4.5.6"""
         let strict_check = strict
             .find("if (true && candidates.length > 1) return candidates.length;")
             .unwrap();
-        let selection = strict.find("return candidates[0]").unwrap();
+        let selection = strict
+            .find("return candidates.find(frame => frame.isConnected && frame.contentWindow)")
+            .unwrap();
         assert!(candidates < strict_check);
         let type_check = strict.find("<iframe> was expected").unwrap();
         assert!(strict_check < type_check && type_check < selection);
@@ -13924,31 +13726,45 @@ return this.dataset.mainWorldOverride === "observed";
         start_page_frame_cache_tracking(&harness.page, event_cursor, "page-session");
         let page = Arc::clone(&harness.page);
         let operations = async move {
-            // Both calls need the full runtime. The assertion probe uses referencedText.
-            let locator = json!({"kind": "role", "role": "button"}).to_string();
-            let action = evaluate_locator_for_page(
+            let locator = compile_selector("role=button", &[]).unwrap();
+            let spec = locator.wire(true);
+            let deadline = OperationDeadline::new(Duration::from_millis(500));
+            let route = resolve_locator_action_session(page.clone(), spec, deadline)
+                .await
+                .unwrap();
+            let action = evaluate_locator_resolution(
                 EvaluationKind::EngineRead,
-                Arc::clone(&page),
-                locator.clone(),
-                0,
-                "return true;".to_string(),
-                Duration::from_millis(250),
+                &page,
+                &route,
+                cached_locator_script(spec, 0, "return true;"),
+                deadline,
+                Duration::ZERO,
             )
             .await
             .expect("first locator action");
             assert_eq!(action, "true");
-            let assertion = assert_locator_for_page(
-                page,
-                locator,
-                0,
-                json!({"kind": "count", "expected": 1, "negated": false}).to_string(),
-                Duration::from_millis(250),
-                Duration::from_millis(10),
+            let assertion = expect::expect_locator(
+                &page,
+                &locator,
+                None,
+                expect::LocatorMatcher::Count {
+                    expected: Some(1.0),
+                },
+                false,
+                1.0,
             )
             .await
             .expect("steady assertion iteration");
-            let assertion: LocatorAssertionResult = serde_json::from_str(&assertion).unwrap();
-            assert!(assertion.passed);
+            assert!(assertion.matches);
+            let title = expect::PageMatcher::Title {
+                expected: expect::ExpectedText::Literal("Ready".into()),
+            };
+            assert!(
+                expect::expect_page(&page, title, false, 1.0)
+                    .await
+                    .unwrap()
+                    .matches
+            );
         };
         let responder = async move {
             let mut methods = Vec::new();
@@ -13966,14 +13782,17 @@ return this.dataset.mainWorldOverride === "observed";
                 }),
             );
 
+            methods.push("Page.createIsolatedWorld".to_string());
+            let create = harness.next_command("Page.createIsolatedWorld").await;
+            harness.reply(&create, json!({"executionContextId": 42}));
             methods.push("Runtime.evaluate".to_string());
             harness
-                .reply_serializer_install("page-session", None, "steady-main-serializer")
+                .reply_serializer_install("page-session", Some(42), "steady-utility-serializer")
                 .await;
 
             let action = harness.next_command("Runtime.callFunctionOn").await;
             methods.push("Runtime.callFunctionOn".to_string());
-            assert_eq!(action["params"]["objectId"], "steady-main-serializer");
+            assert_eq!(action["params"]["objectId"], "steady-utility-serializer");
             let source = action["params"]["functionDeclaration"].as_str().unwrap();
             assert!(source.contains("const queryAllDeep ="));
             assert_eq!(source.matches("const createCssEvaluator =").count(), 1);
@@ -13984,27 +13803,39 @@ return this.dataset.mainWorldOverride === "observed";
 
             let assertion = harness.next_command("Runtime.callFunctionOn").await;
             methods.push("Runtime.callFunctionOn".to_string());
-            assert_eq!(assertion["params"]["objectId"], "steady-main-serializer");
+            assert_eq!(assertion["params"]["objectId"], "steady-utility-serializer");
             let source = assertion["params"]["functionDeclaration"].as_str().unwrap();
             assert!(!source.contains("const queryAllDeep ="));
             assert!(!source.contains("createCssEvaluator"));
-            let assertion_wire_value = json!({
-                "__rustwright_cdp_object__": 1,
-                "entries": {
-                    "passed": true,
-                    "actual": 1,
-                    "log": "matched"
-                }
-            });
+            assert_eq!(
+                assertion["params"]["arguments"][1]["value"]["kind"],
+                "count"
+            );
+            harness.page.frame_state.lock().unwrap().record_frame(
+                "sibling".into(),
+                Some("main-frame".into()),
+                None,
+                None,
+                "page-session".into(),
+            );
             harness.reply(
                 &assertion,
-                json!({
-                    "result": {
-                        "type": "object",
-                        "value": assertion_wire_value
-                    }
-                }),
+                json!({"result":{"type":"boolean","value":true}}),
             );
+            let title = harness.next_command("Runtime.callFunctionOn").await;
+            methods.push("Runtime.callFunctionOn".to_string());
+            let source = title["params"]["functionDeclaration"].as_str().unwrap();
+            assert!(!source.contains("Ready"));
+            assert!(!source.contains("const queryAllDeep ="));
+            assert!(!source.contains("this.compare??="));
+            assert!(source.contains("document.documentElement"));
+            assert!(!source.contains("outerHTML"));
+            assert!(source.len() < 2500);
+            assert_eq!(
+                title["params"]["arguments"][0]["value"]["expected"],
+                "Ready"
+            );
+            harness.reply(&title, json!({"result":{"type":"boolean","value":true}}));
             assert!(harness.write_rx.try_recv().is_err());
             methods
         };
@@ -14025,7 +13856,9 @@ return this.dataset.mainWorldOverride === "observed";
             methods,
             [
                 "Page.getFrameTree",
+                "Page.createIsolatedWorld",
                 "Runtime.evaluate",
+                "Runtime.callFunctionOn",
                 "Runtime.callFunctionOn",
                 "Runtime.callFunctionOn",
             ]
@@ -14241,9 +14074,7 @@ return this.dataset.mainWorldOverride === "observed";
             );
             for (id, selector) in [(Some("removed"), None), (None, Some(path.as_str()))] {
                 let result = page.document_content(id, selector, true, timeout).await;
-                assert!(
-                    matches!(result, Err(RwError::Message(message)) if message == "Frame was detached")
-                );
+                assert!(matches!(result, Err(RwError::FrameDetached)));
             }
         };
         let replies = async {
@@ -19555,6 +19386,7 @@ return this.dataset.mainWorldOverride === "observed";
                 &spec,
                 OperationDeadline::new(Duration::from_millis(timeout)),
                 true,
+                None,
             );
             tokio::pin!(resolve);
             tokio::select! {
@@ -19604,9 +19436,7 @@ return this.dataset.mainWorldOverride === "observed";
             }
             let result = resolve.await;
             match case {
-                Removed => assert!(
-                    matches!(result, Err(RwError::Message(ref m)) if m == "Frame was detached")
-                ),
+                Removed => assert!(matches!(result, Err(RwError::FrameDetached))),
                 Deadline => assert!(matches!(result, Err(RwError::Timeout(100)))),
                 SetupError => assert!(result.unwrap_err().to_string().contains("rejected setup")),
                 Released => {
@@ -19640,6 +19470,7 @@ return this.dataset.mainWorldOverride === "observed";
                     &spec,
                     OperationDeadline::new(Duration::from_secs(1)),
                     true,
+                    None,
                 );
                 let (route, ()) = tokio::join!(warm, h.reply_frame_owner("child", false));
                 assert_eq!(route.unwrap().unwrap().0, "remote");
@@ -20101,7 +19932,7 @@ return this.dataset.mainWorldOverride === "observed";
             state.record_frame_session_error_if_current(
                 "genuine-error-frame",
                 &genuine_error_pin,
-                genuine_setup_error.to_string(),
+                RwError::Message(genuine_setup_error.to_string()),
             );
         }
         for index in 0..=CDP_EVENT_LOG_LIMIT {
@@ -20125,7 +19956,12 @@ return this.dataset.mainWorldOverride === "observed";
                     .unwrap()
                     .frame_session_errors
                     .get("persistent-frame")
-                    .is_some_and(|error| error.contains("overflow reconciliation failed"))
+                    .is_some_and(|error| {
+                        error
+                            .error()
+                            .to_string()
+                            .contains("overflow reconciliation failed")
+                    })
                 {
                     break;
                 }
@@ -20142,8 +19978,8 @@ return this.dataset.mainWorldOverride === "observed";
                 .unwrap()
                 .frame_session_errors
                 .get("genuine-error-frame")
-                .map(String::as_str),
-            Some(genuine_setup_error),
+                .map(|error| error.error().to_string()),
+            Some(genuine_setup_error.to_string()),
             "overflow degradation must not overwrite a genuine setup error",
         );
 
@@ -20204,8 +20040,8 @@ return this.dataset.mainWorldOverride === "observed";
                 .unwrap()
                 .frame_session_errors
                 .get("genuine-error-frame")
-                .map(String::as_str),
-            Some(genuine_setup_error),
+                .map(|error| error.error().to_string()),
+            Some(genuine_setup_error.to_string()),
             "recovery must preserve genuine setup errors",
         );
         assert!(matches!(
@@ -21428,9 +21264,10 @@ return this.dataset.mainWorldOverride === "observed";
         let mut state = harness.page.frame_state.lock().unwrap();
         assert!(state.page.started("child-session"));
         state.page.sessions.get_mut("child-session").unwrap().phase = SessionPhase::Ready;
-        state
-            .frame_session_errors
-            .insert("child-frame".to_string(), "stale error".to_string());
+        state.frame_session_errors.insert(
+            "child-frame".to_string(),
+            FrameSessionError::Failed("stale error".into()),
+        );
         drop(state);
 
         harness.emit(json!({
@@ -21444,6 +21281,9 @@ return this.dataset.mainWorldOverride === "observed";
             .expect("stale attachment generation must terminate promptly")
             .unwrap()
             .unwrap_err();
+        assert!(
+            matches!(&stale_error, RwError::AttachmentLost { frame_id, .. } if frame_id == "child-frame")
+        );
         assert_eq!(
             stale_error.to_string(),
             "iframe session detached during attachment"
@@ -26080,7 +25920,7 @@ return this.dataset.mainWorldOverride === "observed";
         harness.observe_runtime_event(
             &json!({"sessionId":session,"method":"Inspector.targetCrashed","params":{}}),
         );
-        assert_eq!(installing.await.unwrap_err().to_string(), "Target crashed");
+        assert!(matches!(installing.await, Err(RwError::PageCrashed)));
         let release = harness.next_command("Runtime.releaseObjectGroup").await;
         assert_eq!(
             release["params"]["objectGroup"],
@@ -29755,7 +29595,7 @@ impl ExecutionWorld {
 
     fn end_error(&self) -> RwError {
         match self.state.lock().unwrap().end {
-            Some(PageEnd::Crashed) => RwError::Message("Target crashed".into()),
+            Some(PageEnd::Crashed) => RwError::PageCrashed,
             Some(PageEnd::Closed) => RwError::TargetClosed(TargetClosedKind::Target),
             None => RwError::ExecutionContextDestroyed,
         }
@@ -35166,6 +35006,27 @@ struct FrameSessionPin {
     generation: u64,
 }
 
+#[derive(Debug)]
+enum FrameSessionError {
+    Lost { frame_id: String, generation: u64 },
+    Failed(String),
+}
+
+impl FrameSessionError {
+    fn error(&self) -> RwError {
+        match self {
+            Self::Lost {
+                frame_id,
+                generation,
+            } => RwError::AttachmentLost {
+                frame_id: frame_id.clone(),
+                generation: *generation,
+            },
+            Self::Failed(message) => RwError::Message(message.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FrameSwapLink {
     losing_session_id: String,
@@ -35242,7 +35103,7 @@ struct PageFrameState {
     child_order: HashMap<String, Vec<String>>,
     frame_loader_ids: HashMap<String, String>,
     worlds: Arc<Mutex<WorldRegistry>>,
-    frame_session_errors: HashMap<String, String>,
+    frame_session_errors: HashMap<String, FrameSessionError>,
     frame_event_listener_registered: bool,
     frame_tree_populated_sessions: HashSet<String>,
     frame_tree_dirty_sessions: HashSet<String>,
@@ -35708,7 +35569,7 @@ impl PageFrameState {
         self.session_updates.send_modify(advance_lifetime_counter);
     }
 
-    fn record_frame_session_error(&mut self, frame_id: &str, error: String) {
+    fn record_frame_session_error(&mut self, frame_id: &str, error: FrameSessionError) {
         if let Some(id) = self.frame_sessions.get(frame_id) {
             self.page.fail_frame(id, frame_id);
         }
@@ -35722,7 +35583,7 @@ impl PageFrameState {
             .frames()
             .find_map(|(_, id)| self.frame_session_errors.get(id))
         {
-            return Err(RwError::Message(error.clone()));
+            return Err(error.error());
         }
         Ok(())
     }
@@ -35730,8 +35591,7 @@ impl PageFrameState {
     fn session_error(&self, session: &str) -> Option<RwError> {
         self.frame_session_errors
             .get(self.page.root(session)?)
-            .cloned()
-            .map(RwError::Message)
+            .map(FrameSessionError::error)
     }
 
     fn session_still_owns_frame(&self, frame_id: &str, session_id: &str) -> bool {
@@ -35920,9 +35780,18 @@ impl PageFrameState {
         &mut self,
         frame_id: &str,
         pin: &FrameSessionPin,
-        error: String,
+        error: RwError,
     ) {
         if self.session_pin_still_owns_frame(frame_id, pin) {
+            let error =
+                if is_cdp_session_loss(&error) || matches!(error, RwError::AttachmentLost { .. }) {
+                    FrameSessionError::Lost {
+                        frame_id: frame_id.into(),
+                        generation: pin.generation,
+                    }
+                } else {
+                    FrameSessionError::Failed(error.to_string())
+                };
             self.record_frame_session_error(frame_id, error);
         }
     }
@@ -40376,6 +40245,11 @@ impl EvaluationKind {
     }
 }
 
+fn stale_evaluation_object(error: &RwError) -> bool {
+    matches!(error, RwError::Cdp { message, .. }
+        if message.contains("Could not find object") || message.contains("No node with given id"))
+}
+
 fn evaluation_setup_error(error: RwError) -> RwError {
     if EvaluationKind::EngineRead.can_retry(&error) {
         RwError::EvaluationNotDispatched
@@ -40585,6 +40459,14 @@ impl PageInner {
     }
 
     async fn until_closed<T>(&self, operation: impl Future<Output = RwResult<T>>) -> RwResult<T> {
+        self.until_frame_end(None, operation).await
+    }
+
+    async fn until_frame_end<T>(
+        &self,
+        frame: Option<&str>,
+        operation: impl Future<Output = RwResult<T>>,
+    ) -> RwResult<T> {
         let mut state = self.lifecycle.changed.subscribe();
         let mut alive = self.browser.client.alive_tx.subscribe();
         tokio::pin!(operation);
@@ -40596,6 +40478,20 @@ impl PageInner {
                 return Err(error);
             }
             let change = self.document_change()?;
+            if let Some(id) = frame {
+                let mut log = self.browser.client.event_log.lock().unwrap();
+                let detached = log.documents.page(&self.session_id)?.detached(id);
+                if detached
+                    && !self
+                        .frame_state
+                        .lock()
+                        .unwrap()
+                        .frame_swaps
+                        .contains_key(id)
+                {
+                    return Err(RwError::FrameDetached);
+                }
+            }
             tokio::select! {
                 biased;
                 result = &mut operation => return result,
@@ -40834,8 +40730,7 @@ async fn evaluate_in_world(
             Err(e)
                 if receiver.is_none()
                     && (EvaluationKind::EngineRead.can_retry(&e)
-                        || matches!(&e, RwError::Cdp { message, .. }
-                        if message.contains("Could not find object") || message.contains("No node with given id"))
+                        || stale_evaluation_object(&e)
                         || rejected_call(&e).is_some()) =>
             {
                 let registry = client.worlds();
@@ -40981,6 +40876,7 @@ async fn evaluate_in_world(
             !request.handle || probe,
             !request.property_read,
             callback.as_mut(),
+            None,
         )
         .await
         {
@@ -41255,6 +41151,7 @@ async fn send_serialized_evaluate(
     by_value: bool,
     await_promise: bool,
     callback: Option<&mut LocatorPair<'_>>,
+    write: Option<&Arc<CdpWriteState>>,
 ) -> RwResult<(Value, Option<QueuedCdpCommand>)> {
     let install = locator
         .filter(|runtime| realm.state.lock().unwrap().confirmed_locator_kinds & runtime.bit == 0);
@@ -41318,7 +41215,7 @@ async fn send_serialized_evaluate(
                 arguments,
                 by_value,
                 deadline.remaining()?,
-                None,
+                write,
             )?,
             None,
         )
@@ -41407,6 +41304,7 @@ async fn evaluate_serialized_expression_before(
             json!([{"objectId": serializer}]),
             true,
             true,
+            None,
             None,
         )
         .await
@@ -43332,6 +43230,7 @@ async fn resolve_locator_session_with_frame_mode(
                 &spec,
                 deadline,
                 include_same_origin_frames,
+                None,
             )
             .await;
             let next_frame = match next_frame {
@@ -43439,6 +43338,7 @@ async fn resolve_next_oopif_frame(
     spec: &Value,
     deadline: OperationDeadline,
     include_same_origin_frames: bool,
+    mut visibility: Option<&mut bool>,
 ) -> RwResult<Option<(String, (Option<String>, Value))>> {
     let frame_chain = leading_frame_chain(spec);
     if frame_chain.is_empty() {
@@ -43463,6 +43363,7 @@ async fn resolve_next_oopif_frame(
             frame_strict,
             selector_label,
             deadline,
+            visibility.as_deref_mut(),
         )
         .await?
         else {
@@ -43565,7 +43466,7 @@ const candidates = matches;
 if ({frame_strict} && candidates.length > 1) return candidates.length;
 const invalid = candidates.find(el => !isFrameElement(el));
 if (invalid) throw new Error(`Selector "${{spec.selector || 'frame'}}" resolved to ${{String(invalid.outerHTML).slice(0, 160)}}, <iframe> was expected`);
-return candidates[0] || null;
+return candidates.find(frame => frame.isConnected && frame.contentWindow) || null;
 "#,
     )
 }
@@ -43578,6 +43479,7 @@ async fn describe_frame_owner(
     frame_strict: bool,
     selector_label: &str,
     deadline: OperationDeadline,
+    visibility: Option<&mut bool>,
 ) -> RwResult<Option<FrameOwnerResolution>> {
     let client = &page.browser.client;
     let body = frame_owner_resolution_body(frame_strict);
@@ -43639,9 +43541,8 @@ async fn describe_frame_owner(
         .pointer("/node/frameId")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let same_origin_accessible = frame_owner_same_origin(client, session_id, object_id, deadline)
-        .await
-        .unwrap_or(false);
+    let same_origin_accessible =
+        frame_owner_same_origin(client, session_id, object_id, deadline, visibility).await?;
     Ok(Some(FrameOwnerResolution {
         frame_id,
         same_origin_accessible,
@@ -43653,13 +43554,22 @@ async fn frame_owner_same_origin(
     session_id: &str,
     object_id: &str,
     deadline: OperationDeadline,
+    visibility: Option<&mut bool>,
 ) -> RwResult<bool> {
+    let origin = "function() { try { return !!(this.contentDocument || (this.contentWindow && this.contentWindow.document)); } catch (_) { return false; } }";
+    let combined;
+    let function = if visibility.is_some() {
+        combined = format!("function(){{{LOCATOR_ANCESTORS}{LOCATOR_NODE_ACCESS}{LOCATOR_CACHE}{CSS_VISIBLE}return [({origin}).call(this),visible(this)]}}");
+        &combined
+    } else {
+        origin
+    };
     let result = client
         .send(
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id,
-                "functionDeclaration": "function() { try { return !!(this.contentDocument || (this.contentWindow && this.contentWindow.document)); } catch (_) { return false; } }",
+                "functionDeclaration": function,
                 "awaitPromise": true,
                 "returnByValue": true,
                 "userGesture": true,
@@ -43672,10 +43582,12 @@ async fn frame_owner_same_origin(
     if let Some(error) = result.get("exceptionDetails") {
         return Err(javascript_exception(error, ExceptionStack::Raw));
     }
-    Ok(result
-        .pointer("/result/value")
-        .and_then(Value::as_bool)
-        .unwrap_or(false))
+    let value = &result["result"]["value"];
+    if let Some(visible) = visibility {
+        *visible &= value[1] == true;
+        return Ok(value[0] == true);
+    }
+    Ok(value == true)
 }
 
 async fn session_owns_frame(
@@ -43719,7 +43631,7 @@ fn frame_session_for_frame(
 ) -> RwResult<Option<String>> {
     let state = page.frame_state.lock().unwrap();
     if let Some(error) = state.frame_session_errors.get(frame_id) {
-        return Err(RwError::Message(error.clone()));
+        return Err(error.error());
     }
     Ok(state
         .routable_session_pin_for_frame(frame_id, different_from_session_id)
@@ -43772,15 +43684,16 @@ async fn wait_for_frame_session_update(
                     generation: pin.generation,
                 });
             }
-            if expected_session.as_ref().is_some_and(|pin| {
+            if let Some(pin) = expected_session.as_ref().filter(|pin| {
                 !state.session_pin_still_owns_frame(frame_id, pin)
                     && !state.swap_replaces_pin(frame_id, pin)
             }) {
-                Some(Err(RwError::FrameNotReady(
-                    "iframe session detached during attachment".to_string(),
-                )))
+                Some(Err(RwError::AttachmentLost {
+                    frame_id: frame_id.into(),
+                    generation: pin.generation,
+                }))
             } else if let Some(error) = state.frame_session_errors.get(frame_id) {
-                Some(Err(RwError::Message(error.clone())))
+                Some(Err(error.error()))
             } else {
                 state
                     .routable_session_pin_for_frame(frame_id, parent_session_id)
@@ -43805,7 +43718,7 @@ async fn wait_for_frame_session_update(
                         .frame_swaps
                         .contains_key(frame_id)
                 {
-                    return Err(RwError::Message("Frame was detached".into()));
+                    return Err(RwError::FrameDetached);
                 }
                 parent_session_id.and_then(|parent| {
                     docs.local_frame_revision(frame_id, parent)
@@ -45014,278 +44927,6 @@ where
 {
     let deadline = OperationDeadline::new(timeout);
     run_locator_wait_retry_before(page, deadline, attempt).await
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-struct LocatorAssertionResult {
-    passed: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    terminal: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    selector_error: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    strict_count: Option<u64>,
-    actual: Value,
-    #[serde(default)]
-    log: String,
-}
-
-const LOCATOR_ASSERTION_MATCHER_KINDS: [&str; 23] = [
-    "text",
-    "visible",
-    "hidden",
-    "enabled",
-    "disabled",
-    "editable",
-    "checked",
-    "attached",
-    "empty",
-    "focused",
-    "count",
-    "value",
-    "values",
-    "attribute",
-    "class",
-    "contain_class",
-    "role",
-    "accessible_name",
-    "accessible_description",
-    "accessible_error",
-    "css",
-    "js_property",
-    "viewport",
-];
-
-fn locator_assertion_probe_body(matcher_json: &str) -> RwResult<String> {
-    let matcher = serde_json::from_str::<Value>(matcher_json)?;
-    let matcher_object = matcher.as_object().ok_or_else(|| {
-        RwError::InvalidInput("locator assertion matcher must be a JSON object".to_string())
-    })?;
-    let kind = matcher_object
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            RwError::InvalidInput("locator assertion matcher kind must be a string".to_string())
-        })?;
-    if !LOCATOR_ASSERTION_MATCHER_KINDS.contains(&kind) {
-        return Err(RwError::InvalidInput(format!(
-            "unsupported locator assertion matcher kind: {kind}"
-        )));
-    }
-    Ok(LOCATOR_ASSERTION_PROBE_TEMPLATE.replacen("__MATCHER__", &matcher.to_string(), 1))
-}
-
-fn locator_assertion_duration(ms: f64, name: &str, allow_zero: bool) -> RwResult<Duration> {
-    if !ms.is_finite() || ms < 0.0 || (!allow_zero && ms == 0.0) {
-        let qualifier = if allow_zero {
-            "non-negative"
-        } else {
-            "positive"
-        };
-        return Err(RwError::InvalidInput(format!(
-            "locator assertion {name} must be a finite {qualifier} number"
-        )));
-    }
-    Ok(Duration::from_secs_f64(ms / 1_000.0))
-}
-
-fn locator_assertion_result_from_wire(wire_json: &str) -> RwResult<LocatorAssertionResult> {
-    let decoded = decode_wire_value(wire_json)?;
-    serde_json::from_str::<LocatorAssertionResult>(&decoded).map_err(RwError::from)
-}
-
-fn locator_assertion_result_json(result: &LocatorAssertionResult) -> RwResult<String> {
-    serde_json::to_string(result).map_err(RwError::from)
-}
-
-async fn evaluate_locator_assertion_attempt(
-    page: Arc<PageInner>,
-    locator_json: String,
-    index: usize,
-    probe_body: String,
-    deadline: OperationDeadline,
-) -> RwResult<LocatorAssertionResult> {
-    let resolution = resolve_locator_session(Arc::clone(&page), &locator_json, deadline).await?;
-    let template = locator_template(&resolution.locator_json, &probe_body);
-    let runtime = template.runtime();
-    let query = template.script(
-        &resolution.locator_json,
-        index,
-        &probe_body,
-        "document",
-        Some(runtime),
-    );
-    let expression = EvaluationExpression::Locator(
-        format!(
-            r#"(() => {{
-  try {{ return ({query}); }}
-  catch (error) {{
-    if (error?.name === 'StrictModeViolationError')
-      return {{ passed: false, terminal: true, actual: null, log: error.message }};
-    if (error?.name !== 'InvalidSelectorError') throw error;
-    return {{ passed: false, terminal: true, selector_error: true, actual: null, log: error.message }};
-  }}
-}})()"#
-        ),
-        runtime,
-    );
-    let wire_json = evaluate_locator_resolution(
-        EvaluationKind::EngineRead,
-        &page,
-        &resolution,
-        expression,
-        deadline,
-        Duration::ZERO,
-    )
-    .await?;
-    locator_assertion_result_from_wire(&wire_json)
-}
-
-async fn assert_locator_for_page(
-    page: Arc<PageInner>,
-    locator_json: String,
-    index: usize,
-    matcher_json: String,
-    timeout: Duration,
-    polling_interval: Duration,
-) -> RwResult<String> {
-    let probe_body = locator_assertion_probe_body(&matcher_json)?;
-    let deadline = OperationDeadline::new(timeout.max(Duration::from_millis(1)));
-    let mut last_result: Option<LocatorAssertionResult> = None;
-
-    let error = loop {
-        let attempt_page = Arc::clone(&page);
-        let attempt_locator_json = locator_json.clone();
-        let attempt_probe_body = probe_body.clone();
-        let current = run_locator_wait_retry_before(Arc::clone(&page), deadline, move |deadline| {
-            evaluate_locator_assertion_attempt(
-                Arc::clone(&attempt_page),
-                attempt_locator_json.clone(),
-                index,
-                attempt_probe_body.clone(),
-                deadline,
-            )
-        })
-        .await;
-
-        match current {
-            Ok(result) if result.passed || result.terminal => {
-                return locator_assertion_result_json(&result);
-            }
-            Ok(result) => last_result = Some(result),
-            // Frame setup did not observe the target. Keep the last completed comparison.
-            Err(RwError::FrameNotReady(_)) => {}
-            Err(error) => break error,
-        }
-
-        let remaining = match deadline.remaining_capped(polling_interval) {
-            Ok(remaining) => remaining,
-            Err(error) => break error,
-        };
-        tokio::time::sleep(remaining).await;
-        if let Some(error) = locator_wait_terminal_error(&page) {
-            break error;
-        }
-        if let Err(error) = deadline.remaining() {
-            break error;
-        }
-    };
-
-    if let (RwError::Timeout(_), Some(result)) = (&error, &last_result) {
-        return locator_assertion_result_json(result);
-    }
-    let actual = match error {
-        RwError::StrictViolation(_) => Value::Null,
-        RwError::TargetClosed(_) | RwError::Closed | RwError::Disconnected => {
-            last_result.map_or(Value::Null, |result| result.actual)
-        }
-        _ => return Err(error),
-    };
-    locator_assertion_result_json(&LocatorAssertionResult {
-        passed: false,
-        terminal: true,
-        selector_error: false,
-        strict_count: None,
-        actual,
-        log: error.to_string(),
-    })
-}
-
-#[cfg(test)]
-mod locator_assertion_tests {
-    use super::*;
-
-    #[test]
-    fn declarative_matcher_kinds_build_one_bundled_probe() {
-        for kind in LOCATOR_ASSERTION_MATCHER_KINDS {
-            let matcher = json!({"kind": kind, "negated": false});
-            let body = locator_assertion_probe_body(&matcher.to_string()).unwrap();
-            assert!(!body.contains("__MATCHER__"));
-            assert!(body.contains(&format!(r#""kind":"{kind}""#)));
-            assert_eq!(body.matches("const matcher = ").count(), 1);
-        }
-    }
-
-    #[test]
-    fn declarative_matcher_rejects_unknown_or_non_object_payloads() {
-        let unknown = locator_assertion_probe_body(r#"{"kind":"custom_predicate"}"#)
-            .unwrap_err()
-            .to_string();
-        assert!(unknown.contains("unsupported locator assertion matcher kind"));
-
-        let non_object = locator_assertion_probe_body("[]").unwrap_err().to_string();
-        assert!(non_object.contains("matcher must be a JSON object"));
-    }
-
-    #[test]
-    fn native_assertion_result_keeps_final_actual_and_log_from_wire() {
-        let wire = json!({
-            "__rustwright_cdp_object__": 1,
-            "entries": {
-                "passed": false,
-                "actual": {
-                    "__rustwright_cdp_object__": 2,
-                    "entries": {"count": 3, "state": "pending"}
-                },
-                "log": "last probe"
-            }
-        });
-        let result = locator_assertion_result_from_wire(&wire.to_string()).unwrap();
-        assert_eq!(
-            result,
-            LocatorAssertionResult {
-                passed: false,
-                terminal: false,
-                selector_error: false,
-                strict_count: None,
-                actual: json!({"count": 3, "state": "pending"}),
-                log: "last probe".to_string(),
-            }
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(&locator_assertion_result_json(&result).unwrap())
-                .unwrap(),
-            json!({
-                "passed": false,
-                "actual": {"count": 3, "state": "pending"},
-                "log": "last probe"
-            })
-        );
-    }
-
-    #[test]
-    fn native_assertion_timing_inputs_are_bounded() {
-        assert_eq!(
-            locator_assertion_duration(50.0, "polling interval", false).unwrap(),
-            Duration::from_millis(50)
-        );
-        assert_eq!(
-            locator_assertion_duration(0.0, "timeout", true).unwrap(),
-            Duration::ZERO
-        );
-        assert!(locator_assertion_duration(0.0, "polling interval", false).is_err());
-        assert!(locator_assertion_duration(f64::NAN, "timeout", true).is_err());
-    }
 }
 
 async fn page_wait_for_selector_async(
@@ -48458,29 +48099,94 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         });
     }
 
-    #[pyo3(signature = (selector, strict, matcher_json, timeout_ms, polling_interval_ms, *, frame=None))]
-    fn assert_locator(
+    #[pyo3(signature = (selector, matcher, negated, timeout_ms, *, frame=None, frame_id=None, cancel=None))]
+    fn expect_locator(
         &self,
         py: Python<'_>,
-        selector: &str,
-        strict: bool,
-        matcher_json: &str,
+        selector: String,
+        matcher: &Bound<'_, PyDict>,
+        negated: bool,
         timeout_ms: f64,
-        polling_interval_ms: f64,
         frame: Option<Vec<String>>,
-    ) -> PyResult<String> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
-        let locator_json = compiled.wire(strict);
-        py.detach(|| {
-            self.assert_locator_sync(
-                locator_json,
-                0,
-                matcher_json,
-                timeout_ms,
-                polling_interval_ms,
-            )
-        })
-        .map_err(py_err)
+        frame_id: Option<String>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<Py<PyAny>> {
+        expect::execute(
+            py,
+            &self.inner,
+            Some((selector, frame.unwrap_or_default(), frame_id)),
+            matcher,
+            negated,
+            timeout_ms,
+            cancel,
+            false,
+        )
+    }
+
+    #[pyo3(signature = (matcher, negated, timeout_ms, *, cancel=None))]
+    fn expect_page(
+        &self,
+        py: Python<'_>,
+        matcher: &Bound<'_, PyDict>,
+        negated: bool,
+        timeout_ms: f64,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<Py<PyAny>> {
+        expect::execute(
+            py,
+            &self.inner,
+            None,
+            matcher,
+            negated,
+            timeout_ms,
+            cancel,
+            false,
+        )
+    }
+
+    #[pyo3(signature = (selector, matcher, negated, timeout_ms, *, frame=None, frame_id=None, cancel=None))]
+    fn expect_locator_async(
+        &self,
+        py: Python<'_>,
+        selector: String,
+        matcher: &Bound<'_, PyDict>,
+        negated: bool,
+        timeout_ms: f64,
+        frame: Option<Vec<String>>,
+        frame_id: Option<String>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<Py<PyAny>> {
+        expect::execute(
+            py,
+            &self.inner,
+            Some((selector, frame.unwrap_or_default(), frame_id)),
+            matcher,
+            negated,
+            timeout_ms,
+            cancel,
+            true,
+        )
+    }
+
+    #[pyo3(signature = (matcher, negated, timeout_ms, *, cancel=None))]
+    fn expect_page_async(
+        &self,
+        py: Python<'_>,
+        matcher: &Bound<'_, PyDict>,
+        negated: bool,
+        timeout_ms: f64,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
+    ) -> PyResult<Py<PyAny>> {
+        expect::execute(
+            py,
+            &self.inner,
+            None,
+            matcher,
+            negated,
+            timeout_ms,
+            cancel,
+            true,
+        )
     }
 
     #[pyo3(signature = (selector, strict, options_json, timeout_ms=None, cancel=None, *, frame=None))]
@@ -51078,34 +50784,6 @@ impl PyPage {
                 prepare_body,
                 dispatch_body,
                 timeout,
-            )
-            .await
-        })
-    }
-
-    fn assert_locator_sync(
-        &self,
-        locator_json: &str,
-        index: usize,
-        matcher_json: &str,
-        timeout_ms: f64,
-        polling_interval_ms: f64,
-    ) -> RwResult<String> {
-        let page = Arc::clone(&self.inner);
-        let locator_json = locator_json.to_string();
-        let matcher_json = matcher_json.to_string();
-        let timeout = locator_assertion_duration(timeout_ms, "timeout", true)?;
-        let polling_interval =
-            locator_assertion_duration(polling_interval_ms, "polling interval", false)?;
-        let browser = Arc::clone(&page.browser);
-        browser.block_on(async move {
-            assert_locator_for_page(
-                page,
-                locator_json,
-                index,
-                matcher_json,
-                timeout,
-                polling_interval,
             )
             .await
         })
@@ -56952,7 +56630,7 @@ fn spawn_attached_iframe_session_initialization(
             .record_frame_session_error_if_current(
                 &frame_id,
                 &session_pin,
-                "too many concurrent iframe attachment setup tasks".to_string(),
+                RwError::Message("too many concurrent iframe attachment setup tasks".into()),
             );
         return;
     }
@@ -56987,11 +56665,7 @@ fn spawn_attached_iframe_session_initialization(
                     page.frame_state
                         .lock()
                         .unwrap()
-                        .record_frame_session_error_if_current(
-                            &frame_id,
-                            &session_pin,
-                            error.to_string(),
-                        );
+                        .record_frame_session_error_if_current(&frame_id, &session_pin, error);
                 });
             }
             let mut handles = page.iframe_setup_tasks.handles.lock().unwrap();
@@ -57414,7 +57088,7 @@ async fn reconcile_page_frame_tree_authoritatively(page: &Arc<PageInner>) -> RwR
                 let mut state = page.frame_state.lock().unwrap();
                 let error_count = state.frame_session_errors.len();
                 state.frame_session_errors.retain(|_, error| {
-                    !error.starts_with(OOPIF_OVERFLOW_RECONCILIATION_ERROR_PREFIX)
+                    !matches!(error, FrameSessionError::Failed(message) if message.starts_with(OOPIF_OVERFLOW_RECONCILIATION_ERROR_PREFIX))
                 });
                 if state.frame_session_errors.len() != error_count {
                     state.notify_session_update();
@@ -57448,7 +57122,7 @@ async fn reconcile_page_frame_tree_authoritatively(page: &Arc<PageInner>) -> RwR
         if let std::collections::hash_map::Entry::Vacant(entry) =
             state.frame_session_errors.entry(frame_id)
         {
-            entry.insert(message.clone());
+            entry.insert(FrameSessionError::Failed(message.clone()));
             recorded_degradation = true;
         }
     }
@@ -64876,8 +64550,10 @@ mod navigation_and_action_retry_tests {
             RwError::FrameNotReady("cross-origin iframe did not expose a CDP frame id".to_string());
         assert!(is_transient_action_resolution_error(&frame));
         assert!(!is_locator_wait_context_loss(&frame));
-        let detached =
-            RwError::FrameNotReady("iframe session detached during attachment".to_string());
+        let detached = RwError::AttachmentLost {
+            frame_id: "child".into(),
+            generation: 1,
+        };
         assert!(!is_transient_action_resolution_error(&detached));
         assert!(!is_locator_wait_context_loss(&detached));
         let strict = frame_strict_violation_error("iframe", 2);
@@ -66356,7 +66032,7 @@ function run(source, args, element) {
         element !== undefined ? fn(element, arg) : fn(arg);
     return finish(result, flags & 1);
 }
-return { __proto__:null, run, serialize, finish, apply };
+return { __proto__:null, run, serialize, deserialize, finish, apply, ownKeys, enumerable, descriptor, isArray };
 "#;
 
 fn runtime_value_serializer_factory() -> String {
@@ -67121,6 +66797,7 @@ const ranges = new WeakMap();
 
 const LOCATOR_TEXT_ACCESS: &str = r#"
 const {RegExp} = globalThis;
+const outer = getter('outerHTML', element);
 const nameOf = getter('nodeName'), contains = Function.call.bind(nodeProto.contains);
 "#;
 
@@ -67692,7 +67369,7 @@ fn body_requires_full_locator_runtime(body: &str) -> bool {
         || body.contains("accessibleError(")
 }
 
-const FULL_LOCATOR_START: &str = r#"
+const REGEX_FOR: &str = r#"
   const regexCache = new WeakMap();
   const regexFor = (needle, ignoreCase) => {
     let re = regexCache.get(needle);
@@ -67706,6 +67383,9 @@ const FULL_LOCATOR_START: &str = r#"
     re.lastIndex = 0;
     return re;
   };
+"#;
+
+const FULL_LOCATOR_START: &str = r#"
   const includesText = (value, needle, exact) => {
     const record = typeof value === 'object' && value ? value.shared || value : null;
     if (needle?.kind === 'regex') return regexFor(needle).test(record ? record.full : value ?? '');
@@ -68258,6 +67938,30 @@ struct LocatorTemplate {
     helpers: Vec<&'static str>,
 }
 
+fn full_locator_template(snapshot: bool) -> LocatorTemplate {
+    let mut helpers = vec![
+        LOCATOR_CACHE,
+        SHADOW_PIERCING_QUERY_HELPER,
+        CSS_VISIBLE,
+        aria::rules::ROLES,
+        aria::rules::DISABLED,
+        aria::rules::HIDDEN,
+        aria::rules::STATES,
+        aria::rules::NORMALIZE,
+        aria::rules::NAMES,
+        REGEX_FOR,
+        FULL_LOCATOR_START,
+        FULL_LOCATOR_END,
+    ];
+    let kind = if snapshot {
+        helpers.push(aria::SNAPSHOT);
+        ARIA_LOCATOR_KIND
+    } else {
+        FULL_LOCATOR_KIND
+    };
+    LocatorTemplate { kind, helpers }
+}
+
 fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
     let spec = selector::lowered(locator_json).ok();
     // One snapshot module per world, shared by CSS and complex selectors.
@@ -68266,25 +67970,7 @@ fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
         || !spec.as_deref().is_some_and(simple_css_locator_spec)
         || body_requires_full_locator_runtime(body)
     {
-        let mut helpers = vec![
-            LOCATOR_CACHE,
-            SHADOW_PIERCING_QUERY_HELPER,
-            CSS_VISIBLE,
-            aria::rules::ROLES,
-            aria::rules::DISABLED,
-            aria::rules::HIDDEN,
-            aria::rules::STATES,
-            aria::rules::NAMES,
-            FULL_LOCATOR_START,
-            FULL_LOCATOR_END,
-        ];
-        let kind = if snapshot {
-            helpers.push(aria::SNAPSHOT);
-            ARIA_LOCATOR_KIND
-        } else {
-            FULL_LOCATOR_KIND
-        };
-        return LocatorTemplate { kind, helpers };
+        return full_locator_template(snapshot);
     }
 
     let visible = body.contains("visible(");
@@ -68327,10 +68013,10 @@ impl LocatorTemplate {
             for (helper, exports) in [
                 (CSS_VISIBLE, ",visible,observe,resetObservation"),
                 (aria::rules::ROLES, ",locatorRoleOf,checkInfo,stateTarget,typeOf"),
-                (aria::rules::DISABLED, ",disabledState,editableState,readonlyState,lightParent,shadow,slotOf"),
+                (aria::rules::DISABLED, ",disabledState,editableState,editability,readonlyState,lightParent,shadow,slotOf"),
                 (aria::rules::NAMES, ",normalize,accessibleName,accessibleDescription,accessibleError"),
-                (FULL_LOCATOR_START, ",regexFor"),
-                (FULL_LOCATOR_END, ",selectorText"),
+                (REGEX_FOR, ",regexFor"),
+                (FULL_LOCATOR_END, ",selectorText,outer"),
                 (aria::SNAPSHOT, ",ariaSnapshot"),
             ] {
                 if self.helpers.contains(&helper) {
@@ -68685,6 +68371,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
             aria::rules::DISABLED,
             aria::rules::HIDDEN,
             aria::rules::STATES,
+            aria::rules::NORMALIZE,
             aria::rules::NAMES,
             aria::SNAPSHOT,
             "return (...args) => { resetObservation(); snapshotOptions = args[3]; try { return ariaSnapshot(...args); } finally { snapshotOptions = undefined; } };})()",

@@ -252,9 +252,13 @@ pub(crate) const DISABLED: &str = r#"
     if (supportsState('readonly', locatorRoleOf(el))) return ariaValue(el, 'readonly') === 'true';
     if (isEditableHost(el)) return false;
   };
+  const editability = (target, disabled = disabledState(target)) => {
+    const readonly = readonlyState(target);
+    return readonly === undefined ? null : disabled ? 'disabled' : readonly ? 'readOnly' : 'editable';
+  };
   const editableState = el => {
-    const target = stateTarget(el), readonly = readonlyState(target);
-    return readonly === undefined ? null : !readonly && !disabledState(target);
+    const state = editability(stateTarget(el));
+    return state === null ? null : state === 'editable';
   };
   const inheritedDisabled = el => {
     const path = [];
@@ -328,8 +332,11 @@ pub(crate) const HIDDEN: &str = r#"
   const isHiddenForAria = el => !hasContents(el, 'aria', ariaBox, undefined, snapshotOptions && spend);
 "#;
 
-pub(crate) const NAMES: &str = r#"
+pub(crate) const NORMALIZE: &str = r#"
   const normalize = value => String(value ?? '').replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim();
+"#;
+
+pub(crate) const NAMES: &str = r#"
   const flat = value => value.replace(/[\u200b\u00ad]/g, '').replace(/[^\S\u00a0]+/g, ' ').trim();
   const masked = el => snapshotOptions?.maskPasswordValues && roleTag(el) === 'INPUT' && el.type === 'password';
   const controlValue = (el, attribute = false) => masked(el) ? '••••••' : attribute ? attrOf(el, 'value') : el.value;
