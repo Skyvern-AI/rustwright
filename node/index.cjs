@@ -372,9 +372,31 @@ class Browser {
     }
   }
 
+  on(event, handler) {
+    (this._events ??= new (require('node:events').EventEmitter)()).on(event, handler);
+    return this;
+  }
+
+  once(event, handler) {
+    (this._events ??= new (require('node:events').EventEmitter)()).once(event, handler);
+    return this;
+  }
+
+  off(event, handler) {
+    this._events?.off(event, handler);
+    return this;
+  }
+
+  _disconnected() {
+    if (this._ended) return;
+    this._ended = true;
+    for (const context of this._contexts.splice(0)) context._markClosed();
+    this._events?.emit('disconnected', this);
+  }
+
   async close() {
     await addonCall('browser.close', this._inner.close());
-    for (const context of this._contexts.splice(0)) context._markClosed();
+    this._disconnected();
   }
 
   wsEndpoint() {
@@ -839,6 +861,30 @@ const chromium = {
       browser._profileContext = context;
     }
     return browser;
+  },
+  async connect(endpoint, options = {}) {
+    if (endpoint != null && typeof endpoint === 'object') {
+      options = endpoint;
+      endpoint = options.wsEndpoint ?? options.endpoint;
+    }
+    const { headers, timeout, slowMo, exposeNetwork, launchOptions, signal } = options;
+    const args = JSON.stringify({
+      headers: headers == null ? undefined : stringValues(headers),
+      timeout, slowMo, exposeNetwork, launchOptions
+    });
+    const operation = new native.RemoteConnect();
+    const cancel = () => operation.cancel();
+    if (signal?.aborted) throw signal.reason;
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const inner = await addonCall('chromium.connect', operation.connect(String(endpoint), args));
+      const browser = new Browser(inner, options);
+      const owner = new WeakRef(browser);
+      inner.disconnectSignal().wait().then(() => owner.deref()?._disconnected());
+      return browser;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
   },
   // Attaches to a Chromium that exposes a debugging port. `browser.close()` closes the
   // connection and leaves that browser running. `browser.contexts()[0]` is the default

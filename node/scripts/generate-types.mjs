@@ -27,6 +27,12 @@ export interface ProxySettings {
   password?: string;
 }
 
+export interface ConnectOptions extends ConnectOverCDPOptions {
+  exposeNetwork?: string;
+  launchOptions?: LaunchOptions;
+  signal?: AbortSignal;
+}
+
 export interface ConnectOverCDPOptions {
   /** Extra HTTP headers for the connection request. */
   headers?: Record<string, string>;
@@ -139,6 +145,9 @@ export interface ClearCookiesOptions {
 }
 
 export class Browser {
+  on(event: 'disconnected', handler: (browser: Browser) => void): this;
+  once(event: 'disconnected', handler: (browser: Browser) => void): this;
+  off(event: 'disconnected', handler: (browser: Browser) => void): this;
   /** Opens a page in a new context. \`page.close()\` closes that context too. */
   newPage(options?: ContextOptions): Promise<Page>;
   /** Makes a context with its own cookies and storage. */
@@ -240,6 +249,8 @@ export class Page {
 
 export const chromium: {
   launch(options?: LaunchOptions): Promise<Browser>;
+  connect(endpoint: string, options?: ConnectOptions): Promise<Browser>;
+  connect(options: ConnectOptions & ({ wsEndpoint: string } | { endpoint: string })): Promise<Browser>;
   /**
    * Attaches to a Chromium that exposes a debugging port, by its HTTP or WebSocket URL.
    * \`browser.close()\` closes the connection and leaves that browser running.

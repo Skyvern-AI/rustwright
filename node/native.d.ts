@@ -2,6 +2,7 @@
 /* eslint-disable */
 
 export declare class Browser {
+  disconnectSignal(): Disconnect
   close(): Promise<void>
   version(): string
   wsEndpoint(): string
@@ -20,6 +21,10 @@ export declare class BrowserContext {
   clockApply(method: string, number?: string | undefined | null, text?: string | undefined | null): Promise<void>
   setOffline(offline: boolean): Promise<void>
   close(timeout?: number | undefined | null): Promise<void>
+}
+
+export declare class Disconnect {
+  wait(): Promise<void>
 }
 
 /**
@@ -64,6 +69,12 @@ export declare class Page {
   evaluate(expression: string, argJson?: string | undefined | null, timeout?: number | undefined | null): Promise<string>
   screenshot(optionsJson?: string | undefined | null): Promise<Buffer>
   close(timeout?: number | undefined | null, runBeforeUnload?: boolean | undefined | null): Promise<void>
+}
+
+export declare class RemoteConnect {
+  constructor()
+  cancel(): void
+  connect(endpoint: string, options: string): Promise<Browser>
 }
 
 export declare function chromiumExecutablePath(): Promise<string | null>
