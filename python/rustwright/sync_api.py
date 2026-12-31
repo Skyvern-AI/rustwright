@@ -23982,7 +23982,10 @@ return el.getAttribute({json.dumps(str(name))});
 
     def _is_enabled_with_method(self, method: str, *, timeout: Optional[float] = None) -> bool:
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
-        fast_value = self._try_fast_simple_css_enabled_state(timeout=timeout_ms)
+        try:
+            fast_value = self._try_fast_simple_css_enabled_state(timeout=timeout_ms)
+        except TimeoutError as exc:
+            raise _copy_wire_error_metadata(exc, _method_timeout_error(method, timeout_ms)) from None
         if fast_value is not _MISSING:
             return bool(fast_value)
         self._ensure_single("check enabled state")
