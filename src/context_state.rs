@@ -15,11 +15,23 @@ pub(super) struct Position {
     accuracy: f64,
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
-struct Credentials {
-    username: String,
-    password: String,
-    origin: Option<String>,
+// Pages use a map. API requests also need the original order on the wire.
+fn ordered_headers<'de, D: Deserializer<'de>>(de: D) -> Result<http::Headers, D::Error> {
+    struct Fields;
+    impl<'de> Visitor<'de> for Fields {
+        type Value = http::Headers;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a header map")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut headers = Vec::new();
+            while let Some(field) = map.next_entry()? {
+                headers.push(field);
+            }
+            Ok(headers)
+        }
+    }
+    de.deserialize_map(Fields)
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq)]
@@ -34,8 +46,9 @@ pub(super) struct BrowserContextOptions {
     user_agent: Option<String>,
     locale: Option<String>,
     timezone_id: Option<String>,
-    pub extra_http_headers: HashMap<String, String>,
-    http_credentials: Option<Credentials>,
+    #[serde(deserialize_with = "ordered_headers")]
+    pub extra_http_headers: http::Headers,
+    http_credentials: Option<api_request::Credentials>,
     geolocation: Option<Position>,
     offline: bool,
     java_script_enabled: Option<bool>,
@@ -121,7 +134,9 @@ impl BrowserContextOptions {
             plan.push(PageCommand::https(true));
         }
         if !self.extra_http_headers.is_empty() {
-            plan.push(PageCommand::headers(self.extra_http_headers.clone()));
+            plan.push(PageCommand::headers(
+                self.extra_http_headers.iter().cloned().collect(),
+            ));
         }
         plan
     }
@@ -134,8 +149,8 @@ impl BrowserContextOptions {
             .filter(|_| {
                 !self
                     .extra_http_headers
-                    .keys()
-                    .any(|k| k.eq_ignore_ascii_case("authorization"))
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
             })
             .map(|c| (c.username.clone(), c.password.clone(), c.origin.clone()));
         let proxy = self
@@ -175,9 +190,11 @@ pub(super) struct ContextState {
     pub closing: Arc<AtomicBool>,
     pub dialogs: Arc<AtomicUsize>,
     pub pages: HashMap<String, Weak<PageInner>>,
-    scripts: Vec<PageCommand>,
-    revision: u64,
-    submission: Arc<Mutex<()>>,
+    pub clock: Option<Arc<tokio::sync::Mutex<Option<clock::ClockPlan>>>>,
+    pub clock_update: Option<watch::Receiver<()>>,
+    pub scripts: Vec<PageCommand>,
+    pub revision: u64,
+    pub submission: Arc<Mutex<()>>,
     #[cfg(feature = "python")]
     grants: HashMap<String, Vec<String>>,
     #[cfg(feature = "python")]
@@ -187,7 +204,7 @@ pub(super) struct ContextState {
 pub(super) enum Change {
     Offline(bool),
     #[cfg(feature = "python")]
-    Headers(HashMap<String, String>),
+    Headers(http::Headers),
     #[cfg(feature = "python")]
     Geolocation(Option<Position>),
     #[cfg(feature = "python")]
@@ -229,7 +246,7 @@ impl ContextState {
         let mut frames = page.frame_state.lock().unwrap();
         let state = &mut frames.page;
         state.settings = self.options.settings(&page.browser.identity, popup);
-        state.headers.clone_from(&self.options.extra_http_headers);
+        state.headers = self.options.extra_http_headers.iter().cloned().collect();
         state.scripts.clone_from(&self.scripts);
         state.context_revision = self.revision;
         state.closing = self.closing.clone();
@@ -259,7 +276,10 @@ impl ContextState {
             Change::Headers(headers) => {
                 let prior =
                     std::mem::replace(&mut self.options.extra_http_headers, headers.clone());
-                (PageCommand::headers(headers), Some(Change::Headers(prior)))
+                (
+                    PageCommand::headers(headers.into_iter().collect()),
+                    Some(Change::Headers(prior)),
+                )
             }
             #[cfg(feature = "python")]
             Change::Geolocation(position) => {
@@ -283,6 +303,25 @@ impl ContextState {
 }
 
 impl ContextInner {
+    pub(super) fn request_options(&self) -> RwResult<api_request::Options> {
+        self.with_state(|state| {
+            let o = &state.options;
+            let agent = o
+                .user_agent
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.browser.identity.user_agent_override["userAgent"].as_str());
+            api_request::Options {
+                headers: o.extra_http_headers.clone(),
+                credentials: o.http_credentials.clone().into_iter().collect(),
+                user_agent: agent.map(str::to_owned),
+                proxy: o.proxy.clone(),
+                ignore_https_errors: o.ignore_https_errors,
+                ..Default::default()
+            }
+        })
+    }
+
     fn with_state<T>(&self, f: impl FnOnce(&mut ContextState) -> T) -> RwResult<T> {
         self.browser
             .state()

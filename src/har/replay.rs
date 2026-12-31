@@ -107,7 +107,7 @@ impl Replay {
                 if let Some((_, location)) =
                     fields(response).into_iter().find(|(k, _)| k == "location")
                 {
-                    let Ok(next) = reqwest::Url::parse(&url).and_then(|base| base.join(&location))
+                    let Ok(next) = url::Url::parse(&url).and_then(|base| base.join(&location))
                     else {
                         return Ok(None);
                     };

@@ -382,6 +382,10 @@ impl Request<'_> {
             }
         }
         if result.timed_out
+            && !self
+                .selector
+                .as_ref()
+                .is_some_and(|s| s["any_frame"] == true)
             && !result.events.is_empty()
             && self.diagnostic()
             && result.snapshot.is_none()
@@ -422,8 +426,17 @@ impl Request<'_> {
             .skip(attempt.saturating_sub(1).min(5))
             .peekable();
         loop {
-            // The first read and unlimited waits retain only CDP's transport limit.
-            let budget = if first { None } else { deadline };
+            // A subtree search always shares the assertion deadline, even on its first read.
+            let budget = if first
+                && !self
+                    .selector
+                    .as_ref()
+                    .is_some_and(|s| s["any_frame"] == true)
+            {
+                None
+            } else {
+                deadline
+            };
             let outcome = {
                 let attempt = std::pin::pin!(async {
                     if !first {
@@ -516,20 +529,91 @@ impl Request<'_> {
         deadline: OperationDeadline,
         read: Read,
     ) -> RwResult<Option<Observation>> {
+        let value = if let Some(spec) = self
+            .selector
+            .as_ref()
+            .filter(|s| s["any_frame"] == true && read != Read::SnapshotOnly)
+        {
+            let observe = |route| async move {
+                let value = self.observe(page, route, deadline, read).await?;
+                let found = value == true
+                    || value.get("wire").is_some()
+                    || value["count"].as_u64().is_some_and(|n| n > 0)
+                    || matches!(value["problem"].as_str(), Some("strict" | "selector"));
+                Ok((found, value))
+            };
+            let (route, value) = frames::any::search(page, spec, deadline, observe).await?;
+            match value {
+                Some(value) => value,
+                None => self.observe(page, route, deadline, read).await?,
+            }
+        } else {
+            let route = if let Some(selector) = &self.selector {
+                let measure = self.visibility || read != Read::Compare;
+                resolve_selector(page.clone(), &selector.to_string(), deadline, measure).await?
+            } else {
+                page.resolve_frame(self.frame, deadline, false).await?
+            };
+            self.observe(page, route, deadline, read).await?
+        };
+        if let Some(template) = self.aria.as_ref().filter(|_| value.get("wire").is_some()) {
+            return Ok(template
+                .compare(value, self.negated, deadline, self.cancel.as_ref())?
+                .map(|raw| Observation {
+                    count: 1,
+                    previews: Vec::new(),
+                    value: Some(raw),
+                    snapshot: None,
+                    shallow: false,
+                    display: None,
+                    problem: None,
+                    message: None,
+                }));
+        }
+        match value {
+            Value::Bool(true) => Ok(None),
+            Value::String(s) if s == "empty" => Ok(None),
+            Value::Bool(false) if self.accepts_missing => Ok(None),
+            Value::Bool(false) => Ok(Some(Observation {
+                count: 0,
+                previews: Vec::new(),
+                value: None,
+                snapshot: None,
+                shallow: false,
+                display: None,
+                problem: Some(Problem::Missing),
+                message: Some("element(s) not found".into()),
+            })),
+            failure => {
+                let mut observation: Observation = serde_json::from_value(failure)?;
+                if observation.problem == Some(Problem::Missing) {
+                    observation.message = Some("element(s) not found".into());
+                }
+                if let Some(wire) = observation.snapshot.take() {
+                    observation.snapshot =
+                        aria::diagnostic(&wire, observation.shallow.then_some(1), deadline).ok();
+                }
+                Ok(Some(observation))
+            }
+        }
+    }
+
+    async fn observe(
+        &self,
+        page: &Arc<PageInner>,
+        mut route: LocatorSessionResolution,
+        deadline: OperationDeadline,
+        read: Read,
+    ) -> RwResult<Value> {
         let client = &page.browser.client;
         let measure = self.visibility || read != Read::Compare;
-        let (route, spec) = if let Some(selector) = &self.selector {
-            let mut route =
-                resolve_selector(page.clone(), &selector.to_string(), deadline, measure).await?;
-            route.chain.main_world = false;
-            let spec = if route.chain.missing {
-                Arc::new(Value::Null)
-            } else {
-                selector::lowered(&route.locator_json)?
-            };
-            (route, Some(spec))
+        route.chain.main_world = false;
+        let spec = if self.selector.is_none() {
+            None
+        } else if route.chain.missing {
+            Some(Arc::new(Value::Null))
         } else {
-            (page.resolve_frame(self.frame, deadline, false).await?, None)
+            Some(selector::lowered(&route.locator_json)?)
         };
         let visible = !measure || !route.owners_hidden(page, deadline).await?;
         let session = &route.session_id;
@@ -613,6 +697,9 @@ impl Request<'_> {
                 } else {
                     json!([{"value": self.matcher}, {"value": self.negated}])
                 };
+                if self.selector.as_ref().is_some_and(|s| s["any_frame"] == true) {
+                    args[1]["value"]["anyFrame"] = true.into();
+                }
                 if snapshot && self.accepts_missing {
                     args[1]["value"]["acceptsMissing"] = true.into();
                 }
@@ -650,56 +737,17 @@ impl Request<'_> {
             Ok(reply["result"]["value"].take())
         }
         .await;
-        let value = match reply {
-            Err(RwError::FrameOwnershipChanged) => return Err(RwError::FrameOwnershipChanged),
+        match reply {
+            Err(RwError::FrameOwnershipChanged) => Err(RwError::FrameOwnershipChanged),
             Err(error)
                 if rejected_call(&error).is_some()
                     || stale_evaluation_object(&error)
                     || EvaluationKind::EngineRead.can_retry(&error) =>
             {
                 client.worlds().lock().unwrap().retire(&world);
-                return Err(RwError::EvaluationNotDispatched);
+                Err(RwError::EvaluationNotDispatched)
             }
-            reply => reply?,
-        };
-        if let Some(template) = self.aria.as_ref().filter(|_| value.get("wire").is_some()) {
-            return Ok(template
-                .compare(value, self.negated, deadline, self.cancel.as_ref())?
-                .map(|raw| Observation {
-                    count: 1,
-                    previews: Vec::new(),
-                    value: Some(raw),
-                    snapshot: None,
-                    shallow: false,
-                    display: None,
-                    problem: None,
-                    message: None,
-                }));
-        }
-        match value {
-            Value::Bool(true) => Ok(None),
-            Value::Bool(false) if self.accepts_missing => Ok(None),
-            Value::Bool(false) => Ok(Some(Observation {
-                count: 0,
-                previews: Vec::new(),
-                value: None,
-                snapshot: None,
-                shallow: false,
-                display: None,
-                problem: Some(Problem::Missing),
-                message: Some("element(s) not found".into()),
-            })),
-            failure => {
-                let mut observation: Observation = serde_json::from_value(failure)?;
-                if observation.problem == Some(Problem::Missing) {
-                    observation.message = Some("element(s) not found".into());
-                }
-                if let Some(wire) = observation.snapshot.take() {
-                    observation.snapshot =
-                        aria::diagnostic(&wire, observation.shallow.then_some(1), deadline).ok();
-                }
-                Ok(Some(observation))
-            }
+            reply => reply,
         }
     }
 }
@@ -826,7 +874,7 @@ const COMPARE: &str = r#"function(spec, m, strict, negated, frameVisible, runtim
     }
     return capture ? capture(out, el, kind, frameVisible, api) : out;
   };
-  const compare = (ok, actual) => ok !== negated || observed(actual);
+  const compare = (ok, actual) => ok !== negated ? (!count && m.anyFrame ? 'empty' : true) : observed(actual);
   const {expected, kind, contains} = m;
 "#;
 

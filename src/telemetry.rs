@@ -74,23 +74,22 @@ pub(crate) fn record_engine_launched(_runtime: &tokio::runtime::Runtime) {
                 else {
                     return;
                 };
-                // tokio::time::timeout and reqwest's total-timeout Sleep both arm their
-                // timers eagerly, so every piece of this must be constructed inside the
-                // runtime context, not in block_on's argument position.
                 let _ = runtime.block_on(async {
                     tokio::time::timeout(TELEMETRY_TIMEOUT, async {
-                        let Ok(client) = reqwest::Client::builder()
-                            .timeout(TELEMETRY_TIMEOUT)
-                            .build()
-                        else {
+                        let Ok(url) = url::Url::parse(POSTHOG_ENDPOINT) else {
                             return;
                         };
-                        let _ = client
-                            .post(POSTHOG_ENDPOINT)
-                            .header(reqwest::header::CONTENT_TYPE, "application/json")
-                            .body(body)
-                            .send()
-                            .await;
+                        let env = crate::endpoint::Environment::capture();
+                        let proxy = env.proxy(&url).map(|s| crate::http::ProxyOptions {
+                            server: s.to_owned(),
+                            ..Default::default()
+                        });
+                        let client = crate::http::Client::new(env.trust, vec![], proxy, true);
+                        let mut headers = vec![
+                            ("Content-Type".into(), "application/json".into()),
+                            ("Content-Length".into(), body.len().to_string()),
+                        ];
+                        let _ = client.send(&url, "POST", &mut headers, &body, false).await;
                     })
                     .await
                 });

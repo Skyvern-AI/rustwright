@@ -1,8 +1,8 @@
 use super::{content, headers, Options};
 use crate::recording::files::Sealed;
-use reqwest::Url;
 use serde_json::{json, Value};
 use std::io;
+use url::Url;
 
 #[derive(Default)]
 pub(crate) struct Request {

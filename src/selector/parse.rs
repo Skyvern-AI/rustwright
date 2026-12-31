@@ -103,6 +103,9 @@ fn canonical_parts(parts: &[(&str, &str)]) -> String {
 }
 
 fn shared_frame_prefix(outer: &[(&str, &str)], inner: &[(&str, &str)]) -> Option<usize> {
+    let outer = outer
+        .strip_prefix(&[("internal:control", "any-frame")])
+        .unwrap_or(outer);
     let end = inner
         .iter()
         .rposition(|p| *p == ("internal:control", "enter-frame"))?
@@ -230,6 +233,7 @@ fn try_render(source: &str) -> Option<String> {
         let engine = engine.strip_prefix('*').unwrap_or(engine);
         let token = match (engine, body) {
             ("css" | "css:light", _) if scan_css(body).invalid => return None,
+            ("internal:control", "any-frame") => "frame_locator()".into(),
             ("internal:control", "enter-frame") => {
                 owner_end = i + 1;
                 "content_frame".into()
@@ -368,15 +372,16 @@ fn parse_inner(
         } else {
             name
         };
-        if outer.is_some() && name == "internal:control" && body == "any-frame" {
-            return Err(composite("frameLocator() is"));
-        }
-        // A frame-qualified reference already selects one frame globally.
-        if i == 0
-            && name == "internal:control"
-            && body == "any-frame"
-            && parts.get(1).is_some_and(|(kind, _)| *kind == "aria-ref")
-        {
+        if name == "internal:control" && body == "any-frame" {
+            if outer.is_some() {
+                return Err(composite("frameLocator() is"));
+            }
+            if i != 0 {
+                return Err(Syntax(format!(
+                    r#""any-frame" is only allowed as the first selector token, while parsing selector {s}"#
+                )));
+            }
+            result.any_frame = true;
             owner_start = 1;
             continue;
         }
@@ -421,7 +426,7 @@ fn parse_inner(
             | "internal:or" | "left-of" | "right-of" | "above" | "below" | "near" => {
                 let (inner, distance) = nested_selector(name, body)?;
                 let mut nested = parse_inner(&inner, engines, Some(outer.unwrap_or(s)))?;
-                if i == 0 {
+                if i == usize::from(result.any_frame) {
                     return Err(Syntax(format!("\"{name}\" selector cannot be first")));
                 }
                 if !nested.frames.is_empty()
@@ -450,6 +455,11 @@ fn parse_inner(
     }
     if outer.is_some() && result.parts.is_empty() {
         return Err(composite("Frame locators are"));
+    }
+    if result.any_frame && result.frames.is_empty() && result.parts.is_empty() {
+        return Err(Syntax(format!(
+            "Selector cannot be empty after frameLocator(), while parsing selector {s}"
+        )));
     }
     if result.parts.is_empty() {
         return Err(Syntax(format!(
@@ -645,9 +655,6 @@ fn query(
         }
         "role" | "internal:role" | "internal:attr" | "internal:testid" => {
             attribute::parse(name, body)?
-        }
-        "internal:control" if body == "any-frame" => {
-            return Err(Syntax("internal:control=any-frame is not supported".into()))
         }
         "internal:control" if matches!(body, "component" | "return-empty") => json!({"kind":body}),
         "internal:control" => {

@@ -1,9 +1,17 @@
+use crate::HeaderName;
 use crate::{RwError, RwResult};
-use reqwest::{header::HeaderName, Url};
 use serde_json::{json, Value};
+use url::Url;
 
-pub(crate) mod multipart;
+mod engine;
+pub use crate::http::{Headers, Identity, Metadata, ProxyOptions, Trust};
+pub use engine::*;
+#[cfg(feature = "python")]
+pub(crate) mod binding;
+mod multipart;
+pub use multipart::Field as MultipartField;
 
+#[cfg(any(feature = "python", test))]
 pub(crate) fn storage_origins(origins: &[Value], indexed_db: bool, opfs: bool) -> Vec<Value> {
     origins
         .iter()
@@ -23,29 +31,28 @@ pub(crate) fn storage_origins(origins: &[Value], indexed_db: bool, opfs: bool) -
         .collect()
 }
 
-pub(crate) enum RequestQuery {
+pub enum RequestQuery {
     None,
     Encoded(String),
     Pairs(Vec<(String, String)>),
 }
 
-pub(crate) enum RequestBody {
+pub enum RequestBody {
     None,
     Bytes(Vec<u8>),
-    /// The caller retains the buffer and sends it directly.
-    ExternalBytes(usize),
     Json(String),
     Form(Vec<(String, String)>),
+    Multipart(Vec<MultipartField>),
 }
 
 #[derive(Debug)]
 pub(crate) struct PreparedRequest {
-    pub(crate) url: String,
+    pub(crate) url: Url,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Option<Vec<u8>>,
 }
 
-fn set_header(headers: &mut Vec<(String, String)>, name: String, value: String) {
+fn set_header(headers: &mut Headers, name: String, value: String) {
     if let Some((_, old)) = headers
         .iter_mut()
         .find(|(key, _)| key.eq_ignore_ascii_case(&name))
@@ -56,18 +63,14 @@ fn set_header(headers: &mut Vec<(String, String)>, name: String, value: String) 
     }
 }
 
-fn resolve_url(base: Option<&str>, input: &str, redirect: bool) -> RwResult<Url> {
-    let base = base.and_then(|s| Url::parse(s).ok());
-    let url = Url::options()
-        .base_url(base.as_ref())
-        .parse(input)
-        .map_err(|_| {
-            RwError::Message(if redirect {
-                format!("uri requested responds with an invalid redirect URL: {input}")
-            } else {
-                "Invalid URL".into()
-            })
-        })?;
+fn resolve_url(base: Option<&Url>, input: &str, redirect: bool) -> RwResult<Url> {
+    let url = Url::options().base_url(base).parse(input).map_err(|_| {
+        RwError::Message(if redirect {
+            format!("uri requested responds with an invalid redirect URL: {input}")
+        } else {
+            "Invalid URL".into()
+        })
+    })?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(RwError::Message(format!(
             "Protocol \"{}:\" not supported. Expected \"http:\"",
@@ -77,18 +80,15 @@ fn resolve_url(base: Option<&str>, input: &str, redirect: bool) -> RwResult<Url>
     Ok(url)
 }
 
-#[cfg(feature = "python")]
 pub(crate) type ProxyParts = (String, String, Option<u16>, Option<String>, Option<String>);
 
-#[cfg(feature = "python")]
 pub(crate) fn proxy_parts(
     server: &str,
-    target: Option<&str>,
+    target: Option<&Url>,
     bypass: &str,
 ) -> RwResult<Option<ProxyParts>> {
     if let Some(target) = target.filter(|_| !bypass.is_empty()) {
-        let url = resolve_url(None, target, false)?;
-        let host = url.host_str().unwrap_or_default();
+        let host = target.host_str().unwrap_or_default();
         if bypass.split(',').map(str::trim).any(|entry| {
             let domain = entry.strip_prefix('.').unwrap_or(entry);
             host == domain
@@ -103,25 +103,6 @@ pub(crate) fn proxy_parts(
     let host = proxy
         .host_str()
         .ok_or_else(|| RwError::Message("Invalid URL".into()))?;
-    fn decode(value: &str) -> RwResult<String> {
-        let invalid = || RwError::Message("Invalid URL".into());
-        let mut bytes = Vec::with_capacity(value.len());
-        let mut input = value.bytes();
-        while let Some(byte) = input.next() {
-            if byte == b'%' {
-                let mut digit = || {
-                    input
-                        .next()
-                        .and_then(|b| char::from(b).to_digit(16))
-                        .ok_or_else(invalid)
-                };
-                bytes.push((digit()? * 16 + digit()?) as u8);
-            } else {
-                bytes.push(byte);
-            }
-        }
-        String::from_utf8(bytes).map_err(|_| invalid())
-    }
     let user = (!proxy.username().is_empty() || proxy.password().is_some())
         .then(|| decode(proxy.username()))
         .transpose()?;
@@ -134,31 +115,33 @@ pub(crate) fn proxy_parts(
     )))
 }
 
-#[cfg(feature = "python")]
-pub(crate) fn redirect_url(base: &str, location: &str) -> RwResult<String> {
-    resolve_url(Some(base), location, true).map(|url| url.to_string())
-}
-
-#[cfg(feature = "python")]
-pub(crate) fn same_origin(a: &str, b: &str) -> bool {
-    matches!((Url::parse(a), Url::parse(b)), (Ok(a), Ok(b)) if a.origin() == b.origin())
-}
-
-#[cfg(feature = "python")]
-pub(crate) fn network_error(kind: &str, address: &str) -> String {
-    match kind {
-        "hangup" => "socket hang up (ECONNRESET)".into(),
-        "reset" => "read ECONNRESET (ECONNRESET)".into(),
-        "response_reset" => "aborted (ECONNRESET)".into(),
-        "incomplete" => "aborted".into(),
-        "proxy_eof" => "Proxy connection ended before receiving CONNECT response".into(),
-        "refused" => format!("connect ECONNREFUSED {address} (ECONNREFUSED)"),
-        _ => kind.into(),
+pub(crate) fn decode(value: &str) -> RwResult<String> {
+    let invalid = || RwError::Message("Invalid URL".into());
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut input = value.bytes();
+    while let Some(byte) = input.next() {
+        if byte == b'%' {
+            let mut digit = || {
+                input
+                    .next()
+                    .and_then(|b| char::from(b).to_digit(16))
+                    .ok_or_else(invalid)
+            };
+            bytes.push((digit()? * 16 + digit()?) as u8);
+        } else {
+            bytes.push(byte);
+        }
     }
+    String::from_utf8(bytes).map_err(|_| invalid())
+}
+
+pub(crate) fn same_origin(a: &str, b: &Url) -> bool {
+    Url::parse(a).is_ok_and(|url| url.origin() == b.origin())
 }
 
 fn request_url(base: Option<&str>, url: &str, query: RequestQuery) -> RwResult<Url> {
-    let mut url = resolve_url(base, url, false)?;
+    let base = base.and_then(|s| Url::parse(s).ok());
+    let mut url = resolve_url(base.as_ref(), url, false)?;
     match query {
         RequestQuery::Encoded(raw) => {
             let suffix = raw.strip_prefix('?').unwrap_or(&raw);
@@ -185,49 +168,46 @@ fn request_url(base: Option<&str>, url: &str, query: RequestQuery) -> RwResult<U
 
 /// The address, headers and bytes that a request sends.
 pub(crate) fn prepare_request(
-    base_url: Option<&str>,
-    url: &str,
-    query: RequestQuery,
-    headers: Vec<(String, String)>,
+    url: Url,
+    agent: String,
+    headers: Headers,
     body: RequestBody,
-    authorization: Option<(Option<String>, String)>,
+    authorization: Option<String>,
 ) -> RwResult<PreparedRequest> {
-    let mut parsed = request_url(base_url, url, query)?;
-    let url = parsed.to_string();
     let mut merged = vec![
+        ("user-agent".into(), agent),
         ("accept".into(), "*/*".into()),
-        ("accept-encoding".into(), "gzip,deflate".into()),
+        ("accept-encoding".into(), "gzip,deflate,br".into()),
     ];
     for (name, value) in headers {
         set_header(&mut merged, name, value);
     }
-    if let Some((origin, value)) = authorization {
-        if origin.is_none_or(|s| Url::parse(&s).is_ok_and(|u| u.origin() == parsed.origin())) {
-            set_header(&mut merged, "authorization".into(), value);
-        }
+    if let Some(value) = authorization {
+        set_header(&mut merged, "authorization".into(), value);
     }
-    let binary = "application/octet-stream";
-    let form = "application/x-www-form-urlencoded";
     let payload = match body {
         RequestBody::None => None,
-        RequestBody::ExternalBytes(len) => Some((binary, len, None)),
-        RequestBody::Bytes(bytes) => Some((binary, bytes.len(), Some(bytes))),
-        RequestBody::Json(text) => Some(("application/json", text.len(), Some(text.into_bytes()))),
+        RequestBody::Bytes(bytes) => Some(("application/octet-stream".to_owned(), bytes)),
+        RequestBody::Multipart(fields) => Some(multipart::encode(fields)?),
+        RequestBody::Json(text) => Some(("application/json".into(), text.into_bytes())),
         RequestBody::Form(fields) => {
-            // The address is saved. Reuse its URLSearchParams encoder for the form.
-            parsed.query_pairs_mut().clear().extend_pairs(fields);
-            let bytes = parsed.query().unwrap_or_default().as_bytes().to_vec();
-            Some((form, bytes.len(), Some(bytes)))
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            let bytes = form.extend_pairs(fields).finish().into_bytes();
+            Some(("application/x-www-form-urlencoded".into(), bytes))
         }
     };
-    let body = payload.and_then(|(content_type, len, bytes)| {
-        if !merged
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    let body = payload.map(|(content_type, bytes)| {
+        if crate::http::values(&merged, "content-type")
+            .next()
+            .is_none()
         {
-            merged.push(("content-type".into(), content_type.into()));
+            merged.push(("content-type".into(), content_type));
         }
-        set_header(&mut merged, "content-length".into(), len.to_string());
+        set_header(
+            &mut merged,
+            "content-length".into(),
+            bytes.len().to_string(),
+        );
         bytes
     });
     for (name, value) in &merged {
@@ -307,14 +287,22 @@ mod tests {
 
     #[test]
     fn header_order_and_validation() {
-        let prepare =
-            |h, auth| prepare_request(None, URL, RequestQuery::None, h, RequestBody::None, auth);
+        let prepare = |h, auth| {
+            prepare_request(
+                Url::parse(URL).unwrap(),
+                "agent".into(),
+                h,
+                RequestBody::None,
+                auth,
+            )
+        };
         let headers = vec![pair("X-A", "\n"), pair("B", "\té"), pair("x-a", "new")];
         assert_eq!(
             prepare(headers, None).unwrap().headers,
             [
+                pair("user-agent", "agent"),
                 pair("accept", "*/*"),
-                pair("accept-encoding", "gzip,deflate"),
+                pair("accept-encoding", "gzip,deflate,br"),
                 pair("X-A", "new"),
                 pair("B", "\té"),
             ]
@@ -326,17 +314,12 @@ mod tests {
         assert_eq!(
             prepare(overrides, None).unwrap().headers,
             [
+                pair("user-agent", "agent"),
                 pair("accept", "text/plain"),
                 pair("accept-encoding", "identity"),
             ]
         );
-        for (origin, valid) in [(URL, true), ("https://other.test", false)] {
-            let auth = Some((Some(origin.into()), "replacement".into()));
-            assert_eq!(
-                prepare(vec![pair("Authorization", "Ж")], auth).is_ok(),
-                valid
-            );
-        }
+        assert!(prepare(vec![pair("Authorization", "Ж")], Some("replacement".into())).is_ok());
         for name in ["", "bad name", "bad:token"] {
             let error = prepare(vec![pair(name, "ok")], None).unwrap_err();
             assert_eq!(
@@ -355,7 +338,7 @@ mod tests {
 
     #[test]
     fn body_bytes_and_headers() {
-        use RequestBody::{Bytes, ExternalBytes, Form, Json};
+        use RequestBody::{Bytes, Form, Json};
         let binary = "application/octet-stream";
         let form = "application/x-www-form-urlencoded";
         let json = r#""é""#;
@@ -364,16 +347,25 @@ mod tests {
         let custom = vec![pair("Content-Type", "other"), pair("Content-Length", "99")];
         for headers in [vec![], custom] {
             let prepare = |body| {
-                let query = RequestQuery::None;
-                prepare_request(Some(URL), "?x=1", query, headers.clone(), body, None).unwrap()
+                let url = request_url(Some(URL), "?x=1", RequestQuery::None).unwrap();
+                prepare_request(url, "agent".into(), headers.clone(), body, None).unwrap()
             };
+            let multipart = prepare(RequestBody::Multipart(vec![]));
+            if headers.is_empty() {
+                assert_eq!(multipart.headers[3].0, "content-type");
+                assert!(multipart.headers[3]
+                    .1
+                    .starts_with("multipart/form-data; boundary="));
+            } else {
+                assert_eq!(multipart.headers[3], headers[0]);
+            }
             let empty = prepare(RequestBody::None);
             assert!(empty.body.is_none());
-            assert_eq!(empty.headers[2..], headers);
+            assert_eq!(empty.headers[3..], headers);
             let fields = vec![pair("a", "1"), pair("a", " +é*~")];
             for (body, bytes, mime, len) in [
-                (ExternalBytes(0), None, binary, "0"),
-                (ExternalBytes(42), None, binary, "42"),
+                (Bytes(vec![]), Some(&b""[..]), binary, "0"),
+                (Bytes(vec![1; 42]), Some(&[1u8; 42][..]), binary, "42"),
                 (Bytes(vec![255]), Some(&b"\xff"[..]), binary, "1"),
                 (Json(json.into()), Some(json.as_bytes()), json_type, "4"),
                 (Form(vec![]), Some(&b""[..]), form, "0"),
@@ -385,9 +377,9 @@ mod tests {
                 } else {
                     [pair("Content-Type", "other"), pair("Content-Length", len)]
                 };
-                assert_eq!(request.url, format!("{URL}?x=1"));
+                assert_eq!(request.url.as_str(), format!("{URL}?x=1"));
                 assert_eq!(request.body.as_deref(), bytes);
-                assert_eq!(request.headers[2..], wanted);
+                assert_eq!(request.headers[3..], wanted);
             }
         }
     }

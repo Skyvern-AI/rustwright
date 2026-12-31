@@ -67,7 +67,7 @@ pub(crate) fn cookie_for_clear(cookie: &Value) -> Value {
 
 /// Reports if a request to one of `urls` sends the cookie. With no URL, each cookie matches.
 /// The rule is `filterCookies` of Playwright 1.65.
-pub(crate) fn cookie_matches_urls(cookie: &Value, urls: &[reqwest::Url]) -> bool {
+pub(crate) fn cookie_matches_urls(cookie: &Value, urls: &[url::Url]) -> bool {
     if urls.is_empty() {
         return true;
     }
@@ -210,7 +210,7 @@ fn cookie_param(index: usize, cookie: &Value, imported: bool) -> RwResult<Value>
                 "Data URL page can not have cookie \"{name}\""
             )));
         }
-        let parsed = reqwest::Url::parse(url).map_err(|_| {
+        let parsed = url::Url::parse(url).map_err(|_| {
             RwError::InvalidInput(format!("{label}[{index}].url: invalid URL \"{url}\""))
         })?;
         let directory = match parsed.path().rsplit_once('/') {
@@ -247,21 +247,20 @@ fn cookie_param(index: usize, cookie: &Value, imported: bool) -> RwResult<Value>
     Ok(param)
 }
 
-pub(crate) fn parse_urls(urls: &[String]) -> RwResult<Vec<reqwest::Url>> {
+pub(crate) fn parse_urls(urls: &[String]) -> RwResult<Vec<url::Url>> {
     urls.iter()
         .map(|url| {
-            reqwest::Url::parse(url)
+            url::Url::parse(url)
                 .map_err(|_| RwError::InvalidInput(format!("urls: invalid URL \"{url}\"")))
         })
         .collect::<RwResult<Vec<_>>>()
 }
 
-#[cfg(any(feature = "python", test))]
 pub(crate) mod request {
     use super::*;
-    use reqwest::Url;
     use std::collections::HashMap;
     use std::time::SystemTime;
+    use url::Url;
 
     fn now() -> f64 {
         SystemTime::UNIX_EPOCH
@@ -347,15 +346,19 @@ pub(crate) mod request {
             n @ 50..=99 => n + 1900,
             n => n,
         };
+        timestamp(y, month, d, h, m, s).map(|time| time - offset)
+    }
+
+    pub(crate) fn timestamp(y: i64, month: usize, d: i64, h: i64, m: i64, s: i64) -> Option<i64> {
         let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
         let february = if leap { 29 } else { 28 };
         let lengths = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-        if d == 0 || d > lengths[month] || h > 23 || m > 59 || s > 59 {
+        if d == 0 || d > *lengths.get(month)? || h > 23 || m > 59 || s > 59 {
             return None;
         }
         let before = |y: i64| 365 * y + y / 4 - y / 100 + y / 400;
         let days = before(y - 1) - before(1969) + lengths[..month].iter().sum::<i64>() + d - 1;
-        Some(days * 86400 + h * 3600 + m * 60 + s - offset)
+        Some(days * 86400 + h * 3600 + m * 60 + s)
     }
 
     pub(super) fn parse_cookie(url: &Url, header: &str, now: f64) -> Option<Value> {
@@ -636,7 +639,7 @@ mod tests {
             ("127.0.0.1", "/", true, "http://127.0.0.1:8080/", true),
             ("[::1]", "/", true, "http://[::1]:8080/", true),
         ] {
-            let urls = [reqwest::Url::parse(url).unwrap()];
+            let urls = [url::Url::parse(url).unwrap()];
             assert_eq!(
                 cookie_matches_urls(&cookie(domain, path, secure), &urls),
                 expected,
@@ -644,8 +647,8 @@ mod tests {
             );
         }
         // One matching URL of the list is enough.
-        let urls = ["http://other.test/", "http://example.test/"]
-            .map(|url| reqwest::Url::parse(url).unwrap());
+        let urls =
+            ["http://other.test/", "http://example.test/"].map(|url| url::Url::parse(url).unwrap());
         assert!(cookie_matches_urls(
             &cookie("example.test", "/", false),
             &urls
@@ -734,7 +737,7 @@ mod tests {
 
     #[test]
     fn set_cookie() {
-        let url = reqwest::Url::parse("https://a.example.org/app/page").unwrap();
+        let url = url::Url::parse("https://a.example.org/app/page").unwrap();
         for (raw, key, expected) in [
             (
                 "a=v; max-age=60; expires=01 Jan 1970 00:00:00",

@@ -78,7 +78,7 @@ pub(crate) fn add_fulfill_cors_headers(
     let Some(origin) = origin.filter(|value| !value.is_empty()) else {
         return;
     };
-    let Ok(url) = reqwest::Url::parse(request_url) else {
+    let Ok(url) = url::Url::parse(request_url) else {
         return;
     };
     if !url.scheme().starts_with("http") || url.origin().ascii_serialization() == origin.trim() {

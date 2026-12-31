@@ -3586,12 +3586,12 @@ def test_connect_over_cdp_context_request_syncs_remote_cookies_for_download(play
 
 @pytest.mark.parametrize("custom_agent", [True, False])
 def test_chromium_connect_over_cdp_forwards_headers(playwright, custom_agent):
-    from rustwright import _rustwright
+    from rustwright.sync_api import _request_agent
 
     headers = {"Authorization": "Bearer forwarding-secret"}
     if custom_agent:
         headers["uSeR-aGeNt"] = "custom-client"
-    expected_agent = headers.get("uSeR-aGeNt", _rustwright._DEFAULT_USER_AGENT)
+    expected_agent = headers.get("uSeR-aGeNt", _request_agent())
     websocket_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     websocket_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     websocket_listener.bind(("127.0.0.1", 0))
@@ -20541,6 +20541,18 @@ def test_locator_handler_times_and_remove_locator_handler(page, monkeypatch):
 def test_page_clock_controls_date_and_timers(page):
     page.set_content("<body></body>")
 
+    date_shape = """() => ({
+        name: Date.name,
+        length: Date.length,
+        toStringValue: Date.toString(),
+        ownNames: Object.getOwnPropertyNames(Date).sort(),
+        ownSymbols: Object.getOwnPropertySymbols(Date).map(String),
+        nowDescriptor: Object.getOwnPropertyDescriptor(Date, 'now').enumerable,
+        timer: [setTimeout.name, setTimeout.length, setTimeout.toString()],
+        instance: new Date() instanceof Date,
+        constructorIsDate: new Date().constructor === Date,
+        })"""
+    native_shape = page.evaluate(date_shape)
     page.clock.install(time="2020-01-01T00:00:00Z")
     assert_near(page.evaluate("() => Date.now()"), 1577836800000)
     called_date = page.evaluate(
@@ -20555,28 +20567,7 @@ def test_page_clock_controls_date_and_timers(page):
     assert_near(called_date["withArgs"], 1577836800000)
     assert_near(called_date["constructed"], 1577836800000, 50)
     assert_near(called_date["now"], 1577836800000, 50)
-    date_shape = page.evaluate(
-        """() => ({
-        name: Date.name,
-        length: Date.length,
-        isFake: Date.isFake,
-        toStringValue: Date.toString(),
-        toStringName: Date.toString.name,
-        ownNames: Object.getOwnPropertyNames(Date).sort(),
-        instance: new Date() instanceof Date,
-        constructorIsDate: new Date().constructor === Date,
-        })"""
-    )
-    assert date_shape == {
-        "name": "ClockDate",
-        "length": 7,
-        "isFake": True,
-        "toStringValue": "function Date() { [native code] }",
-        "toStringName": "",
-        "ownNames": ["UTC", "isFake", "length", "name", "now", "parse", "prototype", "toString"],
-        "instance": True,
-        "constructorIsDate": False,
-    }
+    assert page.evaluate(date_shape) == native_shape
     perf_clock = page.evaluate(
         """() => ({
         now: Date.now(),
@@ -20718,8 +20709,8 @@ def test_page_clock_controls_date_and_timers(page):
     assert intl_default["constructed"] == {"month": "01", "day": "01", "year": "2020"}
     assert intl_default["called"] == {"month": "01", "day": "01", "year": "2020"}
     assert intl_default["explicit"] == {"month": "01", "day": "02", "year": "1999"}
-    assert intl_default["zero"] == {"month": "01", "day": "01", "year": "2020"}
-    assert intl_default["nullValue"] == {"month": "01", "day": "01", "year": "2020"}
+    assert intl_default["zero"] == {"month": "01", "day": "01", "year": "1970"}
+    assert intl_default["nullValue"] == {"month": "01", "day": "01", "year": "1970"}
 
     unpaused_system_before = page.evaluate(
         "() => ({ date: Date.now(), perf: performance.now(), origin: performance.timeOrigin })"
@@ -20916,8 +20907,9 @@ def test_page_clock_controls_date_and_timers(page):
 
     page.clock.pause_at("2022-03-04T05:06:07Z")
     paused_perf = page.evaluate("() => ({ date: Date.now(), perf: performance.now(), origin: performance.timeOrigin })")
-    assert_near(paused_perf["perf"], paused_perf["date"] - paused_perf["origin"])
-    assert page.evaluate("() => new Date().toISOString()") == "2022-03-04T05:06:07.000Z"
+    assert paused_perf["date"] == 1612325106000
+    assert_near(paused_perf["perf"], fixed_perf_after + 1646370367000 - 1612325106000)
+    page.clock.set_system_time("2022-03-04T05:06:07Z")
     time.sleep(0.03)
     assert page.evaluate("() => new Date().toISOString()") == "2022-03-04T05:06:07.000Z"
     page.clock.resume()
@@ -20944,7 +20936,7 @@ def test_clock_auto_install_before_explicit_install_matches_playwright(browser, 
     assert_near(resumed["perf"], resumed["now"], 100)
     assert_near(resumed["origin"], 0, 100)
 
-    pause_page = context.new_page()
+    pause_page = browser.new_page()
     try:
         pause_page.clock.pause_at("2020-01-01T00:00:00Z")
         paused = pause_page.evaluate(
@@ -20964,7 +20956,7 @@ def test_clock_auto_install_before_explicit_install_matches_playwright(browser, 
     finally:
         pause_page.close()
 
-    fast_forward_page = context.new_page()
+    fast_forward_page = browser.new_page()
     try:
         fast_forward_page.clock.fast_forward(1000)
         fast_forwarded = fast_forward_page.evaluate(
@@ -20976,7 +20968,7 @@ def test_clock_auto_install_before_explicit_install_matches_playwright(browser, 
     finally:
         fast_forward_page.close()
 
-    run_for_page = context.new_page()
+    run_for_page = browser.new_page()
     try:
         run_for_page.clock.run_for(1000)
         advanced = run_for_page.evaluate(
@@ -20988,7 +20980,7 @@ def test_clock_auto_install_before_explicit_install_matches_playwright(browser, 
     finally:
         run_for_page.close()
 
-    system_page = context.new_page()
+    system_page = browser.new_page()
     try:
         system_page.clock.set_system_time("2020-01-01T00:00:00Z")
         system_time = system_page.evaluate(
@@ -21000,7 +20992,7 @@ def test_clock_auto_install_before_explicit_install_matches_playwright(browser, 
     finally:
         system_page.close()
 
-    fixed_page = context.new_page()
+    fixed_page = browser.new_page()
     try:
         fixed_page.clock.set_fixed_time("2021-02-03T04:05:06Z")
         fixed_time = fixed_page.evaluate(
@@ -21024,8 +21016,12 @@ def test_context_clock_applies_to_existing_and_new_pages(browser):
         assert_near(first.evaluate("() => Date.now()"), 1893456000000)
 
         second = context.new_page()
+        assert first.clock is second.clock is context.clock
         second.set_content("<body></body>")
         assert_near(second.evaluate("() => Date.now()"), 1893456000000)
+        first.clock.pause_at(1893456001)
+        second.clock.run_for("08")
+        assert first.evaluate("Date.now()") == second.evaluate("Date.now()") == 1893456009000
     finally:
         context.close()
 

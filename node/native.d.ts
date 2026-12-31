@@ -17,6 +17,7 @@ export declare class BrowserContext {
   cookiesForClear(): Promise<string>
   addCookies(cookiesJson: string): Promise<void>
   clearCookies(): Promise<void>
+  clockApply(method: string, number?: string | undefined | null, text?: string | undefined | null): Promise<void>
   setOffline(offline: boolean): Promise<void>
   close(timeout?: number | undefined | null): Promise<void>
 }

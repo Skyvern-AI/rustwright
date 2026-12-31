@@ -355,6 +355,7 @@ pub(super) struct PageCommand {
     pub params: Value,
     rule: Rule,
     id: u64,
+    clock: bool,
     identifiers: Option<ScriptIds>,
     applied: Option<watch::Sender<Option<Result<(), String>>>>,
     // All copies of one setter share this flag, even for identical values.
@@ -368,6 +369,7 @@ impl PageCommand {
             params,
             rule,
             id: 0,
+            clock: false,
             identifiers: None,
             applied: None,
             rejection: None,
@@ -479,12 +481,30 @@ impl PageCommand {
         script
     }
 
-    #[cfg(feature = "python")]
+    pub(super) fn clock_script(source: &str, immediate: bool) -> Self {
+        let mut command = Self::script(source, immediate);
+        command.clock = true;
+        command
+    }
+
+    pub(super) fn for_new_documents(mut self) -> Self {
+        self.rule = Rule::Script;
+        self.rejection = None;
+        if self.clock {
+            self.params["runImmediately"] = json!(true);
+        } else {
+            self.params
+                .as_object_mut()
+                .unwrap()
+                .remove("runImmediately");
+        }
+        self
+    }
+
     pub fn script_id(&self) -> u64 {
         self.id
     }
 
-    #[cfg(feature = "python")]
     pub fn remove_script(id: u64) -> Self {
         let mut command = Self::new(
             "Page.removeScriptToEvaluateOnNewDocument",
@@ -859,15 +879,7 @@ impl PageState {
                     if let Some(pending) = pending.iter().find(|c| c.same_change(script)) {
                         scripts.push(pending.clone());
                     } else {
-                        let mut replay = script.clone();
-                        replay.rule = Rule::Script;
-                        replay.rejection = None;
-                        replay
-                            .params
-                            .as_object_mut()
-                            .unwrap()
-                            .remove("runImmediately");
-                        scripts.push(replay);
+                        scripts.push(script.clone().for_new_documents());
                     }
                 }
                 scripts
@@ -1266,6 +1278,9 @@ impl PageInner {
                         };
                         cmd.params["identifier"] = json!(identifier);
                     } else if cmd.rule == Rule::Register {
+                        if cmd.clock && s.phase != SessionPhase::Ready {
+                            cmd.params["runImmediately"] = json!(true);
+                        }
                         cmd.identifiers = Some(s.identifiers.clone());
                     }
                     if let Some(pending) = s.pending.as_mut() {
@@ -1310,9 +1325,21 @@ impl PageInner {
         if self.frame_cache_is_behind_received_events() {
             reconcile_frame_cache_invalidations(self);
         }
-        let work = deadline
-            .remaining()
-            .and_then(|timeout| self.queue_setting(command, timeout, revision));
+        let work = {
+            let order = (revision.is_none() && matches!(command.rule, Rule::Script | Rule::Remove))
+                .then(|| {
+                    self.frame_state
+                        .lock()
+                        .unwrap()
+                        .page
+                        .context_submission
+                        .clone()
+                });
+            let _turn = order.as_ref().map(|gate| gate.lock().unwrap());
+            deadline
+                .remaining()
+                .and_then(|timeout| self.queue_setting(command, timeout, revision))
+        };
         let page = self.clone();
         async move {
             page.until_closed(async {

@@ -1,9 +1,13 @@
-use crate::RwResult;
+use crate::{RwError, RwResult};
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+};
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789AB";
 
-// The second item is a field value or, when a MIME type is present, a file name.
-pub(crate) type Field = (String, String, Option<String>);
+// The value is a filename for file parts. A path takes the place of an in-memory buffer.
+pub type Field = (String, String, Option<(String, Option<PathBuf>, Vec<u8>)>);
 
 fn escape(name: &str) -> String {
     name.replace('\r', "%0D")
@@ -11,35 +15,41 @@ fn escape(name: &str) -> String {
         .replace('"', "%22")
 }
 
-/// Each gap between chunks belongs to one file buffer retained by the caller.
-pub(crate) fn encode(fields: Vec<Field>) -> RwResult<(String, Vec<String>)> {
+pub(super) fn encode(fields: Vec<Field>) -> RwResult<(String, Vec<u8>)> {
     let mut random = [0; 16];
     crate::fill_random(&mut random)?;
     let mut boundary = String::from("----WebKitFormBoundary");
     boundary.extend(random.map(|b| ALPHABET[usize::from(b & 63)] as char));
-    let mut chunks = Vec::new();
-    let mut text = String::new();
-    for (name, value, mime) in fields {
-        let name = name.replace("\r\n", "\n").replace(['\r', '\n'], "\r\n");
-        text.push_str(&format!(
-            "--{boundary}\r\ncontent-disposition: form-data; name=\"{}\"",
-            escape(&name)
-        ));
-        if let Some(mime) = mime {
-            text.push_str(&format!(
+    let mut body = Vec::new();
+    for (name, value, file) in fields {
+        let name = escape(&name.replace("\r\n", "\n").replace(['\r', '\n'], "\r\n"));
+        write!(
+            body,
+            "--{boundary}\r\ncontent-disposition: form-data; name=\"{name}\""
+        )?;
+        if let Some((mime, path, bytes)) = file {
+            if mime.chars().any(char::is_control) {
+                return Err(RwError::Message(format!(
+                    "Invalid media type for multipart field '{name}'"
+                )));
+            }
+            write!(
+                body,
                 "; filename=\"{}\"\r\ncontent-type: {mime}\r\n\r\n",
                 escape(&value)
-            ));
-            chunks.push(std::mem::take(&mut text));
+            )?;
+            if let Some(path) = path {
+                std::fs::File::open(path)?.read_to_end(&mut body)?;
+            } else {
+                body.extend(bytes);
+            }
         } else {
-            text.push_str("\r\n\r\n");
-            text.push_str(&value);
+            write!(body, "\r\n\r\n{value}")?;
         }
-        text.push_str("\r\n");
+        body.extend(b"\r\n");
     }
-    text.push_str(&format!("--{boundary}--\r\n"));
-    chunks.push(text);
-    Ok((format!("multipart/form-data; boundary={boundary}"), chunks))
+    write!(body, "--{boundary}--\r\n")?;
+    Ok((format!("multipart/form-data; boundary={boundary}"), body))
 }
 
 #[cfg(test)]
@@ -48,6 +58,15 @@ mod tests {
 
     #[test]
     fn framing() {
+        let bad = (
+            "upload".into(),
+            "file".into(),
+            Some(("text/plain\r\nX: x".into(), None, vec![])),
+        );
+        assert!(encode(vec![bad])
+            .unwrap_err()
+            .to_string()
+            .contains("upload"));
         for fields in [
             vec![],
             vec![
@@ -56,25 +75,23 @@ mod tests {
                 (
                     "b\r\n\"\nc".into(),
                     "f\r\"".into(),
-                    Some("text/plain".into()),
+                    Some(("text/plain".into(), None, b"file".to_vec())),
                 ),
             ],
         ] {
             let empty = fields.is_empty();
-            let (mime, chunks) = encode(fields).unwrap();
+            let (mime, bytes) = encode(fields).unwrap();
+            let body = String::from_utf8(bytes).unwrap();
             let boundary = mime.strip_prefix("multipart/form-data; boundary=").unwrap();
             assert!(boundary.starts_with("----WebKitFormBoundary"));
             assert_eq!(boundary.len(), 38);
             let end = format!("--{boundary}--\r\n");
             if empty {
-                assert_eq!(chunks, [end]);
+                assert_eq!(body, end);
             } else {
                 let field =
                     format!("--{boundary}\r\ncontent-disposition: form-data; name=\"a\"\r\n\r\n");
-                assert_eq!(chunks, [
-                    format!("{field}\r\n{field}x\ny\r\n--{boundary}\r\ncontent-disposition: form-data; name=\"b%0D%0A%22%0D%0Ac\"; filename=\"f%0D%22\"\r\ncontent-type: text/plain\r\n\r\n"),
-                    format!("\r\n{end}"),
-                ]);
+                assert_eq!(body,format!("{field}\r\n{field}x\ny\r\n--{boundary}\r\ncontent-disposition: form-data; name=\"b%0D%0A%22%0D%0Ac\"; filename=\"f%0D%22\"\r\ncontent-type: text/plain\r\n\r\nfile\r\n{end}"));
             }
         }
     }

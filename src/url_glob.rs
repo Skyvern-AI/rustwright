@@ -1,4 +1,4 @@
-use reqwest::Url;
+use url::Url;
 
 #[derive(Debug, thiserror::Error)]
 #[error("Invalid glob pattern {pattern}: {reason}")]

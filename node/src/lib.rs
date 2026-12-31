@@ -381,6 +381,24 @@ impl BrowserContext {
         blocking(move || context.clear_cookies()).await
     }
 
+    #[napi(js_name = "clockApply")]
+    pub async fn clock_apply(
+        &self,
+        method: String,
+        number: Option<String>,
+        text: Option<String>,
+    ) -> Result<()> {
+        let context = self.inner.clone();
+        blocking(move || {
+            context.clock_apply(rw::ClockOp::parse(
+                &method,
+                number.as_deref(),
+                text.as_deref(),
+            )?)
+        })
+        .await
+    }
+
     #[napi(js_name = "setOffline")]
     pub async fn set_offline(&self, offline: bool) -> Result<()> {
         let context = self.inner.clone();

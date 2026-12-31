@@ -47,12 +47,13 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream};
 
 mod actions;
-#[cfg(any(feature = "python", test))]
-mod api_request;
+pub mod api_request;
 mod aria;
 mod call_log;
 use call_log::navigation::{self, Budget as NavigationBudget};
 mod checkpoint;
+mod clock;
+pub use clock::ClockOp;
 mod context_state;
 use context_state::{BrowserContextOptions, Change, ContextState};
 mod cookies;
@@ -64,9 +65,11 @@ mod document;
 mod document_state;
 mod endpoint;
 mod frames;
+mod http;
 use document_state::{Documents, LoadState, NavigationKind, PageDocuments};
 pub use endpoint::{ConnectionError, ConnectionStep};
 use frames::*;
+use http::ProxyOptions;
 #[cfg(any(feature = "python", test))]
 mod expect;
 #[cfg(any(feature = "python", test))]
@@ -1608,7 +1611,9 @@ fn locator_fast_path_body(
 ) -> RwResult<Option<LocatorFastPathScript>> {
     let mut args: Value = serde_json::from_str(args_json)?;
     if matches!(operation, "css_immediate_state" | "css_bounding_box")
-        && (compiled.spec()["kind"] == "frame" || compiled.spec().get("start").is_some())
+        && (compiled.spec()["kind"] == "frame"
+            || compiled.spec()["any_frame"] == true
+            || compiled.spec().get("start").is_some())
     {
         return Ok(None);
     }
@@ -2342,8 +2347,6 @@ pub enum RwError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    Reqwest(#[from] reqwest::Error),
     #[error(transparent)]
     WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
 }
@@ -14626,6 +14629,79 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
+    async fn any_frame_skips_a_pending_navigation_then_detects_two_matches() {
+        let mut peer = navigation_harness_with_root(32, "main-frame");
+        warm_main_frame_cache(&peer.page);
+        let page = peer.page.clone();
+        for (context, id) in [(1, "main-frame"), (2, "ready"), (3, "busy")] {
+            if context != 1 {
+                peer.attach_local_frame(id, "main-frame");
+            }
+            let world = page.browser.client.worlds().lock().unwrap().register(
+                "page-session",
+                id,
+                WorldKind::Utility,
+                &json!(context),
+                None,
+            );
+            world.state.lock().unwrap().codec = Some(id.into());
+        }
+        let query = compile_selector("internal:control=any-frame >> button", None).unwrap();
+        let count = || {
+            evaluate_locator_for_page(
+                EvaluationKind::EngineRead,
+                page.clone(),
+                query.wire(false).into(),
+                0,
+                "return matches.length;".into(),
+                Duration::from_secs(2),
+            )
+        };
+        for both in [false, true] {
+            let answer = async {
+                let owners = peer.next_command("Runtime.callFunctionOn").await;
+                assert_eq!(
+                    owners["params"]["serializationOptions"]["serialization"],
+                    "deep"
+                );
+                peer.reply(&owners, json!({"result":{"deepSerializedValue":{"type":"array","value":[
+                    {"type":"window","value":{"context":"busy"}},{"type":"boolean","value":true},
+                    {"type":"window","value":{"context":"ready"}},{"type":"boolean","value":true}
+                ]}}}));
+                peer.next_command("Runtime.releaseObjectGroup").await;
+                // Collect all three before replying, in DOM order rather than attachment order.
+                let main = peer.next_command("Runtime.callFunctionOn").await;
+                let busy = peer.next_command("Runtime.callFunctionOn").await;
+                let ready = peer.next_command("Runtime.callFunctionOn").await;
+                assert_eq!(main["params"]["objectId"], "main-frame");
+                assert_eq!(busy["params"]["objectId"], "busy");
+                assert_eq!(ready["params"]["objectId"], "ready");
+                peer.reply(&ready, json!({"result":{"value":[1,"1"]}}));
+                peer.reply(&main, json!({"result":{"value":[0,"0"]}}));
+                if both {
+                    peer.reply(&busy, json!({"result":{"value":[1,"1"]}}));
+                } else {
+                    peer.emit(
+                        json!({"sessionId":"page-session","method":"Page.frameRequestedNavigation",
+                        "params":{"frameId":"busy","disposition":"currentTab"}}),
+                    );
+                }
+            };
+            let (result, ()) = tokio::join!(count(), answer);
+            if both {
+                assert!(matches!(result, Err(RwError::StrictViolation(message))
+                    if message == "frameLocator() matched elements in multiple frames."));
+            } else {
+                assert_eq!(result.unwrap(), "1");
+                peer.emit(
+                    json!({"sessionId":"page-session","method":"Page.frameStoppedLoading",
+                    "params":{"frameId":"busy"}}),
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn selector_wait_rearms_after_navigation_destroys_its_context() {
         let mut harness = navigation_test_harness(8);
         warm_main_frame_cache(&harness.page);
@@ -23526,12 +23602,10 @@ return this.dataset.mainWorldOverride === "observed";
             let mut state = browser.state();
             let options = &mut state.contexts.get_mut(&None).unwrap().options;
             *options = serde_json::from_value(
-                json!({"has_touch":true,"viewport":{"width":1280,"height":720}}),
+                json!({"has_touch":true,"viewport":{"width":1280,"height":720},
+                    "extra_http_headers":{"x-test":"one"}}),
             )
             .unwrap();
-            options
-                .extra_http_headers
-                .insert("x-test".into(), "one".into());
         }
         #[cfg(feature = "python")]
         ContextInner::default_for_browser(&browser)
@@ -29986,17 +30060,6 @@ fn parse_python_launch_options(json: &str) -> PyResult<LaunchOptions> {
     parse_launch_options(json).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
-struct ProxyOptions {
-    server: String,
-    #[serde(default)]
-    bypass: Option<String>,
-    #[serde(default)]
-    username: Option<String>,
-    #[serde(default)]
-    password: Option<String>,
-}
-
 fn proxy_server(proxy: &ProxyOptions) -> RwResult<&str> {
     let server = proxy.server.trim();
     if server.is_empty() {
@@ -30410,6 +30473,7 @@ struct WorldState {
     token: Option<ContextToken>,
     unique_id: Option<String>,
     codec: Option<String>,
+    clock: Option<String>,
     confirmed_locator_kinds: u32,
 }
 
@@ -30703,7 +30767,10 @@ impl WorldRegistry {
     fn retire(&mut self, world: &World) {
         let mut state = world.state.lock().unwrap();
         state.gone = true;
-        if let Some(object_id) = state.codec.take() {
+        for object_id in [state.codec.take(), state.clock.take()]
+            .into_iter()
+            .flatten()
+        {
             self.enqueue_serializer_release(SerializerRelease {
                 slot: None,
                 session_id: world.session_id.clone(),
@@ -30757,7 +30824,10 @@ impl WorldRegistry {
             }
             state.gone = true;
             world.retired.send_replace(true);
-            if let Some(object_id) = state.codec.take() {
+            for object_id in [state.codec.take(), state.clock.take()]
+                .into_iter()
+                .flatten()
+            {
                 releases.push(SerializerRelease {
                     slot: None,
                     session_id: world.session_id.clone(),
@@ -34173,16 +34243,9 @@ impl Deref for OwnedRuntime {
 
 impl Drop for OwnedRuntime {
     fn drop(&mut self) {
-        let Some(runtime) = self.0.take() else {
-            return;
-        };
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let _ = std::thread::Builder::new()
-                .name("rustwright-runtime-drop".to_string())
-                .spawn(move || drop(runtime));
-        } else {
-            // A worker finishing a Python event read may need the GIL to exit.
-            run_detached(move || drop(runtime));
+        if let Some(runtime) = self.0.take() {
+            // A system resolver or file read can outlive its cancelled request.
+            runtime.shutdown_background();
         }
     }
 }
@@ -38556,11 +38619,7 @@ impl PyBrowserContext {
         }
     }
 
-    fn set_extra_http_headers(
-        &self,
-        headers: HashMap<String, String>,
-        timeout_ms: f64,
-    ) -> PyResult<()> {
+    fn set_extra_http_headers(&self, headers: http::Headers, timeout_ms: f64) -> PyResult<()> {
         self.change(Change::Headers(headers), timeout_ms)
     }
 
@@ -38573,6 +38632,12 @@ impl PyBrowserContext {
 
     fn set_offline(&self, offline: bool, timeout_ms: f64) -> PyResult<()> {
         self.change(Change::Offline(offline), timeout_ms)
+    }
+
+    #[pyo3(signature = (method, number=None, text=None))]
+    fn clock_apply(&self, method: &str, number: Option<&str>, text: Option<&str>) -> PyResult<()> {
+        let op = ClockOp::parse(method, number, text).map_err(py_err)?;
+        self.inner.clock_apply(op).map_err(py_err)
     }
 
     fn add_init_script(&self, source: &str, timeout_ms: f64) -> PyResult<u64> {
@@ -38657,31 +38722,6 @@ impl PyBrowserContext {
                 timeout_ms,
                 playwright_cookie_from_cdp,
             )
-            .map_err(py_err)
-    }
-
-    fn cookie_header(
-        &self,
-        py: Python<'_>,
-        url: &str,
-        timeout_ms: f64,
-        cancel: PyRef<'_, PyRustCancelToken>,
-    ) -> PyResult<Option<String>> {
-        let token = cancel.token.clone();
-        py.detach(|| self.inner.cookie_header(url, timeout_ms, &token))
-            .map_err(py_err)
-    }
-
-    fn store_cookies(
-        &self,
-        py: Python<'_>,
-        url: &str,
-        headers: Vec<String>,
-        timeout_ms: f64,
-        cancel: PyRef<'_, PyRustCancelToken>,
-    ) -> PyResult<()> {
-        let token = cancel.token.clone();
-        py.detach(|| self.inner.store_cookies(url, &headers, timeout_ms, &token))
             .map_err(py_err)
     }
 
@@ -41153,22 +41193,45 @@ async fn evaluate_in_world(
         if let Some(error) = page.and_then(|p| locator_wait_terminal_error(p)) {
             return Err(error);
         }
+        let mut matches = None;
         let resolution = if let (Some(page), Some(spec)) = (page, spec) {
-            Some(
-                resolve_selector(
-                    page.clone(),
-                    spec,
-                    deadline,
-                    request.wait_for_handle.as_deref() == Some("visible"),
+            if request.wait_for_handle.is_none()
+                && compiled
+                    .as_ref()
+                    .is_some_and(|c| c.spec()["any_frame"] == true)
+            {
+                let spec = selector::lowered(spec)?;
+                let (route, nodes) =
+                    match Box::pin(frames::any::nodes(page, &spec, &request, deadline)).await {
+                        Err(e)
+                            if selector::engine_world(&spec).is_none()
+                                && EvaluationKind::EngineRead.can_retry(&e) =>
+                        {
+                            continue
+                        }
+                        result => result?,
+                    };
+                matches = nodes;
+                Some(route)
+            } else {
+                Some(
+                    resolve_selector(
+                        page.clone(),
+                        spec,
+                        deadline,
+                        request.wait_for_handle.as_deref() == Some("visible"),
+                    )
+                    .await?,
                 )
-                .await?,
-            )
+            }
         } else {
             None
         };
         let isolated = match &resolution {
             Some(r) => {
-                request.wait_for_handle.is_some() || r.engine_world()? == Some(WorldKind::Utility)
+                matches.is_some()
+                    || request.wait_for_handle.is_some()
+                    || r.engine_world()? == Some(WorldKind::Utility)
             }
             None => false,
         };
@@ -41376,7 +41439,26 @@ async fn evaluate_in_world(
         let mut script = declaration.as_str();
         let mut selected;
         let mut runtime = None;
-        if let Some((page, r)) = page
+        if let Some(nodes) = &matches {
+            let offset = args.len();
+            let argument = if user_code || page_argument {
+                args.extend(adopt_result(&mut temp, &world, &nodes.remote, deadline).await?);
+                if request.all {
+                    let items = (offset..args.len())
+                        .map(|i| format!("arguments[{i}]"))
+                        .collect::<Vec<_>>();
+                    format!("[{}]", items.join(","))
+                } else {
+                    format!("arguments[{offset}]")
+                }
+            } else {
+                args.push(json!({"objectId":nodes.remote["objectId"]}));
+                format!("arguments[{offset}]")
+            };
+            selected = declaration.clone();
+            selected.insert_str(selected.len() - 2, &format!(",{argument}"));
+            script = &selected;
+        } else if let Some((page, r)) = page
             .zip(resolution.as_ref())
             .filter(|_| user_lookup && isolated)
         {
@@ -42342,7 +42424,7 @@ async fn evaluate_handle_locator_resolution(
         params["arguments"] = Value::Array(args);
         ("Runtime.callFunctionOn", params)
     } else {
-        let mut params = json!({"expression":expression,"awaitPromise":engine.is_none(),"returnByValue":false,"userGesture":true});
+        let mut params = json!({"expression":expression,"awaitPromise":engine.is_none() && !resolution.chain.any_frame,"returnByValue":false,"userGesture":true});
         if let Some(id) = context {
             params["contextId"] = id;
         }
@@ -42376,6 +42458,11 @@ fn evaluate_locator_for_page(
     Box::pin(async move {
         let deadline = OperationDeadline::new(timeout);
         run_evaluation(&page, kind, deadline, || async {
+            if kind == EvaluationKind::EngineRead {
+                if let Some(spec) = frames::any::plan(&locator_json)? {
+                    return Box::pin(frames::any::read(&page, &spec, index, &body, deadline)).await;
+                }
+            }
             // Snapshots need a frame identity even for the main document.
             let resolution = if body_uses_aria_snapshot(&body) {
                 resolve_locator_action_session(Arc::clone(&page), &locator_json, deadline).await
@@ -42429,6 +42516,16 @@ async fn evaluate_locator_action_with_deadline(
         let evaluation = async {
             let resolution =
                 resolve_locator_action_session(Arc::clone(page), locator_json, deadline).await?;
+            let adjusted;
+            let body = if resolution.chain.any_frame
+                && body.contains("visible(")
+                && resolution.owners_hidden(page, deadline).await?
+            {
+                adjusted = format!("{{ const visible = () => false;\n{body}\n}}");
+                &adjusted
+            } else {
+                body
+            };
             let expression = resolution.script(index, body);
             let value = evaluate_locator_resolution(
                 kind,
@@ -44061,6 +44158,7 @@ async fn page_goto_impl(
         params["referrer"] = Value::String(referer);
         params["referrerPolicy"] = Value::String("unsafeUrl".to_string());
     }
+    clock::before_navigation(page, deadline).await?;
     let result = match watch
         .command(client.send(
             "Page.navigate",
@@ -44246,6 +44344,7 @@ async fn page_goto_observed_impl(
         params["referrer"] = Value::String(referer);
         params["referrerPolicy"] = Value::String("unsafeUrl".to_string());
     }
+    clock::before_navigation(page, deadline).await?;
     let result = match watch
         .command(client.send(
             "Page.navigate",
@@ -44699,6 +44798,7 @@ async fn page_reload_impl(
 ) -> RwResult<NavigationWaitResult> {
     let deadline = watch.deadline;
     let mut events = client.subscribe();
+    clock::before_navigation(&watch.page, deadline).await?;
     let cursor = loop {
         match watch
             .command(client.send_with_event_cursor(
@@ -44813,6 +44913,7 @@ async fn page_history_impl(
             method: "Page.getNavigationHistory".to_string(),
             message: "entry did not include id".to_string(),
         })?;
+    clock::before_navigation(&watch.page, deadline).await?;
     let (_, cursor) = watch
         .command(client.send_with_event_cursor(
             "Page.navigateToHistoryEntry",
@@ -44998,6 +45099,11 @@ async fn evaluate_wait_for_selector_attempt(
             _ => observation.visible,
         };
         return matched.then_some(attached).ok_or(RwError::LocatorMissing);
+    }
+    if let Some(spec) = frames::any::plan(locator_json)? {
+        let body = wait_for_selector_body(state, strict, deadline.remaining()?, false, true);
+        let json = Box::pin(frames::any::read(page, &spec, 0, &body, deadline)).await?;
+        return wait_for_selector_result(&json, deadline.timeout);
     }
     let measure = matches!(state, "visible" | "hidden");
     let route = resolve_selector(page.clone(), locator_json, deadline, measure).await?;
@@ -47045,6 +47151,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         params["referrer"] = Value::String(referer.to_owned());
                         params["referrerPolicy"] = Value::String("unsafeUrl".to_string());
                     }
+                    clock::before_navigation(page, deadline).await?;
                     let (answer, cursor) = watch
                         .command(client.send_with_event_cursor(
                             "Page.navigate",
@@ -50569,7 +50676,7 @@ fn connect_over_cdp(
     let headers = parse_header_pairs(headers_json).map_err(py_err)?;
     let env = environment
         .map(|e| (*e).clone())
-        .unwrap_or_else(endpoint::Environment::capture);
+        .unwrap_or_else(endpoint::Environment::new);
     let token = cancel.as_ref().map(|c| c.token.clone());
     let inner = run_detached(move || {
         delivery::hand_over(None);
@@ -50623,7 +50730,7 @@ fn test_connect_over_cdp(
                 headers,
                 timeout,
                 None,
-                endpoint::Environment::capture(),
+                endpoint::Environment::new(),
                 true,
             )
         })
@@ -51810,33 +51917,12 @@ impl ContextInner {
         method: &'static str,
         mut params: Value,
         timeout: Duration,
-        cancel: Option<&CancelToken>,
     ) -> RwResult<Value> {
         if let Some(context_id) = &self.context_id {
             params["browserContextId"] = Value::String(context_id.clone());
         }
-        let client = &self.browser.client;
-        if let Some(token) = cancel.filter(|_| method == "Storage.setCookies") {
-            let state = Arc::new(CdpWriteState {
-                cancelled: Some(token.atomic_flag()),
-                ..CdpWriteState::new()
-            });
-            return self.browser.block_on(async {
-                let send = async {
-                    client
-                        .enqueue_with_state(method, params, None, timeout, Some(&state), None)?
-                        .wait()
-                        .await
-                };
-                let result = cancelable(Some(token.clone()), send).await;
-                state.abandon();
-                result
-            });
-        }
-        self.browser.block_on(cancelable(
-            cancel.cloned(),
-            client.send(method, params, None, timeout),
-        ))
+        self.browser
+            .block_on(self.browser.client.send(method, params, None, timeout))
     }
 
     fn cookies(
@@ -51847,7 +51933,7 @@ impl ContextInner {
     ) -> RwResult<String> {
         let urls = cookies::parse_urls(urls)?;
         let timeout = BrowserInner::command_timeout(timeout_ms);
-        let result = self.send_storage_command("Storage.getCookies", json!({}), timeout, None)?;
+        let result = self.send_storage_command("Storage.getCookies", json!({}), timeout)?;
         let cookies = result
             .get("cookies")
             .and_then(Value::as_array)
@@ -51859,58 +51945,6 @@ impl ContextInner {
         Ok(Value::Array(cookies).to_string())
     }
 
-    #[cfg(feature = "python")]
-    fn cookie_header(
-        &self,
-        url: &str,
-        timeout_ms: f64,
-        cancel: &CancelToken,
-    ) -> RwResult<Option<String>> {
-        let timeout = if timeout_ms == 0.0 {
-            Duration::MAX
-        } else {
-            BrowserInner::command_timeout(Some(timeout_ms))
-        };
-        let result =
-            self.send_storage_command("Storage.getCookies", json!({}), timeout, Some(cancel))?;
-        let cookies = result["cookies"].as_array().into_iter().flatten();
-        cookies::request::header(cookies, url)
-    }
-
-    #[cfg(feature = "python")]
-    fn store_cookies(
-        &self,
-        url: &str,
-        headers: &[String],
-        timeout_ms: f64,
-        cancel: &CancelToken,
-    ) -> RwResult<()> {
-        let deadline = (timeout_ms != 0.0)
-            .then(|| OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms))));
-        let cookies = cookies::request::response_cookies(url, headers)?;
-        let store = |batch: &[Value]| -> RwResult<bool> {
-            match self.send_storage_command(
-                "Storage.setCookies",
-                json!({ "cookies": batch }),
-                deadline
-                    .map(OperationDeadline::remaining)
-                    .transpose()?
-                    .unwrap_or(Duration::MAX),
-                Some(cancel),
-            ) {
-                // Chromium may reject a whole batch because of one invalid cookie.
-                Err(RwError::Cdp { .. }) => Ok(false),
-                result => result.map(|_| true),
-            }
-        };
-        if !cookies.is_empty() && !store(&cookies)? {
-            for cookie in &cookies {
-                store(std::slice::from_ref(cookie))?;
-            }
-        }
-        Ok(())
-    }
-
     fn add_cookies(&self, cookies_json: &str, timeout_ms: Option<f64>) -> RwResult<()> {
         let cookies: Value = serde_json::from_str(cookies_json)?;
         let cookies = cdp_cookie_params(&cookies)?;
@@ -51918,14 +51952,13 @@ impl ContextInner {
             "Storage.setCookies",
             json!({ "cookies": cookies }),
             BrowserInner::command_timeout(timeout_ms),
-            None,
         )?;
         Ok(())
     }
 
     fn clear_cookies(&self, timeout_ms: Option<f64>) -> RwResult<()> {
         let timeout = BrowserInner::command_timeout(timeout_ms);
-        self.send_storage_command("Storage.clearCookies", json!({}), timeout, None)?;
+        self.send_storage_command("Storage.clearCookies", json!({}), timeout)?;
         Ok(())
     }
 }
@@ -55952,11 +55985,7 @@ const ATTACHED_IFRAME_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 fn is_transient_attached_session_setup_error(error: &RwError) -> bool {
     matches!(
         error,
-        RwError::Timeout(_)
-            | RwError::ConnectFailed
-            | RwError::Io(_)
-            | RwError::Reqwest(_)
-            | RwError::WebSocket(_)
+        RwError::Timeout(_) | RwError::ConnectFailed | RwError::Io(_) | RwError::WebSocket(_)
     )
 }
 
@@ -67187,7 +67216,7 @@ fn locator_script(locator_json: &str, index: usize, body: &str) -> String {
 #[cfg(feature = "python")]
 #[pyclass(name = "_CookieJar")]
 struct PyCookieJar {
-    jar: Mutex<cookies::request::CookieJar>,
+    jar: Arc<Mutex<cookies::request::CookieJar>>,
     origins: Vec<Value>,
 }
 
@@ -67218,7 +67247,7 @@ impl PyCookieJar {
             }
         }
         Ok(Self {
-            jar: Mutex::new(jar),
+            jar: Arc::new(Mutex::new(jar)),
             origins,
         })
     }
@@ -67252,19 +67281,6 @@ impl PyCookieJar {
         });
     }
 
-    fn cookie_header(&self, url: &str) -> PyResult<Option<String>> {
-        cookies::request::header(self.lock().iter(), url).map_err(py_err)
-    }
-
-    fn store_cookies(&self, url: &str, headers: Vec<String>) -> PyResult<()> {
-        let cookies = cookies::request::response_cookies(url, &headers).map_err(py_err)?;
-        let mut jar = self.lock();
-        for cookie in cookies {
-            jar.insert(cookie);
-        }
-        Ok(())
-    }
-
     fn storage_state(&self, indexed_db: bool, opfs: bool) -> String {
         let cookies = Value::Array(self.lock().iter().cloned().collect());
         let origins = api_request::storage_origins(&self.origins, indexed_db, opfs);
@@ -67280,85 +67296,14 @@ fn _fold_headers(pairs: Vec<(String, String)>, response: bool) -> BTreeMap<Strin
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (server, target=None, bypass=""))]
-fn _proxy_parts(
-    server: &str,
-    target: Option<&str>,
-    bypass: &str,
-) -> PyResult<Option<api_request::ProxyParts>> {
-    api_request::proxy_parts(server, target, bypass).map_err(py_err)
-}
-
-#[cfg(feature = "python")]
-#[pyfunction]
-fn _api_redirect_url(base: &str, location: &str) -> PyResult<String> {
-    api_request::redirect_url(base, location).map_err(py_err)
+fn _proxy_parts(server: &str) -> PyResult<Option<api_request::ProxyParts>> {
+    api_request::proxy_parts(server, None, "").map_err(py_err)
 }
 
 #[cfg(feature = "python")]
 #[pyfunction]
 fn _api_same_origin(a: &str, b: &str) -> bool {
-    api_request::same_origin(a, b)
-}
-
-#[cfg(feature = "python")]
-#[pyfunction]
-fn _api_network_error(kind: &str, address: &str) -> String {
-    api_request::network_error(kind, address)
-}
-
-#[cfg(feature = "python")]
-#[pyfunction]
-fn _multipart_parts<'py>(
-    py: Python<'py>,
-    fields: Vec<api_request::multipart::Field>,
-) -> PyResult<(String, Vec<Bound<'py, PyBytes>>)> {
-    let (mime, chunks) = api_request::multipart::encode(fields).map_err(py_err)?;
-    Ok((
-        mime,
-        chunks
-            .iter()
-            .map(|s| PyBytes::new(py, s.as_bytes()))
-            .collect(),
-    ))
-}
-
-#[cfg(feature = "python")]
-#[pyfunction]
-#[pyo3(signature = (base_url, url, query, headers, body, authorization))]
-fn _prepare_api_request(
-    py: Python<'_>,
-    base_url: Option<&str>,
-    url: &str,
-    query: Option<&Bound<'_, PyAny>>,
-    headers: Vec<(String, String)>,
-    body: Option<&Bound<'_, PyAny>>,
-    authorization: Option<(Option<String>, String)>,
-) -> PyResult<Py<PyAny>> {
-    use api_request::{RequestBody, RequestQuery};
-    use pyo3::types::{PyInt, PyString};
-
-    let query = match query {
-        None => RequestQuery::None,
-        Some(q) if q.is_instance_of::<PyString>() => RequestQuery::Encoded(q.extract()?),
-        Some(q) => RequestQuery::Pairs(q.extract()?),
-    };
-    let body = match body {
-        None => RequestBody::None,
-        Some(b) if b.is_instance_of::<PyInt>() => RequestBody::ExternalBytes(b.extract()?),
-        Some(b) if b.is_instance_of::<PyString>() => RequestBody::Json(b.extract()?),
-        Some(b) if b.is_instance_of::<PyBytes>() => {
-            RequestBody::Bytes(b.extract::<&[u8]>()?.to_vec())
-        }
-        Some(b) => RequestBody::Form(b.extract()?),
-    };
-    let request = py
-        .detach(move || {
-            api_request::prepare_request(base_url, url, query, headers, body, authorization)
-        })
-        .map_err(py_err)?;
-    let bytes = request.body.as_deref().map(|data| PyBytes::new(py, data));
-    (request.url, request.headers, bytes).into_py_any(py)
+    url::Url::parse(b).is_ok_and(|url| api_request::same_origin(a, &url))
 }
 
 #[cfg(feature = "python")]
@@ -67379,11 +67324,10 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyCookieJar>()?;
     module.add_function(wrap_pyfunction!(delivery::_internal_calls, module)?)?;
     module.add_class::<har::replay::Replay>()?;
+    module.add_class::<api_request::binding::PyContext>()?;
+    module.add_class::<api_request::binding::PyResponse>()?;
     module.add_function(wrap_pyfunction!(_proxy_parts, module)?)?;
-    module.add_function(wrap_pyfunction!(_api_redirect_url, module)?)?;
     module.add_function(wrap_pyfunction!(_api_same_origin, module)?)?;
-    module.add_function(wrap_pyfunction!(_api_network_error, module)?)?;
-    module.add_function(wrap_pyfunction!(_multipart_parts, module)?)?;
     module.add_class::<PyBrowserContext>()?;
     module.add_class::<PyPage>()?;
     module.add_class::<PyCdpSession>()?;
@@ -67416,7 +67360,6 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_decode_wire_value, module)?)?;
     module.add_function(wrap_pyfunction!(_screenshot_options, module)?)?;
     module.add_function(wrap_pyfunction!(clean_evaluation_stack, module)?)?;
-    module.add_function(wrap_pyfunction!(_prepare_api_request, module)?)?;
     module.add_function(wrap_pyfunction!(launch_chromium, module)?)?;
     module.add_function(wrap_pyfunction!(launch_chromium_async, module)?)?;
     module.add_function(wrap_pyfunction!(connect_over_cdp, module)?)?;

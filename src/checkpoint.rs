@@ -416,6 +416,7 @@ async fn probe(
     let joint = groups.len() == 1
         && entries.iter().all(|(_, h, _)| {
             h.spec()["kind"] != "frame"
+                && h.spec()["any_frame"] != true
                 && h.spec().get("start").is_none()
                 && h.engine_world().is_none()
                 && !aria::has_ref(h.wire(true))
@@ -432,6 +433,7 @@ async fn probe(
         if let Some(wire) = target.filter(|_| joint) {
             let spec = selector::lowered(wire)?;
             if spec["kind"] != "frame"
+                && spec["any_frame"] != true
                 && spec.get("start").is_none()
                 && selector::engine_world(&spec).is_none()
                 && !aria::has_ref(wire)
