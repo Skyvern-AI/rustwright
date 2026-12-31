@@ -8,11 +8,60 @@ import contextvars
 import threading
 import weakref
 from collections import deque
+from contextlib import nullcontext
 
 from ._events import listener_errors
 
 _creation = threading.Lock()
 _current = threading.local()
+_locator_stack = contextvars.ContextVar("locator_stack", default=())
+
+
+class HandlerError(Exception):
+    def __init__(self, error):
+        self.error = error
+
+
+def locator_dispatch(page):
+    owner = weakref.ref(page)
+
+    async def run(callback, uid, resume):
+        import inspect
+        token = _locator_stack.set((*_locator_stack.get(), uid))
+        try:
+            result = callback()
+            if inspect.isawaitable(result):
+                await result
+        except BaseException as exc:
+            resume(HandlerError(exc))
+        else:
+            resume()
+        finally:
+            _locator_stack.reset(token)
+
+    def dispatch(uid, last, resume):
+        page = owner()
+        if page is None:
+            if resume is not None:
+                resume()
+            return
+        callbacks = page._locator_callbacks
+        callback = callbacks.pop(uid, None) if last else callbacks.get(uid)
+        if callback is None:
+            if resume is not None:
+                resume()
+            return
+        if resume is not None:
+            return run(callback, uid, resume)
+        token = _locator_stack.set((*_locator_stack.get(), uid))
+        try:
+            callback()
+        except BaseException as exc:
+            raise HandlerError(exc) from None
+        finally:
+            _locator_stack.reset(token)
+
+    return dispatch
 
 
 def hand_over():
@@ -31,9 +80,19 @@ def for_owner(owner, loop):
         delivery = vars(owner).get("_ordered_delivery")
         if delivery is None:
             delivery = owner._ordered_delivery = SyncDelivery(owner) if loop is None else AsyncDelivery(loop, owner)
+            browser_type = getattr(owner, "_browser_type", None)
+            if browser_type is not None:
+                vars(browser_type).setdefault("_deliveries", weakref.WeakSet()).add(delivery)
         if delivery.loop is not loop:
             raise RuntimeError("Connection already belongs to another event loop")
         return delivery
+
+
+def stop_readers(browser_type):
+    with _creation:
+        readers = tuple(getattr(browser_type, "_deliveries", ()))
+    for reader in readers:
+        reader.stop()
 
 
 class Delivery:
@@ -64,6 +123,8 @@ class Delivery:
             if owner is None:
                 return
             error, owner._delivery_error = owner._delivery_error, None
+            if self.port is not None:
+                self.port.check_error()
         if error is not None:
             raise error
 
@@ -83,6 +144,26 @@ class Delivery:
                     self.stop()
                     raise
 
+    def units_for(self, kind, key, data, network):
+        if network is not None:
+            context, revision, handle = network
+            source = self.lookup(kind, key) or self.lookup(kind, context)
+            if source is not None:
+                units = source.network_units(kind, key, context, revision, handle, data)
+                if self.loop is None:
+                    # A wait gives away the reader. Keep this fan-out on the original stack.
+                    def emit():
+                        try:
+                            for invoke in units:
+                                invoke()
+                        finally:
+                            units.close()
+                    yield emit
+                else:
+                    yield from units
+        elif (emitter := self.lookup(kind, key)) is not None:
+            yield from emitter.sync_units(kind, data)
+
     def lookup(self, kind, key):
         with self.condition:
             return self.objects.pop(key, None) if kind == "end" else self.objects.get(key)
@@ -97,16 +178,27 @@ class Delivery:
             owner = self.owner()
             if error is not None and owner is not None:
                 owner._delivery_error = BaseException.with_traceback(error, None)
+            emitters = tuple(self.objects.values())
             self.objects.clear()
+        # Release native waits before touching any registration lock.
         if port is not None:
             port.stop()
+        for emitter in emitters:
+            if hasattr(emitter, "disconnect"):
+                emitter.disconnect()
 
     def record(self, error):
         trace = BaseException.__traceback__.__get__(error)
         with self.condition:
             owner = self.owner()
             if not self.closed and owner is not None:
-                owner._delivery_error = BaseException.with_traceback(error, None)
+                error = BaseException.with_traceback(error, None)
+                if self.port is None:
+                    owner._delivery_error = error
+                else:
+                    if isinstance(error, (RuntimeError, ValueError)):
+                        BaseException.__setattr__(error, "_rustwright_listener_error", True)
+                    self.port.record_error(error)
         hand_over()
         try:
             import logging
@@ -122,11 +214,41 @@ class AsyncDelivery(Delivery):
         self.loop = loop
         self.handlers = set()
 
+    def listen_for_locators(self, core):
+        self.check()
+        with self.condition:
+            if self.closed:
+                raise RuntimeError("Connection has closed")
+            port = core.locator_reader()
+            if port is not None:
+                self.port = port
+                try:
+                    self.start()
+                except BaseException:
+                    self.stop()
+                    raise
+
     def start(self):
+        import asyncio
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not self.loop:
+            self.loop.call_soon_threadsafe(self.start_on_loop, context=contextvars.Context())
+        else:
+            self.start_on_loop()
+
+    def start_on_loop(self):
+        with self.condition:
+            if self.closed:
+                return
+            self.port.bind_loop()
         coro = self.read()
         try:
             self.reader = contextvars.Context().run(self.loop.create_task, coro)
-        except BaseException:
+        except BaseException as error:
+            self.stop(error)
             coro.close()
             raise
         self.reader.add_done_callback(self.finished, context=contextvars.Context())
@@ -161,22 +283,40 @@ class AsyncDelivery(Delivery):
                 del item
             del batch
 
-    async def deliver(self, kind, key, data, done):
+    async def invoke_locator(self, done):
+        result = done.invoke()
+        if result is not None:
+            await result
+
+    async def deliver(self, kind, key, data, done, network=None):
+        if kind == "locator":
+            self.schedule(self.invoke_locator(done))
+            await self.reactions()
+            return
         if done is not None:
             if done.release():
                 await self.reactions()
             return
-        emitter = self.lookup(kind, key)
-        if emitter is not None:
+        if network is None:
+            emitter = self.lookup(kind, key)
+            if emitter is None:
+                return
+            scope = emitter.emission()
+            units = emitter.units(kind, data)
+        else:
+            scope = nullcontext()
+            units = self.units_for(kind, key, data, network)
+        with scope:
             turn = False
-            with emitter.emission():
-                try:
-                    for invoke in emitter.units(kind, data):
-                        turn |= invoke()
-                except listener_errors() as exc:
-                    self.record(exc)
-                if turn:
-                    await self.reactions()
+            try:
+                for invoke in units:
+                    turn |= invoke()
+            except listener_errors() as exc:
+                self.record(exc)
+            finally:
+                units.close()
+            if turn:
+                await self.reactions()
 
     async def reactions(self):
         import asyncio
@@ -263,18 +403,17 @@ class SyncDelivery(Delivery):
             if not batch or self.closed:
                 return False
             self.ready.extend(batch)
-        kind, key, data, done = self.ready.popleft()
+        kind, key, data, done, network = self.ready.popleft()
         if done is not None:
             done.release()
-        elif (emitter := self.lookup(kind, key)) is not None:
-            self.units = emitter.sync_units(kind, data)
+        else:
+            self.units = self.units_for(kind, key, data, network)
         return True
 
     def schedule(self, result):
         import asyncio
-        hand_over()
-
         async def run():
+            asyncio.get_running_loop().call_soon(hand_over)
             await result
 
         asyncio.run(run())

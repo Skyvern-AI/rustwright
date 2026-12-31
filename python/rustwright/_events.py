@@ -26,6 +26,8 @@ class Registration:
     original: object
     context: contextvars.Context
     once: bool
+    mapper: object = None
+    fired: bool = False
 
 
 class Emitter:
@@ -39,8 +41,11 @@ class Emitter:
         self.listeners = {}
         self.emitting = 0
 
-    def add(self, event, handler, once=False):
-        self.owner.check()
+    per_event = False
+
+    def add(self, event, handler, once=False, *, mapper=None):
+        if not self.per_event:
+            self.owner.check()
         if not isinstance(event, str):
             raise TypeError("Event name must be a string")
         event = str.__str__(event)
@@ -50,19 +55,20 @@ class Emitter:
         for var, value in contextvars.copy_context().items():
             if var not in internal_context:
                 context.run(var.set, value)
-        registration = Registration(handler, context, once)
+        registration = Registration(handler, context, once, mapper)
         with self.lock:
-            first = not self.listeners
+            first = event not in self.listeners if self.per_event else not self.listeners
             self.listeners.setdefault(event, []).append(registration)
             if first:
                 try:
                     self.owner.subscribe(self)
                 except BaseException:
-                    self.listeners.clear()
+                    del self.listeners[event]
                     raise
 
     def remove(self, event, handler):
-        self.owner.check()
+        if not self.per_event:
+            self.owner.check()
         event = str.__str__(event)
         while True:
             with self.lock:
@@ -83,6 +89,8 @@ class Emitter:
         entries.remove(token)
         if not entries:
             del self.listeners[event]
+            if self.per_event and self.listeners:
+                self.interest(True)
         return True
 
     @contextmanager
@@ -111,6 +119,9 @@ class Emitter:
             for registration in snapshot:
                 if registration.once:
                     with self.lock:
+                        if registration.fired:
+                            continue
+                        registration.fired = True
                         self._remove_token(event, registration)
                 yield partial(self._invoke, registration, value)
 
