@@ -6,6 +6,7 @@ import contextvars
 import functools
 import inspect
 import json
+import os
 import re
 import threading
 import time
@@ -44,6 +45,7 @@ from .sync_api import (
     FileChooser as SyncFileChooser,
     FilePayload,
     FloatRect,
+    FormData,
     Frame as SyncFrame,
     Geolocation,
     HttpCredentials,
@@ -169,6 +171,20 @@ internal_context.add(_ASYNC_CLOSE_OWNER)
 _ASYNC_EXECUTOR_LOCK = threading.Lock()
 _ASYNC_EXECUTOR: Optional[concurrent.futures.Executor] = None
 _ASYNC_EXECUTOR_OWNS = False
+_REQUEST_EXECUTOR: Optional[concurrent.futures.ThreadPoolExecutor] = None
+
+
+def _reset_executors_after_fork() -> None:
+    global _ASYNC_EXECUTOR_LOCK, _REQUEST_EXECUTOR, _ASYNC_EXECUTOR, _ASYNC_EXECUTOR_OWNS
+    _ASYNC_EXECUTOR_LOCK = threading.Lock()
+    _REQUEST_EXECUTOR = None
+    if _ASYNC_EXECUTOR_OWNS:
+        _ASYNC_EXECUTOR = None
+        _ASYNC_EXECUTOR_OWNS = False
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_executors_after_fork)
 
 
 def configure_async_executor(
@@ -180,10 +196,9 @@ def configure_async_executor(
 ) -> None:
     """Configure the executor used by async wrappers for blocking sync calls.
 
-    By default Rustwright preserves asyncio.to_thread behavior, which uses the
-    event loop's default ThreadPoolExecutor. Passing max_workers installs a
-    Rustwright-owned executor; passing executor installs a caller-owned one.
-    Passing neither resets Rustwright to the default asyncio executor.
+    By default, blocking HTTP requests use a separate pool. Other calls use
+    the event loop's default executor. Passing max_workers or executor sends
+    both kinds of calls to the configured pool. Pass neither to reset.
     """
     if max_workers is not None and executor is not None:
         raise ValueError("configure_async_executor accepts max_workers or executor, not both")
@@ -232,9 +247,14 @@ def _copy_worker_outcome(source: asyncio.Future[Any], target: asyncio.Future[Any
         target.set_result(source.result())
 
 
-async def _run_sync_call(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+async def _run_sync_call(func: Callable[..., Any], /, *args: Any, _api_request: bool = False, **kwargs: Any) -> Any:
+    global _REQUEST_EXECUTOR
     with _ASYNC_EXECUTOR_LOCK:
         executor = _ASYNC_EXECUTOR
+        if _api_request and executor is None:
+            if _REQUEST_EXECUTOR is None:
+                _REQUEST_EXECUTOR = concurrent.futures.ThreadPoolExecutor(32, thread_name_prefix="rustwright-request")
+            executor = _REQUEST_EXECUTOR
     owner = _ASYNC_CLOSE_OWNER.get()
 
     def call() -> Any:
@@ -258,6 +278,36 @@ async def _run_sync_call(func: Callable[..., Any], /, *args: Any, **kwargs: Any)
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
     wrapped_call = functools.partial(ctx.run, call)
+    if _api_request:
+        context = getattr(func, "__self__", None)
+        method = f"APIRequestContext.{func.__name__}"
+        timeout = kwargs.get("timeout")
+        if isinstance(context, SyncRoute):
+            method = "Route.fetch"
+            page = context._page
+            if timeout is None:
+                timeout = page._default_timeout
+            context = page.context.request if page.context is not None else None
+        if isinstance(context, SyncAPIRequestContext):
+            with context._operation(method, timeout, queued=True) as progress:
+                kwargs["timeout"] = progress
+                progress.remaining()
+                future = loop.run_in_executor(executor, wrapped_call)
+                with context._active_lock:
+                    progress.wake = lambda: loop.call_soon_threadsafe(future.cancel)
+                try:
+                    return await asyncio.wait_for(future, progress.remaining())
+                except asyncio.TimeoutError:
+                    raise _method_timeout_error(method, progress.timeout) from None
+                except asyncio.CancelledError:
+                    if context._closed:
+                        raise progress.closed_error() from None
+                    raise
+                finally:
+                    with context._active_lock:
+                        progress.wake = None
+                        if future.cancel() or future.cancelled():
+                            progress.cancel()
     future = loop.run_in_executor(executor, wrapped_call)
     try:
         if future.done():
@@ -2721,8 +2771,9 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
         )
 
     async def _close_native(self, normalized_reason: Optional[str]) -> None:
+        self._sync._closed_reason = normalized_reason
+        self._sync._abort_api_requests()
         if self._sync._connected_over_cdp:
-            self._sync._closed_reason = normalized_reason
             self._sync._prepare_cdp_disconnect()
             try:
                 await _await_native(self._sync._core.close_async())
@@ -2733,7 +2784,6 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
             return
         for context in list(self._sync._contexts):
             await _wrap_async_browser_context(context)._close_for_browser_close(reason=normalized_reason)
-        self._sync._closed_reason = normalized_reason
         await _await_native(self._sync._core.close_async())
         self._sync._closed = True
         self._sync._mark_owned_cdp_sessions_closed()
@@ -2839,6 +2889,8 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
 
     async def _close_native_impl(self, *, reason: Optional[str], for_browser_close: bool) -> None:
         if not isinstance(self._sync, SyncBrowserContext) or self._sync._record_har_path:
+            if isinstance(self._sync, SyncBrowserContext) and (reason is None or isinstance(reason, str)):
+                self._sync.request._abort_requests(reason)
             close = self._sync._close_for_browser_close if for_browser_close else self._sync.close
             await _run_sync_call(close, reason=reason)
             return
@@ -2857,6 +2909,7 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
             return
         self._sync._closed_reason = normalized_reason
         try:
+            self._sync.request._abort_requests(normalized_reason)
             await _wait_for_page_creations(self._sync)
             if not self._sync._rustwright_async_close_har_written:
                 if self._sync._record_har_path:
@@ -2906,7 +2959,7 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
                 self._sync._rustwright_async_close_native_disposed = True
                 self._sync._rustwright_sync_close_native_disposed = True
             if not self._sync._rustwright_async_close_request_disposed:
-                await _run_sync_call(self._sync.request.dispose)
+                self._sync.request.dispose()
                 self._sync._rustwright_async_close_request_disposed = True
                 self._sync._rustwright_sync_close_request_disposed = True
                 _update_async_cleanup_complete(self._sync)
@@ -3234,7 +3287,6 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         )
         target = self._sync._resolve_url(target)
         self._sync._mark_context_pageload_pending()
-        self._sync._mark_request_cookie_sync_required()
         deadline = time.monotonic() + (navigation_timeout or 86_400_000) / 1000
         await _run_sync_action(self._sync, self._sync._prepare_navigation, timeout=navigation_timeout)
         download_waiter = (
@@ -3306,7 +3358,6 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         expression = _normalize_string_option(expression, method=method, name="expression")
         prepared = _PreparedEvaluateArgument(arg)
         options = _evaluation_options(self._sync, prepared, method)
-        self._sync._mark_request_cookie_sync_required()
         release = self._sync._begin_dialog_operation()
         try:
             await _run_sync_call(self._sync._maybe_start_transient_popup_adoption, expression)
@@ -4170,9 +4221,9 @@ class AsyncAPIRequest(_AsyncAPIRequestGeneratedMixin, _AsyncWrapper):
 
 
 class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrapper):
-    def __init__(self, sync_obj: Any):
-        super().__init__(sync_obj)
-        self._request_lock = asyncio.Lock()
+    async def dispose(self, *, reason: Optional[str] = None) -> None:
+        # The configured executor may be full of requests waiting for us to close them.
+        self._sync.dispose(reason=reason)
 
     async def _run_request(
         self,
@@ -4180,8 +4231,7 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         *args: Any,
         **kwargs: Any,
     ) -> AsyncAPIResponse:
-        async with self._request_lock:
-            return AsyncAPIResponse(await _run_sync_call(request_method, *args, **kwargs))
+        return AsyncAPIResponse(await _run_sync_call(request_method, *args, _api_request=True, **kwargs))
 
     async def fetch(
         self,
@@ -4191,8 +4241,8 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         method: Optional[str] = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -4224,8 +4274,8 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -4254,8 +4304,8 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -4284,8 +4334,8 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -4314,8 +4364,8 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -4344,8 +4394,8 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -4374,8 +4424,8 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -4561,6 +4611,7 @@ __all__ = [
     "FileChooser",
     "FilePayload",
     "FloatRect",
+    "FormData",
     "Frame",
     "FrameLocator",
     "Geolocation",

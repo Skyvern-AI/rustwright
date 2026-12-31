@@ -39,16 +39,13 @@ _LAZY_IMPORTS = {
     "_Future": ("concurrent.futures", "Future"),
     "http_client": ("http.client", None),
     "mimetypes": ("mimetypes", None),
-    "secrets": ("secrets", None),
     "socket": ("socket", None),
     "ssl": ("ssl", None),
     "subprocess": ("subprocess", None),
     "zipfile": ("zipfile", None),
-    "url_request": ("urllib.request", None),
     "escape": ("html", "escape"),
     "_BindingServer": ("._binding_server", "_BindingServer"),
     "_DEVICE_DESCRIPTORS": ("._devices", "DEVICE_DESCRIPTORS"),
-    "_parse_set_cookies": ("._set_cookies", "_parse_set_cookies"),
 }
 _LAZY_LOADED: dict[str, Any] = {}
 
@@ -93,7 +90,6 @@ _SYNC_CLOSE_CLOSED = "closed"
 _HISTORY_EVENT_DRAIN_TIMEOUT_SECONDS = 0.02
 _NAVIGATION_RESPONSE_RETENTION_COUNT = 20
 _NAVIGATION_RESPONSE_RETENTION_BYTES = 8 * 1024 * 1024
-_MULTIPART_BOUNDARY_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789AB"
 _PICK_LOCATOR_INSTALL_SCRIPT = r"""(key) => {
   __ANCESTORS__
   const existing = window[key];
@@ -261,6 +257,19 @@ class FilePayload(TypedDict):
     name: str
     mimeType: str
     buffer: bytes
+
+
+class FormData:
+    def __init__(self) -> None:
+        self._fields: list[tuple[str, Any]] = []
+
+    def append(self, name: str, value: Union[str, float, bool, Path, FilePayload]) -> "FormData":
+        self._fields.append((name, value))
+        return self
+
+    def set(self, name: str, value: Union[str, float, bool, Path, FilePayload]) -> "FormData":
+        self._fields = [pair for pair in self._fields if pair[0] != name]
+        return self.append(name, value)
 
 
 class FloatRect(TypedDict):
@@ -1415,39 +1424,16 @@ def _clean_options(options: Dict[str, Any]) -> Dict[str, Any]:
     return {key: value for key, value in options.items() if value is not None}
 
 
-def _normalize_proxy_server(value: str, *, method: str) -> str:
-    try:
-        parsed = url_parse.urlsplit(value)
-        if not parsed.scheme or not parsed.netloc:
-            parsed = url_parse.urlsplit(f"http://{value}")
-    except Exception as exc:
-        raise Error(f"{method}: Invalid URL") from exc
-    if not parsed.scheme or not parsed.netloc:
-        raise Error(f"{method}: Invalid URL")
-    if parsed.scheme == "socks4":
-        protocol = "socks4"
-    elif parsed.scheme == "socks5":
-        protocol = "socks5"
-    else:
-        protocol = parsed.scheme.rstrip(":")
-    return f"{protocol}://{parsed.netloc}"
-
-
 def _normalize_proxy_option(proxy: Any, *, method: str) -> Optional[dict[str, str]]:
-    if proxy is None:
-        return None
-    if isinstance(proxy, (str, bool, int, float)) or not isinstance(proxy, (dict, list)):
-        raise Error(f"{method}: proxy: expected object, got {_playwright_type_name(proxy)}")
     if isinstance(proxy, list):
         raise Error(f"{method}: proxy.server: expected string, got undefined")
-    server = proxy.get("server")
-    if not isinstance(server, str):
-        raise Error(f"{method}: proxy.server: expected string, got {_playwright_type_name(server)}")
-    normalized = {"server": _normalize_proxy_server(server, method=method)}
-    for key in ("bypass", "username", "password"):
-        value = proxy.get(key)
-        if value is not None:
-            normalized[key] = _normalize_string_option(value, method=method, name=f"proxy.{key}")
+    normalized = _normalize_api_proxy_option(proxy, method=method)
+    if normalized is None:
+        return None
+    scheme, host, port, user, password = _call_with_method_prefix(method, _rustwright._proxy_parts, normalized["server"])
+    normalized["server"] = f"{scheme}://{host}" + (f":{port}" if port is not None else "")
+    if user is not None and "username" not in normalized:
+        normalized.update(username=user, password=password or "")
     if normalized["server"].startswith("socks4://") and (
         "username" in normalized or "password" in normalized
     ):
@@ -1515,54 +1501,28 @@ def _normalize_api_proxy_option(proxy: Any, *, method: str) -> Optional[dict[str
         return None
     if not isinstance(proxy, dict):
         raise Error(f"{method}: proxy: expected object, got {_playwright_type_name(proxy)}")
-    normalized = {
-        "server": _normalize_string_option(proxy.get("server"), method=method, name="proxy.server"),
+    return {
+        key: _normalize_string_option(proxy.get(key), method=method, name=f"proxy.{key}")
+        for key in ("server", "bypass", "username", "password")
+        if key == "server" or proxy.get(key) is not None
     }
-    for key in ("bypass", "username", "password"):
-        if proxy.get(key) is not None:
-            normalized[key] = _normalize_string_option(
-                proxy.get(key),
-                method=method,
-                name=f"proxy.{key}",
-            )
-    return normalized
 
 
-def _proxy_bypasses_url(proxy: dict[str, str], target_url: str) -> bool:
-    bypass = proxy.get("bypass")
-    if not bypass:
+def _browser_proxy_bypasses(proxy: dict[str, str], parsed: url_parse.ParseResult) -> bool:
+    # Browser navigation also accepts Chromium's special bypass tokens.
+    host = parsed.hostname
+    if not host or not proxy.get("bypass"):
         return False
-    parsed = url_parse.urlparse(target_url)
-    host = (parsed.hostname or "").lower()
-    if not host:
-        return False
-    port = parsed.port
-    # urlparse drops the brackets around an IPv6 address.
     address = f"[{host}]" if ":" in host else host
-    host_port = f"{address}:{port}" if port is not None else address
-    for raw_entry in re.split(r"[,;\s]+", bypass):
-        entry = raw_entry.strip().lower()
+    for entry in re.split(r"[,;\s]+", proxy["bypass"].lower()):
         if not entry or entry == "<-loopback>":
             continue
-        if entry == "*":
+        if entry == "*" or (entry == "<local>" and "." not in host and ":" not in host):
             return True
-        if entry == "<local>":
-            if "." not in host and ":" not in host:
-                return True
-            continue
-        if ":" in entry and entry in (address, host_port):
+        if entry in (address, f"{address}:{parsed.port}"):
             return True
-        if entry.startswith("*."):
-            suffix = entry[2:]
-            if host == suffix or host.endswith(f".{suffix}"):
-                return True
-            continue
-        if entry.startswith("."):
-            suffix = entry[1:]
-            if host == suffix or host.endswith(f".{suffix}"):
-                return True
-            continue
-        if host == entry or host.endswith(f".{entry}"):
+        suffix = entry[2:] if entry.startswith("*.") else entry.removeprefix(".")
+        if host == suffix or host.endswith(f".{suffix}"):
             return True
     return False
 
@@ -4407,75 +4367,43 @@ def _normalize_client_certificates_options(
     options[certificates_key] = normalized
 
 
-def _normalize_add_cookie_payload(
-    cookie: Any,
-    *,
-    index: int,
-    method: str,
-    item_label: str = "cookies",
-) -> dict[str, Any]:
-    if not isinstance(cookie, dict):
-        raise Error(f"{method}: {item_label}[{index}]: expected object, got {_playwright_type_name(cookie)}")
-
-    normalized: dict[str, Any] = {}
-    for field in ("name", "value"):
-        normalized[field] = _normalize_string_option(
-            cookie.get(field),
-            method=method,
-            name=f"{item_label}[{index}].{field}",
-        )
-
-    for field in ("url", "domain", "path", "partitionKey"):
-        if field in cookie and cookie[field] is not None:
-            normalized[field] = _normalize_string_option(
-                cookie[field],
-                method=method,
-                name=f"{item_label}[{index}].{field}",
-            )
-
-    if "expires" in cookie and cookie["expires"] is not None:
-        normalized["expires"] = _normalize_float_option(
-            cookie["expires"],
-            method=method,
-            name=f"{item_label}[{index}].expires",
-        )
-    for field in ("httpOnly", "secure", "_crHasCrossSiteAncestor"):
-        if field in cookie and cookie[field] is not None:
-            normalized[field] = _normalize_boolean_option(
-                cookie[field],
-                method=method,
-                name=f"{item_label}[{index}].{field}",
-            )
-    if "sameSite" in cookie and cookie["sameSite"] is not None:
-        normalized["sameSite"] = _normalize_choice_option(
-            cookie["sameSite"],
-            method=method,
-            name=f"{item_label}[{index}].sameSite",
-            allowed={"Strict", "Lax", "None"},
-            choices="Strict|Lax|None",
-        )
-
-    has_url = "url" in normalized
-    has_domain = "domain" in normalized
-    has_path = "path" in normalized
-    if has_url and has_domain:
-        raise Error(f"{method}: Cookie should have either url or domain")
-    if not has_url and not (has_domain and has_path):
-        raise Error(f"{method}: Cookie should have a url or a domain/path pair")
-
-    return normalized
+def _normalize_add_cookies_payload(cookies: Any, *, method: str, label: str = "cookies") -> list[dict[str, Any]]:
+    if not isinstance(cookies, (list, tuple)):
+        raise Error(f"{method}: {label}: expected array, got {_playwright_type_name(cookies)}")
+    result = []
+    for index, cookie in enumerate(cookies):
+        prefix = f"{label}[{index}]"
+        if not isinstance(cookie, dict):
+            raise Error(f"{method}: {prefix}: expected object, got {_playwright_type_name(cookie)}")
+        item = {k: v for k, v in cookie.items() if v is not None and k in (
+            "name", "value", "domain", "path", "url", "partitionKey", "expires", "httpOnly",
+            "secure", "_crHasCrossSiteAncestor", "sameSite",
+        )}
+        if label == "storageState.cookies":
+            # Older state files used Chromium's partition key object.
+            key = item.get("partitionKey")
+            if isinstance(key, dict) and "topLevelSite" in key:
+                item["partitionKey"] = key["topLevelSite"]
+                if "hasCrossSiteAncestor" in key:
+                    item["_crHasCrossSiteAncestor"] = key["hasCrossSiteAncestor"]
+            if method == "APIRequest.new_context":
+                item.pop("url", None)
+            else:
+                # Report missing fields against the original browser call before creating a context.
+                for field in ("name", "value"):
+                    _normalize_string_option(item.get(field), method=method, name=f"{prefix}.{field}")
+        if "expires" in item:
+            item["expires"] = _normalize_float_option(item["expires"], method=method, name=f"{prefix}.expires")
+        result.append(item)
+    return result
 
 
-def _normalize_add_cookies_payload(cookies: Any, *, method: str) -> list[dict[str, Any]]:
-    if isinstance(cookies, (str, bytes, bytearray)) or not isinstance(cookies, (list, tuple)):
-        raise Error(f"{method}: cookies: expected array, got {_playwright_type_name(cookies)}")
-    return [_normalize_add_cookie_payload(cookie, index=index, method=method) for index, cookie in enumerate(cookies)]
-
-
-def _read_storage_state_path(storage_state: Any) -> Any:
-    path = os.fspath(storage_state)
-    with open(path, "rb") as handle:
-        return json.loads(handle.read().decode("utf-8"))
+def _write_storage_state(state: dict[str, Any], path: Optional[Union[str, Path]]) -> dict[str, Any]:
+    if path:
+        _ensure_parent_directory(path)
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(state, handle, indent=2, ensure_ascii=False)
+    return state
 
 
 def _normalize_storage_state_payload(
@@ -4489,7 +4417,13 @@ def _normalize_storage_state_payload(
     if not isinstance(storage_state, dict) and read_path:
         should_read_path = bool(storage_state) or not read_path_only_when_truthy
         if should_read_path:
-            storage_state = _read_storage_state_path(storage_state)
+            path = os.fspath(storage_state)
+            try:
+                with open(path, "rb") as handle:
+                    errors = "strict" if method == "APIRequest.new_context" else "replace"
+                    storage_state = json.loads(handle.read().decode("utf-8", errors=errors))
+            except (OSError, ValueError) as exc:
+                raise Error(f"{method}: Error reading storage state from {path}:\n{exc}") from exc
         elif allow_empty_sequence and isinstance(storage_state, (list, tuple)):
             return {}
     if not isinstance(storage_state, dict):
@@ -4497,23 +4431,9 @@ def _normalize_storage_state_payload(
 
     normalized = dict(storage_state)
     if "cookies" in normalized and normalized["cookies"] is not None:
-        cookies = normalized["cookies"]
-        if isinstance(cookies, (str, bytes, bytearray)) or not isinstance(cookies, (list, tuple)):
-            raise Error(f"{method}: storageState.cookies: expected array, got {_playwright_type_name(cookies)}")
-        normalized_cookies = []
-        for index, cookie in enumerate(cookies):
-            # Older Rustwright state files stored Chromium's partition key object.
-            key = cookie.get("partitionKey") if isinstance(cookie, dict) else None
-            if isinstance(key, dict) and "topLevelSite" in key:
-                cookie = {
-                    **cookie,
-                    "partitionKey": key["topLevelSite"],
-                    "_crHasCrossSiteAncestor": key.get("hasCrossSiteAncestor"),
-                }
-            normalized_cookies.append(
-                _normalize_add_cookie_payload(cookie, index=index, method=method, item_label="storageState.cookies")
-            )
-        normalized["cookies"] = normalized_cookies
+        normalized["cookies"] = _normalize_add_cookies_payload(
+            normalized["cookies"], method=method, label="storageState.cookies",
+        )
 
     if "origins" in normalized and normalized["origins"] is not None:
         origins = normalized["origins"]
@@ -5065,7 +4985,6 @@ class Request(_EventEmitter):
     _headers_access_error: Optional[str] = field(default=None, init=False, repr=False)
     _headers_array_access_error: Optional[str] = field(default=None, init=False, repr=False)
     _post_data_buffer_cache: Optional[bytes] = field(default=None, init=False, repr=False)
-    _initial_post_data_buffer_cache: Optional[bytes] = field(default=None, init=False, repr=False)
 
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
@@ -5106,9 +5025,7 @@ class Request(_EventEmitter):
         object.__setattr__(self, "_frame_id", frame_id)
         object.__setattr__(self, "_failure_text", failure_text)
         raw_post_data = object.__getattribute__(self, "post_data")
-        initial_post_data = _coerce_post_data_value_to_bytes(raw_post_data)
-        object.__setattr__(self, "_post_data_buffer_cache", initial_post_data)
-        object.__setattr__(self, "_initial_post_data_buffer_cache", initial_post_data)
+        self._post_data_buffer_cache = _coerce_post_data_value_to_bytes(raw_post_data)
         if self._handle is None and not self._headers_array_cache:
             self._headers_array_cache = _headers_array(_string_headers(self.headers))
             self.headers = _headers_map_from_array(self._headers_array_cache, response=False)
@@ -5150,17 +5067,6 @@ class Request(_EventEmitter):
             normalized[name.lower()] = value
         self.headers = normalized
 
-    def _set_fallback_post_data(self, post_data: bytes) -> None:
-        self._route_overrides = True
-        if post_data:
-            object.__setattr__(self, "_post_data_buffer_cache", bytes(post_data))
-            return
-        object.__setattr__(
-            self,
-            "_post_data_buffer_cache",
-            object.__getattribute__(self, "_initial_post_data_buffer_cache"),
-        )
-
     def all_headers(self) -> dict[str, str]:
         if self._field_handle(raw=True) is not None:
             return _network_wait(self, "request")["all_headers"]
@@ -5191,7 +5097,7 @@ class Request(_EventEmitter):
 
     @property
     def post_data_json(self) -> Any:
-        if self.post_data is None:
+        if not self.post_data:
             return None
         content_type = ((self.headers or {}).get("content-type") or "").lower()
         if "application/x-www-form-urlencoded" in content_type:
@@ -5463,16 +5369,20 @@ for _network_cls, _network_metadata_fields in (
 del _network_cls, _network_metadata_fields, _network_metadata_field
 
 
+def _api_error(method: str, message: str, *, closed: bool = False) -> Error:
+    error = TargetClosedError if closed else Error
+    return error(message if message.startswith(f"{method}:") else f"{method}: {message}")
+
+
 @dataclass
 class APIResponse(_EventEmitter):
     url: str
     status: int
     status_text: str = ""
     headers: Optional[dict[str, str]] = None
-    _body: bytes = b""
+    _body: Optional[bytes] = b""
     _headers_array_raw: Optional[list[dict[str, str]]] = field(default=None, repr=False)
     _headers_array_cache: list[dict[str, str]] = field(default_factory=list, repr=False)
-    _disposed: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         original_headers = _string_headers(self.headers)
@@ -5495,23 +5405,26 @@ class APIResponse(_EventEmitter):
     def headers_array(self) -> list[dict[str, str]]:
         return list(self._headers_array_cache)
 
-    def _ensure_not_disposed(self) -> None:
-        if self._disposed:
-            raise Error("Response has been disposed")
+    def _read_body(self, method: str) -> bytes:
+        body = self._body
+        if body is None:
+            raise _api_error(f"APIResponse.{method}", "Response has been disposed")
+        return body
 
     def body(self) -> bytes:
-        self._ensure_not_disposed()
-        return self._body
+        return self._read_body("body")
+
+    def _text(self, method: str) -> str:
+        return self._read_body(method).decode("utf-8", errors="replace")
 
     def text(self) -> str:
-        return self.body().decode("utf-8")
+        return self._text("text")
 
     def json(self) -> Any:
-        return json.loads(self.text())
+        return json.loads(self._text("json"))
 
     def dispose(self) -> None:
-        self._disposed = True
-        self._body = b""
+        self._body = None
 
 
 for _cls, _properties in (
@@ -5551,6 +5464,118 @@ for _cls, _properties in (
 del _cls, _properties, _property_name, _default
 
 
+class _RequestProgress:
+    def __init__(self, context: "APIRequestContext", method: str, timeout: float):
+        self.context = context
+        self.method = method
+        self.timeout = timeout
+        self.deadline = time.monotonic() + timeout / 1000 if timeout else None
+        self.stopped = threading.Event()
+        self.token = _rustwright._RustCancelToken() if context._browser_context is not None else None
+        self.sock = self.wake = self.resolving = None
+        self.address = ""
+
+    def closed_error(self) -> Error:
+        return _api_error(self.method, self.context._closed_reason or "Request context disposed.", closed=True)
+
+    def remaining(self) -> Optional[float]:
+        if self.context._closed:
+            raise self.closed_error()
+        seconds = self.deadline - time.monotonic() if self.deadline is not None else None
+        if seconds is not None and seconds <= 0:
+            raise _method_timeout_error(self.method, self.timeout)
+        if self.stopped.is_set():
+            raise self.closed_error()
+        return seconds
+
+    def expire(self) -> None:
+        with self.context._active_lock:
+            if self in self.context._active:
+                self.cancel()
+
+    def cancel(self) -> None:
+        self.stopped.set()
+        if self.token is not None:
+            self.token.cancel()
+        if self.resolving is not None:
+            self.resolving.set()
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(_api.socket.SHUT_RDWR)
+            except OSError:
+                pass
+        if self.wake:
+            try:
+                self.wake()
+            except RuntimeError:
+                pass  # The owning event loop has already closed.
+
+    def _addresses(self, address):
+        socket = _api.socket
+        host, port = address
+        for family in (socket.AF_INET, socket.AF_INET6):
+            try:
+                socket.inet_pton(family, host)
+            except OSError:
+                continue
+            return [(family, socket.SOCK_STREAM, 0, "", address)]
+
+        # The system resolver cannot be interrupted. Only the lookup can outlive the request.
+        done = self.resolving = threading.Event()
+        result = _api._Future()
+
+        def lookup():
+            try:
+                result.set_result(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+            except BaseException as exc:
+                result.set_exception(exc)
+            finally:
+                done.set()
+
+        threading.Thread(target=lookup, daemon=True, name="rustwright-resolve").start()
+        done.wait(self.remaining())
+        self.remaining()
+        return result.result()
+
+    def connect(self, address, _timeout, _source_address):
+        import errno
+        import select
+
+        socket = _api.socket
+        last_error = None
+        for family, kind, proto, _, peer in self._addresses(address):
+            self.address = f"{peer[0]}:{peer[1]}"
+            try:
+                with self.context._active_lock:
+                    self.remaining()
+                    self.sock = sock = socket.socket(family, kind, proto)
+                    sock.setblocking(False)
+                    error = sock.connect_ex(peer)
+                if error in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EINTR):
+                    while True:
+                        remaining = self.remaining()
+                        _, ready, failed = select.select([], [sock], [sock], min(remaining or 0.05, 0.05))
+                        if ready or failed:
+                            error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                            break
+                if error:
+                    raise OSError(error, os.strerror(error))
+                sock.settimeout(self.remaining())
+                # Keep a shutdown handle even if TLS takes ownership of the descriptor.
+                return sock.dup()
+            except OSError as exc:
+                last_error = exc
+                with self.context._active_lock:
+                    self.close_socket()
+                self.remaining()
+        raise last_error or OSError("No address found")
+
+    def close_socket(self) -> None:
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+
 class APIRequestContext(_EventEmitter):
     def __init__(
         self,
@@ -5578,19 +5603,24 @@ class APIRequestContext(_EventEmitter):
         self._fail_on_status_code = bool(fail_on_status_code)
         self._max_redirects = max_redirects
         self._client_certificates = list(client_certificates or [])
-        self._cookies: list[dict[str, Any]] = []
-        self._cookie_lock = threading.Lock()
         self._browser_context = browser_context
         self._closed = False
         self._closed_reason: Optional[str] = None
-        self._default_opener: Any = None
-        if storage_state is not None:
-            self._load_storage_state(storage_state)
+        self._active: set[_RequestProgress] = set()
+        self._responses: weakref.WeakValueDictionary[int, APIResponse] = weakref.WeakValueDictionary()
+        self._active_lock = threading.Lock()
+        if browser_context is None:
+            method = "APIRequest.new_context"
+            state = None
+            if storage_state is not None:
+                state = json.dumps(_normalize_storage_state_payload(
+                    storage_state, method=method, read_path_only_when_truthy=True, allow_empty_sequence=True,
+                ))
+            self._jar = _call_with_method_prefix(method, _rustwright._CookieJar, state)
 
     def _client_certificate_for_url(self, url: str) -> Optional[dict[str, Any]]:
-        origin = _http_origin(url)
         for certificate in self._client_certificates:
-            if _http_origin(certificate["origin"]) == origin:
+            if _rustwright._api_same_origin(certificate["origin"], url):
                 return certificate
         return None
 
@@ -5654,129 +5684,145 @@ class APIRequestContext(_EventEmitter):
                 except OSError:
                     pass
 
-    def _resolve_url(self, url: str, params: Any = None) -> str:
-        resolved = url
-        if self._base_url and not url_parse.urlparse(url).scheme:
-            resolved = url_parse.urljoin(self._base_url, url)
-        return _append_query_params(resolved, params)
+    def _check_open(self, method: str) -> None:
+        if self._closed:
+            raise _api_error(method, _TARGET_CLOSED_MESSAGE, closed=True)
 
-    def _add_request_cookies(self, request: Any) -> None:
-        if request.has_header("Cookie"):
+    @_contextmanager
+    def _operation(self, method: str, timeout: Any, *, queued: bool = False) -> collections.abc.Iterator[_RequestProgress]:
+        # Async calls register before submission, including time spent waiting for a worker.
+        if isinstance(timeout, _RequestProgress):
+            yield timeout
             return
-        context = self._browser_context
-        if context is not None and not context._can_skip_request_cookie_sync():
-            available, header = _context_cookie_header_for_url(context, request.full_url)
-            if available:
-                if header:
-                    request.add_unredirected_header("Cookie", header)
-                return
-        if self._cookies:
-            with self._cookie_lock:
-                header = _cookie_header(c for c in self._cookies if _cookie_matches_url(c, request.full_url))
-            if header:
-                request.add_unredirected_header("Cookie", header)
-
-    def _store_response_cookies(self, url: str, headers: list[str]) -> None:
-        cookies = _api._parse_set_cookies(url, headers)
-        if not cookies:
-            return
-        context = self._browser_context
-        if context is None or context.is_closed():
-            with self._cookie_lock:
-                self._cookies = _merge_cookies(self._cookies, cookies)
-            return
+        if timeout is None:
+            timeout = self._timeout
+        if timeout is None:
+            timeout = getattr(self._browser_context, "_default_timeout", 30_000)
+        progress = _RequestProgress(self, method, _validate_timeout_value(timeout, method=method))
+        with self._active_lock:
+            if self._closed and self._closed_reason:
+                raise Error(self._closed_reason)
+            self._check_open(method)
+            self._active.add(progress)
+        timer = None
         try:
-            context.add_cookies(cookies)
-        except Error:
-            for cookie in cookies:
-                try:
-                    context.add_cookies([cookie])
-                except Error:
-                    pass
+            # Async requests already have a deadline on the event loop.
+            if not queued and progress.deadline is not None:
+                timer = threading.Timer(progress.remaining(), progress.expire)
+                timer.daemon = True
+                timer.start()
+            yield progress
+        except Exception:
+            progress.remaining()
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+            with self._active_lock:
+                self._active.discard(progress)
+
+    def _request_cookies(self, progress: _RequestProgress, url: str, *headers: list[str]) -> Optional[str]:
+        if self._browser_context is None:
+            with self._active_lock:
+                progress.remaining()
+                command = self._jar.store_cookies if headers else self._jar.cookie_header
+                return _call(command, url, *headers)
+        core = self._browser_context._cookie_context()
+        command = core.store_cookies if headers else core.cookie_header
+        try:
+            return _call(command, url, *headers, (progress.remaining() or 0) * 1000, progress.token)
+        except TimeoutError:
+            raise _method_timeout_error(progress.method, progress.timeout) from None
+        finally:
+            progress.remaining()
 
     @_contextmanager
     def _send_one(
-        self,
-        api_method: str,
-        request: Any,
-        remaining_time: Callable[[], Optional[float]],
-        ignore_https_errors: bool,
+        self, progress: _RequestProgress, method: str, url: str, headers: dict[str, str],
+        body: Optional[bytes], ignore_https_errors: bool,
     ) -> collections.abc.Iterator[Any]:
         hand_over()
-        url = request.full_url
         parsed = url_parse.urlsplit(url)
-        if (
-            parsed.scheme == "http"
-            and request.get_method() == "GET"
-            and request.data is None
-            and not self._http_credentials
-            and not self._proxy
-        ):
-            port = parsed.port if parsed.port is not None else 80
-            connection = _api.http_client.HTTPConnection(parsed.hostname, port, timeout=remaining_time())
-            try:
-                path = url_parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
-                connection.request("GET", path, headers=dict(request.header_items()))
-                with connection.getresponse() as response:
-                    yield response
-            finally:
-                connection.close()
-            return
+        target = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
+        tls = parsed.scheme == "https"
+        target_port = parsed.port if parsed.port is not None else (443 if tls else 80)
+        host, port = parsed.hostname, target_port
+        if "authorization" not in headers and parsed.username is not None:
+            headers["authorization"] = _basic_auth_header(
+                url_parse.unquote(parsed.username), url_parse.unquote(parsed.password or ""),
+            )
+        proxy = self._proxy and _call_with_method_prefix(
+            progress.method, _rustwright._proxy_parts, self._proxy["server"], url, self._proxy.get("bypass", ""),
+        )
+        proxy_tls = False
+        if proxy:
+            scheme, proxy_host, proxy_port, username, password = proxy
+            if scheme not in ("http", "https"):
+                raise Error(f"{progress.method}: {scheme.upper()} proxies are not supported for API requests")
+            proxy_tls = scheme == "https"
+            if proxy_tls and tls:
+                raise Error(f"{progress.method}: HTTPS requests through an HTTPS proxy are not supported")
+            host = proxy_host.strip("[]")
+            port = proxy_port if proxy_port is not None else (443 if proxy_tls else 80)
+        if tls or proxy:
+            headers.setdefault("host", parsed.netloc.rsplit("@", 1)[-1])
 
-        url_request = _api.url_request
-        if self._proxy and not _proxy_bypasses_url(self._proxy, url):
-            # An explicit proxy uses the context's bypass list, even on loopback.
-            proxy = url_parse.urlsplit(_normalize_proxy_server(self._proxy["server"], method=api_method))
-            if not request.has_header("Host"):
-                request.add_unredirected_header("Host", request.host)
-            if proxy.username is not None:
-                username = url_parse.unquote(proxy.username)
-                password = url_parse.unquote(proxy.password or "")
-            else:
-                username, password = self._proxy.get("username"), self._proxy.get("password", "")
-            if username is not None:
-                request.add_unredirected_header("Proxy-Authorization", _basic_auth_header(username, password))
-            request.set_proxy(proxy.netloc.rsplit("@", 1)[-1], proxy.scheme)
-
-        certificate = self._client_certificate_for_url(url) if parsed.scheme == "https" else None
-        custom_tls = parsed.scheme == "https" and (ignore_https_errors or certificate is not None)
-        opener = self._default_opener
-        if opener is None or custom_tls:
-            class _NoRedirectHandler(url_request.HTTPErrorProcessor):
-                # Pass every HTTP status to the request loop.
-                def http_response(self, request: Any, response: Any) -> Any:
-                    return response
-
-                https_response = http_response
-
-            handlers = [_NoRedirectHandler()]
-            if self._proxy:
-                handlers.append(url_request.ProxyHandler({}))
-            if custom_tls:
-                ssl = _api.ssl
-                context = ssl._create_unverified_context() if ignore_https_errors else ssl.create_default_context()
+        client = _api.http_client
+        connection = client.HTTPConnection(host, port, timeout=progress.remaining())
+        connection._create_connection = progress.connect
+        try:
+            if tls or proxy_tls:
+                context = _api.ssl._create_unverified_context() if ignore_https_errors else _api.ssl.create_default_context()
+                context.set_alpn_protocols(["http/1.1"])
+                certificate = self._client_certificate_for_url(url) if tls else None
                 if certificate is not None:
                     try:
                         self._load_client_certificate(context, certificate)
                     except Exception as exc:
-                        raise Error(f"{api_method}: {exc}") from exc
-                handlers.append(url_request.HTTPSHandler(context=context))
-            opener = url_request.build_opener(*handlers)
-            if not custom_tls:
-                self._default_opener = opener
-        with opener.open(request, timeout=remaining_time()) as response:
-            yield response
+                        raise Error(f"{progress.method}: {exc}") from exc
+            connection.connect()
+            if proxy_tls:
+                connection.sock = context.wrap_socket(connection.sock, server_hostname=host)
+            if proxy:
+                authority = f"[{parsed.hostname}]:{target_port}" if ":" in parsed.hostname else f"{parsed.hostname}:{target_port}"
+                connect = f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n"
+                if "username" in self._proxy:
+                    username, password = self._proxy["username"], self._proxy.get("password", "")
+                if username is not None:
+                    connect += f"Proxy-Authorization: {_basic_auth_header(username, password or '')}\r\n"
+                connection.send((connect + "\r\n").encode("ascii"))
+                with _api_response(connection.sock, "CONNECT", tunnel=True) as reply:
+                    if reply.status != 200:
+                        yield reply, True
+                        return
+            if tls:
+                connection.sock = context.wrap_socket(connection.sock, server_hostname=parsed.hostname)
+            connection.sock.settimeout(progress.remaining())
+            connection.request(method, target, body, headers)
+            connection.sock.settimeout(progress.remaining())
+            with _api_response(connection.sock, method) as response:
+                yield response, False
+        finally:
+            connection.close()
+            with self._active_lock:
+                progress.close_socket()
+
+    @functools.cached_property
+    def _browser_user_agent(self) -> Optional[str]:
+        if self._browser_context is None:
+            return None
+        return self._browser_context._send_default_context_browser_command("Browser.getVersion").get("userAgent")
 
     def _request(
         self,
         method: str,
         url: str,
         *,
-        api_name: Optional[str] = None,
+        api_name: str,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         params: Any = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
@@ -5784,18 +5830,30 @@ class APIRequestContext(_EventEmitter):
         max_redirects: Optional[int] = None,
         max_retries: Optional[int] = None,
     ) -> APIResponse:
-        api_method = f"APIRequestContext.{api_name or (method.lower() if isinstance(method, str) else 'fetch')}"
+        api_method = api_name if api_name == "Route.fetch" else f"APIRequestContext.{api_name}"
         if self._closed:
+            if isinstance(timeout, _RequestProgress):
+                timeout.remaining()
             if self._closed_reason:
                 raise Error(self._closed_reason)
-            raise TargetClosedError(f"{api_method}: {_TARGET_CLOSED_MESSAGE}")
+            self._check_open(api_method)
         if not isinstance(method, str):
             raise Error(f"{api_method}: method: expected string, got {_playwright_type_name(method)}")
         if not isinstance(url, str):
-            raise AssertionError("First argument must be either URL string or Request")
-        method = method.upper()
-        if headers is not None:
-            headers = _normalize_set_extra_http_headers(headers, method=api_method)
+            raise Error(f"{api_method}: First argument must be either URL string or Request")
+        if sum(value is not None for value in (data, form, multipart)) > 1:
+            raise Error(f"{api_method}: Only one of 'data', 'form' or 'multipart' can be specified")
+        if max_redirects is None:
+            max_redirects = 20 if self._max_redirects is None else max(0, self._max_redirects)
+        else:
+            max_redirects = _normalize_integer_option(max_redirects, method=api_method, name="max_redirects")
+            if max_redirects < 0:
+                raise Error(f"{api_method}: 'max_redirects' must be greater than or equal to '0'")
+        retries = 0 if max_retries is None else _normalize_integer_option(
+            max_retries, method=api_method, name="max_retries"
+        )
+        if retries < 0:
+            raise Error(f"{api_method}: 'max_retries' must be greater than or equal to '0'")
         if fail_on_status_code is None:
             fail_on_status_code = self._fail_on_status_code
         else:
@@ -5812,121 +5870,80 @@ class APIRequestContext(_EventEmitter):
                 method=api_method,
                 name="ignore_https_errors",
             )
-        request_headers = _api_request_headers(api_method, self._extra_http_headers, headers)
-        if self._user_agent:
-            request_headers.setdefault("user-agent", self._user_agent)
-        target_url = self._resolve_url(url, params)
-        body: bytes | None = None
-        if sum(bool(value) for value in (data, form, multipart)) > 1:
-            raise AssertionError("Only one of 'data', 'form' or 'multipart' can be specified")
-        if data is not None:
-            body = _encode_request_data(data, request_headers, name="data")
-        elif form:
-            form.items()
-            body = url_parse.urlencode(form).encode("utf-8")
-            request_headers.setdefault("content-type", "application/x-www-form-urlencoded")
-        elif multipart:
-            boundary, body = _encode_multipart(multipart)
-            request_headers.setdefault("content-type", f"multipart/form-data; boundary={boundary}")
-        return self._send(
-            api_method, method, target_url, request_headers, body or None,
-            timeout=timeout,
-            max_redirects=max_redirects,
-            max_retries=max_retries,
-            ignore_https_errors=ignore_https_errors,
-            fail_on_status_code=fail_on_status_code,
+        credentials = self._http_credentials
+        auth_header = _basic_auth_header(credentials["username"], credentials["password"]) if credentials else None
+        authorization = (credentials.get("origin"), auth_header) if credentials.get("send") == "always" else None
+        target_url, request_headers, body = _prepare_api_request(
+            api_method, self._base_url, url, headers, data, params=params, form=form, multipart=multipart,
+            extra_headers=self._extra_http_headers, authorization=authorization,
         )
+        if "user-agent" not in request_headers:
+            user_agent = self._user_agent
+            if not user_agent and api_method == "Route.fetch":
+                user_agent = self._browser_user_agent
+            if user_agent:
+                request_headers["user-agent"] = user_agent
+        with self._operation(api_method, timeout) as progress:
+            response = self._send(
+                progress, method.upper(), target_url, request_headers, body,
+                max_redirects, retries, auth_header, ignore_https_errors, fail_on_status_code,
+            )
+            with self._active_lock:
+                progress.remaining()
+                self._responses[id(response)] = response
+            return response
 
     def _send(
-        self,
-        api_method: str,
-        method: str,
-        url: str,
-        headers: dict[str, str],
-        body: Optional[bytes],
-        *,
-        timeout: Optional[float],
-        max_redirects: Optional[int],
-        max_retries: Optional[int],
-        ignore_https_errors: bool,
-        fail_on_status_code: bool = False,
+        self, progress: _RequestProgress, method: str, url: str, headers: dict[str, str], body: Optional[bytes],
+        max_redirects: int, retries: int, auth_header: Optional[str], ignore_https_errors: bool, fail_on_status_code: bool,
     ) -> APIResponse:
-        assertion_prefix = "Route.fetch: " if api_method == "Route.fetch" else ""
-        if max_redirects is None:
-            max_redirects = 20 if self._max_redirects is None else max(0, self._max_redirects)
-        else:
-            max_redirects = _normalize_integer_option(max_redirects, method=api_method, name="max_redirects")
-            if max_redirects < 0:
-                raise AssertionError(f"{assertion_prefix}'max_redirects' must be greater than or equal to '0'")
-        retries = 0 if max_retries is None else _normalize_integer_option(
-            max_retries, method=api_method, name="max_retries"
-        )
-        if retries < 0:
-            raise AssertionError(f"{assertion_prefix}'max_retries' must be greater than or equal to '0'")
-        if timeout is None:
-            timeout = self._timeout
-        if timeout is None:
-            timeout = getattr(self._browser_context, "_default_timeout", 30_000)
-        timeout_ms = _validate_timeout_value(timeout, method=api_method)
-        deadline = time.monotonic() + timeout_ms / 1000 if timeout_ms else None
-
-        def timeout_error() -> TimeoutError:
-            return TimeoutError(f"{api_method}: Timeout {_format_timeout_value(timeout_ms)}ms exceeded.")
-
-        def remaining_time() -> Optional[float]:
-            if deadline is None:
-                return None
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise timeout_error()
-            return remaining
-
-        credentials = self._http_credentials
-        auth_origin = credentials.get("origin")
-        auth_header = None
-        if credentials:
-            auth_header = _basic_auth_header(credentials["username"], credentials["password"])
-            if credentials.get("send") == "always" and (
-                auth_origin is None or _http_origin(auth_origin) == _http_origin(url)
-            ):
-                headers["authorization"] = auth_header
-
-        if body is not None:
-            headers["content-length"] = str(len(body))
+        api_method = progress.method
+        auth_origin = self._http_credentials.get("origin")
+        original_url, original_headers = url, headers
 
         def send_attempt(method: str, url: str, headers: dict[str, str], body: Optional[bytes]) -> APIResponse:
             redirects = 0
             while True:
-                parsed = url_parse.urlsplit(url)
-                if parsed.scheme and parsed.scheme not in {"http", "https"}:
-                    raise Error(f'{api_method}: Protocol "{parsed.scheme}:" not supported. Expected "http:"')
-                if not parsed.scheme or not parsed.hostname:
-                    raise Error(f"{api_method}: Invalid URL")
-                remaining_time()
-                request = _api.url_request.Request(url, data=body, headers=headers, method=method)
-                self._add_request_cookies(request)
-                with self._send_one(api_method, request, remaining_time, ignore_https_errors) as response:
-                    remaining_time()
-                    if cookies := response.headers.get_all("Set-Cookie"):
-                        self._store_response_cookies(url, cookies)
+                progress.remaining()
+                outgoing = headers.copy()
+                if "cookie" not in outgoing:
+                    cookie = self._request_cookies(progress, url)
+                    if cookie is not None:
+                        outgoing["cookie"] = cookie
+                with self._send_one(progress, method, url, outgoing, body, ignore_https_errors) as (response, proxy_error):
+                    progress.remaining()
+                    if not proxy_error and (cookies := response.headers.get_all("Set-Cookie")):
+                        self._request_cookies(progress, url, cookies)
                     status = response.status
                     if (
-                        status == 401
+                        not proxy_error and status == 401
                         and auth_header is not None
-                        and "authorization" not in headers
-                        and (auth_origin is None or _http_origin(auth_origin) == _http_origin(url))
+                        and "authorization" not in outgoing
+                        and (auth_origin is None or _rustwright._api_same_origin(auth_origin, url))
                         and any(
                             re.match(r"Basic(?:\s|$)", value, re.I)
                             for value in response.headers.get_all("WWW-Authenticate", [])
                         )
                     ):
                         headers["authorization"] = auth_header
+                        if _rustwright._api_same_origin(url, original_url):
+                            original_headers["authorization"] = auth_header
                         continue
-                    location = response.headers.get("Location")
+                    location = None if proxy_error else response.headers.get("Location")
                     if not max_redirects or status not in {301, 302, 303, 307, 308} or not location:
-                        response_body = _read_api_body(response, remaining_time)
-                        if fail_on_status_code and status >= 400:
-                            raise Error(f"{api_method}: {status} {response.reason or ''}".rstrip())
+                        response_body = b""
+                        if method != "HEAD" and status not in (204, 304):
+                            response_body = _read_api_body(response, api_method)
+                        if fail_on_status_code and not 200 <= status < 400:
+                            message = f"{api_method}: {status} {response.reason or ''}".rstrip()
+                            if response_body:
+                                # JavaScript counts UTF-16 units. Decode only enough bytes for the excerpt.
+                                text = response_body[:4004].decode("utf-8", errors="replace")
+                                units = text.encode("utf-16-le")
+                                if len(units) > 2000:
+                                    text = units[:1994].decode("utf-16-le", "surrogatepass") + "..."
+                                message += f"\nResponse text:\n{text}"
+                            raise Error(message)
                         return APIResponse(
                             url=url,
                             status=status,
@@ -5943,31 +5960,31 @@ class APIRequestContext(_EventEmitter):
                     method, body = "GET", None
                     for name in ("content-encoding", "content-language", "content-length", "content-location", "content-type"):
                         headers.pop(name, None)
-                next_url = _redirect_url(api_method, url, location)
+                progress.remaining()
+                location = location.encode("latin-1").decode("utf-8", "replace")
+                next_url = _call_with_method_prefix(api_method, _rustwright._api_redirect_url, url, location)
                 headers.pop("cookie", None)
                 headers.pop("host", None)
-                if _http_origin(url) != _http_origin(next_url):
+                if not _rustwright._api_same_origin(url, next_url):
                     headers.pop("authorization", None)
                 url = next_url
 
-        attempt = 1
-        delay = 0.25
+        attempt, delay = 1, 0.25
         while True:
             try:
                 return send_attempt(method, url, headers.copy() if retries else headers, body)
             except (_api.http_client.HTTPException, OSError) as exc:
-                reason = getattr(exc, "reason", exc)
-                if deadline is not None and (isinstance(reason, _api.socket.timeout) or "timed out" in str(exc).lower()):
-                    raise timeout_error() from None
-                if retries and attempt > retries:
-                    raise Error(f"{api_method}: Failed after {attempt} attempt(s): {exc}") from exc
-                if not retries or not isinstance(reason, ConnectionResetError):
+                remaining = progress.remaining()
+                if progress.deadline is not None and isinstance(exc, _api.socket.timeout):
+                    raise _method_timeout_error(api_method, progress.timeout) from None
+                if attempt > retries or not isinstance(exc, ConnectionResetError):
+                    message = _network_error(exc, progress.address)
+                    if retries and attempt > retries:
+                        message = f"Failed after {attempt} attempt(s): {message}"
                     if api_method == "Route.fetch":
-                        raise Error(f"route.fetch() failed: {exc}") from None
-                    raise Error(f"{api_method}: {exc}") from exc
-                remaining = remaining_time()
-                _sleep(delay if remaining is None else min(delay, remaining))
-                remaining_time()
+                        raise Error(f"route.fetch() failed: {message}") from None
+                    raise _api_error(api_method, message) from exc
+                progress.stopped.wait(delay if remaining is None else min(delay, remaining))
                 delay *= 2
                 attempt += 1
 
@@ -5979,8 +5996,8 @@ class APIRequestContext(_EventEmitter):
         method: Optional[str] = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -5988,10 +6005,9 @@ class APIRequestContext(_EventEmitter):
         max_retries: Optional[int] = None,
     ) -> APIResponse:
         source_request = url_or_request if isinstance(url_or_request, Request) else None
-        if source_request is None and not isinstance(url_or_request, str):
-            raise AssertionError("First argument must be either URL string or Request")
         url = source_request.url if source_request is not None else url_or_request
-        resolved_method = method or (source_request.method if source_request is not None else None) or "GET"
+        if method is None or method == "":
+            method = (source_request.method if source_request is not None else None) or "GET"
         resolved_headers = headers if headers is not None else (source_request.headers if source_request is not None else None)
         if (
             source_request is not None
@@ -6001,7 +6017,7 @@ class APIRequestContext(_EventEmitter):
         ):
             data = source_request.post_data_buffer
         return self._request(
-            resolved_method,
+            method,
             url,
             api_name="fetch",
             headers=resolved_headers,
@@ -6023,8 +6039,8 @@ class APIRequestContext(_EventEmitter):
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -6054,8 +6070,8 @@ class APIRequestContext(_EventEmitter):
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -6085,8 +6101,8 @@ class APIRequestContext(_EventEmitter):
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -6116,8 +6132,8 @@ class APIRequestContext(_EventEmitter):
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -6147,8 +6163,8 @@ class APIRequestContext(_EventEmitter):
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -6178,8 +6194,8 @@ class APIRequestContext(_EventEmitter):
         params: Any = None,
         headers: Optional[dict[str, str]] = None,
         data: Any = None,
-        form: Optional[dict[str, Any]] = None,
-        multipart: Optional[dict[str, Any]] = None,
+        form: Optional[Union[dict[str, Any], FormData]] = None,
+        multipart: Optional[Union[dict[str, Any], FormData]] = None,
         timeout: Optional[float] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
@@ -6202,146 +6218,304 @@ class APIRequestContext(_EventEmitter):
             max_retries=max_retries,
         )
 
-    def _load_storage_state(self, storage_state: Any) -> None:
-        storage_state = _normalize_storage_state_payload(
-            storage_state,
-            method="APIRequest.new_context",
-        )
-        defaults = {"expires": -1, "httpOnly": False, "secure": False, "sameSite": "Lax"}
-        cookies = [dict(defaults, **cookie) for cookie in storage_state.get("cookies") or []]
-        self._cookies = _merge_cookies([], cookies)
+    def cookies(self, urls: Any = None) -> list[dict[str, Any]]:
+        method = "APIRequestContext.cookies"
+        self._check_open(method)
+        if self._browser_context is not None:
+            return self._browser_context.cookies(urls)
+        urls = _normalize_cookie_urls(urls, method=method)
+        return json.loads(_call_with_method_prefix(method, self._jar.cookies, urls))
 
-    def storage_state(self, *, path: Optional[str] = None, indexed_db: Optional[bool] = None) -> dict[str, Any]:
-        if self._closed:
-            raise TargetClosedError(f"APIRequestContext.storage_state: {_TARGET_CLOSED_MESSAGE}")
-        if indexed_db is not None:
-            _normalize_boolean_option(
-                indexed_db,
-                method="APIRequestContext.storage_state",
-                name="indexed_db",
-            )
-        with self._cookie_lock:
-            cookies = [cookie.copy() for cookie in self._cookies]
-        context = self._browser_context
-        if context is not None and not context.is_closed() and not context._can_skip_request_cookie_sync():
-            try:
-                cookies = context.cookies()
-            except Error:
-                pass
-        state = {"cookies": cookies, "origins": []}
-        if path:
-            _ensure_parent_directory(path)
-            with open(path, "w", encoding="utf-8") as handle:
-                json.dump(state, handle)
-        return state
+    def add_cookies(self, cookies: list[dict[str, Any]]) -> None:
+        method = "APIRequestContext.add_cookies"
+        self._check_open(method)
+        if self._browser_context is not None:
+            self._browser_context.add_cookies(cookies)
+            return
+        normalized = _normalize_add_cookies_payload(cookies, method=method)
+        _call_with_method_prefix(method, self._jar.add_cookies, json.dumps(normalized))
+
+    def clear_cookies(self, *, name: Any = None, domain: Any = None, path: Any = None) -> None:
+        self._check_open("APIRequestContext.clear_cookies")
+        if self._browser_context is not None:
+            self._browser_context.clear_cookies(name=name, domain=domain, path=path)
+            return
+        keys = None
+        if name is not None or domain is not None or path is not None:
+            keys = {
+                (c["name"], c["domain"], c["path"]) for c in self.cookies()
+                if _cookie_matches_clear_filters(c, name=name, domain=domain, path=path)
+            }
+        _call(self._jar.remove, keys)
+
+    def storage_state(
+        self,
+        *,
+        path: Optional[Union[str, Path]] = None,
+        indexed_db: Optional[bool] = None,
+        opfs: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        method = "APIRequestContext.storage_state"
+        self._check_open(method)
+        if self._browser_context is not None:
+            return self._browser_context.storage_state(path=path, indexed_db=indexed_db, opfs=opfs)
+        for key, value in (("indexed_db", indexed_db), ("opfs", opfs)):
+            if value is not None:
+                _normalize_boolean_option(value, method=method, name=key)
+        state = json.loads(_call(self._jar.storage_state, bool(indexed_db), bool(opfs)))
+        return _write_storage_state(state, path)
+
+    def _abort_requests(self, reason: Optional[str]) -> None:
+        with self._active_lock:
+            if self._closed:
+                return
+            if reason is not None:
+                self._closed_reason = reason
+            self._closed = True
+            for progress in self._active:
+                progress.cancel()
+            for response in self._responses.values():
+                response.dispose()
+            self._responses.clear()
 
     def dispose(self, *, reason: Optional[str] = None) -> None:
-        if reason is not None and not isinstance(reason, str):
-            if reason:
-                self._closed = True
-                self._closed_reason = str(reason)
-            _normalize_string_option(
-                reason,
-                method="APIRequestContext.dispose",
-                name="reason",
-            )
+        # A truthy reason closes the context even when its type fails validation.
+        if reason is None or isinstance(reason, str) or reason:
+            self._abort_requests(str(reason) if reason is not None else None)
         if reason is not None:
-            reason = _normalize_string_option(
-                reason,
-                method="APIRequestContext.dispose",
-                name="reason",
-            )
-        self._closed = True
-        if reason is not None:
-            self._closed_reason = reason
+            _normalize_string_option(reason, method="APIRequestContext.dispose", name="reason")
 
 
-def _api_request_headers(api_method: str, *sources: Optional[dict[str, str]]) -> dict[str, str]:
-    headers = {}
-    for source in sources:
-        for name, value in (source or {}).items():
-            if not re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+", name):
-                raise Error(f"{api_method}: Header name must be a valid HTTP token: {name!r}")
-            headers[name.lower()] = value
-    return headers
+def _request_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        if value.is_integer() and abs(value) < 1e21:
+            return str(int(value))
+    return str(value)
 
 
-def _read_api_body(response: Any, remaining_time: Callable[[], Optional[float]]) -> bytes:
+def _request_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _reject_json_constant(value: str) -> None:
+    raise json.JSONDecodeError("Invalid JSON constant", value, 0)
+
+
+def _request_text(text: str) -> str:
+    if not text.isascii():
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            # Combine UTF-16 pairs and replace only unpaired surrogates.
+            return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return text
+
+
+def _request_pairs(items: Iterable[tuple[Any, Any]]) -> list[tuple[str, str]]:
+    return [(_request_text(str(k)), _request_text(_request_value(v))) for k, v in items if v is not None]
+
+
+def _prepare_api_request(
+    api_method: str, base_url: Optional[str], url: str, headers: Optional[dict[str, str]], data: Any,
+    *, params: Any, form: Any, multipart: Any, extra_headers: dict[str, str],
+    authorization: Optional[tuple[Optional[str], str]],
+) -> tuple[str, dict[str, str], Optional[bytes]]:
+    headers = {} if headers is None else _normalize_set_extra_http_headers(headers, method=api_method)
+    fields = [*extra_headers.items(), *headers.items()]
+    if isinstance(params, bytes):
+        params = params.decode("utf-8")
+    elif isinstance(params, str):
+        params = _request_text(params)
+    elif params is not None:
+        params = _request_pairs(params.items() if isinstance(params, dict) else params)
+
+    # Python retains binary buffers. The core only needs their length.
+    binary = None
+    if isinstance(data, bytes):
+        binary = data
+    elif isinstance(data, str):
+        content_type = _request_header_value(headers, "content-type") or ""
+        if content_type.partition(";")[0].strip().lower() == "application/json":
+            try:
+                json.loads(data, parse_constant=_reject_json_constant)
+            except json.JSONDecodeError:
+                data = _request_json(data)
+            data = _request_text(data)
+        else:
+            data = data.encode("utf-8")
+    elif isinstance(data, (dict, list, int, float, bool)):
+        try:
+            data = _request_text(_request_json(data))
+        except ValueError as exc:
+            raise Error(f"{api_method}: {exc}") from None
+    elif data is not None:
+        raise Error(f"{api_method}: Unexpected 'data' type")
+    elif form is not None:
+        if isinstance(form, FormData):
+            for name, value in form._fields:
+                if not isinstance(value, (str, int, float)):
+                    raise Error(f'Expected string for options.form["{name}"], found File. Please use options.multipart instead.')
+        data = _request_pairs(form._fields if isinstance(form, FormData) else form.items())
+    elif multipart is not None:
+        mime, binary = _multipart_body(multipart)
+        fields.insert(0, ("content-type", mime))
+    target, prepared, body = _call_with_method_prefix(
+        api_method, _rustwright._prepare_api_request, base_url, url, params, fields,
+        len(binary) if binary is not None else data, authorization,
+    )
+    return target, {name.lower(): value for name, value in prepared}, binary if binary is not None else body
+
+
+def _multipart_body(multipart: Union[dict[str, Any], FormData]) -> tuple[str, bytes]:
+    fields = []
+    buffers = []
+    items = multipart._fields if isinstance(multipart, FormData) else multipart.items()
+    for name, value in items:
+        name = _request_text(str(name))
+        if isinstance(value, (str, int, float)):
+            fields.append((name, _request_text(_request_value(value)), None))
+            continue
+        if isinstance(value, Path):
+            filename, mime, buffer = value.name, None, value.read_bytes()
+        elif (
+            isinstance(value, dict) and isinstance(value.get("name"), str)
+            and isinstance(value.get("mimeType"), str) and "buffer" in value
+        ):
+            filename, mime, buffer = value["name"], value["mimeType"], value["buffer"]
+            if not isinstance(buffer, bytes):
+                raise Error(f"Unexpected buffer type of 'data.{name}'")
+        else:
+            raise Error(f"Unexpected value type of 'multipart.{name}'")
+        mime = mime or _api.mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        fields.append((name, _request_text(filename), mime))
+        buffers.append(buffer)
+    mime, parts = _call(_rustwright._multipart_parts, fields)
+    buffers.append(b"")
+    return mime, b"".join(chunk for pair in zip(parts, buffers) for chunk in pair)
+
+
+class _ResponseHead:
+    # http.client accepts EOF instead of the blank line at the end of headers.
+    def __init__(self, fp: Any):
+        self.fp, self.close = fp, fp.close
+
+    def readline(self, limit: int = -1) -> bytes:
+        line = self.fp.readline(limit)
+        if len(line) != limit and not line.endswith(b"\n"):
+            raise _api.http_client.RemoteDisconnected()
+        return line
+
+
+class _ResponseReset(ConnectionResetError):
+    """A retryable reset after the response started."""
+
+
+@_contextmanager
+def _api_response(sock: Any, method: str, *, tunnel: bool = False) -> collections.abc.Iterator[Any]:
+    client = _api.http_client
+    with client.HTTPResponse(sock, method=method) as response:
+        fp = response.fp
+        # Preserve the distinct socket errors for a connection that never replied.
+        if not fp.peek(1) and not tunnel:
+            raise client.RemoteDisconnected()
+        try:
+            response.fp = _ResponseHead(fp)
+            try:
+                response.begin()
+            finally:
+                if response.fp is not None:
+                    response.fp = fp
+            yield response
+        except ConnectionResetError as exc:
+            if response.headers is None:
+                if not tunnel:
+                    raise _ResponseReset() from exc
+                raise client.HTTPException(_rustwright._api_network_error("proxy_eof", "")) from exc
+            if tunnel:
+                raise client.IncompleteRead(b"") from exc
+            raise
+
+
+def _read_chunks(fp: Any) -> bytes:
+    # http.client skips two bytes after a chunk without checking for CRLF.
     chunks = []
-    # HTTPResponse wraps the socket in a buffered reader.
-    sock = getattr(getattr(response.fp, "raw", None), "_sock", None)
-    remaining = remaining_time()
-    while response.length != 0:
-        if remaining is not None and sock is not None:
-            sock.settimeout(remaining)
-        chunk = response.read1(64 * 1024)
-        remaining = remaining_time()
-        if not chunk:
-            if response.length:
-                raise _api.http_client.IncompleteRead(b"".join(chunks), response.length)
-            break
-        chunks.append(chunk)
-    return b"".join(chunks)
+    while True:
+        line = fp.readline(65537)
+        # EOF immediately after the headers interrupts the stream before its first chunk.
+        if not line and not chunks:
+            raise ConnectionResetError()
+        if len(line) > 65536 or not line.endswith(b"\r\n"):
+            raise _api.http_client.IncompleteRead(b"")
+        size = line[:-2].partition(b";")[0]
+        if not re.fullmatch(rb"[0-9a-fA-F]+", size):
+            raise _api.http_client.IncompleteRead(b"")
+        remaining = int(size, 16)
+        if not remaining:
+            while True:
+                trailer = fp.readline(65537)
+                if trailer == b"\r\n":
+                    return b"".join(chunks)
+                if len(trailer) > 65536 or not trailer.endswith(b"\r\n") or b":" not in trailer:
+                    raise _api.http_client.IncompleteRead(b"")
+        while remaining:
+            chunk = fp.read(min(remaining, 65536))
+            if not chunk:
+                raise _api.http_client.IncompleteRead(b"")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if fp.read(2) != b"\r\n":
+            raise _api.http_client.IncompleteRead(b"")
 
 
-def _redirect_url(api_method: str, url: str, location: str) -> str:
-    location = location.encode("latin-1").decode("utf-8", "replace")
+def _read_api_body(response: Any, api_method: str) -> bytes:
+    encoding = ",".join(response.headers.get_all("Content-Encoding", [])).strip().lower()
     try:
-        if re.match(r"^(?:https?:)?//", location, re.I) and not url_parse.urlsplit(location).hostname:
-            raise ValueError
-        target = url_parse.urlsplit(url_parse.urljoin(url, location))
-        port = target.port
-        if target.scheme not in {"http", "https"}:
-            return target.geturl()
-        host = target.hostname
-        if not host or re.search(r"[\x00-\x20\x7f\\]", host):
-            raise ValueError
-        host = f"[{host}]" if ":" in host else host.encode("idna").decode("ascii")
-        userinfo, sep, _ = target.netloc.rpartition("@")
-        port_suffix = f":{port}" if port is not None else ""
-        safe = "/%:@!$&'()*+,;=[]"
-        return target._replace(
-            netloc=f"{userinfo}{sep}{host}{port_suffix}",
-            path=url_parse.quote(target.path or "/", safe=safe),
-            query=url_parse.quote(target.query, safe=safe + "?"),
-        ).geturl()
-    except ValueError:
-        raise Error(f"{api_method}: uri requested responds with an invalid redirect URL: {location}") from None
+        if response.chunked:
+            body = _read_chunks(response.fp)
+        else:
+            body = b"".join(iter(lambda: response.read1(65536), b""))
+            if response.length:
+                raise ConnectionResetError()
+    except ConnectionResetError as exc:
+        if encoding in ("gzip", "x-gzip", "br", "deflate"):
+            raise _ResponseReset() from exc
+        raise _api.http_client.IncompleteRead(b"") from exc
+    if body and encoding in ("gzip", "x-gzip", "deflate"):
+        import gzip
+        import zlib
+
+        try:
+            return zlib.decompress(body) if encoding == "deflate" else gzip.decompress(body)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise _api_error(api_method, f"failed to decompress '{encoding}' encoding: {exc}") from exc
+    return body
 
 
-def _http_origin(url: str) -> tuple[str, Optional[str], int]:
-    parsed = url_parse.urlsplit(url)
-    default_port = 443 if parsed.scheme == "https" else 80
-    return parsed.scheme, parsed.hostname, parsed.port if parsed.port is not None else default_port
+def _network_error(error: Exception, address: str) -> str:
+    if isinstance(error, _api.http_client.RemoteDisconnected):
+        kind = "hangup"
+    elif isinstance(error, _ResponseReset):
+        kind = "response_reset"
+    elif isinstance(error, ConnectionResetError):
+        kind = "reset"
+    elif isinstance(error, _api.http_client.IncompleteRead):
+        kind = "incomplete"
+    elif isinstance(error, ConnectionRefusedError):
+        kind = "refused"
+    else:
+        return str(error)
+    return _rustwright._api_network_error(kind, address)
 
 
 def _basic_auth_header(username: str, password: str) -> str:
     token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
     return f"Basic {token}"
-
-
-def _append_query_params(url: str, params: Any = None) -> str:
-    if params is None:
-        return url
-    parsed = url_parse.urlparse(url)
-    if isinstance(params, str):
-        return url_parse.urlunparse(parsed._replace(query=params))
-    if isinstance(params, bytes):
-        return url_parse.urlunparse(parsed._replace(query=params.decode("utf-8")))
-    if isinstance(params, dict):
-        encoded = url_parse.urlencode({str(key): str(value) for key, value in params.items()})
-    else:
-        encoded = url_parse.urlencode(params)
-    query = "&".join(part for part in (parsed.query, encoded) if part)
-    return url_parse.urlunparse(parsed._replace(query=query))
-
-
-def _bytes_body(value: Any) -> bytes:
-    if isinstance(value, bytes):
-        return value
-    if isinstance(value, bytearray):
-        return bytes(value)
-    return str(value).encode("utf-8")
 
 
 def _request_header_value(headers: dict[str, str], name: str) -> Optional[str]:
@@ -6352,102 +6526,39 @@ def _request_header_value(headers: dict[str, str], name: str) -> Optional[str]:
     return None
 
 
-def _cookie_header(cookies: Iterable[dict[str, Any]]) -> str:
-    return "; ".join(
-        f"{c['name']}={c['value']}" if c["name"] else c["value"]
-        for c in cookies if isinstance(c, dict) and c.get("name") is not None and c.get("value") is not None
-    )
-
-
-def _context_cookie_header_for_url(context: Any, url: str) -> tuple[bool, Optional[str]]:
-    if context is None or context.is_closed():
-        return False, None
-    try:
-        cookies = context.cookies([url])
-    except Error:
-        return False, None
-    return True, _cookie_header(cookies) or None
-
-
-def _route_cookie_header_for_url(page: Any, request: "Request", url: str) -> tuple[bool, Optional[str]]:
-    original_url = request.url
-    if _same_cookie_request_scope(original_url, url):
-        return True, _request_header_value(request.headers or {}, "cookie")
-    context = getattr(page, "context", None)
-    if context is None or context.is_closed():
-        return False, None
-    if page is None or page.is_closed():
-        return _context_cookie_header_for_url(context, url)
-    try:
-        session = CDPSession(_call(page._core.cdp_session))
-    except Error:
-        return _context_cookie_header_for_url(context, url)
-    try:
-        payload = session.send("Network.getCookies", {"urls": [url]})
-        cookies = payload.get("cookies", []) if isinstance(payload, dict) else []
-        return True, _cookie_header(cookies) or None
-    except Error:
-        return _context_cookie_header_for_url(context, url)
-    finally:
-        try:
-            session.detach()
-        except Error:
-            pass
-
-
-def _same_cookie_request_scope(left: str, right: str) -> bool:
-    try:
-        left_parts = url_parse.urlsplit(left)
-        right_parts = url_parse.urlsplit(right)
-    except Exception:
-        return left == right
-    return (
-        left_parts.scheme == right_parts.scheme
-        and (left_parts.hostname or "") == (right_parts.hostname or "")
-        and left_parts.port == right_parts.port
-        and (left_parts.path or "/") == (right_parts.path or "/")
-    )
-
-
-def _is_json_content_type(value: Optional[str]) -> bool:
-    if not value:
-        return False
-    return value.split(";", 1)[0].strip().lower() == "application/json"
-
-
-def _is_json_parsable(value: str) -> bool:
-    try:
-        json.loads(value)
-    except (TypeError, ValueError):
-        return False
-    return True
-
-
 def _encode_route_override_post_data(value: Any) -> Optional[bytes]:
-    if value is None:
-        return None
     if isinstance(value, str):
         return value.encode("utf-8")
-    if isinstance(value, (bytes, bytearray)):
-        return bytes(value)
-    return json.dumps(value).encode("utf-8")
+    if isinstance(value, bytes):
+        return value
+    if value or isinstance(value, (list, tuple, dict)):
+        return _request_json(value).encode("utf-8")
+    return None
 
 
-def _encode_request_data(value: Any, headers: dict[str, str], *, name: str) -> Optional[bytes]:
-    if isinstance(value, str):
-        if _is_json_content_type(headers.get("content-type")) and not _is_json_parsable(value):
-            value = json.dumps(value)
-        body = value.encode("utf-8")
-    elif isinstance(value, (bytes, bytearray)):
-        body = bytes(value)
-    elif isinstance(value, (dict, list, int, bool)):
-        headers.setdefault("content-type", "application/json")
-        return json.dumps(value).encode("utf-8")
-    else:
-        raise Error(f"Unsupported '{name}' type: {type(value)}")
-    if body:
-        headers.setdefault("content-type", "application/octet-stream")
-    return body or None
+_OPFS_SNAPSHOT_SCRIPT = """async () => {
+  const entries = [];
+  async function collect(directory, prefix) {
+    for await (const [name, handle] of directory) {
+      const path = prefix + name;
+      const entry = { path, type: handle.kind };
+      entries.push(entry);
+      if (handle.kind === 'directory') {
+        await collect(handle, path + '/');
+      } else {
+        const file = await handle.getFile();
+        const reader = new FileReader();
+        entry.base64 = await new Promise((resolve, reject) => {
+          reader.onload = () => resolve(reader.result.split(',')[1]);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(file);
+        });
+      }
+    }
+  }
+  if (navigator.storage?.getDirectory) await collect(await navigator.storage.getDirectory(), '');
+  return entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}"""
 
 
 _INDEXED_DB_SNAPSHOT_SCRIPT = """async () => {
@@ -6579,57 +6690,6 @@ for (const database of databases) {
 }"""
 
 
-def _encode_multipart(multipart: dict[str, Any]) -> tuple[str, bytes]:
-    boundary = "----WebKitFormBoundary" + "".join(
-        _api.secrets.choice(_MULTIPART_BOUNDARY_ALPHABET) for _ in range(16)
-    )
-    chunks: list[bytes] = []
-    for name, value in multipart.items():
-        field_name = str(name)
-        if isinstance(value, dict):
-            if not all(key in value for key in ("name", "mimeType", "buffer")):
-                continue
-            buffer = value.get("buffer")
-            if not isinstance(buffer, bytes):
-                raise AssertionError(f"Unexpected buffer type of 'data.{field_name}'")
-            filename = str(value.get("name") or field_name)
-            mime_type = str(value.get("mimeType") or "application/octet-stream")
-            body = buffer
-        elif isinstance(value, str):
-            if not value:
-                continue
-            filename = None
-            mime_type = None
-            body = value.encode("utf-8")
-        else:
-            continue
-
-        chunks.append(f"--{boundary}\r\n".encode("ascii"))
-        if filename is not None:
-            chunks.append(
-                (
-                    f'content-disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
-                    f"content-type: {mime_type}\r\n\r\n"
-                ).encode("utf-8")
-            )
-            chunks.append(body)
-        else:
-            chunks.append(f'content-disposition: form-data; name="{field_name}"\r\n\r\n'.encode("utf-8"))
-            chunks.append(body)
-        chunks.append(b"\r\n")
-    chunks.append(f"--{boundary}--\r\n".encode("ascii"))
-    return boundary, b"".join(chunks)
-
-
-def _merge_cookies(current: list[dict[str, Any]], updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    by_key = {}
-    for cookie in (*current, *updates):
-        key = (cookie["name"], _cookie_domain(cookie).lower(), cookie.get("path") or "/")
-        by_key[key] = cookie
-    now = time.time()
-    return [c for c in by_key.values() if c.get("expires", -1) == -1 or c["expires"] > now]
-
-
 def _normalize_cookie_urls(urls: Any, *, method: str = "BrowserContext.cookies") -> list[str]:
     if urls is None:
         return []
@@ -6643,51 +6703,6 @@ def _normalize_cookie_urls(urls: Any, *, method: str = "BrowserContext.cookies")
             raise Error(f"{method}: urls[{index}]: expected string, got {_playwright_type_name(url)}")
         normalized.append(url)
     return normalized
-
-
-def _cookie_domain(cookie: dict[str, Any]) -> str:
-    domain = str(cookie.get("domain") or "")
-    if domain:
-        return domain
-    cookie_url = cookie.get("url")
-    if cookie_url:
-        return url_parse.urlparse(str(cookie_url)).hostname or ""
-    return ""
-
-
-def _domain_matches_cookie(domain: str, host: str) -> bool:
-    if not domain or not host:
-        return False
-    domain = domain.lower()
-    host = host.lower()
-    if ":" in host:
-        return domain == host or domain == f"[{host}]"
-    return host == domain or (domain.startswith(".") and ("." + host).endswith(domain))
-
-
-def _path_matches_cookie(cookie_path: str, request_path: str) -> bool:
-    cookie_path = cookie_path or "/"
-    request_path = request_path or "/"
-    if not request_path.startswith(cookie_path):
-        return False
-    return cookie_path.endswith("/") or len(request_path) == len(cookie_path) or request_path[len(cookie_path)] == "/"
-
-
-def _cookie_matches_url(cookie: dict[str, Any], url: str) -> bool:
-    parsed = url_parse.urlsplit(url)
-    if parsed.scheme not in {"http", "https", "ws", "wss"}:
-        return False
-    expires = cookie.get("expires", -1)
-    if expires != -1 and expires <= time.time():
-        return False
-    host = parsed.hostname or ""
-    if cookie.get("secure") and parsed.scheme not in {"https", "wss"}:
-        local = host in {"localhost", "::1"} or host.endswith(".localhost")
-        if not local and not re.fullmatch(r"127(?:\.[0-9]+){3}", host):
-            return False
-    if not _domain_matches_cookie(_cookie_domain(cookie), host):
-        return False
-    return _path_matches_cookie(str(cookie.get("path") or "/"), parsed.path or "/")
 
 
 def _matches_cookie_filter(value: str, expected: Any) -> bool:
@@ -6762,13 +6777,6 @@ class APIRequest(_EventEmitter):
             )
         if max_redirects is not None:
             max_redirects = _normalize_integer_option(max_redirects, method=method, name="max_redirects")
-        if storage_state is not None:
-            storage_state = _normalize_storage_state_payload(
-                storage_state,
-                method=method,
-                read_path_only_when_truthy=True,
-                allow_empty_sequence=True,
-            )
         return APIRequestContext(
             base_url=base_url,
             extra_http_headers=extra_http_headers,
@@ -8631,7 +8639,7 @@ class Route(_EventEmitter):
         url: Optional[str] = None,
         method: Optional[str] = None,
         headers: Optional[dict[str, str]] = None,
-        post_data: Any = None,
+        post_data: Optional[bytes] = None,
     ) -> None:
         if self._redirected_request_id is not None:
             url = method = post_data = None
@@ -8641,10 +8649,7 @@ class Route(_EventEmitter):
                 {"name": key, "value": value}
                 for key, value in headers.items()
             ])
-        encoded_post_data = None
-        if post_data is not None:
-            payload = _encode_route_override_post_data(post_data)
-            encoded_post_data = base64.b64encode(payload).decode("ascii")
+        encoded_post_data = None if post_data is None else base64.b64encode(post_data).decode("ascii")
         _call(
             self._page._core.fetch_continue,
             self._route_request_id,
@@ -8675,6 +8680,7 @@ class Route(_EventEmitter):
             method = self._fallback_options.get("method")
         if headers is None:
             headers = self._fallback_options.get("headers")
+        post_data = _encode_route_override_post_data(post_data)
         if post_data is None:
             post_data = self._fallback_options.get("post_data")
         if url is not None:
@@ -8715,10 +8721,11 @@ class Route(_EventEmitter):
         if headers is not None:
             normalized["headers"] = headers
             self._request._set_fallback_headers(headers)
-        if post_data is not None:
-            encoded_post_data = _encode_route_override_post_data(post_data) or b""
+        encoded_post_data = _encode_route_override_post_data(post_data)
+        if encoded_post_data is not None:
             normalized["post_data"] = encoded_post_data
-            self._request._set_fallback_post_data(encoded_post_data)
+            self._request._post_data_buffer_cache = encoded_post_data
+            self._request._route_overrides = True
         self._fallback_options.update(normalized)
         self._fallback_requested = True
         self._handler_action_taken = True
@@ -8764,39 +8771,18 @@ class Route(_EventEmitter):
         else:
             target_url = self._request.url
         context = self._page.context.request if self._page.context is not None else APIRequestContext()
-        target_url = context._resolve_url(target_url)
         if method is not None:
             method = _normalize_string_option(method, method="Route.fetch", name="method")
-        request_method = (method or self._request.method or "GET").upper()
-        headers_replace_original = bool(headers)
-        if headers is not None:
-            headers = _normalize_set_extra_http_headers(headers, method="Route.fetch")
-        if headers_replace_original:
-            request_headers = _api_request_headers("Route.fetch", headers)
-            original_user_agent = _request_header_value(self._request.headers or {}, "user-agent")
-            if original_user_agent is not None:
-                request_headers.setdefault("user-agent", original_user_agent)
-            if "cookie" not in request_headers:
-                _, cookie = _route_cookie_header_for_url(self._page, self._request, target_url)
-                if cookie is not None:
-                    request_headers["cookie"] = cookie
-        else:
-            request_headers = _api_request_headers("Route.fetch", self._request.headers)
-            request_headers.pop("host", None)
-            request_headers.pop("content-length", None)
-        body: bytes | None
-        if post_data is None:
-            body = self._request.post_data_buffer
-            if body and headers_replace_original:
-                request_headers.setdefault("content-type", "application/octet-stream")
-        else:
-            body = _encode_request_data(post_data, request_headers, name="post_data")
-        return context._send(
-            "Route.fetch", request_method, target_url, request_headers, body,
+        if headers is None:
+            headers = {
+                name: value for name, value in (self._request.headers or {}).items()
+                if name.lower() not in {"host", "content-length"}
+            }
+        return context._request(
+            method or self._request.method or "GET", target_url, api_name="Route.fetch", headers=headers,
+            data=self._request.post_data_buffer if post_data is None else post_data,
             timeout=self._page._default_timeout if timeout is None else timeout,
-            max_retries=max_retries,
-            max_redirects=max_redirects,
-            ignore_https_errors=context._ignore_https_errors,
+            max_retries=max_retries, max_redirects=max_redirects, fail_on_status_code=False,
         )
 
     def abort(self, error_code: Optional[str] = "failed") -> None:
@@ -10412,9 +10398,17 @@ class Browser(_CDPSessionOwner):
         self._rustwright_async_close_task: Any = None
         self._closed_reason: Optional[str] = None
         self._disconnected_emitted = False
-        self._disconnect_thread: Optional[threading.Thread] = None
         if launch_options.get("_adopt_cdp_default_context"):
             self._adopt_cdp_default_context()
+        if hasattr(core, "on_disconnect"):
+            owner = weakref.ref(self)
+
+            def lost():
+                browser = owner()
+                if browser is not None:
+                    browser._transport_lost()
+
+            core.on_disconnect(lost)
 
     def __enter__(self) -> "Browser":
         return self
@@ -10746,6 +10740,7 @@ class Browser(_CDPSessionOwner):
         if not self._begin_browser_close():
             return
         try:
+            self._abort_api_requests()
             self._close_impl(normalized_reason=normalized_reason)
         except BaseException as exc:
             self._finish_browser_close_failure(exc)
@@ -10816,45 +10811,33 @@ class Browser(_CDPSessionOwner):
             default_context_id = None
         if default_context_id:
             context._persistent_browser_context_id = str(default_context_id)
-            context._mark_request_cookie_sync_required()
         self._contexts.append(context)
         context._adopt_existing_pages()
 
-    def _ensure_disconnect_thread(self) -> None:
-        existing = self._disconnect_thread
-        if existing is not None and existing.is_alive():
-            return
-        thread = threading.Thread(
-            target=self._disconnect_loop,
-            daemon=True,
-            name="rustwright-browser-disconnect-listener",
-        )
-        self._disconnect_thread = thread
-        thread.start()
-
-    def _disconnect_loop(self) -> None:
-        while not self._closed:
-            try:
-                connected = self.is_connected()
-            except Error:
-                connected = False
-            if not connected:
-                if self._connected_over_cdp and (
-                    self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSING
-                    or self._rustwright_async_close_state == "closing"
-                ):
-                    return  # Explicit disconnect emits the event after page and context close.
-                self._closed = True
-                self._mark_owned_cdp_sessions_closed()
-                self._stop_page_event_pumps()
-                self._emit_disconnected()
+    def _transport_lost(self) -> None:
+        with self._rustwright_sync_close_condition:
+            # Explicit close owns the order of page, context and browser events.
+            if (
+                self._closed or self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSING
+                or self._rustwright_async_close_state == "closing"
+            ):
                 return
-            _sleep(0.05)
+            self._closed = True
+        self._abort_api_requests()
+        # Keep listener code off the native runtime.
+        threading.Thread(target=self._finish_disconnect, daemon=True, name="rustwright-disconnect").start()
 
-    def _stop_page_event_pumps(self) -> None:
+    def _abort_api_requests(self) -> None:
+        # A waiting request of one context must not hold the worker that another one needs to close.
+        for context in list(self._contexts):
+            context.request._abort_requests(self._closed_reason)
+
+    def _finish_disconnect(self) -> None:
+        self._mark_owned_cdp_sessions_closed()
         for context in list(self._contexts):
             for page in list(context.pages):
                 page._stop_event_pump()
+        self._emit_disconnected()
 
     @property
     def version(self) -> str:
@@ -10970,8 +10953,6 @@ class Browser(_CDPSessionOwner):
 
     def on(self, event: str, f: Callable[..., Any]) -> None:
         _add_listener_to_handlers(self, event, f, self._event_handlers)
-        if event == "disconnected":
-            self._ensure_disconnect_thread()
 
     def once(self, event: str, f: Callable[..., Any]) -> None:
         _register_once_listener(self, event, f)
@@ -11922,7 +11903,6 @@ class BrowserContext:
         self._websocket_routes: list[tuple[Any, Callable[..., Any]]] = []
         self._bindings: list[tuple[str, Callable[..., Any], bool, bool]] = []
         self._storage_state_origins: dict[str, dict[str, Any]] = {}
-        self._request_cookie_sync_required = bool(_option_value(self._options, "storage_state", "storageState"))
         self._record_har_path = _option_value(self._options, "record_har_path", "recordHarPath")
         self._record_har_url_filter = _option_value(
             self._options,
@@ -12008,7 +11988,6 @@ class BrowserContext:
             proxy=_normalize_api_proxy_option(self._options.get("proxy"), method="BrowserContext.request"),
             fail_on_status_code=bool(_option_value(self._options, "fail_on_status_code", "failOnStatusCode")),
             max_redirects=_option_value(self._options, "max_redirects", "maxRedirects"),
-            storage_state=_option_value(self._options, "storage_state", "storageState"),
             client_certificates=_option_value(self._options, "client_certificates", "clientCertificates"),
             browser_context=self,
         )
@@ -12028,18 +12007,6 @@ class BrowserContext:
 
     def _has_page_owned_binding_name(self, name: str) -> bool:
         return any(page._has_page_owned_binding_name(name) for page in self._pages)
-
-    def _mark_request_cookie_sync_required(self) -> None:
-        self._request_cookie_sync_required = True
-
-    def _can_skip_request_cookie_sync(self) -> bool:
-        if self._request_cookie_sync_required:
-            return False
-        if self._persistent_browser_context_id:
-            return False
-        if self._storage_state_origins:
-            return False
-        return True
 
     def __enter__(self) -> "BrowserContext":
         return self
@@ -12061,7 +12028,6 @@ class BrowserContext:
         context_id = str(_call(getattr, core, "context_id", "") or "")
         if context_id:
             self._persistent_browser_context_id = context_id
-            self._mark_request_cookie_sync_required()
 
     def _adopt_existing_pages(self) -> None:
         if self._core is not None or self._browser is None:
@@ -12342,7 +12308,7 @@ class BrowserContext:
 
         def proxy_handler(route: Route, request: Request) -> None:
             parsed = url_parse.urlparse(request.url)
-            if parsed.scheme not in {"http", "https"} or _proxy_bypasses_url(proxy, request.url):
+            if parsed.scheme not in {"http", "https"} or _browser_proxy_bypasses(proxy, parsed):
                 route.fallback()
                 return
             try:
@@ -12616,6 +12582,8 @@ class BrowserContext:
             self._rustwright_sync_close_condition.notify_all()
 
     def _close_impl(self, *, normalized_reason: Optional[str], for_browser_close: bool) -> None:
+        self._closed_reason = normalized_reason
+        self.request._abort_requests(normalized_reason)
         self._wait_for_page_creations()
         if not self._rustwright_sync_close_har_written:
             if self._record_har_path:
@@ -12838,6 +12806,7 @@ class BrowserContext:
             method="BrowserContext.set_extra_http_headers",
         )
         self._options["extra_http_headers"] = dict(normalized)
+        self.request._extra_http_headers = dict(normalized)
         for page in self._pages:
             page._set_context_extra_http_headers(normalized)
 
@@ -13021,11 +12990,9 @@ class BrowserContext:
     def add_cookies(self, cookies: list[dict[str, Any]]) -> None:
         method = "BrowserContext.add_cookies"
         normalized = _normalize_add_cookies_payload(cookies, method=method)
-        self._mark_request_cookie_sync_required()
         _call_with_method_prefix(method, self._cookie_context().add_cookies, json.dumps(normalized), 30_000.0)
 
     def clear_cookies(self, *, name: Any = None, domain: Any = None, path: Any = None) -> None:
-        self._mark_request_cookie_sync_required()
         core = self._cookie_context()
         if name is None and domain is None and path is None:
             _call(core.clear_cookies, 30_000.0)
@@ -13049,18 +13016,13 @@ class BrowserContext:
     def storage_state(
         self,
         *,
-        path: Optional[str] = None,
+        path: Optional[Union[str, Path]] = None,
         indexed_db: Optional[bool] = None,
+        opfs: Optional[bool] = None,
     ) -> dict[str, Any]:
-        include_indexed_db = (
-            _normalize_boolean_option(
-                indexed_db,
-                method="BrowserContext.storage_state",
-                name="indexed_db",
-            )
-            if indexed_db is not None
-            else False
-        )
+        for key, value in (("indexed_db", indexed_db), ("opfs", opfs)):
+            if value is not None:
+                _normalize_boolean_option(value, method="BrowserContext.storage_state", name=key)
         cookies = self.cookies()
         origins_by_name: dict[str, dict[str, Any]] = {}
         for page in list(self._pages):
@@ -13083,38 +13045,24 @@ class BrowserContext:
                     if isinstance(item, dict)
                 ]
             }
-            if include_indexed_db:
+            if indexed_db:
                 try:
-                    indexed_db_payload = page.evaluate(_INDEXED_DB_SNAPSHOT_SCRIPT)
+                    origin_payload["indexedDB"] = page.evaluate(_INDEXED_DB_SNAPSHOT_SCRIPT) or []
                 except Error:
-                    indexed_db_payload = []
-                if isinstance(indexed_db_payload, list):
-                    origin_payload["indexedDB"] = indexed_db_payload
+                    origin_payload["indexedDB"] = []
+            if opfs:
+                origin_payload["opfs"] = _evaluate_value(
+                    page, None, _OPFS_SNAPSHOT_SCRIPT, None, "BrowserContext.storage_state", kind="engine_read",
+                    timeout=page._default_timeout,
+                )
             origins_by_name[origin] = origin_payload
-        origins: list[dict[str, Any]] = []
-        for origin, payload in sorted(origins_by_name.items()):
-            origin_state = {
-                "origin": origin,
-                "localStorage": payload.get("localStorage") or [],
-            }
-            if include_indexed_db:
-                origin_state["indexedDB"] = payload.get("indexedDB") or []
-            origins.append(origin_state)
-        state = {
-            "cookies": cookies,
-            "origins": origins,
-        }
-        if path:
-            _ensure_parent_directory(path)
-            with open(path, "w", encoding="utf-8") as handle:
-                json.dump(state, handle)
-        return state
+        origins = [{"origin": origin, **payload} for origin, payload in sorted(origins_by_name.items())]
+        return _write_storage_state({"cookies": cookies, "origins": origins}, path)
 
     def set_storage_state(self, storage_state: Union[dict[str, Any], str, Path]) -> None:
         method = "BrowserContext.set_storage_state"
         if storage_state is None:
             return
-        self._mark_request_cookie_sync_required()
         if isinstance(storage_state, (bytes, bytearray, list, tuple)):
             return
         if isinstance(storage_state, (str, Path)):
@@ -13725,7 +13673,6 @@ class Frame(_LocatorGetters, _EventEmitter):
 
     def _evaluate(self, expression, arg, method, by_value, timeout=None):
         expression = _normalize_string_option(expression, method=method, name="expression")
-        self._page._mark_request_cookie_sync_required()
         return _evaluate_value(self._page, self, expression, arg, method, by_value=by_value, timeout=timeout)
 
     def eval_on_selector(self, selector: str, expression: str, arg: Any = None, *, strict: Optional[bool] = None) -> Any:
@@ -13786,7 +13733,6 @@ class Frame(_LocatorGetters, _EventEmitter):
         html = _normalize_required_string_argument(html, method="Frame.set_content", name="html")
         timeout_ms = _navigation_timeout_for_method(self._page, timeout, method="Frame.set_content")
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Frame.set_content")
-        self._page._mark_request_cookie_sync_required()
         if self._is_main:
             try:
                 self._page.set_content(html, timeout=timeout_ms, wait_until=normalized_state)
@@ -13827,7 +13773,6 @@ class Frame(_LocatorGetters, _EventEmitter):
         url = _normalize_required_string_argument(url, method="Frame.goto", name="url")
         timeout_ms = _navigation_timeout_for_method(self._page, timeout, method="Frame.goto")
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Frame.goto")
-        self._page._mark_request_cookie_sync_required()
         if self._is_main:
             try:
                 return self._page.goto(url, timeout=timeout_ms, wait_until=normalized_state, referer=referer)
@@ -13936,7 +13881,6 @@ class Frame(_LocatorGetters, _EventEmitter):
         interval = _normalize_wait_for_function_polling(polling, method=method)
         if timeout is not None and float(timeout) < 0:
             raise TimeoutError(f"{method}: Timeout {timeout_display}ms exceeded.")
-        self._page._mark_request_cookie_sync_required()
         try:
             return _evaluate_value(self._page, self, expression, arg, method, by_value=False,
                                    timeout=effective_timeout, polling=interval, kind="engine_read")
@@ -15540,11 +15484,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._stop_event_pump()
         _emit_event(self._event_handlers, "crash", self)
 
-    def _mark_request_cookie_sync_required(self) -> None:
-        if self._context is not None:
-            self._context._mark_request_cookie_sync_required()
-
-
     def goto(
         self,
         url: str,
@@ -15567,7 +15506,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             normalized_referer = _normalize_string_option(referer, method="Page.goto", name="referer")
         target_url = self._resolve_url(url)
         self._mark_context_pageload_pending()
-        self._mark_request_cookie_sync_required()
         call_id = self._trace_begin_action(
             "goto",
             {
@@ -16889,7 +16827,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Page.set_content")
         if timeout_ms <= 0:
             timeout_ms = 24 * 60 * 60 * 1000
-        self._mark_request_cookie_sync_required()
         trace_params = None
         if self._context is not None and self._context.tracing._recording:
             trace_params = {"html": html, "timeout": timeout_ms, "waitUntil": normalized_state}
@@ -17374,7 +17311,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
 
     def _evaluate_with_method(self, expression: str, arg: Any = None, *, method: str) -> Any:
         expression = _normalize_string_option(expression, method=method, name="expression")
-        self._mark_request_cookie_sync_required()
         call_id = None
         dialog_operation_release = self._begin_dialog_operation()
         try:
@@ -17407,7 +17343,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         method: str = "Page.evaluate_handle",
     ) -> JSHandle:
         expression = _normalize_string_option(expression, method=method, name="expression")
-        self._mark_request_cookie_sync_required()
         return _evaluate_value(self, self._main_frame, expression, arg, method, by_value=False, timeout=timeout_ms)
 
     def evaluate_handle(self, expression: str, arg: Any = None) -> JSHandle:
@@ -20874,7 +20809,6 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         lookup: _Lookup = _LOCATOR_CALL,
     ) -> Any:
         expression = _normalize_string_option(expression, method=method, name="expression")
-        self._page._mark_request_cookie_sync_required()
         self._validate_selector(method)
         return _evaluate_value(
             self._page, self._owner_frame(), expression, arg, method, locator=self, by_value=True, kind=kind,
@@ -20894,7 +20828,6 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
         method: str,
     ) -> JSHandle:
         expression = _normalize_string_option(expression, method=method, name="expression")
-        self._page._mark_request_cookie_sync_required()
         self._validate_selector(method)
         return _evaluate_value(
             self._page, self._owner_frame(), expression, arg, method, locator=self, by_value=False,
@@ -20918,8 +20851,6 @@ if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
                 raise TypeError(none_missing_message)
             raise Error(f"{method}: expression: expected string, got undefined")
         expression = _normalize_string_option(expression, method=method, name="expression")
-        if kind == "user":
-            self._page._mark_request_cookie_sync_required()
         self._validate_selector(method)
         return _evaluate_value(
             self._page, self._owner_frame(), expression, arg, method, locator=self, all_matches=True, kind=kind,
@@ -22833,7 +22764,6 @@ def _element_handle_from_locator(
     locator: Locator, index: int = 0, *, lookup: _Lookup = _LOCATOR_CALL,
 ) -> "ElementHandle":
     # Index the completed query. Appending nth to a capture would change the selector.
-    locator._page._mark_request_cookie_sync_required()
     handle = _evaluate_value(
         locator._page, locator._owner_frame(), "(element) => element", None, lookup.method or "Locator.evaluate_handle",
         locator=locator, by_value=False, strict=lookup.strict, match_index=index, timeout=locator._page._default_timeout,
@@ -26392,6 +26322,7 @@ __all__ = [
     "FileChooser",
     "FilePayload",
     "FloatRect",
+    "FormData",
     "Frame",
     "FrameLocator",
     "Geolocation",

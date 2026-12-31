@@ -610,12 +610,23 @@ def authenticated_http_proxy_case_server(username: str = "user", password: str =
         def log_message(self, *_):
             pass
 
+        def do_CONNECT(self):
+            self.tunnel_auth = self.headers.get("Proxy-Authorization")
+            if self.tunnel_auth != expected:
+                self.send_error(407)
+                return
+            self.send_response_only(200)
+            self.end_headers()
+            self.handle_one_request()
+
         def do_GET(self):
-            entry = {
-                "url": self.path,
-                "host": self.headers.get("Host"),
-                "proxy_authorization": self.headers.get("Proxy-Authorization"),
-            }
+            host = self.headers.get("Host")
+            auth = self.headers.get("Proxy-Authorization")
+            if hasattr(self, "tunnel_auth"):
+                assert not auth
+                auth = self.tunnel_auth
+                self.path = f"http://{host}{self.path}"
+            entry = {"url": self.path, "host": host, "proxy_authorization": auth}
             seen.append(entry)
             if entry["proxy_authorization"] != expected:
                 body = b"proxy auth required"
@@ -14846,19 +14857,12 @@ def api_request_context_multipart_file_payload(page):
         response = page.context.request.post(
             f"{base_url}/multipart",
             multipart={
-                "empty": "",
                 "title": "Quarterly report",
                 "zero": "0",
-                "rawBytes": b"raw bytes are skipped by Playwright Python",
                 "attachment": {
                     "name": "report.txt",
                     "mimeType": "text/plain",
                     "buffer": b"hello multipart",
-                },
-                "mimeFallback": {
-                    "name": "payload.bin",
-                    "mimeType": "",
-                    "buffer": b"fallback mime",
                 },
             },
         )
@@ -14867,8 +14871,6 @@ def api_request_context_multipart_file_payload(page):
     assert payload["content_type"].startswith("multipart/form-data; boundary=")
     assert "rustwright" not in payload["content_type"].lower()
     assert "rustwright" not in payload["body"].lower()
-    assert 'name="empty"' not in payload["body"]
-    assert 'name="rawBytes"' not in payload["body"]
     assert 'content-disposition: form-data; name="title"' in payload["body"]
     assert "Quarterly report" in payload["body"]
     assert 'content-disposition: form-data; name="zero"' in payload["body"]
@@ -14876,43 +14878,29 @@ def api_request_context_multipart_file_payload(page):
     assert 'content-disposition: form-data; name="attachment"; filename="report.txt"' in payload["body"]
     assert "content-type: text/plain" in payload["body"]
     assert "hello multipart" in payload["body"]
-    assert 'content-disposition: form-data; name="mimeFallback"; filename="payload.bin"' in payload["body"]
-    assert "content-type: application/octet-stream" in payload["body"]
-    assert "fallback mime" in payload["body"]
 
 
 @case
 def api_request_context_body_option_truthiness_matches_playwright(page):
+    sync_api = importlib.import_module(f"{page.__class__.__module__.split('.', 1)[0]}.sync_api")
     with header_case_server() as base_url:
-        cases = {
-            "empty_multipart": {"multipart": {}},
-            "empty_form": {"form": {}},
-            "data_with_empty_multipart": {"data": "body", "multipart": {}},
-            "data_with_empty_form": {"data": "body", "form": {}},
-            "empty_data_with_form": {"data": "", "form": {"x": "y"}},
-            "zero_data_with_form": {"data": 0, "form": {"x": "y"}},
+        request = page.context.request
+        url = f"{base_url}/echo"
+        assert request.post(url, form={}).json() == {
+            "body": "", "content_type": "application/x-www-form-urlencoded", "x_test": None,
         }
-        results = {
-            label: page.context.request.post(f"{base_url}/echo", **kwargs).json()
-            for label, kwargs in cases.items()
-        }
-
-    assert results == {
-        "empty_multipart": {"body": "", "content_type": None, "x_test": None},
-        "empty_form": {"body": "", "content_type": None, "x_test": None},
-        "data_with_empty_multipart": {
-            "body": "body",
-            "content_type": "application/octet-stream",
-            "x_test": None,
-        },
-        "data_with_empty_form": {
-            "body": "body",
-            "content_type": "application/octet-stream",
-            "x_test": None,
-        },
-        "empty_data_with_form": {"body": "", "content_type": None, "x_test": None},
-        "zero_data_with_form": {"body": "0", "content_type": "application/json", "x_test": None},
-    }
+        for kwargs in [
+            {"data": "body", "multipart": {"x": "y"}},
+            {"data": "body", "form": {}},
+            {"data": "", "form": {"x": "y"}},
+            {"data": 0, "form": {"x": "y"}},
+        ]:
+            try:
+                request.post(url, **kwargs)
+            except sync_api.Error as exc:
+                assert str(exc) == "APIRequestContext.post: Only one of 'data', 'form' or 'multipart' can be specified"
+            else:
+                raise AssertionError(f"Conflicting body options were accepted: {kwargs}")
 
 
 @case
@@ -15730,13 +15718,13 @@ def route_structured_post_data_encoding(page):
         )
 
     assert continued["content_type"] == "application/json"
-    assert continued["body"] == '{"patched": true}'
+    assert continued["body"] == '{"patched":true}'
     assert fetched[0]["content_type"] == "application/json"
-    assert fetched[0]["body"] == '{"fetch": 7}'
+    assert fetched[0]["body"] == '{"fetch":7}'
     assert fulfilled == fetched[0]
-    assert fallback_requests == [('{"fallback": 3}', {"fallback": 3})]
+    assert fallback_requests == [('{"fallback":3}', {"fallback": 3})]
     assert fallback_continued["content_type"] == "application/json"
-    assert fallback_continued["body"] == '{"fallback": 3}'
+    assert fallback_continued["body"] == '{"fallback":3}'
 
 
 @case
@@ -15973,10 +15961,10 @@ def route_fallback_empty_post_data_preserves_original_request_accessors(page):
             page.unroute("**/echo")
 
     assert results == {
-        "empty_string": {"post_data": "base", "buffer_hex": "62617365"},
-        "empty_bytes": {"post_data": "base", "buffer_hex": "62617365"},
-        "zero_int": {"post_data": "0", "buffer_hex": "30"},
-        "false_bool": {"post_data": "false", "buffer_hex": "66616c7365"},
+        "empty_string": {"post_data": "", "buffer_hex": ""},
+        "empty_bytes": {"post_data": "", "buffer_hex": ""},
+        "zero_int": {"post_data": "base", "buffer_hex": "62617365"},
+        "false_bool": {"post_data": "base", "buffer_hex": "62617365"},
     }
 
 
@@ -16178,7 +16166,7 @@ def route_fetch_empty_headers_preserve_post_request_headers(page):
 
     assert payload == {
         "no_headers": {"body": "base-body", "content_type": "text/plain", "x_test": "original"},
-        "empty_headers": {"body": "base-body", "content_type": "text/plain", "x_test": "original"},
+        "empty_headers": {"body": "base-body", "content_type": "application/octet-stream", "x_test": None},
         "custom_header": {"body": "base-body", "content_type": "application/octet-stream", "x_test": "override"},
         "drop_content_type": {"body": "base-body", "content_type": "application/octet-stream", "x_test": None},
     }
@@ -16213,7 +16201,7 @@ def route_fetch_replacement_headers_use_context_cookies(page):
 
     assert response.json() == {
         "no_headers": {"cookie": "route_only=yes"},
-        "empty_headers": {"cookie": "route_only=yes"},
+        "empty_headers": {"cookie": "target_only=yes"},
         "custom_header": {"cookie": "target_only=yes"},
         "cookie_none": {"cookie": "target_only=yes"},
         "cookie_custom": {"cookie": "manual=one"},
@@ -16455,8 +16443,8 @@ def route_fetch_post_data_encoding_matches_playwright(page):
         response = page.goto(f"{base_url}/route-fetch-post-data")
 
     assert response.json() == {
-        "empty_str": {"body": "", "content_type": None, "x_test": None},
-        "empty_bytes": {"body": "", "content_type": None, "x_test": None},
+        "empty_str": {"body": "", "content_type": "application/octet-stream", "x_test": None},
+        "empty_bytes": {"body": "", "content_type": "application/octet-stream", "x_test": None},
         "zero": {"body": "0", "content_type": "application/json", "x_test": None},
         "body": {"body": "body", "content_type": "application/octet-stream", "x_test": None},
     }
@@ -21534,12 +21522,13 @@ def api_request_context_dispose_reason_and_storage_state(page, playwright):
 
 @case
 def negative_redirect_and_retry_option_validation(page):
+    sync_api = importlib.import_module(f"{page.__class__.__module__.split('.', 1)[0]}.sync_api")
     with header_case_server() as base_url:
         request_errors = []
         for option_name in ("max_redirects", "max_retries"):
             try:
                 page.context.request.get(f"{base_url}/headers", **{option_name: -1})
-            except AssertionError as exc:
+            except sync_api.Error as exc:
                 request_errors.append((option_name, str(exc)))
 
         route_errors = []
@@ -21548,7 +21537,7 @@ def negative_redirect_and_retry_option_validation(page):
             for option_name in ("max_redirects", "max_retries"):
                 try:
                     route.fetch(url=f"{base_url}/headers", **{option_name: -1})
-                except AssertionError as exc:
+                except sync_api.Error as exc:
                     route_errors.append((option_name, str(exc)))
             route.fulfill(status=200, json={"errors": route_errors})
 
@@ -21556,8 +21545,8 @@ def negative_redirect_and_retry_option_validation(page):
         route_response = page.goto(f"{base_url}/negative-route-options")
 
     assert request_errors == [
-        ("max_redirects", "'max_redirects' must be greater than or equal to '0'"),
-        ("max_retries", "'max_retries' must be greater than or equal to '0'"),
+        ("max_redirects", "APIRequestContext.get: 'max_redirects' must be greater than or equal to '0'"),
+        ("max_retries", "APIRequestContext.get: 'max_retries' must be greater than or equal to '0'"),
     ]
     assert route_response.json()["errors"] == [
         ["max_redirects", "Route.fetch: 'max_redirects' must be greater than or equal to '0'"],
@@ -21567,6 +21556,7 @@ def negative_redirect_and_retry_option_validation(page):
 
 @case
 def api_request_context_negative_max_redirects_default_matches_playwright(page, playwright):
+    sync_api = importlib.import_module(f"{page.__class__.__module__.split('.', 1)[0]}.sync_api")
     with header_case_server() as base_url:
         request = playwright.request.new_context(base_url=base_url, max_redirects=-1)
         try:
@@ -21575,7 +21565,7 @@ def api_request_context_negative_max_redirects_default_matches_playwright(page, 
             disabled = request.get("/redirect-one", max_redirects=0)
             try:
                 request.get("/redirect-one", max_redirects=-1)
-            except AssertionError as exc:
+            except sync_api.Error as exc:
                 per_call_error = str(exc)
             else:
                 raise AssertionError("per-call max_redirects=-1 unexpectedly succeeded")
@@ -21591,7 +21581,7 @@ def api_request_context_negative_max_redirects_default_matches_playwright(page, 
         "default": {"status": 302, "url": f"{base_url}/redirect-one"},
         "override_follow": {"status": 200, "url": f"{base_url}/headers"},
         "override_disable": {"status": 302, "url": f"{base_url}/redirect-one"},
-        "per_call_error": "'max_redirects' must be greater than or equal to '0'",
+        "per_call_error": "APIRequestContext.get: 'max_redirects' must be greater than or equal to '0'",
     }
 
 

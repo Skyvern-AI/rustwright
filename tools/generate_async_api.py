@@ -91,7 +91,7 @@ GENERATED_METHODS = {
     "AsyncAPIResponse": ("body", "text", "json", "dispose"),
     "AsyncRoute": ("continue_", "fallback", "fetch", "abort", "fulfill"),
     "AsyncAPIRequest": ("new_context",),
-    "AsyncAPIRequestContext": ("storage_state", "dispose"),
+    "AsyncAPIRequestContext": ("cookies", "add_cookies", "clear_cookies", "storage_state"),
     "AsyncWebSocketRoute": ("close",),
     "AsyncWebStorage": ("items", "get_item", "set_item", "remove_item", "clear"),
     "AsyncWorker": ("evaluate", "evaluate_handle"),
@@ -111,7 +111,7 @@ HAND_METHODS = {
     "AsyncPage": ("__aenter__", "__aexit__", "_event_pump", "_consume_event_batch", "pause", "goto", "wait_for_load_state", "wait_for_url", "evaluate", "add_script_tag", "add_style_tag", "expose_function", "expose_binding", "wait_for_selector", "click", "fill", "inner_text", "wait_for_event", "route", "unroute", "unroute_all", "route_web_socket", "screenshot", "add_locator_handler", "remove_locator_handler", "close", "_close_native"),
     "AsyncFrame": ("wait_for_load_state", "wait_for_url"),
     "AsyncLocator": ("drag_to",),
-    "AsyncAPIRequestContext": ("_run_request", "fetch", "get", "post", "put", "patch", "delete", "head"),
+    "AsyncAPIRequestContext": ("dispose", "_run_request", "fetch", "get", "post", "put", "patch", "delete", "head"),
     "AsyncWebSocket": ("wait_for_event",),
 }
 
@@ -283,7 +283,7 @@ SIGNATURE_OVERRIDES = {
     "AsyncBrowser.start_tracing": "async def start_tracing(self, *, page: Optional['AsyncPage'] = None, path: Any = None, screenshots: Optional[bool] = None, categories: Any = None) -> None: ...",
     "AsyncBrowser.bind": "async def bind(self, title: str, *, workspace_dir: Optional[str] = None, host: Optional[str] = None, port: Optional[int] = None) -> Any: ...",
     "AsyncBrowserContext.add_init_script": "async def add_init_script(self, script: Optional[str] = None, *, path: Any = None) -> None: ...",
-    "AsyncBrowserContext.storage_state": "async def storage_state(self, *, path: Any = None, indexed_db: Optional[bool] = None) -> dict[str, Any]: ...",
+    "AsyncBrowserContext.storage_state": "async def storage_state(self, *, path: Any = None, indexed_db: Optional[bool] = None, opfs: Optional[bool] = None) -> dict[str, Any]: ...",
     "AsyncBrowserContext.set_storage_state": "async def set_storage_state(self, storage_state: Any) -> None: ...",
     "AsyncBrowserContext.set_extra_http_headers": "async def set_extra_http_headers(self, headers: dict[str, str]) -> None: ...",
     "AsyncBrowserContext.set_geolocation": "async def set_geolocation(self, geolocation: Optional[dict[str, Any]] = None) -> None: ...",
@@ -308,7 +308,7 @@ SIGNATURE_OVERRIDES = {
     "AsyncRoute.abort": "async def abort(self, error_code: Optional[str] = None) -> None: ...",
     "AsyncRoute.fulfill": "async def fulfill(self, *, status: Optional[int] = None, headers: Optional[dict[str, str]] = None, body: Any = None, json: Any = None, path: Any = None, content_type: Optional[str] = None, response: Optional[Any] = None) -> None: ...",
     "AsyncAPIRequest.new_context": "async def new_context(self, *, base_url: Optional[str] = None, extra_http_headers: Optional[dict[str, str]] = None, http_credentials: Optional[dict[str, Any]] = None, ignore_https_errors: Optional[bool] = None, proxy: Optional[dict[str, Any]] = None, user_agent: Optional[str] = None, timeout: Optional[float] = None, storage_state: Any = None, client_certificates: Optional[list[Any]] = None, fail_on_status_code: Optional[bool] = None, max_redirects: Optional[int] = None) -> 'AsyncAPIRequestContext': ...",
-    "AsyncAPIRequestContext.storage_state": "async def storage_state(self, *, path: Any = None, indexed_db: Optional[bool] = None) -> dict[str, Any]: ...",
+    "AsyncAPIRequestContext.storage_state": "async def storage_state(self, *, path: Any = None, indexed_db: Optional[bool] = None, opfs: Optional[bool] = None) -> dict[str, Any]: ...",
     "AsyncPage.wait_for_function": "async def wait_for_function(self, expression: str, *, arg: Any = None, timeout: Optional[float] = None, polling: Any = None) -> 'AsyncJSHandle': ...",
     "AsyncPage.dblclick": "async def dblclick(self, selector: str, *, modifiers: Any = None, position: Any = None, delay: Optional[float] = None, button: Optional[str] = None, timeout: Optional[float] = None, force: Optional[bool] = None, no_wait_after: Optional[bool] = None, strict: Optional[bool] = None, trial: Optional[bool] = None) -> None: ...",
     "AsyncPage.hover": "async def hover(self, selector: str, *, modifiers: Any = None, position: Any = None, timeout: Optional[float] = None, no_wait_after: Optional[bool] = None, force: Optional[bool] = None, strict: Optional[bool] = None, trial: Optional[bool] = None) -> None: ...",
@@ -497,6 +497,8 @@ def _delegating_call(
         attr=method.name,
         ctx=ast.Load(),
     )
+    if key == "AsyncRoute.fetch":
+        keywords.append(ast.keyword(arg="_api_request", value=ast.Constant(value=True)))
     runner = "_generated_run_sync_call"
     runner_args: list[ast.expr] = [sync_method, *positional]
     if method.name in SLICED_WAIT_METHODS.get(async_class, ()):

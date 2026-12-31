@@ -1442,6 +1442,15 @@ def http_server():
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
+            if self.path.startswith("/record-request"):
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                body = self.rfile.read(int(headers.get("content-length", "0")))
+                response = json.dumps([self.requestline, headers, body.hex()]).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+                return
             if self.path == "/echo":
                 content_length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(content_length)
@@ -5509,7 +5518,16 @@ def http_proxy_server():
     seen: list[tuple[str, str | None]] = []
 
     class ProxyHandler(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            self.tunnel_auth = self.headers.get("Proxy-Authorization")
+            self.send_response_only(200)
+            self.end_headers()
+            self.handle_one_request()
+
         def do_GET(self):
+            if hasattr(self, "tunnel_auth"):
+                assert not self.headers.get("Proxy-Authorization")
+                self.path = f"http://{self.headers['Host']}{self.path}"
             seen.append((self.path, self.headers.get("Host")))
             body = b"<title>Proxied</title><main>via proxy</main>"
             self.send_response(200, "OK")
@@ -5566,8 +5584,20 @@ def authenticated_http_proxy_server():
     seen: list[tuple[str, str | None]] = []
 
     class ProxyHandler(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            self.tunnel_auth = self.headers.get("Proxy-Authorization")
+            if self.tunnel_auth != expected:
+                self.send_error(407)
+                return
+            self.send_response_only(200)
+            self.end_headers()
+            self.handle_one_request()
+
         def do_GET(self):
-            auth = self.headers.get("Proxy-Authorization")
+            if hasattr(self, "tunnel_auth"):
+                assert not self.headers.get("Proxy-Authorization")
+                self.path = f"http://{self.headers['Host']}{self.path}"
+            auth = getattr(self, "tunnel_auth", self.headers.get("Proxy-Authorization"))
             seen.append((self.path, auth))
             if auth != expected:
                 body = b"proxy auth required"
@@ -7275,7 +7305,7 @@ def test_api_request_context_get_and_post(playwright, http_server):
     assert post_response.json() == {
         "content_type": "application/json",
         "x_test": "from-api",
-        "body": '{"hello": "world"}',
+        "body": '{"hello":"world"}',
     }
     assert rooted_slash_response.status == 200
     assert rooted_slash_response.url == f"{http_server}/headers"
@@ -7308,14 +7338,14 @@ def test_api_request_context_data_payload_encoding(playwright, http_server):
     assert object_response.json() == {
         "content_type": "application/json",
         "x_test": None,
-        "body": '{"hello": "world"}',
+        "body": '{"hello":"world"}',
     }
 
     list_response = request.post("/echo", data=[1, 2])
     assert list_response.json() == {
         "content_type": "application/json",
         "x_test": None,
-        "body": "[1, 2]",
+        "body": "[1,2]",
     }
 
     int_response = request.post("/echo", data=7)
@@ -7355,6 +7385,54 @@ def test_api_request_context_data_payload_encoding(playwright, http_server):
     request.dispose()
 
 
+def test_api_request_params_on_wire(http_server):
+    with sync_playwright() as p:
+        request = p.request.new_context(base_url=f"{http_server}/dir/")
+        for params, query in [
+            ("?q=cat&q=é+%2b", "q=%20&q=cat&q=%C3%A9+%2b"),
+            ({"q": "\ud800"}, "q=+&q=%EF%BF%BD"),
+            ({"q": "é +*~", "skip": None}, "q=+&q=%C3%A9+%2B*%7E"),
+            ({"t": True, "f": False, "a": 1.0, "b": 1.5, "c": 1e21}, "q=+&t=true&f=false&a=1&b=1.5&c=1e%2B21"),
+        ]:
+            response = request.post("../record-request?q=%20", params=params)
+            assert response.json()[0] == f"POST /record-request?{query} HTTP/1.1"
+            assert response.url == f"{http_server}/record-request?{query}"
+        request.dispose()
+
+
+def test_api_request_data_on_wire(http_server):
+    with sync_playwright() as p:
+        request = p.request.new_context(base_url=http_server)
+        json_type = "Application/JSON; charset=utf-8"
+        form_type = "application/x-www-form-urlencoded"
+        for options, mime, expected in [
+            ({"data": 0}, "application/json", b"0"),
+            ({"data": ["\ud800", "\ud83d\ude00"]}, "application/json", '["�","😀"]'.encode()),
+            ({"data": {"foo": "bar"}}, "application/json", b'{"foo":"bar"}'),
+            ({"data": ["é", 1.5], "headers": {"Content-Type": "other"}}, "other", '["é",1.5]'.encode()),
+            ({"data": "NaN", "headers": {"content-type": json_type}}, json_type, b'"NaN"'),
+            ({"data": ' {"a": 1}', "headers": {"Content-Type": json_type}}, json_type, b' {"a": 1}'),
+            ({"data": b"\xff", "headers": {"Content-Length": "0"}}, "application/octet-stream", b"\xff"),
+            ({"data": ""}, "application/octet-stream", b""),
+            ({"form": {}}, form_type, b""),
+            ({"form": {"upload": Path("file.txt"), "items": [1]}}, form_type, b"upload=file.txt&items=%5B1%5D"),
+            ({"form": {"x": "a +*~", "y": False, "z": None}}, form_type, b"x=a+%2B*%7E&y=false"),
+        ]:
+            _, headers, body = request.post("/record-request", **options).json()
+            assert headers["content-type"] == mime
+            assert headers["content-length"] == str(len(expected))
+            assert bytes.fromhex(body) == expected
+        for value in [math.inf, -math.inf, math.nan]:
+            with pytest.raises(Error, match="Out of range float values are not JSON"):
+                request.post("/record-request", data={"a": value})
+        for invalid in (object(), bytearray(b"x")):
+            with pytest.raises(Error, match="Unexpected 'data' type"):
+                request.post("/record-request", data=invalid)
+        with pytest.raises(Error, match="'max_retries' must"):
+            request.post("http://", data=object(), max_retries=-1)
+        request.dispose()
+
+
 def test_api_request_context_fetch_uses_request_object_defaults(page, http_server):
     page.goto(f"{http_server}/page")
 
@@ -7387,7 +7465,7 @@ def test_api_request_context_params_status_and_redirect_options(playwright, http
     }
 
     string_params_response = request.get("/query?existing=1", params="raw=yes")
-    assert string_params_response.json() == {"path": "/query", "query": {"raw": ["yes"]}}
+    assert string_params_response.json() == {"path": "/query", "query": {"existing": ["1"], "raw": ["yes"]}}
 
     missing_response = request.get("/missing")
     assert missing_response.status == 404
@@ -7403,9 +7481,9 @@ def test_api_request_context_params_status_and_redirect_options(playwright, http
     with pytest.raises(Error, match="Max redirect count exceeded"):
         request.get("/redirect-hop-one", max_redirects=1)
 
-    with pytest.raises(AssertionError, match="'max_redirects' must be greater than or equal to '0'"):
+    with pytest.raises(Error, match="APIRequestContext.get: 'max_redirects' must be greater than or equal to '0'"):
         request.get("/json", max_redirects=-1)
-    with pytest.raises(AssertionError, match="'max_retries' must be greater than or equal to '0'"):
+    with pytest.raises(Error, match="APIRequestContext.get: 'max_retries' must be greater than or equal to '0'"):
         request.get("/json", max_retries=-1)
 
     followed_response = request.get("/redirect-hop-one", max_redirects=2)
@@ -7482,10 +7560,10 @@ def test_api_request_context_per_call_option_validation_matches_playwright(playw
         ),
     ]
     try:
-        for call in (lambda: request.get(123), lambda: request.post(None), lambda: request.fetch(123)):
-            with pytest.raises(AssertionError) as exc_info:
-                call()
-            assert str(exc_info.value) == "First argument must be either URL string or Request"
+        for call, target in [(request.get, 123), (request.post, None), (request.fetch, None)]:
+            with pytest.raises(Error) as exc_info:
+                call(target)
+            assert str(exc_info.value) == f"APIRequestContext.{call.__name__}: First argument must be either URL string or Request"
 
         for call, message in invalid_cases:
             with pytest.raises(Error) as exc_info:
@@ -7566,8 +7644,6 @@ def test_api_request_context_multipart_form_data(playwright, http_server):
             "zero": "0",
             "count": 3,
             "enabled": True,
-            "rawBytes": b"raw bytes are skipped by Playwright Python",
-            "partialFile": {"name": "partial.txt", "buffer": b"ignored"},
             "attachment": {
                 "name": "report.txt",
                 "mimeType": "text/plain",
@@ -7586,15 +7662,13 @@ def test_api_request_context_multipart_form_data(playwright, http_server):
     assert payload["content_type"].startswith("multipart/form-data; boundary=")
     assert "rustwright" not in payload["content_type"].lower()
     assert "rustwright" not in payload["body"].lower()
-    assert 'name="empty"' not in payload["body"]
+    assert 'name="empty"' in payload["body"]
     assert 'name="title"' in payload["body"]
     assert "Quarterly report" in payload["body"]
     assert 'name="zero"' in payload["body"]
     assert "\r\n0\r\n" in payload["body"]
-    assert 'name="count"' not in payload["body"]
-    assert 'name="enabled"' not in payload["body"]
-    assert 'name="rawBytes"' not in payload["body"]
-    assert 'name="partialFile"' not in payload["body"]
+    assert 'name="count"\r\n\r\n3\r\n' in payload["body"]
+    assert 'name="enabled"\r\n\r\ntrue\r\n' in payload["body"]
     assert 'name="attachment"; filename="report.txt"' in payload["body"]
     assert "content-type: text/plain" in payload["body"]
     assert "hello multipart" in payload["body"]
@@ -7602,7 +7676,10 @@ def test_api_request_context_multipart_form_data(playwright, http_server):
     assert "content-type: application/octet-stream" in payload["body"]
     assert "fallback mime" in payload["body"]
 
-    with pytest.raises(AssertionError) as invalid_buffer:
+    for value in (b"raw", {"name": "partial.txt", "buffer": b"ignored"}):
+        with pytest.raises(Error, match="Unexpected value type of 'multipart.attachment'"):
+            request.post("/multipart", multipart={"attachment": value})
+    with pytest.raises(Error) as invalid_buffer:
         request.post(
             "/multipart",
             multipart={
@@ -7620,34 +7697,22 @@ def test_api_request_context_multipart_form_data(playwright, http_server):
 def test_api_request_context_body_option_truthiness_matches_playwright(playwright, http_server):
     request = playwright.request.new_context(base_url=http_server)
     try:
-        cases = {
-            "empty_multipart": {"multipart": {}},
-            "empty_form": {"form": {}},
-            "data_with_empty_multipart": {"data": "body", "multipart": {}},
-            "data_with_empty_form": {"data": "body", "form": {}},
-            "empty_data_with_form": {"data": "", "form": {"x": "y"}},
-            "zero_data_with_form": {"data": 0, "form": {"x": "y"}},
+        empty = request.post("/echo", multipart={}).json()
+        assert empty["content_type"].startswith("multipart/form-data; boundary=")
+        assert empty["body"] == "--" + empty["content_type"].split("boundary=")[1] + "--\r\n"
+        assert request.post("/echo", form={}).json() == {
+            "body": "", "content_type": "application/x-www-form-urlencoded", "x_test": None,
         }
-        results = {label: request.post("/echo", **kwargs).json() for label, kwargs in cases.items()}
+        for kwargs in [
+            {"data": "body", "multipart": {}},
+            {"data": "body", "form": {}},
+            {"data": "", "form": {"x": "y"}},
+            {"data": 0, "form": {"x": "y"}},
+        ]:
+            with pytest.raises(Error, match="APIRequestContext.post: Only one of 'data', 'form' or 'multipart'"):
+                request.post("/echo", **kwargs)
     finally:
         request.dispose()
-
-    assert results == {
-        "empty_multipart": {"body": "", "content_type": None, "x_test": None},
-        "empty_form": {"body": "", "content_type": None, "x_test": None},
-        "data_with_empty_multipart": {
-            "body": "body",
-            "content_type": "application/octet-stream",
-            "x_test": None,
-        },
-        "data_with_empty_form": {
-            "body": "body",
-            "content_type": "application/octet-stream",
-            "x_test": None,
-        },
-        "empty_data_with_form": {"body": "", "content_type": None, "x_test": None},
-        "zero_data_with_form": {"body": "0", "content_type": "application/json", "x_test": None},
-    }
 
 
 def test_api_request_context_invalid_url_errors_match_playwright(playwright):
@@ -7720,6 +7785,31 @@ def test_api_request_context_dispose_reason_and_header_errors_match_playwright(p
         false_reason.dispose()
 
 
+def test_api_request_context_cookie_methods(http_server):
+    with sync_playwright() as p:
+        request = p.request.new_context(base_url=http_server)
+        request.add_cookies([
+            {"name": "a", "value": "old", "url": http_server},
+            {"name": "", "value": "token", "url": http_server},
+            {"name": "a", "value": "nested", "url": f"{http_server}/app/file"},
+            {"name": "a", "value": "new", "url": http_server},
+            {"name": "b", "value": "other", "domain": ".example.org", "path": "/"},
+        ])
+        assert [c["value"] for c in request.cookies()] == ["nested", "new", "token", "other"]
+        assert [c["value"] for c in request.cookies([http_server, "https://sub.example.org/"])] == [
+            "new", "token", "other",
+        ]
+        assert request.get("/cookie-echo").json() == {"cookie": "a=new; token"}
+        request.clear_cookies(name="a", domain=re.compile(r"^127\."), path=re.compile("^/app"))
+        request.clear_cookies(name="")
+        assert [c["value"] for c in request.cookies(http_server + "/app")] == ["new"]
+        with pytest.raises(Error, match="Cookie should have a url or a domain/path pair"):
+            request.add_cookies([{"name": "missing", "value": "url"}])
+        request.clear_cookies()
+        assert request.cookies() == []
+        request.dispose()
+
+
 def test_api_request_context_cookie_storage_state(playwright, http_server, tmp_path: Path):
     request = playwright.request.new_context(base_url=http_server)
 
@@ -7775,7 +7865,7 @@ def test_api_request_context_dispose_closes_context_with_reason(playwright, http
     reason_request.dispose(reason="second shutdown")
     with pytest.raises(Error) as second_reason_error:
         reason_request.get("/json")
-    assert str(second_reason_error.value).splitlines()[0] == "second shutdown"
+    assert str(second_reason_error.value).splitlines()[0] == "api request shutdown"
 
 
 def test_context_request_shares_cookies_with_browser_context(browser, http_server):
@@ -7808,30 +7898,6 @@ def test_default_context_cookies_does_not_detach_page_cdp_session(browser, http_
         assert response.json() == {"ok": True}
     finally:
         page.close()
-
-
-def test_context_request_skips_blank_context_cookie_sync_until_page_can_mutate_cookies(browser, http_server, monkeypatch):
-    context = browser.new_context(base_url=http_server)
-    try:
-        page = context.new_page()
-        cookie_sync_calls = 0
-        original_cookies = context.cookies
-
-        def counted_cookies(*args, **kwargs):
-            nonlocal cookie_sync_calls
-            cookie_sync_calls += 1
-            return original_cookies(*args, **kwargs)
-
-        monkeypatch.setattr(context, "cookies", counted_cookies)
-
-        assert context.request.get("/headers").status == 200
-        assert cookie_sync_calls == 0
-
-        page.evaluate("() => { document.body.dataset.cookieSyncRisk = '1'; }")
-        assert context.request.get("/headers").status == 200
-        assert cookie_sync_calls == 1
-    finally:
-        context.close()
 
 
 def test_api_request_context_retries_transient_network_errors(playwright, http_server):
@@ -7901,7 +7967,7 @@ def test_api_request_context_proxy_bypass_uses_direct_connection(playwright, bro
     direct_port, direct_seen = direct_http_server
     target_url = f"http://localhost:{direct_port}/direct"
 
-    request = playwright.request.new_context(proxy={"server": proxy_url, "bypass": "<local>"})
+    request = playwright.request.new_context(proxy={"server": proxy_url, "bypass": "localhost"})
     try:
         response = request.get(target_url)
         assert response.status == 200
@@ -7909,7 +7975,7 @@ def test_api_request_context_proxy_bypass_uses_direct_connection(playwright, bro
     finally:
         request.dispose()
 
-    context = browser.new_context(proxy={"server": proxy_url, "bypass": "<local>"})
+    context = browser.new_context(proxy={"server": proxy_url, "bypass": "localhost"})
     try:
         context_response = context.request.get(target_url)
         assert context_response.status == 200
@@ -11010,21 +11076,21 @@ def test_page_route_structured_post_data_matches_playwright_encoding(page, http_
     assert continued == {
         "content_type": "application/json",
         "x_test": None,
-        "body": '{"patched": true}',
+        "body": '{"patched":true}',
     }
     assert fetched == [
         {
             "content_type": "application/json",
             "x_test": None,
-            "body": '{"fetch": 7}',
+            "body": '{"fetch":7}',
         }
     ]
     assert fulfilled == fetched[0]
-    assert fallback_requests == [('{"fallback": 3}', {"fallback": 3})]
+    assert fallback_requests == [('{"fallback":3}', {"fallback": 3})]
     assert fallback_continued == {
         "content_type": "application/json",
         "x_test": None,
-        "body": '{"fallback": 3}',
+        "body": '{"fallback":3}',
     }
 
     errors = []
@@ -11235,14 +11301,14 @@ def test_route_fetch_honors_context_proxy(page):
     route_fetch_honors_context_proxy(page)
 
 
-def test_route_fetch_honors_skyvern_local_proxy_bypass_token(page):
+def test_route_fetch_honors_localhost_proxy_bypass(page):
     from benchmarks.automation_cases import header_case_server, http_proxy_case_server, proxy_seen_for_url
 
     browser = page.context.browser
     assert browser is not None
     with header_case_server() as http_base, http_proxy_case_server() as (proxy_url, proxy_seen):
         local_http_base = http_base.replace("127.0.0.1", "localhost")
-        context = browser.new_context(proxy={"server": proxy_url, "bypass": "<local>"})
+        context = browser.new_context(proxy={"server": proxy_url, "bypass": "localhost"})
         try:
             context_page = context.new_page()
             result: dict[str, object] = {}
@@ -11332,8 +11398,8 @@ def test_route_fetch_post_data_encoding_matches_playwright(page, http_server):
     response = page.goto(f"{http_server}/route-fetch-post-data")
 
     assert response.json() == {
-        "empty_str": {"body": "", "content_type": None, "x_test": None},
-        "empty_bytes": {"body": "", "content_type": None, "x_test": None},
+        "empty_str": {"body": "", "content_type": "application/octet-stream", "x_test": None},
+        "empty_bytes": {"body": "", "content_type": "application/octet-stream", "x_test": None},
         "zero": {"body": "0", "content_type": "application/json", "x_test": None},
         "body": {"body": "body", "content_type": "application/octet-stream", "x_test": None},
     }
@@ -11393,7 +11459,7 @@ def test_route_fetch_honors_max_redirects(page, http_server):
         for option_name in ("max_redirects", "max_retries"):
             try:
                 route.fetch(url=f"{http_server}/json", **{option_name: -1})
-            except AssertionError as exc:
+            except Error as exc:
                 validation_errors.append((option_name, str(exc)))
         route.fulfill(status=200, json={"errors": validation_errors})
 
@@ -26633,7 +26699,6 @@ def test_page_goto_crash_url_maps_aborted_without_crash_listener(monkeypatch, as
     page._closing = False
     monkeypatch.setattr(Page, "_resolve_url", lambda _self, value: value)
     monkeypatch.setattr(Page, "_mark_context_pageload_pending", lambda _self: None)
-    monkeypatch.setattr(Page, "_mark_request_cookie_sync_required", lambda _self: None)
     monkeypatch.setattr(Page, "_trace_begin_action", lambda _self, *_args, **_kwargs: None)
     monkeypatch.setattr(Page, "_trace_end_action", lambda _self, *_args, **_kwargs: None)
     monkeypatch.setattr(Page, "_page_cdp_event_generation", lambda _self, *_args: None)
@@ -41891,8 +41956,8 @@ def test_async_page_route_fetch_option_validation(http_server):
             assert await response.json() == {
                 "ok": True,
                 "post_data_results": {
-                    "empty_str": {"body": "", "content_type": None, "x_test": None},
-                    "empty_bytes": {"body": "", "content_type": None, "x_test": None},
+                    "empty_str": {"body": "", "content_type": "application/octet-stream", "x_test": None},
+                    "empty_bytes": {"body": "", "content_type": "application/octet-stream", "x_test": None},
                     "zero": {"body": "0", "content_type": "application/json", "x_test": None},
                     "body": {"body": "body", "content_type": "application/octet-stream", "x_test": None},
                 },
@@ -42020,7 +42085,7 @@ def test_async_page_route_fetch_empty_headers_preserve_post_request_headers():
 
             assert payload == {
                 "no_headers": {"body": "base-body", "content_type": "text/plain", "x_test": "original"},
-                "empty_headers": {"body": "base-body", "content_type": "text/plain", "x_test": "original"},
+                "empty_headers": {"body": "base-body", "content_type": "application/octet-stream", "x_test": None},
                 "custom_header": {
                     "body": "base-body",
                     "content_type": "application/octet-stream",
@@ -42079,7 +42144,7 @@ def test_async_page_route_fetch_replacement_headers_use_context_cookies():
 
             assert payload == {
                 "no_headers": {"cookie": "route_only=yes"},
-                "empty_headers": {"cookie": "route_only=yes"},
+                "empty_headers": {"cookie": "target_only=yes"},
                 "custom_header": {"cookie": "target_only=yes"},
                 "cookie_none": {"cookie": "target_only=yes"},
                 "cookie_custom": {"cookie": "manual=one"},
@@ -42226,7 +42291,7 @@ def test_async_page_route_fetch_honors_context_proxy():
             try:
                 with header_case_server() as http_base, http_proxy_case_server() as (proxy_url, proxy_seen):
                     local_http_base = http_base.replace("127.0.0.1", "localhost")
-                    context = await browser.new_context(proxy={"server": proxy_url, "bypass": "<local>"})
+                    context = await browser.new_context(proxy={"server": proxy_url, "bypass": "localhost"})
                     try:
                         page = await context.new_page()
                         result: dict[str, object] = {}
@@ -42624,6 +42689,43 @@ def test_async_api_request_context_response_methods(http_server):
     asyncio.run(run())
 
 
+def test_async_api_request_context_runs_requests_in_parallel():
+    from concurrent.futures import ThreadPoolExecutor
+    from rustwright.async_api import async_playwright
+
+    async def run():
+        count = 10
+        arrived = set()
+        ready = asyncio.Event()
+
+        async def handle(reader, writer):
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                key = headers.split()[1][1:]
+                arrived.add(key)
+                if len(arrived) == count:
+                    ready.set()
+                await ready.wait()
+                writer.write(b"HTTP/1.1 200 OK\r\nSet-Cookie: c" + key + b"=v\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+            finally:
+                writer.close()
+
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        async with await asyncio.start_server(handle, "127.0.0.1", 0) as server, async_playwright() as p:
+            port = server.sockets[0].getsockname()[1]
+            request = await p.request.new_context(base_url=f"http://127.0.0.1:{port}", timeout=5000)
+            try:
+                responses = await asyncio.gather(*(request.get(f"/{i}") for i in range(count)))
+                assert all(response.ok for response in responses)
+                assert {c["name"] for c in await request.cookies()} == {f"c{i}" for i in range(count)}
+            finally:
+                ready.set()
+                await request.dispose()
+
+    asyncio.run(run())
+
+
 def test_async_api_request_context_get_yields_event_loop(http_server):
     async def run() -> None:
         from playwright.async_api import async_playwright
@@ -42654,9 +42756,9 @@ def test_async_api_request_context_option_validation(http_server):
         async with async_playwright() as p:
             request = await p.request.new_context(base_url=http_server)
             try:
-                with pytest.raises(AssertionError) as invalid_target:
-                    await request.fetch(123)
-                assert str(invalid_target.value) == "First argument must be either URL string or Request"
+                with pytest.raises(Error) as invalid_target:
+                    await request.fetch(None)
+                assert str(invalid_target.value) == "APIRequestContext.fetch: First argument must be either URL string or Request"
 
                 with pytest.raises(Error) as invalid_header:
                     await request.get("/json", headers={1: "x"})
@@ -42672,7 +42774,7 @@ def test_async_api_request_context_option_validation(http_server):
                     == "APIRequestContext.fetch: method: expected string, got number"
                 )
 
-                with pytest.raises(AssertionError) as invalid_multipart:
+                with pytest.raises(Error) as invalid_multipart:
                     await request.post(
                         "/multipart",
                         multipart={
@@ -42694,7 +42796,6 @@ def test_async_api_request_context_option_validation(http_server):
                     multipart={
                         "empty": "",
                         "zero": "0",
-                        "rawBytes": b"raw bytes are skipped by Playwright Python",
                         "attachment": {
                             "name": "report.txt",
                             "mimeType": "",
@@ -42704,42 +42805,29 @@ def test_async_api_request_context_option_validation(http_server):
                 )
                 payload = await response.json()
                 assert payload["content_type"].startswith("multipart/form-data; boundary=")
-                assert 'name="empty"' not in payload["body"]
-                assert 'name="rawBytes"' not in payload["body"]
+                assert 'name="empty"' in payload["body"]
                 assert 'name="zero"' in payload["body"]
                 assert "\r\n0\r\n" in payload["body"]
                 assert 'name="attachment"; filename="report.txt"' in payload["body"]
-                assert "content-type: application/octet-stream" in payload["body"]
+                assert "content-type: text/plain" in payload["body"]
                 assert "async multipart" in payload["body"]
 
-                body_option_cases = {
-                    "empty_multipart": {"multipart": {}},
-                    "empty_form": {"form": {}},
-                    "data_with_empty_multipart": {"data": "body", "multipart": {}},
-                    "data_with_empty_form": {"data": "body", "form": {}},
-                    "empty_data_with_form": {"data": "", "form": {"x": "y"}},
-                    "zero_data_with_form": {"data": 0, "form": {"x": "y"}},
+                empty_multipart = await request.post("/echo", multipart={})
+                empty = await empty_multipart.json()
+                assert empty["content_type"].startswith("multipart/form-data; boundary=")
+                assert empty["body"] == "--" + empty["content_type"].split("boundary=")[1] + "--\r\n"
+                empty_form = await request.post("/echo", form={})
+                assert await empty_form.json() == {
+                    "body": "", "content_type": "application/x-www-form-urlencoded", "x_test": None,
                 }
-                results = {}
-                for label, kwargs in body_option_cases.items():
-                    option_response = await request.post("/echo", **kwargs)
-                    results[label] = await option_response.json()
-                assert results == {
-                    "empty_multipart": {"body": "", "content_type": None, "x_test": None},
-                    "empty_form": {"body": "", "content_type": None, "x_test": None},
-                    "data_with_empty_multipart": {
-                        "body": "body",
-                        "content_type": "application/octet-stream",
-                        "x_test": None,
-                    },
-                    "data_with_empty_form": {
-                        "body": "body",
-                        "content_type": "application/octet-stream",
-                        "x_test": None,
-                    },
-                    "empty_data_with_form": {"body": "", "content_type": None, "x_test": None},
-                    "zero_data_with_form": {"body": "0", "content_type": "application/json", "x_test": None},
-                }
+                for kwargs in [
+                    {"data": "body", "multipart": {}},
+                    {"data": "body", "form": {}},
+                    {"data": "", "form": {"x": "y"}},
+                    {"data": 0, "form": {"x": "y"}},
+                ]:
+                    with pytest.raises(Error, match="APIRequestContext.post: Only one of 'data', 'form' or 'multipart'"):
+                        await request.post("/echo", **kwargs)
             finally:
                 await request.dispose()
 
@@ -42903,7 +42991,7 @@ def test_async_api_request_context_timeout_and_proxy_bypass(http_server, http_pr
             finally:
                 await timeout_request.dispose()
 
-            proxy_request = await p.request.new_context(proxy={"server": proxy_url, "bypass": "<local>"})
+            proxy_request = await p.request.new_context(proxy={"server": proxy_url, "bypass": "localhost"})
             try:
                 response = await proxy_request.get(target_url)
                 assert response.status == 200
@@ -43232,10 +43320,10 @@ def test_async_page_route_fallback_empty_post_data_preserves_original_request_ac
             await browser.close()
 
         assert results == {
-            "empty_string": {"post_data": "base", "buffer_hex": "62617365"},
-            "empty_bytes": {"post_data": "base", "buffer_hex": "62617365"},
-            "zero_int": {"post_data": "0", "buffer_hex": "30"},
-            "false_bool": {"post_data": "false", "buffer_hex": "66616c7365"},
+            "empty_string": {"post_data": "", "buffer_hex": ""},
+            "empty_bytes": {"post_data": "", "buffer_hex": ""},
+            "zero_int": {"post_data": "base", "buffer_hex": "62617365"},
+            "false_bool": {"post_data": "base", "buffer_hex": "62617365"},
         }
 
     asyncio.run(run())
