@@ -240,12 +240,6 @@ impl HeaderList {
         )
     }
 
-    pub(crate) fn project_pause(event: &Value, payload: &mut Value) {
-        let raw = Self::from_event(event, "request");
-        Self::provisional_pause(event).project(payload);
-        raw.project_raw(payload);
-    }
-
     pub(super) fn project_raw(&self, payload: &mut Value) {
         payload["all_headers"] = json!(self.folded());
         payload["headers_array"] = self.array();
@@ -444,7 +438,9 @@ async fn ordered_headers_over_websocket_and_pipe() {
             let original = " \u{feff}a \r\n\u{a0}b\t\n";
             assert_eq!(list.folded()["b"], if raw { "a, b, " } else { original });
             if method == "Fetch.requestPaused" {
-                let pause = crate::route_from_event(&event).unwrap();
+                let mut pause = json!({});
+                HeaderList::provisional_pause(&event).project(&mut pause);
+                list.project_raw(&mut pause);
                 assert_eq!(pause["headers"]["b"], original);
                 assert_eq!(pause["all_headers"]["b"], "a, b, ");
                 assert_eq!(pause["headers_array"][4]["value"], "a");

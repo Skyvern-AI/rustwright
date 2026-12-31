@@ -1,6 +1,380 @@
-use std::collections::HashMap;
+use super::*;
+use network::record::{Owner, SessionKey};
 
-use serde_json::{json, Value};
+mod chain;
+#[cfg(test)]
+pub(crate) use chain::Rule;
+#[cfg(feature = "python")]
+pub(crate) use chain::{registry, Registry};
+pub(crate) use chain::{Offer, Router};
+
+struct Pending {
+    page: Arc<str>,
+    page_key: u64,
+    session: SessionKey,
+    fetch: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    redirect: bool,
+    internal: bool,
+    candidates: Vec<u64>,
+    failed: Option<u64>,
+    handle: Option<NetworkHandle>,
+    plan: Value,
+}
+
+fn validate(original: &str, url: &str) -> RwResult<()> {
+    let invalid = || RwError::Message("Route.continue_: Invalid URL".into());
+    let parsed = url::Url::parse(url).map_err(|_| invalid())?;
+    if !original
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .eq_ignore_ascii_case(parsed.scheme())
+    {
+        return Err(RwError::Message(
+            "Route.continue_: New URL must have same protocol as overridden URL".into(),
+        ));
+    }
+    if parsed.host().is_none() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn gone(e: &RwError) -> bool {
+    page_state::ended(e)
+        || matches!(e, RwError::Cdp { message, .. } if
+        message.contains("Session with given id not found") || message.contains("No session with given id")
+        || message.contains("Invalid InterceptionId") || message.contains("Invalid state for continueInterceptedRequest")
+        || message.contains("Fetch domain is not enabled"))
+}
+
+fn control(client: Arc<CdpClient>, session: String, method: &'static str, params: Value) {
+    tokio::spawn(async move {
+        let _ = client
+            .send(
+                method,
+                params,
+                Some(&session),
+                BrowserInner::command_timeout(None),
+            )
+            .await;
+    });
+}
+
+impl NetworkStore {
+    // The transport has already separated user CDP sessions. Never wait here.
+    pub(crate) fn intercept(&mut self, alias: u64, owner: Option<Arc<Owner>>, event: &Value) {
+        let Some(client) = self.client.upgrade() else {
+            return;
+        };
+        let p = &event["params"];
+        let Some(fetch) = p["requestId"].as_str() else {
+            return;
+        };
+        let session = event["sessionId"].as_str().unwrap_or_default().to_owned();
+        let endpoint = owner.as_ref().and_then(|o| {
+            Some((
+                o,
+                self.routers.get(&*o.page)?.clone(),
+                self.live.page_key(&o.page)?,
+            ))
+        });
+        if event["method"] == "Fetch.authRequired" {
+            let response = endpoint.map_or_else(
+                || json!({"response":"Default"}),
+                |(owner, router, _)| router.challenge(&owner.key, fetch, p),
+            );
+            control(
+                client,
+                session,
+                "Fetch.continueWithAuth",
+                json!({"requestId":fetch,"authChallengeResponse":response}),
+            );
+            return;
+        }
+        let Some((owner, router, page_key)) =
+            endpoint.filter(|_| p["networkId"].as_str().is_some_and(|id| !id.is_empty()))
+        else {
+            control(
+                client,
+                session,
+                "Fetch.continueRequest",
+                json!({"requestId":fetch}),
+            );
+            return;
+        };
+        {
+            let mut state = router.state.lock().unwrap();
+            if !state.live(&owner.page) {
+                return;
+            }
+            state
+                .held
+                .insert(alias, (owner.page.clone(), owner.key.clone(), fetch.into()));
+            state.pending.insert(
+                alias,
+                Pending {
+                    page: owner.page.clone(),
+                    page_key,
+                    session: owner.key.clone(),
+                    fetch: fetch.into(),
+                    url: p["request"]["url"].as_str().unwrap_or_default().into(),
+                    headers: HeaderList::from_event(event, "request").pairs,
+                    redirect: p["redirectedRequestId"].is_string(),
+                    internal: false,
+                    candidates: Vec::new(),
+                    failed: None,
+                    handle: None,
+                    plan: json!({}),
+                },
+            );
+        }
+        if let Some((expires, joined)) = self.join_route(alias) {
+            tokio::spawn(async move {
+                let handle = tokio::time::timeout_at(expires, joined)
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                // The join is signalled inside apply, just before it publishes Request.
+                let _gate = client.event_log.lock().unwrap();
+                router.joined(alias, handle);
+            });
+        } else {
+            router.joined(alias, self.handle(alias));
+        }
+    }
+}
+
+impl Router {
+    fn challenge(&self, session: &SessionKey, fetch: &str, params: &Value) -> Value {
+        let mut state = self.state.lock().unwrap();
+        let proxy = params["authChallenge"]["source"] == "Proxy";
+        let origin = |url: &str| url::Url::parse(url).ok().map(|u| u.origin());
+        let credentials = state.auth.as_ref().and_then(|(http, tunnel)| {
+            if proxy {
+                return tunnel.clone();
+            }
+            let (user, password, limit) = http.as_ref()?;
+            let url = params["request"]["url"].as_str()?;
+            if limit
+                .as_ref()
+                .is_some_and(|s| origin(s).is_none() || origin(s) != origin(url))
+            {
+                return None;
+            }
+            Some((user.clone(), password.clone()))
+        });
+        let Some((username, password)) = credentials else {
+            return json!({"response":"Default"});
+        };
+        if !state
+            .attempts
+            .insert((session.clone(), fetch.into(), proxy))
+        {
+            return json!({"response":"CancelAuth"});
+        }
+        json!({"response":"ProvideCredentials","username":username,"password":password})
+    }
+
+    pub(crate) fn cancel(self: &Arc<Self>, alias: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.pending.remove(&alias);
+        let Some((id, session, fetch)) = state.held.remove(&alias) else {
+            return;
+        };
+        state
+            .attempts
+            .retain(|(s, f, _)| *s != session || *f != fetch);
+        if !state.retiring || state.enabled(&id) || state.held.values().any(|(p, _, _)| *p == id) {
+            return;
+        }
+        if let Some(runtime) = &state.runtime {
+            let router = self.clone();
+            runtime.spawn(async move {
+                let _ = router.refresh().await;
+            });
+        }
+    }
+
+    fn automatic(self: &Arc<Self>, alias: u64, p: Pending, action: &'static str, args: Value) {
+        let router = self.clone();
+        let Some(runtime) = self.state.lock().unwrap().runtime.clone() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let _ = router
+                .send(alias, p, action, args, BrowserInner::command_timeout(None))
+                .await;
+        });
+    }
+
+    async fn send(
+        self: &Arc<Self>,
+        alias: u64,
+        p: Pending,
+        action: &str,
+        mut args: Value,
+        timeout: Duration,
+    ) -> RwResult<()> {
+        let (page, auth) = {
+            let state = self.state.lock().unwrap();
+            if !state.live(&p.page) || !state.held.contains_key(&alias) {
+                return Ok(());
+            }
+            (state.pages[&*p.page].0.clone(), state.auth.is_some())
+        };
+        let Some(page) = page.upgrade() else {
+            return Ok(());
+        };
+        let client = &page.browser.client;
+        let (method, mut params, marker) = match action {
+            "preflight" => (
+                "Fetch.fulfillRequest",
+                preflight_response(&p.fetch, &p.headers),
+                "",
+            ),
+            "favicon" => ("Fetch.failRequest", json!({"errorReason":"Aborted"}), ""),
+            "abort" => ("Fetch.failRequest", args, "_wasAborted"),
+            "fulfill" => {
+                args["responsePhrase"] =
+                    json!(phrase(args["responseCode"].as_u64().unwrap_or_default()));
+                if let Some(headers) = args["responseHeaders"].as_array_mut() {
+                    split_cookies(headers);
+                }
+                if !p.internal {
+                    let origin = p
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+                        .map(|(_, v)| v.as_str());
+                    if let Some(headers) = args["responseHeaders"].as_array_mut() {
+                        add_fulfill_cors_headers(
+                            p.plan["url"].as_str().unwrap_or(&p.url),
+                            origin,
+                            headers,
+                        );
+                    }
+                }
+                ("Fetch.fulfillRequest", args, "_wasFulfilled")
+            }
+            _ => {
+                let mut params = p.plan;
+                if let Some(headers) =
+                    continue_headers(&p.headers, params["headers"].as_array().map(Vec::as_slice))
+                {
+                    params["headers"] = headers;
+                }
+                if let Some(handle) = &p.handle {
+                    if p.redirect {
+                        handle.route_plan(&params);
+                    }
+                }
+                (
+                    "Fetch.continueRequest",
+                    params,
+                    if action == "continue" {
+                        "_wasContinued"
+                    } else {
+                        ""
+                    },
+                )
+            }
+        };
+        params["requestId"] = json!(p.fetch);
+        #[cfg(feature = "python")]
+        if let Some(handle) = p.handle.as_ref().filter(|_| !p.internal) {
+            handle.record_decision(
+                marker,
+                if method == "Fetch.continueRequest" {
+                    &params
+                } else {
+                    &Value::Null
+                },
+            );
+        }
+        #[cfg(not(feature = "python"))]
+        let _ = marker;
+        let keep = p.handle.is_some()
+            && method == "Fetch.continueRequest"
+            && (auth || params["headers"].is_array());
+        let current = client
+            .event_log
+            .lock()
+            .unwrap()
+            .documents
+            .network_owner(&p.session.id)
+            .is_some_and(|o| o.key == p.session);
+        if !current
+            || page.has_ended()
+            || page.lifecycle.is_closing_or_closed()
+            || page.browser.lifecycle.is_closing_or_closed()
+        {
+            self.cancel(alias);
+            return Ok(());
+        }
+        let result = client
+            .send(method, params, Some(&p.session.id), timeout)
+            .await;
+        if !keep || result.is_err() {
+            self.cancel(alias);
+        }
+        match result {
+            Err(e)
+                if !gone(&e)
+                    && client.is_connected()
+                    && !page.has_ended()
+                    && !page.lifecycle.is_closing_or_closed() =>
+            {
+                Err(e)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn phrase(code: u64) -> &'static str {
+    use tokio_tungstenite::tungstenite::http::StatusCode;
+    match code {
+        103 => "Early Hints",
+        306 => "Switch Proxy",
+        413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
+        418 => "I'm a teapot",
+        422 => "Unprocessable Entity",
+        _ => u16::try_from(code)
+            .ok()
+            .and_then(|n| StatusCode::from_u16(n).ok())
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("Unknown"),
+    }
+}
+
+fn split_cookies(headers: &mut Vec<Value>) {
+    let split = |h: &Value| {
+        h["name"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case("set-cookie"))
+            && h["value"].as_str().is_some_and(|v| v.contains('\n'))
+    };
+    if !headers.iter().any(split) {
+        return;
+    }
+    for header in std::mem::take(headers) {
+        if split(&header) {
+            headers.extend(
+                header["value"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .map(|v| json!({"name":"set-cookie","value":v})),
+            );
+        } else {
+            headers.push(header);
+        }
+    }
+}
 
 fn is_protected_lower(name_lower: &str, value: &str) -> bool {
     match name_lower {
@@ -94,13 +468,6 @@ pub(crate) fn add_fulfill_cors_headers(
     headers.push(json!({ "name": "access-control-allow-origin", "value": origin }));
     headers.push(json!({ "name": "access-control-allow-credentials", "value": "true" }));
     headers.push(json!({ "name": "vary", "value": "Origin" }));
-}
-
-pub(crate) fn is_preflight(method: &str, headers: &[(String, String)]) -> bool {
-    method == "OPTIONS"
-        && headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("access-control-request-method"))
 }
 
 pub(crate) fn preflight_response(request_id: &str, headers: &[(String, String)]) -> Value {
@@ -291,22 +658,6 @@ mod tests {
         let original = headers.clone();
         add_fulfill_cors_headers("https://b.example", Some("https://a.example"), &mut headers);
         assert_eq!(headers, original);
-    }
-
-    #[test]
-    fn preflight_requires_exact_options_and_a_request_method_header() {
-        for (name, value) in [
-            ("Access-Control-Request-Method", "GET"),
-            ("access-control-request-method", "POST"),
-            ("aCcEsS-CoNtRoL-ReQuEsT-MeThOd", ""),
-        ] {
-            let headers = [(name.to_string(), value.to_string())];
-            assert!(is_preflight("OPTIONS", &headers));
-            assert!(!is_preflight("GET", &headers));
-            assert!(!is_preflight("options", &headers));
-        }
-        let headers = [("Origin".to_string(), "null".to_string())];
-        assert!(!is_preflight("OPTIONS", &headers));
     }
 
     #[test]

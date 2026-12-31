@@ -8,7 +8,7 @@ mod runner;
 
 pub(super) use dispatch::InputState;
 pub(super) use probe::PREVIEW;
-pub(super) use runner::run;
+pub(super) use runner::{prepare_point, run};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Operation {
