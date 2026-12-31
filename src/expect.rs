@@ -165,8 +165,8 @@ struct Observation {
 #[derive(Default)]
 pub(super) struct ExpectResult {
     pub(super) matches: bool,
-    timed_out: bool,
-    reason: Option<RwError>,
+    pub(super) timed_out: bool,
+    pub(super) reason: Option<RwError>,
     events: VecDeque<(Observation, usize)>,
     log: CallLog<'static>,
     snapshot: Option<String>,
@@ -369,7 +369,8 @@ impl Request<'_> {
                 RwError::Timeout(_) if deadline.is_some_and(|d| d.remaining().is_err()) => {
                     result.timed_out = true
                 }
-                RwError::Closed
+                RwError::ClosedWithReason(_)
+                | RwError::Closed
                 | RwError::TargetClosed(_)
                 | RwError::Disconnected
                 | RwError::PageCrashed
@@ -381,6 +382,7 @@ impl Request<'_> {
             }
         }
         if result.timed_out
+            && !result.events.is_empty()
             && self.diagnostic()
             && result.snapshot.is_none()
             && locator_wait_terminal_error(page).is_none()
@@ -404,46 +406,6 @@ impl Request<'_> {
             .ok()?
             .ok()?;
         observed?.snapshot
-    }
-
-    async fn navigation(
-        page: &PageInner,
-        deadline: Option<OperationDeadline>,
-        log: &mut CallLog<'static>,
-    ) -> RwResult<()> {
-        let mut waiting = false;
-        let mut prior_document = None;
-        loop {
-            let change = {
-                let mut events = page.browser.client.event_log.lock().unwrap();
-                let docs = events.documents.page(&page.session_id)?;
-                let pending = docs.navigation_pending_since(&docs.main_frame, 0);
-                if !waiting && pending {
-                    log.detail(Detail::navigation(
-                        docs.pending_navigation_url().as_deref(),
-                        true,
-                    ));
-                    prior_document = docs.pin_documents(&docs.main_frame, &page.session_id).ok();
-                    waiting = true;
-                }
-                if !pending {
-                    if waiting && prior_document.is_none_or(|same| !same(docs)) {
-                        if let Some(url) = docs.frame_url(&docs.main_frame) {
-                            log.detail(Detail::navigation(Some(url), false));
-                        }
-                    }
-                    return Ok(());
-                }
-                docs.changed.clone().notified_owned()
-            };
-            if let Some(d) = deadline {
-                tokio::time::timeout_at(d.at, change)
-                    .await
-                    .map_err(|_| locator_wait_timeout(d.timeout))?;
-            } else {
-                change.await;
-            }
-        }
     }
 
     async fn poll(
@@ -470,7 +432,7 @@ impl Request<'_> {
                         tokio::time::sleep(delay).await;
                     }
                 }
-                Self::navigation(page, deadline, &mut result.log).await?;
+                checkpoint::check(page, deadline, self.cancel.as_ref(), &mut result.log).await?;
                 let next = *schedule.peek().unwrap();
                 let final_poll = self.diagnostic()
                     && self.property_attempt.is_none()
@@ -1086,6 +1048,7 @@ pub(super) fn execute(
     let browser = Arc::clone(&page.browser);
     let cpu = aria.then(|| token.clone().unwrap_or_default());
     let interrupt = cpu.clone();
+    let scope = page.clone();
     let operation = cancelable(token, async move {
         let mut result = if let Some((selector, scope, frame)) = &locator {
             match compile_selector(selector, scope) {
@@ -1104,6 +1067,10 @@ pub(super) fn execute(
         } else {
             expect_page(&page, serde_json::from_value(input)?, negated, ms, cpu).await?
         };
+        // Python adds the page or context close reason to assertion diagnostics.
+        if matches!(result.reason, Some(RwError::ClosedWithReason(_))) {
+            result.reason = Some(RwError::TargetClosed(TargetClosedKind::Page));
+        }
         if read_property
             && result.matches == negated
             && !result.timed_out
@@ -1142,9 +1109,14 @@ pub(super) fn execute(
         }
         Ok(Completion::Matched)
     });
-    if let Some(token) = interrupt.filter(|_| asynchronous) {
+    if !asynchronous {
+        return to_python(py, wait_with_signals(py, &browser, operation)?);
+    }
+    let operation = delivery::scoped(py, &scope, operation);
+    if let Some(token) = interrupt {
         let (future, _) = python_future_on_with_delivery(
             py,
+            delivery::async_client(&browser.client)?,
             browser.runtime.handle().clone(),
             operation,
             |py, result| {
@@ -1156,10 +1128,14 @@ pub(super) fn execute(
             Some(Arc::new(move || token.cancel())),
         )?;
         Ok(future)
-    } else if asynchronous {
-        python_future_on(py, browser.runtime.handle().clone(), operation, to_python)
     } else {
-        to_python(py, wait_with_signals(py, &browser, operation)?)
+        python_future_on(
+            py,
+            delivery::async_client(&browser.client)?,
+            browser.runtime.handle().clone(),
+            operation,
+            to_python,
+        )
     }
 }
 
@@ -1167,7 +1143,10 @@ pub(super) fn execute(
 fn closed(error: &RwError) -> bool {
     matches!(
         error,
-        RwError::Closed | RwError::Disconnected | RwError::TargetClosed(_)
+        RwError::ClosedWithReason(_)
+            | RwError::Closed
+            | RwError::Disconnected
+            | RwError::TargetClosed(_)
     )
 }
 

@@ -37,9 +37,6 @@ struct Session {
     page: String,
     root: String,
     worker: bool,
-    network_enabled: bool,
-    browser_resume: bool,
-    page_claimed: bool,
     before_tree: Option<Vec<Value>>,
 }
 
@@ -219,9 +216,6 @@ impl Documents {
                 page: page.into(),
                 root,
                 worker,
-                network_enabled: false,
-                browser_resume: false,
-                page_claimed: false,
                 before_tree: (!worker).then(Vec::new),
             },
         );
@@ -352,26 +346,11 @@ impl Documents {
         !self.sessions.contains_key(session)
     }
 
-    pub fn worker_handoff(&mut self, session: &str) {
-        if let Some(s) = self.sessions.get_mut(session) {
-            s.page_claimed = true;
-        }
-    }
-
-    // A live listener alone does not guarantee that it accepted this worker.
-    pub fn claim_worker(&mut self, session: &str, browser: bool) -> Option<bool> {
-        let Some(s) = self.sessions.get_mut(session).filter(|s| s.worker) else {
-            return Some(false);
-        };
-        if browser {
-            if s.network_enabled || s.page_claimed {
-                return None;
-            }
-            s.browser_resume = true;
-        } else if s.browser_resume {
-            return None;
-        }
-        Some(!std::mem::replace(&mut s.network_enabled, true))
+    pub fn deferred_frame(&self, parent: &str, child: &str) -> bool {
+        self.sessions
+            .get(parent)
+            .and_then(|s| s.before_tree.as_ref())
+            .is_some_and(|events| events.iter().any(|e| e["params"]["sessionId"] == child))
     }
 
     // Auto-attach can report grandchildren before the local parents are known.
@@ -424,10 +403,14 @@ impl Documents {
         let id = string(event, "sessionId");
         let source = self.sessions.get(id)?;
         let page = self.pages.get(&source.page)?;
-        let parent = event["params"]["targetInfo"]["parentFrameId"].as_str();
-        if parent.is_some_and(|p| !page.owns(p, id))
-            || !source.worker && !page.owns(&source.root, id)
-        {
+        let info = &event["params"]["targetInfo"];
+        let parent = info["parentFrameId"].as_str();
+        if source.worker {
+            // A nested worker's frame belongs to its ancestor document session.
+            if info["type"] != "worker" {
+                return None;
+            }
+        } else if parent.is_some_and(|p| !page.owns(p, id)) || !page.owns(&source.root, id) {
             return None;
         }
         Some((&source.page, &source.root))
@@ -647,7 +630,6 @@ impl PageDocuments {
             || (root != frame && stalled(root))
     }
 
-    #[cfg(any(feature = "python", test))]
     pub fn pending_navigation_url(&self) -> Option<String> {
         self.frames
             .get(&self.main_frame)?
@@ -1359,9 +1341,6 @@ mod tests {
             page: "s".into(),
             root: "main".into(),
             worker: false,
-            network_enabled: false,
-            browser_resume: false,
-            page_claimed: false,
             before_tree: None,
         };
         if method.starts_with("Network.") {

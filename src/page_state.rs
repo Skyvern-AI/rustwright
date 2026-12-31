@@ -41,6 +41,9 @@ pub(super) struct SessionEntry {
     // Some until setup takes the snapshot. Each live change has its own receipt.
     pending: Option<Vec<PageCommand>>,
     detect_crash: bool,
+    identifiers: ScriptIds,
+    snapshot_revision: u64,
+    acknowledged_revision: u64,
 }
 
 impl SessionEntry {
@@ -56,6 +59,9 @@ impl SessionEntry {
             domain_enabled: false,
             pending: Some(vec![]),
             detect_crash: false,
+            identifiers: Arc::default(),
+            snapshot_revision: 0,
+            acknowledged_revision: 0,
         }
     }
 
@@ -67,49 +73,22 @@ impl SessionEntry {
     }
 }
 
-#[derive(Clone, Default)]
-pub(super) struct InitialPage {
-    pub kind: SessionKind,
-    settings: Vec<PageCommand>,
-}
-
-impl InitialPage {
-    pub(super) fn adopt(kind: SessionKind) -> Self {
-        Self {
-            kind,
-            settings: vec![],
-        }
-    }
-
-    #[cfg(any(feature = "python", test))]
-    pub(super) fn python(viewport: bool, headers: Option<HashMap<String, String>>) -> Self {
-        let mut page = Self::default();
-        if viewport {
-            page.settings
-                .push(PageCommand::metrics(1280, 720, 1.0, false, None));
-        }
-        if let Some(headers) = headers {
-            page.set_headers(headers);
-        }
-        page
-    }
-
-    #[cfg(any(feature = "python", test))]
-    pub(super) fn set_headers(&mut self, headers: HashMap<String, String>) {
-        self.settings
-            .retain(|c| c.method != "Network.setExtraHTTPHeaders");
-        if !headers.is_empty() {
-            self.settings.push(PageCommand::headers(headers));
-        }
-    }
-}
+type ScriptIds = Arc<Mutex<HashMap<u64, Option<String>>>>;
 
 #[derive(Debug, Default)]
 pub(super) struct PageState {
     pub sessions: HashMap<String, SessionEntry>,
     submission: Arc<Mutex<()>>,
-    scripts: Vec<PageCommand>,
-    settings: Vec<PageCommand>,
+    pub context_submission: Arc<Mutex<()>>,
+    pub scripts: Vec<PageCommand>,
+    pub settings: Vec<PageCommand>,
+    pub context_revision: u64,
+    pub closing: Arc<AtomicBool>,
+    pub retained: bool,
+    pub headers: HashMap<String, String>,
+    overrides: HashMap<String, String>,
+    #[cfg(feature = "python")]
+    pub auth: Option<context_state::PendingAuth>,
 }
 
 impl PageState {
@@ -122,22 +101,46 @@ impl PageState {
         page
     }
 
+    pub(super) fn emulation(&self) -> (Option<(i64, i64, f64)>, bool) {
+        let touch = self.settings.iter().any(|c| {
+            c.method == "Emulation.setTouchEmulationEnabled" && c.params["enabled"] == true
+        });
+        (self.viewport(), touch)
+    }
+
+    fn viewport(&self) -> Option<(i64, i64, f64)> {
+        let params = &self
+            .settings
+            .iter()
+            .find(|c| c.method == "Emulation.setDeviceMetricsOverride")?
+            .params;
+        Some((
+            params["width"].as_i64()?,
+            params["height"].as_i64()?,
+            params["deviceScaleFactor"].as_f64()?,
+        ))
+    }
+
     #[cfg(feature = "python")]
-    pub(super) fn initial_settings(&self, id: &str) -> Option<(bool, HashMap<String, String>)> {
-        if self.sessions.get(id)?.kind != SessionKind::Popup {
-            return None;
-        }
-        let viewport = self
+    pub fn referer(&self) -> Option<String> {
+        self.overrides
+            .iter()
+            .chain(&self.headers)
+            .find(|(key, _)| key.eq_ignore_ascii_case("referer"))
+            .map(|(_, value)| value.clone())
+    }
+
+    pub fn resize(&self, width: i64, height: i64) -> PageCommand {
+        let old = self
             .settings
             .iter()
-            .any(|c| c.method == "Emulation.setDeviceMetricsOverride");
-        let headers = self
-            .settings
-            .iter()
-            .find(|c| c.method == "Network.setExtraHTTPHeaders")
-            .and_then(|c| serde_json::from_value(c.params["headers"].clone()).ok())
-            .unwrap_or_default();
-        Some((viewport, headers))
+            .find(|c| c.method == "Emulation.setDeviceMetricsOverride")
+            .map(|c| &c.params);
+        let scale = old
+            .and_then(|p| p["deviceScaleFactor"].as_f64())
+            .unwrap_or(1.0);
+        let mobile = old.is_some_and(|p| p["mobile"] == true);
+        PageCommand::metrics(width, height, scale, mobile, None)
     }
 
     pub(super) fn attach(
@@ -145,19 +148,13 @@ impl PageState {
         id: &str,
         target: &str,
         generation: u64,
-        initial: &InitialPage,
-        identity: &BrowserIdentity,
+        kind: SessionKind,
         connected: bool,
     ) -> SessionEntry {
-        let mut entry = SessionEntry::new(id, target, generation, initial.kind);
+        let mut entry = SessionEntry::new(id, target, generation, kind);
         entry.phase = SessionPhase::SettingUp;
-        entry.detect_crash = initial.kind == SessionKind::Existing && connected;
+        entry.detect_crash = kind == SessionKind::Existing && connected;
         self.sessions.insert(id.into(), entry.clone());
-        if !identity.user_agent_override.is_null() {
-            self.settings
-                .push(PageCommand::identity(identity.user_agent_override.clone()));
-        }
-        self.settings.extend_from_slice(&initial.settings);
         entry
     }
 
@@ -165,6 +162,12 @@ impl PageState {
         self.sessions.clear();
         self.settings.clear();
         self.scripts.clear();
+        self.headers.clear();
+        self.overrides.clear();
+        #[cfg(feature = "python")]
+        {
+            self.auth = None;
+        }
     }
 
     pub(super) fn frames(&self) -> impl Iterator<Item = (&String, &String)> {
@@ -237,15 +240,29 @@ impl PageState {
         }
     }
 
-    pub(super) fn workers(&self) -> bool {
-        self.settings.iter().any(|c| c.rule == Rule::AutoAttach)
-    }
-
     pub(super) fn remember(
         &mut self,
         mut command: PageCommand,
     ) -> (PageCommand, Option<PageCommand>) {
         command.rejection = Some(Arc::default());
+        if command.rule == Rule::Remove {
+            self.scripts.retain(|c| c.id != command.id);
+            return (command, None);
+        }
+        if command.method == "Network.setExtraHTTPHeaders" {
+            let headers =
+                serde_json::from_value(command.params["headers"].take()).unwrap_or_default();
+            if command.rule == Rule::PageHeaders {
+                self.overrides = headers;
+            } else {
+                self.headers = headers;
+            }
+            let mut merged = self.headers.clone();
+            merged.retain(|k, _| !self.overrides.keys().any(|key| key.eq_ignore_ascii_case(k)));
+            merged.extend(self.overrides.clone());
+            command.params["headers"] = json!(merged);
+        }
+
         if command.rule == Rule::Script {
             command.rule = Rule::Register;
             self.scripts.push(command.clone());
@@ -256,6 +273,32 @@ impl PageState {
             .iter()
             .position(|c| c.method == command.method)
             .map(|i| self.settings.remove(i));
+        if command.rule == Rule::MediaChange {
+            let changes = &command.params;
+            let mut params = previous
+                .as_ref()
+                .map(|c| c.params.clone())
+                .unwrap_or_else(|| json!({"features":[]}));
+            if let Some(media) = changes.get("media") {
+                params["media"] = json!(media.as_str().unwrap_or_default());
+            }
+            let features = params["features"].as_array_mut().unwrap();
+            for (key, name) in [
+                ("color_scheme", "prefers-color-scheme"),
+                ("reduced_motion", "prefers-reduced-motion"),
+                ("forced_colors", "forced-colors"),
+                ("contrast", "prefers-contrast"),
+            ] {
+                if let Some(value) = changes.get(key) {
+                    features.retain(|f| f["name"] != name);
+                    if !value.is_null() {
+                        features.push(json!({"name":name, "value":value}));
+                    }
+                }
+            }
+            command.rule = Rule::Media;
+            command.params = params;
+        }
         if command.rule == Rule::Offline
             && command.params["offline"] == false
             && !previous.as_ref().is_some_and(|c| c.rule == Rule::Offline)
@@ -278,7 +321,7 @@ impl PageState {
         entry.pending = None;
         // The history dispatcher holds the transport gate. Write the initial snapshot
         // with private IDs before exposing the entry to setters.
-        for &step in plan(entry.kind).iter().copied().flatten() {
+        for &step in plan(entry.kind, false).iter().copied().flatten() {
             for cmd in self.commands(&entry, step) {
                 page_history::send(client, Some(id), cmd.method, cmd.params);
             }
@@ -299,6 +342,9 @@ enum Rule {
     MainOnly,
     Script,
     Register,
+    Remove,
+    PageHeaders,
+    MediaChange,
     Offline,
     AutoAttach,
 }
@@ -308,7 +354,9 @@ pub(super) struct PageCommand {
     pub method: &'static str,
     pub params: Value,
     rule: Rule,
-    applied: Option<Arc<tokio::sync::Notify>>,
+    id: u64,
+    identifiers: Option<ScriptIds>,
+    applied: Option<watch::Sender<Option<Result<(), String>>>>,
     // All copies of one setter share this flag, even for identical values.
     rejection: Option<Arc<AtomicBool>>,
 }
@@ -319,6 +367,8 @@ impl PageCommand {
             method,
             params,
             rule,
+            id: 0,
+            identifiers: None,
             applied: None,
             rejection: None,
         }
@@ -331,7 +381,11 @@ impl PageCommand {
             .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
     }
 
-    pub(super) fn domains() -> [Self; 5] {
+    pub(super) fn network() -> Self {
+        Self::new("Network.enable", json!({}), Rule::Required)
+    }
+
+    pub(super) fn domains() -> [Self; 4] {
         [
             Self::new("Page.enable", json!({}), Rule::Required),
             Self::new("Page.getFrameTree", json!({}), Rule::Tree),
@@ -341,7 +395,6 @@ impl PageCommand {
                 Rule::Optional,
             ),
             Self::new("DOM.enable", json!({}), Rule::Required),
-            Self::new("Network.enable", json!({}), Rule::Required),
         ]
     }
 
@@ -377,22 +430,17 @@ impl PageCommand {
         )
     }
 
-    pub(super) fn auto_attach(workers: bool) -> Self {
-        let mut filter = vec![json!({"type":"iframe","exclude":false})];
-        if workers {
-            filter.push(json!({"type":"worker","exclude":false}));
-        }
-        filter.push(json!({"exclude":true}));
+    pub(super) fn auto_attach() -> Self {
+        // Filtering out workers while pausing children can leave a worker
+        // waiting without a session on which we can resume it.
         Self::new(
             "Target.setAutoAttach",
-            json!({
-                "autoAttach":true, "flatten":true, "waitForDebuggerOnStart":workers, "filter":filter,
-            }),
+            json!({"autoAttach":true, "flatten":true, "waitForDebuggerOnStart":true}),
             Rule::AutoAttach,
         )
     }
 
-    fn identity(params: Value) -> Self {
+    pub(super) fn identity(params: Value) -> Self {
         Self::new("Emulation.setUserAgentOverride", params, Rule::Identity)
     }
 
@@ -409,10 +457,38 @@ impl PageCommand {
         if immediate {
             params["runImmediately"] = json!(true);
         }
-        Self::new(
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut script = Self::new(
             "Page.addScriptToEvaluateOnNewDocument",
             params,
             Rule::Script,
+        );
+        script.id = NEXT.fetch_add(1, Ordering::Relaxed);
+        script
+    }
+
+    #[cfg(feature = "python")]
+    pub fn script_id(&self) -> u64 {
+        self.id
+    }
+
+    #[cfg(feature = "python")]
+    pub fn remove_script(id: u64) -> Self {
+        let mut command = Self::new(
+            "Page.removeScriptToEvaluateOnNewDocument",
+            json!({}),
+            Rule::Remove,
+        );
+        command.id = id;
+        command
+    }
+
+    #[cfg(feature = "python")]
+    pub fn auth() -> Self {
+        Self::new(
+            "Fetch.enable",
+            json!({"handleAuthRequests":true,"patterns":[{"urlPattern":"*"}]}),
+            Rule::MainOnly,
         )
     }
 
@@ -443,7 +519,6 @@ impl PageCommand {
         )
     }
 
-    #[cfg(any(feature = "python", test))]
     pub(super) fn headers(headers: HashMap<String, String>) -> Self {
         Self::new(
             "Network.setExtraHTTPHeaders",
@@ -452,7 +527,18 @@ impl PageCommand {
         )
     }
 
-    #[cfg(any(feature = "python", test))]
+    #[cfg(feature = "python")]
+    pub fn page_headers(headers: HashMap<String, String>) -> Self {
+        let mut command = Self::headers(headers);
+        command.rule = Rule::PageHeaders;
+        command
+    }
+
+    #[cfg(feature = "python")]
+    pub fn media_change(changes: Value) -> Self {
+        Self::new("Emulation.setEmulatedMedia", changes, Rule::MediaChange)
+    }
+
     pub(super) fn media(media: Option<&str>, features: Value) -> Self {
         let mut params = json!({"features":features});
         if let Some(media) = media.filter(|m| *m != "no-preference") {
@@ -498,10 +584,32 @@ impl PageCommand {
         self,
         queued: RwResult<QueuedCdpCommand>,
         deadline: OperationDeadline,
+        client: &CdpClient,
+        session: &str,
     ) -> RwResult<()> {
         let result = queued?.wait_with_deadline(Some(deadline.at)).await;
         let result = match result {
-            Ok(_) => Ok(()),
+            Ok(reply) => {
+                if let (Some(ids), Some(identifier)) =
+                    (&self.identifiers, reply["identifier"].as_str())
+                {
+                    // A removal can win the race with the registration reply.
+                    let removed =
+                        ids.lock().unwrap().insert(self.id, Some(identifier.into())) == Some(None);
+                    if removed {
+                        ids.lock().unwrap().remove(&self.id);
+                        client
+                            .send(
+                                "Page.removeScriptToEvaluateOnNewDocument",
+                                json!({"identifier":identifier}),
+                                Some(session),
+                                deadline.remaining()?,
+                            )
+                            .await?;
+                    }
+                }
+                Ok(())
+            }
             Err(e) if ended(&e) => Err(RwError::TargetClosed(TargetClosedKind::Target)),
             Err(RwError::Cdp { message, .. })
                 if self.method == "Emulation.setLocaleOverride"
@@ -524,6 +632,15 @@ impl PageCommand {
                     self.params["timezoneId"].as_str().unwrap_or_default()
                 )))
             }
+            Err(RwError::Cdp { method, message })
+                if self.method == "Emulation.setDeviceMetricsOverride"
+                    && message.starts_with("Width and height values must be positive") =>
+            {
+                Err(RwError::Cdp {
+                    method,
+                    message: message.replacen("Width", "Screen width", 1),
+                })
+            }
             Err(error) if self.rule == Rule::Binding => binding_result(Err(error)),
             Err(error) => Err(error),
         };
@@ -532,15 +649,15 @@ impl PageCommand {
                 rejected.store(true, Ordering::Release);
             }
         }
-        result?;
         if let Some(applied) = self.applied {
-            applied.notify_one();
+            applied.send_replace(Some(
+                result.as_ref().map(|_| ()).map_err(ToString::to_string),
+            ));
         }
-        Ok(())
+        result
     }
 }
 
-#[cfg(feature = "python")]
 impl PageCommand {
     pub(super) fn touch(enabled: bool, points: Option<u32>) -> Self {
         let mut params = json!({"enabled":enabled});
@@ -579,6 +696,7 @@ impl PageCommand {
         )
     }
 
+    #[cfg(feature = "python")]
     pub(super) fn bypass_worker(enabled: bool) -> Self {
         Self::new(
             "Network.setBypassServiceWorker",
@@ -625,6 +743,7 @@ pub(super) fn binding_result(result: RwResult<Value>) -> RwResult<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     ArmFrame,
+    Network,
     Domains,
     Binding,
     Controls,
@@ -636,7 +755,7 @@ enum Step {
 impl Step {
     fn phase(self) -> Phase {
         match self {
-            Self::Domains => Phase::PageDomains,
+            Self::Network | Self::Domains => Phase::PageDomains,
             Self::Binding | Self::Controls => Phase::PageOptionalAttach,
             Self::Settings | Self::Scripts => Phase::PageStealth,
             Self::ArmFrame | Self::Children => Phase::PageIframeAttach,
@@ -644,25 +763,38 @@ impl Step {
     }
 }
 
-// Running tabs stop at the first rejected group. A held popup must release its opener.
-fn plan(kind: SessionKind) -> &'static [&'static [Step]] {
+// Apply emulation before domain setup, bindings, focus or immediate scripts
+// can create a script context. The initial blank window may already exist.
+// Arm children before an init script can create one.
+// Held pages, popups, remote frames and workers skip inapplicable steps.
+// Network must see the first request. Resume goes last.
+const INITIAL: &[Step] = &[
+    Step::Network,
+    Step::Settings,
+    Step::Domains,
+    Step::Children,
+    Step::Binding,
+    Step::Controls,
+    Step::Scripts,
+];
+
+fn plan(kind: SessionKind, held: bool) -> &'static [&'static [Step]] {
     use Step::*;
     match kind {
-        SessionKind::Page | SessionKind::Popup => {
-            &[&[Domains, Binding, Controls, Settings, Scripts, Children]]
-        }
+        SessionKind::Page | SessionKind::Popup => &[INITIAL],
+        SessionKind::Frame if held => &[INITIAL],
+        // A running external tab must stop at the first rejected group.
         SessionKind::Existing => &[
-            &[Domains],
+            &[Domains, Network],
             &[Binding],
             &[Controls],
             &[Settings],
             &[Scripts],
             &[Children],
         ],
-        // Arm nested frames first. A resolver may run after binding succeeds and focus is queued.
         SessionKind::Frame => &[
             &[ArmFrame],
-            &[Domains, Binding],
+            &[Domains, Network, Binding],
             &[Controls, Settings, Scripts],
         ],
         SessionKind::Private => &[&[Settings]],
@@ -673,8 +805,9 @@ impl PageState {
     fn commands(&self, session: &SessionEntry, step: Step) -> Vec<PageCommand> {
         let pending = session.pending.as_deref().unwrap_or_default();
         match step {
-            Step::Domains => {
-                let mut commands = Vec::from(PageCommand::domains());
+            Step::Domains => Vec::from(PageCommand::domains()),
+            Step::Network => {
+                let mut commands = vec![PageCommand::network()];
                 if session.detect_crash {
                     commands.push(PageCommand::inspector());
                 }
@@ -699,9 +832,7 @@ impl PageState {
             Step::Settings => self
                 .settings
                 .iter()
-                .filter(|cmd| {
-                    cmd.rule != Rule::AutoAttach && !pending.iter().any(|p| p.method == cmd.method)
-                })
+                .filter(|cmd| !pending.iter().any(|p| p.method == cmd.method))
                 .filter_map(|cmd| {
                     // A replay on a later session cannot decide an earlier setter's result.
                     let mut replay = cmd.for_session(session.kind)?;
@@ -711,22 +842,62 @@ impl PageState {
                 .chain(pending.iter().filter(|c| c.rule != Rule::Register).cloned())
                 .collect(),
             Step::Scripts => {
-                let mut scripts = vec![PageCommand::script(stealth_init_script(), true)];
+                let mut scripts = vec![PageCommand::script(stealth_init_script(), false)];
                 for script in &self.scripts {
-                    // Only a registration that predates this session runs immediately.
                     if let Some(pending) = pending.iter().find(|c| c.same_change(script)) {
                         scripts.push(pending.clone());
                     } else {
                         let mut replay = script.clone();
                         replay.rule = Rule::Script;
                         replay.rejection = None;
-                        replay.params["runImmediately"] = json!(true);
+                        replay
+                            .params
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("runImmediately");
                         scripts.push(replay);
                     }
                 }
                 scripts
             }
-            Step::ArmFrame | Step::Children => vec![PageCommand::auto_attach(self.workers())],
+            Step::ArmFrame | Step::Children => vec![PageCommand::auto_attach()],
+        }
+    }
+}
+
+impl PageInner {
+    // A console listener can get the attachment before the debugger owner runs.
+    // Whichever arrives first queues the prefix. Only the owner may resume.
+    pub(super) fn queue_worker_setup(&self, session: &str, automatic: bool) {
+        let submission = self.frame_state.lock().unwrap().page.submission.clone();
+        let _order = submission.lock().unwrap();
+        if automatic && !self.browser.state().pending_workers.remove(session) {
+            return;
+        }
+        let mut settings = self
+            .frame_state
+            .lock()
+            .unwrap()
+            .page
+            .settings
+            .iter()
+            .filter(|cmd| {
+                cmd.method == "Network.setExtraHTTPHeaders"
+                    || (cmd.rule == Rule::Identity
+                        && cmd.params != self.browser.identity.user_agent_override)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let queue = |cmd: PageCommand| {
+            let _ = cmd.enqueue(&self.browser.client, session, Duration::from_secs(1));
+        };
+        for step in INITIAL {
+            match step {
+                Step::Network => queue(PageCommand::network()),
+                Step::Settings => settings.drain(..).for_each(queue),
+                Step::Children if automatic => queue(PageCommand::auto_attach()),
+                _ => {}
+            }
         }
     }
 }
@@ -753,14 +924,24 @@ fn submit(
     session: &SessionEntry,
     steps: &[Step],
     timeout: Duration,
-    hold: Option<&mut DebuggerHold<'_>>,
+    hold: Option<&mut DebuggerHold>,
 ) -> RwResult<Vec<(Phase, Vec<Receipt>)>> {
     // Only submitters take this lock. Release frame state before enqueue takes the
     // transport gate. A setter either enters this snapshot or queues behind it.
-    let submission = page.frame_state.lock().unwrap().page.submission.clone();
+    let (context, submission) = {
+        let state = page.frame_state.lock().unwrap();
+        (
+            state.page.context_submission.clone(),
+            state.page.submission.clone(),
+        )
+    };
+    let _context = context.lock().unwrap();
     let _submission = submission.lock().unwrap();
     let commands = {
         let mut state = page.frame_state.lock().unwrap();
+        if state.page.closing.load(Ordering::Acquire) {
+            return Err(RwError::TargetClosed(TargetClosedKind::Context));
+        }
         if !state.page.current(&session.pin()) {
             return Err(RwError::TargetClosed(TargetClosedKind::Target));
         }
@@ -770,12 +951,10 @@ fn submit(
             .map(|step| (step.phase(), state.page.commands(entry, *step)))
             .collect::<Vec<_>>();
         if steps.contains(&Step::Settings) {
-            state
-                .page
-                .sessions
-                .get_mut(&session.session_id)
-                .unwrap()
-                .pending = None;
+            let revision = state.page.context_revision;
+            let entry = state.page.sessions.get_mut(&session.session_id).unwrap();
+            entry.snapshot_revision = revision;
+            entry.pending = None;
         }
         commands
     };
@@ -785,7 +964,13 @@ fn submit(
         if pending.last().is_none_or(|(last, _)| *last != phase) {
             pending.push((phase, vec![]));
         }
-        for command in commands {
+        for mut command in commands {
+            if matches!(command.rule, Rule::Script | Rule::Register) {
+                command.identifiers = Some(session.identifiers.clone());
+                if hold.is_some() {
+                    command.params["runImmediately"] = json!(true);
+                }
+            }
             let queued =
                 command
                     .clone()
@@ -861,10 +1046,23 @@ pub(super) async fn initialize(
     owner: &Weak<PageInner>,
     session: &SessionEntry,
     deadline: OperationDeadline,
-    mut hold: Option<&mut DebuggerHold<'_>>,
+    mut hold: Option<&mut DebuggerHold>,
 ) -> RwResult<Option<QueuedCdpCommand>> {
     let mut tree = None;
-    for &steps in plan(session.kind) {
+    let groups = plan(session.kind, hold.is_some());
+    if hold.is_some() && session.kind.is_frame() {
+        let page = live(owner, session)?;
+        if page
+            .frame_state
+            .lock()
+            .unwrap()
+            .claim_iframe_session_setup(&session.frame_id, &session.pin())
+            != Some(true)
+        {
+            return Ok(None);
+        }
+    }
+    for &steps in groups {
         let arm = steps == [Step::ArmFrame];
         let mut retry = arm;
         loop {
@@ -878,7 +1076,9 @@ pub(super) async fn initialize(
             } else {
                 deadline
             };
-            let pending = submit(&page, session, steps, limit.remaining()?, hold.take())?;
+            let client = page.browser.client.clone();
+            let release = hold.take();
+            let pending = submit(&page, session, steps, limit.remaining()?, release)?;
             drop(page);
             let mut waits = vec![];
             for (phase, receipts) in pending {
@@ -887,7 +1087,7 @@ pub(super) async fn initialize(
                     if command.rule == Rule::Tree {
                         tree = Some(queued?);
                     } else {
-                        required.push(command.wait(queued, limit));
+                        required.push(command.wait(queued, limit, &client, &session.session_id));
                     }
                 }
                 waits.push(startup_timing::measure_phase_async(
@@ -920,6 +1120,17 @@ pub(super) async fn initialize(
             }
         }
     }
+    if let Some(page) = owner.upgrade() {
+        let mut frames = page.frame_state.lock().unwrap();
+        if let Some(entry) = frames
+            .page
+            .sessions
+            .get_mut(&session.session_id)
+            .filter(|s| s.generation == session.generation)
+        {
+            entry.acknowledged_revision = entry.acknowledged_revision.max(entry.snapshot_revision);
+        }
+    }
     if let Some(tree) = &mut tree {
         tree.timeout = deadline.remaining()?;
     }
@@ -928,13 +1139,14 @@ pub(super) async fn initialize(
 
 // Only a definite rejection rolls back a value. A cancelled or timed-out
 // command may already have reached Chrome.
-struct Registration<'a> {
-    owner: &'a PageInner,
+struct Registration {
+    owner: Arc<PageInner>,
     change: PageCommand,
     previous: Option<PageCommand>,
+    previous_overrides: Option<HashMap<String, String>>,
 }
 
-impl Drop for Registration<'_> {
+impl Drop for Registration {
     fn drop(&mut self) {
         let rejected = self
             .change
@@ -965,6 +1177,9 @@ impl Drop for Registration<'_> {
             });
         } else if let Some(i) = page.settings.iter().position(same) {
             page.settings.remove(i);
+            if let Some(headers) = self.previous_overrides.take() {
+                page.overrides = headers;
+            }
             page.settings.extend(self.previous.take());
         }
         state.notify_session_update();
@@ -973,27 +1188,37 @@ impl Drop for Registration<'_> {
 
 impl PageInner {
     fn queue_setting(
-        &self,
+        self: &Arc<Self>,
         command: PageCommand,
         timeout: Duration,
-    ) -> RwResult<(Vec<SettingReceipt>, Registration<'_>)> {
+        revision: Option<u64>,
+    ) -> RwResult<(Vec<SettingReceipt>, Registration)> {
         let client = &self.browser.client;
         let registration;
         let submission = self.frame_state.lock().unwrap().page.submission.clone();
         let _submission = submission.lock().unwrap();
         let destinations = {
             let mut state = self.frame_state.lock().unwrap();
+            if state.page.closing.load(Ordering::Acquire) {
+                return Err(RwError::TargetClosed(TargetClosedKind::Context));
+            }
             if !state.page.sessions.contains_key(&self.session_id) {
                 return Err(RwError::TargetClosed(TargetClosedKind::Page));
             }
             if command.rule != Rule::MainOnly {
                 state.check_frame_setups()?;
             }
+            if let Some(revision) = revision {
+                state.page.context_revision = revision;
+            }
+            let previous_overrides =
+                (command.rule == Rule::PageHeaders).then(|| state.page.overrides.clone());
             let (command, previous) = state.page.remember(command);
             registration = Registration {
-                owner: self,
+                owner: self.clone(),
                 change: command.clone(),
                 previous,
+                previous_overrides,
             };
             state
                 .page
@@ -1009,10 +1234,30 @@ impl PageInner {
                         page_history::send(client, Some(&s.session_id), cmd.method, cmd.params);
                         return None;
                     }
-                    if let Some(pending) =
-                        s.pending.as_mut().filter(|_| cmd.rule != Rule::AutoAttach)
-                    {
-                        cmd.applied = Some(Arc::default());
+                    if cmd.rule == Rule::Remove {
+                        if let Some(pending) = &mut s.pending {
+                            pending.retain(|c| {
+                                if c.id != cmd.id {
+                                    return true;
+                                }
+                                if let Some(ack) = &c.applied {
+                                    ack.send_replace(Some(Ok(())));
+                                }
+                                false
+                            });
+                            return None;
+                        }
+                        let mut ids = s.identifiers.lock().unwrap();
+                        let Some(Some(identifier)) = ids.remove(&cmd.id) else {
+                            ids.insert(cmd.id, None);
+                            return None;
+                        };
+                        cmd.params["identifier"] = json!(identifier);
+                    } else if cmd.rule == Rule::Register {
+                        cmd.identifiers = Some(s.identifiers.clone());
+                    }
+                    if let Some(pending) = s.pending.as_mut() {
+                        cmd.applied = Some(watch::channel(None).0);
                         pending.push(cmd.clone());
                     }
                     Some((s.pin(), cmd))
@@ -1023,7 +1268,7 @@ impl PageInner {
             .into_iter()
             .map(|(pin, cmd)| {
                 let receipt = match cmd.applied.clone() {
-                    Some(ack) => SettingReply::Snapshot(ack),
+                    Some(ack) => SettingReply::Snapshot(ack.subscribe()),
                     None => {
                         let receipt = cmd.clone().enqueue(client, &pin.session_id, timeout);
                         SettingReply::Direct(cmd, receipt)
@@ -1041,19 +1286,53 @@ impl PageInner {
         timeout: Duration,
     ) -> RwResult<()> {
         let deadline = OperationDeadline::new(timeout);
-        self.until_closed(async {
-            if self.frame_cache_is_behind_received_events() {
-                reconcile_frame_cache_invalidations(self);
-            }
-            let (queued, _registration) = self.queue_setting(command, deadline.remaining()?)?;
-            collect_replies(
-                queued
-                    .into_iter()
-                    .map(|(pin, reply)| self.setting_reply(pin, reply, deadline)),
-            )
+        self.queue_change(command, deadline, None).await
+    }
+
+    pub(super) fn queue_change(
+        self: &Arc<Self>,
+        command: PageCommand,
+        deadline: OperationDeadline,
+        revision: Option<u64>,
+    ) -> impl Future<Output = RwResult<()>> + Send + 'static {
+        if self.frame_cache_is_behind_received_events() {
+            reconcile_frame_cache_invalidations(self);
+        }
+        let work = deadline
+            .remaining()
+            .and_then(|timeout| self.queue_setting(command, timeout, revision));
+        let page = self.clone();
+        async move {
+            page.until_closed(async {
+                let (queued, registration) = work?;
+                let page = &page;
+                let replies = queued.into_iter().map(|(pin, reply)| async move {
+                    page.setting_reply(pin.clone(), reply, deadline).await?;
+                    if let Some(revision) = revision {
+                        let mut frames = page.frame_state.lock().unwrap();
+                        if let Some(entry) = frames
+                            .page
+                            .sessions
+                            .get_mut(&pin.session_id)
+                            .filter(|s| s.generation == pin.generation)
+                        {
+                            entry.acknowledged_revision = entry.acknowledged_revision.max(revision);
+                        }
+                    }
+                    Ok(())
+                });
+                // Preserve the other physical identifiers if one registration fails.
+                if registration.change.rule == Rule::Register {
+                    futures_util::future::join_all(replies)
+                        .await
+                        .into_iter()
+                        .collect()
+                } else {
+                    collect_replies(replies).await
+                }
+            })
             .await
-        })
-        .await
+        }
     }
 
     async fn setting_reply(
@@ -1064,10 +1343,18 @@ impl PageInner {
     ) -> RwResult<()> {
         let wait = async {
             match reply {
-                SettingReply::Direct(cmd, queued) => cmd.wait(queued, deadline).await,
-                SettingReply::Snapshot(ack) => tokio::time::timeout_at(deadline.at, ack.notified())
-                    .await
-                    .map_err(|_| RwError::Timeout(duration_millis_u64(deadline.timeout))),
+                SettingReply::Direct(cmd, queued) => {
+                    cmd.wait(queued, deadline, &self.browser.client, &pin.session_id)
+                        .await
+                }
+                SettingReply::Snapshot(mut ack) => {
+                    let result =
+                        tokio::time::timeout_at(deadline.at, ack.wait_for(Option::is_some))
+                            .await
+                            .map_err(|_| RwError::Timeout(duration_millis_u64(deadline.timeout)))?
+                            .map_err(|_| RwError::TargetClosed(TargetClosedKind::Target))?;
+                    result.as_ref().unwrap().clone().map_err(RwError::Message)
+                }
             }
         };
         if pin.session_id == self.session_id {
@@ -1101,7 +1388,7 @@ type SettingReceipt = (FrameSessionPin, SettingReply);
 
 enum SettingReply {
     Direct(PageCommand, RwResult<QueuedCdpCommand>),
-    Snapshot(Arc<tokio::sync::Notify>),
+    Snapshot(watch::Receiver<Option<Result<(), String>>>),
 }
 
 #[cfg(test)]
@@ -1114,11 +1401,15 @@ fn session_plans_preserve_scope_order_and_barriers() {
     };
     for kind in [Page, Existing, Popup, Frame, Private] {
         let mut state = PageState::new("root");
-        let initial = match kind {
-            Existing | Popup => InitialPage::adopt(kind),
-            _ => InitialPage::python(true, Some(HashMap::new())),
-        };
-        let main = state.attach("root", "target", 1, &initial, &identity, true);
+        state
+            .settings
+            .push(PageCommand::identity(identity.user_agent_override.clone()));
+        if kind == Page {
+            state
+                .settings
+                .push(PageCommand::metrics(1280, 720, 1.0, false, None));
+        }
+        let main = state.attach("root", "target", 1, kind, true);
         assert!(!state
             .settings
             .iter()
@@ -1139,7 +1430,7 @@ fn session_plans_preserve_scope_order_and_barriers() {
             Page | Existing | Popup => main,
             _ => SessionEntry::new("session", "target", 1, kind),
         };
-        let commands: Vec<_> = plan(kind)
+        let commands: Vec<_> = plan(kind, false)
             .iter()
             .enumerate()
             .flat_map(|(group, steps)| {
@@ -1194,11 +1485,11 @@ fn session_plans_preserve_scope_order_and_barriers() {
         assert!(commands
             .iter()
             .filter(|(_, c)| c.rule == Rule::Script)
-            .all(|(_, c)| c.params["runImmediately"] == true));
+            .all(|(_, c)| c.params.get("runImmediately").is_none()));
         assert!(commands.iter().all(|(_, c)| c.method != "Runtime.evaluate"));
         assert_eq!(groups(Rule::AutoAttach).len(), 1);
         match kind {
-            Page | Popup => assert_eq!(plan(kind).len(), 1),
+            Page | Popup => assert_eq!(plan(kind, false).len(), 1),
             Existing => {
                 assert!(groups(Rule::Binding)[0] < groups(Rule::Focus)[0]);
                 assert!(groups(Rule::Focus)[0] < groups(Rule::Identity)[0]);

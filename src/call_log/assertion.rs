@@ -7,19 +7,14 @@ pub(crate) enum Detail {
     Message(String),
     Count(usize),
     Unexpected(Arc<str>, bool),
-    Navigation(Option<String>, bool),
 }
 
 impl Detail {
-    pub fn navigation(url: Option<&str>, waiting: bool) -> Self {
-        Self::Navigation(url.map(|s| truncate(s, 200)), waiting)
-    }
-
     pub(super) fn bytes(&self) -> usize {
         match self {
-            Self::Message(s) | Self::Navigation(Some(s), _) => s.len(),
+            Self::Message(s) => s.len(),
             Self::Unexpected(value, _) => value.len(),
-            Self::Count(_) | Self::Navigation(None, _) => 0,
+            Self::Count(_) => 0,
         }
     }
 }
@@ -43,21 +38,6 @@ impl CallLog<'_> {
         };
         self.detail(Detail::Unexpected(value, quoted));
     }
-
-    #[cfg(feature = "python")]
-    pub fn append(&mut self, other: Self) {
-        self.0.extend(other.0);
-        self.1 += other.1;
-    }
-}
-
-fn truncate(text: &str, limit: usize) -> String {
-    let mut short = text.chars().take(limit).collect::<String>();
-    if short.len() != text.len() {
-        short.pop();
-        short.push('…');
-    }
-    short
 }
 
 impl Display for Detail {
@@ -76,20 +56,6 @@ impl Display for Detail {
                 };
                 let value = decoded.as_deref().unwrap_or(raw);
                 write!(f, "unexpected value \"{value}\"")
-            }
-            Self::Navigation(url, waiting) => {
-                f.write_str(if *waiting {
-                    "waiting for"
-                } else {
-                    "navigated to"
-                })?;
-                if let Some(url) = url {
-                    write!(f, " \"{url}\"")?;
-                }
-                if *waiting {
-                    f.write_str(" navigation to finish...")?;
-                }
-                Ok(())
             }
         }
     }

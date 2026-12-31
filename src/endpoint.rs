@@ -843,6 +843,7 @@ mod tests {
                     Duration::from_secs(2),
                     Some(token),
                     Environment::default(),
+                    false,
                 )
                 .err()
                 .unwrap()

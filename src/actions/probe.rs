@@ -251,7 +251,6 @@ __PREVIEW__  function blocker(target, x, y) {
     };
     const node = pin.node, el = node.nodeType === 1 ? node : node.parentElement;
     if (!el || !node.isConnected || node.ownerDocument !== document) return done('detached');
-    if (o.resolveOnly) return {status:'resolved'};
     let control = rules.stateTarget(el);
     if (o.checked != null && !o.resume) {
       const state = rules.checkInfo(control, false);
@@ -264,6 +263,7 @@ __PREVIEW__  function blocker(target, x, y) {
       pin.control = control;
       pin.verify = !o.trial;
     }
+    if (o.resolveOnly) return done('resolved');
     if (o.resume && pin.control && pin.control !== control) return done('detached');
     const direct = el.matches('input,textarea,select') || el.isContentEditable;
     const target = direct ? el : el.closest('button,a,[role=button],[role=link]') || el;
@@ -699,7 +699,10 @@ impl Pin {
                 } else {
                     data["spec"] = spec.clone();
                 }
-                if !o.force && self.page.locator_handler_hook(&plan.on_poll).is_some() {
+                if !o.force
+                    && self.page.handlers.enabled()
+                    && !delivery::nested(self.page.handlers.running())
+                {
                     data["resolveOnly"] = Value::Bool(true);
                 }
             }

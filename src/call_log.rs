@@ -10,6 +10,8 @@ pub(crate) mod assertion;
 pub(crate) enum Event<'a> {
     Waiting(&'a str),
     Resolved(String),
+    Checkpoint(String),
+    WaitState(String),
     Detached,
     Navigation(navigation::Detail),
     #[cfg(any(feature = "python", test))]
@@ -38,6 +40,25 @@ fn block(lines: &[Event<'_>]) -> (usize, usize) {
     best
 }
 
+impl Event<'_> {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Resolved(s) | Self::Blocked(s) | Self::Checkpoint(s) | Self::WaitState(s) => {
+                s.len()
+            }
+            Self::Navigation(detail) => detail.bytes(),
+            #[cfg(any(feature = "python", test))]
+            Self::Assertion(detail) => detail.bytes(),
+            Self::Waiting(_)
+            | Self::Detached
+            | Self::Attempt(..)
+            | Self::Delay(_)
+            | Self::Detail(_)
+            | Self::Performing(_) => 0,
+        }
+    }
+}
+
 impl<'a> CallLog<'a> {
     pub fn push(&mut self, event: Event<'a>) {
         if self.2 {
@@ -45,21 +66,18 @@ impl<'a> CallLog<'a> {
             return;
         }
         // Keep a full minute of ordinary retries and cap variable-length previews.
-        let size = |e: &Event<'_>| match e {
-            Event::Navigation(detail) => detail.bytes(),
-            Event::Resolved(s) | Event::Blocked(s) => s.len(),
-            #[cfg(any(feature = "python", test))]
-            Event::Assertion(detail) => detail.bytes(),
-            _ => 0,
-        };
-        let bytes = size(&event);
+        let bytes = event.bytes();
         if bytes > 1024 * 1024 {
             return;
         }
         while self.0.len() >= MAX_EVENTS || self.1 + bytes > 1024 * 1024 {
             let start = usize::from(matches!(
                 self.0.first(),
-                Some(Event::Waiting(_) | Event::Navigation(navigation::Detail::Start(_)))
+                Some(
+                    Event::Waiting(_)
+                        | Event::WaitState(_)
+                        | Event::Navigation(navigation::Detail::Start(_))
+                )
             ));
             if start == self.0.len() {
                 return;
@@ -72,11 +90,21 @@ impl<'a> CallLog<'a> {
                 .find(|(_, e)| matches!(e, Event::Attempt(..)))
                 .map_or(start + 1, |(index, _)| index);
             for old in self.0.drain(start..end) {
-                self.1 -= size(&old);
+                self.1 -= old.bytes();
             }
         }
         self.1 += bytes;
         self.0.push(event);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn append(&mut self, other: Self) {
+        for event in other.0 {
+            self.push(event);
+        }
     }
 
     pub fn render(&self) -> String {
@@ -89,6 +117,7 @@ impl<'a> CallLog<'a> {
                 let outer = matches!(
                     event,
                     Event::Waiting(_)
+                        | Event::WaitState(_)
                         | Event::Attempt(..)
                         | Event::Detached
                         | Event::Navigation(navigation::Detail::Start(_))
@@ -112,6 +141,7 @@ impl<'a> CallLog<'a> {
                     Event::Waiting(selector) => {
                         let _ = write!(out, "waiting for {}", crate::selector::render(selector));
                     }
+                    Event::Checkpoint(text) | Event::WaitState(text) => out.push_str(text),
                     Event::Detached => out.push_str("element was detached from the DOM, retrying"),
                     Event::Resolved(node) => {
                         let _ = write!(out, "locator resolved to {node}");

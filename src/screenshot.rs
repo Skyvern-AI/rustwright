@@ -1,5 +1,6 @@
+use super::call_log::{CallLog, Event};
 use super::{
-    capture_screenshot_when_ready, duration_millis_u64, screenshot_capture_params_json,
+    capture_screenshot_when_ready, checkpoint, duration_millis_u64, screenshot_capture_params_json,
     write_output_file, BrowserInner, OperationDeadline, PageInner, RwError, RwResult,
 };
 use base64::Engine;
@@ -890,18 +891,32 @@ async fn mask_elements(
     Ok(())
 }
 
+enum ElementClip {
+    Ready(Rect, (f64, f64)),
+    Retry(&'static str, tokio::time::Instant),
+}
+
+fn element_timeout(deadline: OperationDeadline, reason: &str, log: &mut CallLog<'_>) -> RwError {
+    if log.is_empty() {
+        return timeout(deadline, reason);
+    }
+    log.push(Event::WaitState(reason.to_owned()));
+    RwError::WaitTimeout(duration_millis_u64(deadline.timeout), log.render())
+}
+
 async fn element_clip(
     page: &Arc<PageInner>,
     locator: &str,
     deadline: OperationDeadline,
-) -> RwResult<(Rect, (f64, f64))> {
+    log: &mut CallLog<'_>,
+) -> RwResult<ElementClip> {
     let script = super::locator_probe_state_body(
         r#"{"project_rect":true,"scroll":true,"stable":true,"stable_position_required":false}"#,
     )?;
     let mut reason = "no element matched";
     loop {
         let wire = match probe(page, locator, 0, &script.body, true, deadline).await {
-            Err(RwError::Timeout(_)) => return Err(timeout(deadline, reason)),
+            Err(RwError::Timeout(_)) => return Err(element_timeout(deadline, reason, log)),
             result => result?,
         };
         let state = super::decode_runtime_serialized_value(serde_json::from_str(&wire)?);
@@ -920,15 +935,22 @@ async fn element_clip(
         } else if state["stable"] != true {
             "element is not stable"
         } else {
-            return Ok((
+            return Ok(ElementClip::Ready(
                 Rect::deserialize(rect)?,
                 (number(rect, "scrollX")?, number(rect, "scrollY")?),
             ));
         };
         let delay = deadline
             .remaining_capped(Duration::from_millis(20))
-            .map_err(|_| timeout(deadline, reason))?;
-        tokio::time::sleep(delay).await;
+            .map_err(|_| element_timeout(deadline, reason, log))?;
+        let next = tokio::time::Instant::now() + delay;
+        if !page.handlers.can_run() {
+            tokio::time::sleep_until(next).await;
+        }
+        // A handler can be registered while this probe or its delay is pending.
+        if page.handlers.can_run() {
+            return Ok(ElementClip::Retry(reason, next));
+        }
     }
 }
 
@@ -940,7 +962,29 @@ struct ScreenshotRestoreGuard {
 }
 
 impl ScreenshotRestoreGuard {
-    fn start(&mut self) -> Option<oneshot::Receiver<RwResult<()>>> {
+    async fn retry(
+        mut self,
+        next: tokio::time::Instant,
+        deadline: OperationDeadline,
+    ) -> RwResult<()> {
+        let page = self.page.clone();
+        let reply = self.start(true);
+        drop(self);
+        // On a retry the next handler must see a restored document. Successful
+        // captures can still overlap their restoration with image decoding.
+        let ready = async {
+            if let Some(reply) = reply {
+                reply.await.map_err(|_| RwError::Cancelled)??;
+            }
+            tokio::time::sleep_until(next).await;
+            deadline.remaining().map(drop)
+        };
+        tokio::time::timeout_at(deadline.at, page.until_closed(ready))
+            .await
+            .map_err(|_| super::locator_wait_timeout(deadline.timeout))?
+    }
+
+    fn start(&mut self, retry: bool) -> Option<oneshot::Receiver<RwResult<()>>> {
         if self.commands.is_empty() && !self.frames.iter().any(|frame| frame.changed) {
             return None;
         }
@@ -956,14 +1000,12 @@ impl ScreenshotRestoreGuard {
             };
             let params =
                 json!({"objectId":id, "functionDeclaration":RESTORE, "returnByValue":true});
-            if let Ok(command) = client.enqueue(
+            documents.push(client.enqueue(
                 "Runtime.callFunctionOn",
                 params,
                 Some(&frame.session),
                 Duration::from_millis(500),
-            ) {
-                documents.push(command);
-            }
+            ));
         }
         let commands = self
             .commands
@@ -980,17 +1022,36 @@ impl ScreenshotRestoreGuard {
         let (done, reply) = oneshot::channel();
         self.page.browser.runtime.spawn(async move {
             // The document may already be gone. Browser overrides outlive it.
-            let documents = join_all(documents.into_iter().map(super::QueuedCdpCommand::wait));
+            let documents = join_all(
+                documents
+                    .into_iter()
+                    .map(|command| async move { command?.wait().await }),
+            );
             let overrides = join_all(
                 commands
                     .into_iter()
                     .map(|command| async move { command?.wait().await }),
             );
-            let (_, results) = tokio::join!(documents, overrides);
+            let (documents, results) = tokio::join!(documents, overrides);
             page.background_override_active
                 .store(false, Ordering::SeqCst);
             drop(lock);
-            let _ = done.send(results.into_iter().try_for_each(|result| result.map(drop)));
+            let mut result = results.into_iter().try_for_each(|result| result.map(drop));
+            if retry && result.is_ok() {
+                // A destroyed document has nothing left to restore. A failed
+                // restore in a live document must not expose it to a handler.
+                result = documents.into_iter().try_for_each(|reply| match reply {
+                    Err(e) if super::is_locator_wait_context_loss(&e) => Ok(()),
+                    Err(e) => Err(e),
+                    Ok(value) => match value.get("exceptionDetails") {
+                        Some(details) => Err(RwError::JavaScript(
+                            super::runtime_exception_message(details),
+                        )),
+                        None => Ok(()),
+                    },
+                });
+            }
+            let _ = done.send(result);
         });
         Some(reply)
     }
@@ -998,7 +1059,7 @@ impl ScreenshotRestoreGuard {
 
 impl Drop for ScreenshotRestoreGuard {
     fn drop(&mut self) {
-        drop(self.start());
+        drop(self.start(false));
     }
 }
 
@@ -1013,47 +1074,69 @@ pub(super) async fn page_screenshot_async(
     let client = Arc::clone(&page.browser.client);
     let session_id = page.session_id.clone();
     let transparent_background = options.omit_background.unwrap_or(false) && image_type != "jpeg";
-    let lock = tokio::time::timeout_at(deadline.at, Arc::clone(&page.screenshot_lock).lock_owned())
-        .await
-        .map_err(|_| RwError::Timeout(duration_millis_u64(deadline.timeout)))?;
-    let mut restore = ScreenshotRestoreGuard {
-        page: Arc::clone(&page),
-        lock: Some(lock),
-        frames: Vec::new(),
-        commands: Vec::new(),
-    };
+    let mut log = CallLog::default();
     let capture_result = async {
         let target = options
             .target
             .as_ref()
             .map(|target| super::compile_selector(&target.selector, &target.frame))
             .transpose()?;
-        let font_frame = match &target {
-            Some(target)
-                if target.spec()["kind"] == "frame" || super::aria::has_ref(target.wire(true)) =>
-            {
-                super::resolve_locator_action_session(page.clone(), target.wire(true), deadline)
-                    .await?
-                    .frame_id
+        let (mut restore, document_cursor) = loop {
+            if target.is_some() {
+                checkpoint::check(&page, Some(deadline), None, &mut log).await?;
             }
-            _ => None,
-        };
-        let document_cursor = prepare_frames(
-            &page,
-            &mut restore.frames,
-            &options,
-            font_frame.as_deref(),
-            request.needs_sizes(&context) || (target.is_some() && context.viewport.is_none()),
-            deadline,
-        )
-        .await?;
-        if let Some(target) = target {
-            let (clip, scroll) = element_clip(&page, target.wire(true), deadline)
+            let lock = tokio::time::timeout_at(deadline.at, checkpoint::lock_screenshot(&page))
                 .await
-                .map_err(|error| super::named_strict_error(error, target.source()))?;
-            request.clip = Some(clip);
-            context.element_scroll = Some(scroll);
-        }
+                .map_err(|_| super::locator_wait_timeout(deadline.timeout))?;
+            let mut restore = ScreenshotRestoreGuard {
+                page: Arc::clone(&page),
+                lock: Some(lock),
+                frames: Vec::new(),
+                commands: Vec::new(),
+            };
+            let font_frame = match &target {
+                Some(target)
+                    if target.spec()["kind"] == "frame"
+                        || super::aria::has_ref(target.wire(true)) =>
+                {
+                    super::resolve_locator_action_session(page.clone(), target.wire(true), deadline)
+                        .await?
+                        .frame_id
+                }
+                _ => None,
+            };
+            let document_cursor = prepare_frames(
+                &page,
+                &mut restore.frames,
+                &options,
+                font_frame.as_deref(),
+                request.needs_sizes(&context) || (target.is_some() && context.viewport.is_none()),
+                deadline,
+            )
+            .await?;
+            if let Some(target) = &target {
+                match element_clip(&page, target.wire(true), deadline, &mut log)
+                    .await
+                    .map_err(|error| super::named_strict_error(error, target.source()))?
+                {
+                    ElementClip::Ready(clip, scroll) => {
+                        request.clip = Some(clip);
+                        context.element_scroll = Some(scroll);
+                    }
+                    ElementClip::Retry(reason, next) => {
+                        restore
+                            .retry(next, deadline)
+                            .await
+                            .map_err(|error| match error {
+                                RwError::Timeout(_) => element_timeout(deadline, reason, &mut log),
+                                other => other,
+                            })?;
+                        continue;
+                    }
+                }
+            }
+            break (restore, document_cursor);
+        };
         let sizes = restore
             .frames
             .iter_mut()
@@ -1086,24 +1169,28 @@ pub(super) async fn page_screenshot_async(
                 json!({"enabled":true}),
             ));
         }
-        capture_screenshot_when_ready(&client, &session_id, &params, deadline, document_cursor)
-            .await
-            .map_err(|error| {
-                if super::is_screenshot_without_frame_error(&error)
-                    && super::main_frame_navigated_since(&client, &session_id, document_cursor)
-                {
-                    RwError::Message("Cannot take a screenshot while page is navigating".into())
-                } else {
-                    error
-                }
-            })
+        let result =
+            capture_screenshot_when_ready(&client, &session_id, &params, deadline, document_cursor)
+                .await
+                .map_err(|error| {
+                    if super::is_screenshot_without_frame_error(&error)
+                        && super::main_frame_navigated_since(&client, &session_id, document_cursor)
+                    {
+                        RwError::Message("Cannot take a screenshot while page is navigating".into())
+                    } else {
+                        error
+                    }
+                })?;
+        Ok((result, restore))
     }
     .await;
-    let result = capture_result.map_err(|error| match error {
-        RwError::Timeout(_) => RwError::Timeout(duration_millis_u64(deadline.timeout)),
+    let (result, mut restore) = capture_result.map_err(|error| match error {
+        RwError::Timeout(_) => {
+            checkpoint::with_log(super::locator_wait_timeout(deadline.timeout), &log)
+        }
         other => other,
     })?;
-    let reply = restore.start();
+    let reply = restore.start(false);
     drop(restore);
     let base64_data = result.get("data").and_then(Value::as_str).unwrap_or("");
     let bytes = base64::engine::general_purpose::STANDARD
