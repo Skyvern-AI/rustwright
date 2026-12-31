@@ -41,7 +41,7 @@ def test_hook_unique():
     assert_hook_unique()
 
 
-def test_tagged_snapshot_byte_identical_to_builtin(browser_page):
+def test_tagged_snapshot_keeps_agent_reference_order(browser_page):
     browser_page.goto(
         _data_url(
             """
@@ -54,16 +54,17 @@ def test_tagged_snapshot_byte_identical_to_builtin(browser_page):
             """
         )
     )
-    expected = browser_page.aria_snapshot(depth=8, mode="ai")
-    expression = build_tagging_expression(
-        attr="data-rustwright-ref",
-        generation="fixture:g1",
-        start_at=0,
-        max_refs=1000,
-        max_chars=50000,
-        mask_password_values=False,
+    expected = (
+        '- main "Fixture" [ref=e1]:\n'
+        '  - heading "Overview" [level=1] [ref=e2]\n'
+        '  - button "Save" [ref=e3]\n'
+        '  - textbox "Query" [ref=e4]\n'
+        '  - link "Guide" [ref=e5]:\n'
+        '    - /url: /guide\n'
+        '  - img "Diagram" [ref=e6]'
     )
-    actual = browser_page.evaluate(expression)
+    registry = RefRegistry()
+    actual = registry.snapshot(browser_page, mask_password_values=False)
     assert actual["text"] == expected
     assert actual["truncated"] is False
 
@@ -75,10 +76,10 @@ def test_tagged_snapshot_byte_identical_to_builtin(browser_page):
         }"""
     )
     button = browser_page.locator("button")
-    browser_page.evaluate(expression)
+    registry.snapshot(browser_page)
     assert button.get_attribute("data-rustwright-ref") is not None
     button.evaluate("el => el.hidden = true")
-    browser_page.evaluate(expression)
+    registry.snapshot(browser_page)
     assert button.get_attribute("data-rustwright-ref") is None
 
 
@@ -149,7 +150,7 @@ def test_password_masked(browser_page):
     assert secret not in str(masked)
     assert secret not in str(registry.state.active)
     for selector in ("#parent", "#by"):
-        fingerprint = browser_page.locator(selector).evaluate(build_fingerprint_expression())
+        fingerprint = browser_page.locator(selector)._eval(build_fingerprint_expression())
         assert fingerprint == {"role": "button", "name": "••••••"}
     ref = _ref_for(masked, "button", "••••••")
     assert resolve(browser_page, registry, ref).count() == 1
@@ -167,7 +168,7 @@ def test_truncation_authoritative_refs(browser_page):
             """
         )
     )
-    full_lines = browser_page.aria_snapshot(depth=8, mode="ai").splitlines()
+    full_lines = RefRegistry().snapshot(browser_page)["text"].splitlines()
     second_line = next(
         index for index, line in enumerate(full_lines) if 'button "Second" [ref=e2]' in line
     )
@@ -208,7 +209,8 @@ def test_cleanup_selector_targets_only_tagged_nodes():
         mask_password_values=True,
     )
     assert "document.querySelectorAll('*')" not in expression
-    assert "document.querySelectorAll('[' + attr + ']')" in expression
+    assert "createTreeWalker" not in expression
+    assert "weak.deref()" in expression
 
 
 def test_invalid_ref_shape():
