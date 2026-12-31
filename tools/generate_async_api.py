@@ -71,7 +71,7 @@ GENERATED_METHODS = {
     "AsyncBrowserType": ("launch_persistent_context", "connect_over_cdp", "connect"),
     "AsyncSelectors": ("register",),
     "AsyncPlaywright": ("stop",),
-    "AsyncRequest": ("all_headers", "header_value", "headers_array", "response", "sizes"),
+    "AsyncRequest": ("all_headers", "header_value", "header_values", "headers_array", "response", "sizes"),
     "AsyncResponse": ("all_headers", "body", "finished", "header_value", "header_values", "headers_array", "http_version", "json", "security_details", "server_addr", "text"),
     "AsyncDialog": ("accept", "dismiss"),
     "AsyncDownload": ("path", "save_as", "failure", "delete", "cancel"),
@@ -141,6 +141,8 @@ HAND_ASYNC_HELPERS = (
     "_call_async_assertion_impl_method",
     "_make_async_assertion_impl_method.method",
     "_wrap_async_event_handler.wrapper.run_awaitable_with_state.await_result",
+    "_wrap_async_event_predicate.wrapper.call_predicate.evaluate",
+    "_wrap_async_event_predicate.wrapper.call_predicate.bounded",
     "_make_async_assertion_public_method.method",
 )
 
@@ -501,6 +503,10 @@ def _delegating_call(
         runner = "_generated_run_sync_wait_sliced"
     elif method.name in SINGLE_DISPATCH_METHODS.get(async_class, ()):
         runner = "_generated_run_sync_action"
+    elif async_class in {"AsyncRequest", "AsyncResponse"} and method.name in {
+        "all_headers", "header_value", "header_values", "headers_array", "response", "sizes",
+    }:
+        runner = "_generated_network_call"
     elif method.name in {
         "evaluate", "evaluate_handle", "evaluate_all", "eval_on_selector", "eval_on_selector_all",
         "get_property", "get_properties", "json_value", "dispatch_event",
@@ -730,6 +736,36 @@ async def _generated_run_sync_call(func: Any, /, *args: Any, **kwargs: Any) -> A
     from .async_api import _run_sync_call
 
     return await _run_sync_call(func, *args, **kwargs)
+
+
+async def _generated_network_call(func: Any, /, *args: Any) -> Any:
+    import json
+    from .async_api import _await_native
+    from .sync_api import Request, Response, _network_timeout_ms
+
+    owner = getattr(func, "__self__", None)
+    if not isinstance(owner, (Request, Response)):
+        return await _generated_run_sync_call(func, *args)
+    method = func.__name__
+    if method == "response":
+        return func()
+    if method == "sizes":
+        handle = owner._transfer_handle()
+        field = "sizes"
+    else:
+        handle = owner._field_handle(raw=True) if isinstance(owner, Request) else owner._handle
+        field = "request" if isinstance(owner, Request) else "response"
+    if handle is None:
+        return func(*args)
+    raw = await _await_native(owner._page._core.network_wait_async(handle, field, _network_timeout_ms()))
+    payload = json.loads(raw)
+    if method == "sizes":
+        return payload
+    if method == "header_value":
+        return payload["all_headers"].get(args[0].lower())
+    if method == "header_values":
+        return [h["value"] for h in payload["headers_array"] if h["name"].lower() == args[0].lower()]
+    return payload[method]
 
 
 async def _generated_run_cancellable_call(func: Any, /, *args: Any, **kwargs: Any) -> Any:
