@@ -5,6 +5,7 @@ Application waits outside Rustwright cannot hand over automatically.
 from __future__ import annotations
 
 import contextvars
+import inspect
 import threading
 import weakref
 from collections import deque
@@ -288,7 +289,21 @@ class AsyncDelivery(Delivery):
         if result is not None:
             await result
 
+    async def invoke_route(self, key, item):
+        emitter = self.lookup("route", key)
+        if emitter is None:
+            item.route()[-1].begin(False)
+            return
+        with emitter.route_call(item) as invoke:
+            result = invoke()
+            if inspect.isawaitable(result):
+                await result
+
     async def deliver(self, kind, key, data, done, network=None):
+        if kind == "route":
+            self.schedule(self.invoke_route(key, done))
+            await self.reactions()
+            return
         if kind == "locator":
             self.schedule(self.invoke_locator(done))
             await self.reactions()
@@ -404,7 +419,16 @@ class SyncDelivery(Delivery):
                 return False
             self.ready.extend(batch)
         kind, key, data, done, network = self.ready.popleft()
-        if done is not None:
+        if kind == "route":
+            emitter = self.lookup(kind, key)
+            if emitter is None:
+                done.route()[-1].begin(False)
+            else:
+                with emitter.route_call(done) as invoke:
+                    result = invoke()
+                    if inspect.isawaitable(result):
+                        self.schedule(result)
+        elif done is not None:
             done.release()
         else:
             self.units = self.units_for(kind, key, data, network)
