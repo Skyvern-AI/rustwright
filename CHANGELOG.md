@@ -65,6 +65,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- Python locators now preserve `nth=` and captures when you chain selectors.
+  Filters inside nested frames now use the selected frame, including its index.
 - ARIA snapshots now work in frames that loaded before the first snapshot
   and leave no global variable on the page.
 - In Python, timeout errors from `is_enabled()` and `is_disabled()` now show
