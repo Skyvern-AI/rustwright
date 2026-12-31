@@ -858,14 +858,7 @@ const assertionCheckedState = current => {
 };
 const assertionAccessibleText = (current, kind) => {
   if (kind === 'accessible_name') return accessibleName(current);
-  if (kind === 'accessible_description') {
-    return normalizeAssertionText(
-      referencedText(current, 'aria-describedby') ||
-      current.getAttribute('aria-description') ||
-      current.getAttribute('title') ||
-      ''
-    );
-  }
+  if (kind === 'accessible_description') return accessibleDescription(current);
   const invalid = String(current.getAttribute('aria-invalid') || '').toLowerCase();
   if (!invalid || invalid === 'false') return '';
   return normalizeAssertionText(referencedText(current, 'aria-errormessage'));
@@ -70497,14 +70490,14 @@ const CSS_ACCESSIBILITY: &str = r#"
     if (String(node.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
     return style.visibility === 'hidden' || style.display === 'none';
   };
-  const descendantText = (node, root, control, show) => {
-    if (!node || node === control) return '';
+  const descendantText = (node, root) => {
+    if (!node) return '';
     if (typeOf(node) === 3) return node.nodeValue || '';
     if (typeOf(node) !== 1) return '';
     const tag = roleTag(node);
     const style = node === root ? null : getComputedStyle(node);
     let text = '';
-    if (show || !hiddenForName(node, root, style)) {
+    if (!hiddenForName(node, root, style)) {
       const type = String(node.getAttribute('type') || '').toLowerCase();
       if (node !== root && node.getAttribute('aria-label')?.trim()) text = node.getAttribute('aria-label');
       else if (tag === 'IMG') text = node.getAttribute('alt') || node.getAttribute('title') || '';
@@ -70518,13 +70511,10 @@ const CSS_ACCESSIBILITY: &str = r#"
       } else {
         const assigned = tag === 'SLOT' ? node.assignedNodes?.() : null;
         if (assigned?.length) {
-          for (const child of assigned) text += descendantText(child, root, control, show);
+          for (const child of assigned) text += descendantText(child, root);
         } else {
-          const nested = shadow(node);
-          for (const tree of nested && show ? [node, nested] : [nested || node]) {
-            for (let child = first(tree); child; child = next(child))
-              if (!child.assignedSlot) text += descendantText(child, root, control, show);
-          }
+          for (let child = first(shadow(node) || node); child; child = next(child))
+            if (!child.assignedSlot) text += descendantText(child, root);
         }
       }
     }
@@ -70532,7 +70522,7 @@ const CSS_ACCESSIBILITY: &str = r#"
     const display = style.display || 'inline';
     return display !== 'inline' || tag === 'BR' ? ` ${text} ` : text;
   };
-  const referencedText = (el, attribute, include) => {
+  const referencedText = (el, attribute) => {
     const doc = el.ownerDocument || document;
     const referencedControlText = node => {
       const tag = node && node.tagName || '';
@@ -70568,7 +70558,7 @@ const CSS_ACCESSIBILITY: &str = r#"
         const title = node.querySelector('title');
         return title ? title.textContent || '' : node.getAttribute('title') || '';
       }
-      return descendantText(node, node, null, include?.(node));
+      return descendantText(node, node);
     };
     return String(el.getAttribute(attribute) || '')
       .split(/\s+/)
@@ -70576,7 +70566,7 @@ const CSS_ACCESSIBILITY: &str = r#"
       .map(id => referencedNodeText(doc.getElementById(id)))
       .join(' ');
   };
-  const explicitAccessibleName = (el, include) => normalize(referencedText(el, 'aria-labelledby', include) || el.getAttribute('aria-label') || '');
+  const explicitAccessibleName = el => normalize(referencedText(el, 'aria-labelledby') || el.getAttribute('aria-label') || '');
 "#;
 
 const CSS_ROLE: &str = r#"
@@ -70653,7 +70643,7 @@ const CSS_ROLE: &str = r#"
     if (tag === 'IMG') {
       if (el.hasAttribute('alt') && el.getAttribute('alt') === '') {
         const nameSource = String(el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || el.getAttribute('title') || '').trim();
-        if (!nameSource && !el.hasAttribute('tabindex')) return '';
+        if (!nameSource && !el.hasAttribute('tabindex')) return 'presentation';
       }
       return 'img';
     }
@@ -70819,6 +70809,11 @@ const FULL_LOCATOR_START: &str = r#"
   };
 "#;
 
+// The names and descriptions below follow `roleUtils.ts` of Playwright, in another shape and with
+// the same lists of roles: `getTextAlternativeInternal`, `innerAccumulatedElementText`,
+// `getCSSContent`, `parseCSSContentPropertyAsString`, `allowsNameFromContent`,
+// `computeAccessibleNameComposite` and `getElementAccessibleDescription` (Apache-2.0, Copyright (c)
+// Microsoft Corporation, see LICENSE.playwright).
 const FULL_LOCATOR_END: &str = r#"
   const xpathAll = (selector, root) => {
     root = root || document;
@@ -70862,73 +70857,180 @@ const FULL_LOCATOR_END: &str = r#"
     }
     return entry.labels.get(el) || [];
   };
-  const computeAccessibleName = (el, includeHidden) => {
+  const rolesNamedFromContent = new Set('button cell checkbox columnheader gridcell heading link menuitem menuitemcheckbox menuitemradio option radio row rowheader switch tab tooltip treeitem'.split(' '));
+  // Inside another element's name these roles add their contents. A status or a group adds nothing.
+  const rolesReadInsideName = new Set(['', ...'caption code contentinfo definition deletion emphasis insertion list listitem mark none paragraph presentation region row rowgroup section strong subscript superscript table term time'.split(' ')]);
+  const rolesWithoutName = new Set('caption code definition deletion emphasis generic insertion mark none paragraph presentation strong subscript suggestion superscript term time'.split(' '));
+  // The text of a CSS `content` value, or its alternative text after a slash. Undefined for an image or a counter.
+  const contentPropertyText = (el, content, pseudo) => {
+    const tokens = [...content.matchAll(/"((?:[^"\\]|\\.)*)"|attr\(\s*([^\s(),]+)\s*\)|[^\s"]+/g)];
+    const slash = tokens.findIndex(token => token[0] === '/');
+    if (slash < 0 && !pseudo) return undefined;
+    const spoken = tokens.slice(slash + 1);
+    if (spoken.some(token => token[1] === undefined && token[2] === undefined)) return undefined;
+    return spoken.map(token => token[2] ? el.getAttribute(token[2]) || '' :
+      token[1].replace(/\\([0-9a-f]{1,6})\s?|\\(.)/gi, (_, code, letter) => code ? String.fromCodePoint(parseInt(code, 16)) : letter)).join('');
+  };
+  const generatedText = (el, pseudo) => {
+    if (pseudo === '::before' && ['OPTION', 'OPTGROUP'].includes(roleTag(el)) && el.hasAttribute('label')) return undefined;
+    const style = getComputedStyle(el, pseudo);
+    if (!style.content || style.content === 'none' || style.content === 'normal' ||
+        style.display === 'none' || style.visibility === 'hidden') return undefined;
+    const text = contentPropertyText(el, style.content, pseudo);
+    return pseudo && text !== undefined && style.display !== 'inline' ? ` ${text} ` : text;
+  };
+  const elementsByIdRefs = (el, attribute) => {
+    const root = el.getRootNode();
+    return [...new Set(String(el.getAttribute(attribute) || '').split(/\s+/).filter(Boolean)
+      .map(id => root.getElementById?.(id)).filter(Boolean))];
+  };
+  const queryWithOwned = (el, selector) => [...query(el, selector), ...elementsByIdRefs(el, 'aria-owns')
+    .flatMap(owned => [...(nativeMatch.call(owned, selector) ? [owned] : []), ...query(owned, selector)])];
+  const nameReference = el => ({ hidden: !visibleForRole(el) });
+  const textIsNotRendered = text => {
+    const parent = text.parentElement;
+    if (!parent) return false;
+    const tag = roleTag(parent);
+    return !!(shadow(parent) && !text.assignedSlot) || (tag === 'DETAILS' && !parent.open) ||
+      (tag === 'OPTION' && !!parent.getAttribute('label')?.trim());
+  };
+  const contentAlternative = (el, context, renderedOnly) => {
+    let text = generatedText(el, '::before') || '';
+    const visit = (child, skipSlotted) => {
+      if (skipSlotted && child.assignedSlot) return;
+      if (typeOf(child) === 3) {
+        if (!renderedOnly || !textIsNotRendered(child)) text += child.nodeValue || '';
+        return;
+      }
+      if (typeOf(child) !== 1) return;
+      const inline = roleTag(child) !== 'BR' && (getComputedStyle(child).display || 'inline') === 'inline';
+      const childText = textAlternative(child, context);
+      text += inline ? childText : ` ${childText} `;
+    };
+    const replaced = generatedText(el, null);
+    const assigned = roleTag(el) === 'SLOT' ? el.assignedNodes() : [];
+    if (replaced !== undefined) text += replaced;
+    else if (assigned.length) assigned.forEach(child => visit(child, false));
+    else {
+      for (let child = first(el); child; child = next(child)) visit(child, true);
+      const nested = shadow(el);
+      if (nested) for (let child = first(nested); child; child = next(child)) visit(child, true);
+      for (const owned of elementsByIdRefs(el, 'aria-owns')) visit(owned, true);
+    }
+    return text + (generatedText(el, '::after') || '');
+  };
+  // One walk computes names and descriptions. `target` is 'self' for the element being named and
+  // 'inside' for its contents. `labelledBy`, `describedBy`, `label` and `native` are the references
+  // the walk came through. A hidden element that is referenced still gives its text.
+  const textAlternative = (el, context) => {
+    const { seen, includeHidden, target, labelledBy, describedBy, label, native } = context;
+    if (seen.has(el)) return '';
+    const references = [labelledBy, describedBy, label, native].filter(Boolean);
+    const referencesHidden = references.some(reference => reference.hidden);
+    if (!includeHidden && (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(nameOf(el)) ||
+        (!referencesHidden && !visibleForRole(el)))) { seen.add(el); return ''; }
+    const inside = target ? { ...context, target: 'inside' } : context;
+    const labelledByElements = elementsByIdRefs(el, 'aria-labelledby');
+    if (!labelledBy) {
+      const text = labelledByElements.map(node =>
+        textAlternative(node, { seen, includeHidden, labelledBy: nameReference(node) })).join(' ');
+      if (text) return text;
+    }
     const tag = roleTag(el);
     const role = locatorRoleOf(el);
-    if (role === 'term' || role === 'definition' || role === 'generic' || role === 'mark' || role === 'none' || role === 'presentation') return '';
-    const includeReference = node => includeHidden || !visibleForRole(node);
-    const explicit = explicitAccessibleName(el, includeReference);
-    if (explicit) return explicit;
-    if (role === 'table') {
-      if (tag === 'TABLE') {
-        const caption = el.querySelector('caption');
-        return normalize(caption ? caption.innerText || caption.textContent || '' : '');
+    // A control inside a name gives its value.
+    if ((label || labelledBy || target === 'inside') && ![...(el.labels || [])].includes(el) && !labelledByElements.includes(el)) {
+      if (role === 'textbox' || role === 'searchbox') {
+        seen.add(el);
+        return (tag === 'INPUT' || tag === 'TEXTAREA' ? el.value : el.textContent) || '';
       }
-      return '';
-    }
-    if (role === 'group') {
-      if (tag === 'FIELDSET') {
-        const legend = el.querySelector('legend');
-        return normalize(legend ? legend.innerText || legend.textContent || '' : '');
+      if (role === 'combobox' || role === 'listbox') {
+        seen.add(el);
+        let selected = [];
+        if (tag === 'SELECT') selected = el.selectedOptions.length ? [...el.selectedOptions] : [...el.options].slice(0, 1);
+        else {
+          const listbox = role === 'listbox' ? el : queryWithOwned(el, '*').find(node => locatorRoleOf(node) === 'listbox');
+          if (listbox) selected = queryWithOwned(listbox, '[aria-selected="true" i]').filter(node => locatorRoleOf(node) === 'option');
+        }
+        if (!selected.length && tag === 'INPUT') return el.value;
+        return selected.map(option => textAlternative(option, inside)).join(' ');
       }
-      return '';
-    }
-    const labels = labelsOf(el);
-    if (labels.length && !(tag === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)))
-      return normalize(labels.map(label => label.getAttribute('aria-label') || descendantText(label, label, el, includeReference(label))).join(' '));
-    if (tag === 'OPTION' || tag === 'OPTGROUP')
-      return normalize(el.getAttribute('label')) || normalize(descendantText(el, el, null, includeHidden)) ||
-        normalize(el.getAttribute('title'));
-    if (tag === 'AREA') return normalize(el.getAttribute('alt')) || normalize(el.getAttribute('title'));
-    if ([
-      'alert', 'alertdialog', 'application', 'article', 'banner', 'combobox',
-      'complementary', 'contentinfo', 'dialog', 'directory', 'document', 'feed',
-      'form', 'grid', 'list', 'listbox', 'listitem', 'log', 'main', 'marquee',
-      'menubar', 'menu', 'navigation', 'note', 'radiogroup', 'region',
-      'rowgroup', 'scrollbar', 'search', 'separator', 'status', 'tablist',
-      'tabpanel', 'timer', 'toolbar', 'tree', 'treegrid',
-    ].includes(role)) return '';
-    if (role === 'figure') {
-      const caption = el.querySelector('figcaption');
-      if (caption) return normalize(caption.innerText || caption.textContent || '');
-      return normalize(el.getAttribute('title') || '');
-    }
-    if (role === 'math') return normalize(el.getAttribute('title'));
-    if (el.getAttribute('alt')) return normalize(el.getAttribute('alt'));
-    if (tag === 'FIELDSET') {
-      const legend = el.querySelector('legend');
-      return normalize(legend ? legend.innerText || legend.textContent || '' : '');
-    }
-    if (tag === 'DETAILS') return '';
-    if (tag === 'INPUT') {
-      const type = String(el.getAttribute('type') || 'text').toLowerCase();
-      const button = inputButtonName(el, type);
-      if (button !== null) return normalize(button);
-      if (['text', 'email', 'password', 'url', 'tel', 'search', 'color', 'date', 'datetime-local', 'month', 'time', 'week'].includes(type) || !el.hasAttribute('type')) {
-        return normalize(el.getAttribute('title') || el.getAttribute('placeholder') || '');
+      if (['progressbar', 'scrollbar', 'slider', 'spinbutton', 'meter'].includes(role)) {
+        seen.add(el);
+        return el.getAttribute('aria-valuetext') ?? el.getAttribute('aria-valuenow') ?? el.getAttribute('value') ?? '';
       }
-      return normalize(el.getAttribute('title') || '');
+      if (role === 'menu') { seen.add(el); return ''; }
     }
-    if (tag === 'TEXTAREA') {
-      return normalize(el.getAttribute('title') || el.getAttribute('placeholder') || '');
+    const ariaLabel = el.getAttribute('aria-label') || '';
+    if (ariaLabel.trim()) { seen.add(el); return ariaLabel; }
+    const title = el.getAttribute('title') || '';
+    const presentational = role === 'none' || role === 'presentation';
+    const hasLabelledBy = labelledByElements.length > 0;
+    if (!presentational) {
+      const labels = labelsOf(el);
+      const labelText = () => labels.map(node =>
+        textAlternative(node, { seen, includeHidden, label: nameReference(node) })).filter(Boolean).join(' ');
+      const type = tag === 'INPUT' ? String(el.type).toLowerCase() : '';
+      if (!hasLabelledBy && tag.includes('-') && labels.length) { seen.add(el); return labelText(); }
+      if (['button', 'submit', 'reset'].includes(type)) {
+        seen.add(el);
+        return (el.value || '').trim() ? el.value : type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : title;
+      }
+      if (type === 'file' || type === 'image') {
+        seen.add(el);
+        if (labels.length && !labelledBy) return labelText();
+        if (type === 'file') return 'Choose File';
+        return [el.getAttribute('alt'), title].find(text => text?.trim()) || 'Submit';
+      }
+      if (!hasLabelledBy && ['BUTTON', 'OUTPUT', 'SELECT', 'TEXTAREA', 'INPUT', 'METER', 'PROGRESS'].includes(tag)) {
+        seen.add(el);
+        if (labels.length) return labelText();
+        const usesPlaceholder = tag === 'TEXTAREA' || ['text', 'password', 'number', 'search', 'tel', 'email', 'url'].includes(type);
+        if (tag !== 'BUTTON') return title || (usesPlaceholder && el.getAttribute('placeholder')) || '';
+      }
+      const captionTag = { FIELDSET: 'LEGEND', FIGURE: 'FIGCAPTION', TABLE: 'CAPTION' }[tag];
+      if (captionTag && (!hasLabelledBy || tag === 'TABLE')) {
+        seen.add(el);
+        const caption = [...el.children].find(child => roleTag(child) === captionTag);
+        if (caption) return textAlternative(caption, { ...inside, native: nameReference(caption) });
+        if (tag !== 'TABLE') return title;
+        if (el.getAttribute('summary')) return el.getAttribute('summary');
+      }
+      if (tag === 'IMG' || tag === 'AREA') {
+        seen.add(el);
+        const alt = el.getAttribute('alt') || '';
+        return alt.trim() ? alt : title;
+      }
+      if ((tag === 'OPTION' || tag === 'OPTGROUP') && el.getAttribute('label')?.trim()) { seen.add(el); return el.getAttribute('label'); }
+      if (tag === 'SVG' || el.ownerSVGElement) {
+        seen.add(el);
+        const svgTitle = [...el.children].find(child => roleTag(child) === 'TITLE' && child.ownerSVGElement);
+        if (svgTitle) return textAlternative(svgTitle, { ...inside, labelledBy: nameReference(svgTitle) });
+        const linkTitle = el.ownerSVGElement && tag === 'A' ? el.getAttribute('xlink:title') || '' : '';
+        if (linkTitle.trim()) return linkTitle;
+      }
     }
-    return normalize(descendantText(el, el, null, includeHidden) || el.getAttribute('title') || '');
+    seen.add(el);
+    if (references.length || rolesNamedFromContent.has(role) || (target === 'inside' && rolesReadInsideName.has(role)) ||
+        (tag === 'SUMMARY' && !presentational)) {
+      const text = contentAlternative(el, inside, !includeHidden && !referencesHidden);
+      if (target === 'self' ? text.trim() : text) return text;
+    }
+    return (!presentational || tag === 'IFRAME' || tag === 'FRAME') && title.trim() ? title : '';
   };
+  const computeAccessibleName = (el, includeHidden) => rolesWithoutName.has(locatorRoleOf(el)) ? '' :
+    normalize(textAlternative(el, { seen: new Set(), includeHidden, target: 'self' }));
+  const accessibleDescription = (el, includeHidden = false) => normalize(
+    el.hasAttribute('aria-describedby')
+      ? elementsByIdRefs(el, 'aria-describedby').map(node =>
+        textAlternative(node, { seen: new Set(), includeHidden, describedBy: nameReference(node) })).join(' ')
+      : el.getAttribute('aria-description') ?? el.getAttribute('title') ?? '');
   const accessibleName = (el, includeHidden = false) => el && typeOf(el) === 1
     ? (data(el)[includeHidden ? 'hiddenName' : 'name'] ??= computeAccessibleName(el, includeHidden)) : '';
   const roleSelector = role => {
     if (role === 'none' || role === 'presentation') {
-      return `[role~="${role}"],table[role~="${role}"] thead,table[role~="${role}"] tbody,table[role~="${role}"] tfoot,table[role~="${role}"] tr,table[role~="${role}"] td,table[role~="${role}"] th`;
+      const emptyAlt = role === 'presentation' ? 'img[alt=""],' : '';
+      return `${emptyAlt}[role~="${role}"],table[role~="${role}"] thead,table[role~="${role}"] tbody,table[role~="${role}"] tfoot,table[role~="${role}"] tr,table[role~="${role}"] td,table[role~="${role}"] th`;
     }
     const map = {
       button: 'button,input[type="button"],input[type="submit"],input[type="reset"],input[type="image"],input[type="file"],[role="button"]',
@@ -71455,8 +71557,7 @@ const FULL_LOCATOR_END: &str = r#"
         if (locatorRoleOf(el) !== current.role) return false;
         if (!current.include_hidden && !visibleForRole(el)) return false;
         if (name && !name(accessibleName(el, current.include_hidden))) return false;
-        if (description && !description(el.hasAttribute('aria-describedby') ? referencedText(el, 'aria-describedby')
-          : el.getAttribute('aria-description') ?? el.getAttribute('title') ?? '')) return false;
+        if (description && !description(accessibleDescription(el, current.include_hidden))) return false;
         if (current.checked != null) {
           const checked = checkedStateForRoleFilter(el);
           if (current.checked === true && checked !== true) return false;
@@ -71661,7 +71762,7 @@ impl LocatorTemplate {
                 (FULL_LOCATOR_START, ",regexFor"),
                 (
                     FULL_LOCATOR_END,
-                    ",accessibleName,selectorText",
+                    ",accessibleName,accessibleDescription,selectorText",
                 ),
             ] {
                 if self.helpers.contains(&helper) {

@@ -272,6 +272,11 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Python: `dispatch_event()` accepts handles such as `DataTransfer` and
   creates touch, pointer, focus, drag, wheel and device events. Its timeout
   covers both finding the element and dispatching the event.
+- Accessible names and descriptions follow Playwright in more cases. They
+  include `::before` and `::after` text, the value of a control inside the
+  element, and the `aria-labelledby` and `title` of its contents. A plain
+  `<div>` or `<label>` has no name, and an empty `aria-describedby` gives no
+  description. `get_by_role("presentation")` finds images with `alt=""`.
 
 ## [0.3.3] - 2026-12-20
 
