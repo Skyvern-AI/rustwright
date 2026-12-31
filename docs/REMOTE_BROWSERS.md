@@ -1,8 +1,9 @@
 # Remote browsers
 
 Rustwright supports remote Chromium through raw Chrome DevTools Protocol (CDP).
-Use `chromium.connect_over_cdp()` with an HTTP discovery URL or a direct CDP
-WebSocket URL. Rustwright does not implement Playwright's internal wire protocol.
+Pass an HTTP discovery URL, a CDP WebSocket URL or a browser channel to
+`chromium.connect_over_cdp()`. Rustwright does not implement Playwright's
+internal wire protocol.
 
 ## API contract
 
@@ -59,10 +60,33 @@ The remote service must expose raw Chromium CDP. Endpoints from
 protocol and are unsupported. Direct WebSocket protocol detection is heuristic.
 Use an HTTP discovery URL when you need a definitive protocol diagnosis.
 
-For HTTP endpoints, Rustwright requests `/json/version` first. It uses a valid
-`webSocketDebuggerUrl` from that response. Otherwise, it requests `/json` only
-to detect Playwright's `wsEndpointPath`. Both requests share one connection
-deadline and receive the caller's headers.
+For HTTP and HTTPS, Rustwright appends `/json/version/` to the base path and
+keeps the query. It also accepts URLs ending in `/json` or `/json/version`.
+It connects to the `webSocketDebuggerUrl` in the response. Only a 200 response
+without a JSON object triggers a second request to `/json` to check for
+Playwright's `wsEndpointPath`. Direct WebSocket URLs skip HTTP discovery.
+
+To attach to a local browser that already has remote debugging enabled, pass
+`chrome`, `chrome-beta`, `chrome-dev`, `chrome-canary`, `msedge`, `msedge-beta`,
+`msedge-dev`, `msedge-canary` or `chromium`. Rustwright reads `DevToolsActivePort`
+in the browser's user data directory. To specify another directory, pass
+`remote-debugging://chromium?userDataDir=<encoded-path>`. This connects to
+the running browser across all its profiles.
+
+Set `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` before starting
+Playwright. Lowercase names take precedence. HTTP and WS use `HTTP_PROXY`.
+HTTPS and WSS use `HTTPS_PROXY`. Both fall back to `ALL_PROXY`. Put hosts
+that require direct connections in `NO_PROXY`, for example `localhost,127.0.0.1`.
+
+Certificate checks are on by default. To trust a private certificate authority,
+set `NODE_EXTRA_CA_CERTS` or `SSL_CERT_FILE` to a PEM bundle before startup.
+The environment setting `NODE_TLS_REJECT_UNAUTHORIZED=0` disables certificate
+checks for CDP connections. Avoid it outside isolated tests.
+
+Rustwright sends the caller's headers on discovery and WebSocket Upgrade
+requests. Both use the same default User-Agent as API requests. The default
+30-second timeout covers discovery, Upgrade and initial browser setup.
+Pass `timeout=0` to disable it.
 
 ## Open WebUI migration
 
@@ -115,7 +139,7 @@ networks:
 ```
 
 The profile does not publish CDP to the host. The HTTP URL is intentional.
-Rustwright reads the advertised browser WebSocket from `/json/version`.
+Rustwright reads the advertised browser WebSocket from `/json/version/`.
 
 ## Production-evaluation variant
 
@@ -504,9 +528,13 @@ the full final health JSON, `FINAL_HEALTH=healthy`, and clean teardown.
 |---|---|---|
 | `This endpoint speaks the Playwright wire protocol, not CDP.` | Ordered HTTP discovery found `wsEndpointPath`. | Replace the service with raw Chromium CDP and use its HTTP discovery URL. |
 | `The endpoint's first response resembles the Playwright wire protocol, not CDP.` | A direct WebSocket first reply had a Playwright-like nested error shape. This is not conclusive. | Use an HTTP discovery URL or confirm the service protocol. |
-| `Remote browser discovery failed.` | Neither discovery route produced a valid raw-CDP URL or Playwright discovery evidence. | Check the service, base path, authentication headers, and `/json/version`. |
-| `CDP connection failed` | Discovery succeeded, or a direct WebSocket was used, but the Upgrade or setup failed. | Check reachability, TLS, authentication, and whether the URL is a raw-CDP endpoint. |
+| `Unexpected status 404 when connecting to …` | The discovery route returned HTTP 404. | Check the base path and the server's `/json/version/` route. |
+| `Invalid URL` | The input or advertised WebSocket address is invalid. | Check the URL and the `webSocketDebuggerUrl` field. |
+| `WebSocket error` | The connection failed during lookup, connection, Upgrade or initial setup. | Check the cause and address in the call log. |
+| `WebSocket closed during startup` | The peer closed the connection before setup finished. | Check the close reason and the browser logs. |
 
-Rustwright removes URL userinfo, query data, credential headers, discovery
-bodies, Upgrade rejection bodies, and nested peer text from public connection
-errors.
+Errors can include the address path. Rustwright omits URL credentials, queries,
+fragments, discovery bodies, HTML pages and nested protocol messages. It can
+show up to 200 characters of plain text from a rejected Upgrade or a WebSocket
+close reason. It suppresses that text when you supply custom headers, a query
+or URL credentials. Review server text and paths before sharing an error.
