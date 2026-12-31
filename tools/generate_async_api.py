@@ -461,7 +461,7 @@ def _delegating_call(
         runner = "_generated_snapshot"
     elif method.name in {
         "evaluate", "evaluate_handle", "evaluate_all", "eval_on_selector", "eval_on_selector_all",
-        "get_property", "get_properties", "json_value", "dispatch_event",
+        "get_property", "get_properties", "json_value", "dispatch_event", "connect_over_cdp", "screenshot",
     }:
         runner = "_generated_run_cancellable_call"
     if runner in {"_generated_run_sync_action", "_generated_run_sync_wait_sliced"}:
