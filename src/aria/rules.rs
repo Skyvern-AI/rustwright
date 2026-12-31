@@ -164,7 +164,7 @@ pub(crate) const TABLES: &str = r#"
 "#;
 
 pub(crate) const ROLES: &str = r#"
-  // Only agent snapshots supply masking and a work limit.
+  // Diagnostic snapshots share password masking. Only agents set a work limit.
   let snapshotOptions;
   const spend = () => {
     if (snapshotOptions?.remaining == null || snapshotOptions.remaining-- > 0) return true;

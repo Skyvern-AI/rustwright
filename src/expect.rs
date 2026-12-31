@@ -1,5 +1,5 @@
 use super::*;
-use crate::call_log::assertion::{Detail, Root};
+use crate::call_log::assertion::Detail;
 use crate::call_log::{CallLog, Event};
 
 #[derive(Deserialize, Serialize)]
@@ -156,7 +156,6 @@ struct Observation {
     snapshot: Option<String>,
     #[serde(default)]
     shallow: bool,
-    root: Option<Box<Root>>,
     #[serde(default)]
     display: Option<String>,
     problem: Option<Problem>,
@@ -181,8 +180,6 @@ impl ExpectResult {
             // ARIA comparison runs here. Its wire has the tree, not a second HTML preview.
             if collection || aria {
                 self.log.detail(Detail::Count(observation.count));
-            } else if let Some(root) = observation.root.take() {
-                self.log.detail(Detail::Document(root));
             } else if let Some(node) = observation.previews.first() {
                 self.log.push(Event::Resolved(node.clone()));
             }
@@ -388,7 +385,9 @@ impl Request<'_> {
             && result.snapshot.is_none()
             && locator_wait_terminal_error(page).is_none()
         {
-            result.snapshot = self.snapshot(page).await;
+            if let Some(limit) = deadline {
+                result.snapshot = self.snapshot(page, limit.timeout).await;
+            }
         }
         Ok(result)
     }
@@ -397,8 +396,8 @@ impl Request<'_> {
         self.strict && self.aria.is_none()
     }
 
-    async fn snapshot(&self, page: &Arc<PageInner>) -> Option<String> {
-        let limit = OperationDeadline::new(Duration::from_millis(500));
+    async fn snapshot(&self, page: &Arc<PageInner>, timeout: Duration) -> Option<String> {
+        let limit = OperationDeadline::new(timeout.min(Duration::from_millis(500)));
         let read = self.attempt(page, limit, Read::SnapshotOnly);
         let observed = tokio::time::timeout_at(limit.at, page.until_frame_end(self.frame, read))
             .await
@@ -420,14 +419,17 @@ impl Request<'_> {
                 let docs = events.documents.page(&page.session_id)?;
                 let pending = docs.navigation_pending_since(&docs.main_frame, 0);
                 if !waiting && pending {
-                    log.detail(Detail::Navigation(docs.pending_navigation_url(), true));
+                    log.detail(Detail::navigation(
+                        docs.pending_navigation_url().as_deref(),
+                        true,
+                    ));
                     prior_document = docs.pin_documents(&docs.main_frame, &page.session_id).ok();
                     waiting = true;
                 }
                 if !pending {
                     if waiting && prior_document.is_none_or(|same| !same(docs)) {
                         if let Some(url) = docs.frame_url(&docs.main_frame) {
-                            log.detail(Detail::Navigation(Some(url.clone()), false));
+                            log.detail(Detail::navigation(Some(url), false));
                         }
                     }
                     return Ok(());
@@ -733,7 +735,6 @@ impl Request<'_> {
                     value: Some(raw),
                     snapshot: None,
                     shallow: false,
-                    root: None,
                     display: None,
                     problem: None,
                     message: None,
@@ -748,7 +749,6 @@ impl Request<'_> {
                 value: None,
                 snapshot: None,
                 shallow: false,
-                root: None,
                 display: None,
                 problem: Some(Problem::Missing),
                 message: Some("element(s) not found".into()),
@@ -801,8 +801,8 @@ fn comparison_script(page: bool, property: bool, engine: bool, install: bool) ->
         (false, false) if engine => "function(){return this.compareEngine(...arguments)}",
         (false, false) => "function(){return this.compare(...arguments)}",
         (true, true) => PAGE.get_or_init(|| format!(
-            "function(){{this.page??=(()=>{{{}{}{}return {}}})();return this.page(...arguments)}}",
-            compact(aria::rules::NORMALIZE), compact(REGEX_FOR), compact(EXPECTED_TEXT), compact(PAGE_COMPARE)
+            "function(){{this.page??=(()=>{{{}{}{}{}return {}}})();return this.page(...arguments)}}",
+            compact(aria::rules::NORMALIZE), compact(REGEX_FOR), compact(EXPECTED_TEXT), compact(actions::PREVIEW), compact(PAGE_COMPARE)
         )),
         (false, true) => (if property { &PROPERTY } else if engine { &ENGINE } else { &LOCATOR }).get_or_init(|| format!(
             "function(){{this.{name}??=(()=>{{{}{}return {}}})();return this.{name}(...arguments)}}",
@@ -821,7 +821,8 @@ const CAPTURE: &str = r#"
       const root = target ? el : document.body;
       if (root) {
         out.shallow = !!target && kind !== 'text';
-        out.snapshot = api.ariaSnapshot(root, false, false);
+        out.snapshot = api.ariaSnapshot(root, false, false, (read, _, {protectStrings}) =>
+          read(root, {maskPasswordValues:true, protect:protectStrings}));
       }
     } catch {}
     return out;
@@ -849,7 +850,7 @@ const PAGE_COMPARE: &str = r#"function(m, negated, index, capture) {
   if (!el) return false;
   const v=m.kind==='title'?document.title:document.location.href;
   if (textMatcher(m.expected,m,normalize,regexFor)(v)!==negated) return true;
-  const out={count:1,value:this.serialize(v),root:[el.localName,Array.from(el.attributes,a=>[a.name,a.value]),!!el.firstChild]};
+  const out={count:1,value:this.serialize(v),previews:[preview(el)]};
   return capture?capture(out,null,m.kind,true,this.locators[index](document)):out;
 }"#;
 

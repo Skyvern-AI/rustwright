@@ -945,6 +945,8 @@ impl PageDocuments {
     }
 
     fn reset(&mut self, id: &str, loader: &str, cursor: u64, opened: bool, now: Instant) {
+        // A lifecycle commit can publish the document before frameNavigated.
+        self.reset_idle(id);
         let f = self.frames.get_mut(id).unwrap();
         f.navigation_confirmed = false;
         f.child_requested_at = None;
@@ -980,17 +982,19 @@ impl PageDocuments {
             f.pending_init = None;
         }
         f.fire(Commit);
-        if !f.self_idle {
-            self.start_idle(id, now);
-        }
+        self.start_idle(id, now);
         self.changed.notify_waiters();
     }
 
-    fn commit_requests(&mut self, id: &str, now: Instant) {
+    fn reset_idle(&mut self, id: &str) {
         self.stop_idle(id);
         if self.stale_idle.remove(id) {
             self.refresh_idle(id.into());
         }
+    }
+
+    fn commit_requests(&mut self, id: &str, now: Instant) {
+        self.reset_idle(id);
         let f = self.frames.get_mut(id).unwrap();
         f.navigation_confirmed = true;
         f.busy = 0;

@@ -280,8 +280,18 @@ impl Tree {
         }
         while let Some(result) = pending.next().await {
             limits.check()?;
-            let Ok((owner, frame, mut doc, depth)) = result else {
-                continue;
+            if let Some(error) = crate::locator_wait_terminal_error(page) {
+                return Err(error);
+            }
+            let (owner, frame, mut doc, depth) = match result {
+                Err(
+                    RwError::FrameDetached
+                    | RwError::FrameOwnershipChanged
+                    | RwError::AttachmentLost { .. }
+                    | RwError::ExecutionContextDestroyed,
+                ) => continue,
+                Err(error) if crate::is_protocol_context_loss(&error) => continue,
+                other => other?,
             };
             let offset = self.nodes.len();
             self.bytes = self.bytes.saturating_add(doc.bytes);

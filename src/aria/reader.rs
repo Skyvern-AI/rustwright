@@ -23,13 +23,69 @@ pub(crate) const SNAPSHOT: &str = r#"
     };
     return {take,string};
   };
+  const protectStrings = (doc, options) => {
+    if (!options) return wireText;
+    const secrets = [];
+    if (options.maskPasswordValues) {
+      // An echo can precede the password control, or live in a different open shadow root.
+      for (const input of queryTrees(doc, 'input[type=password i]', {})) {
+        for (const value of [input.value, attrOf(input, 'value')]) {
+          if (!value) continue;
+          for (const form of [value, flat(value), normalize(value)])
+            if (form && !secrets.includes(form)) secrets.push(form);
+        }
+      }
+      secrets.sort((a, b) => b.length - a.length);
+    }
+    const redact = value => {
+      for (const secret of secrets) {
+        if (value === secret) return '••••••';
+        if (secret.length >= 4) value = value.replaceAll(secret, '••••••');
+      }
+      return value;
+    };
+    if (options.entries) {
+      options.title = redact(doc.title || '').slice(0, options.maxChars);
+      options.url = redact(doc.URL || '').slice(0, options.maxChars);
+    }
+    // A visible echo may cross inline elements. Scrub that run before it
+    // leaves the world, without changing the boundaries of unrelated text.
+    if (secrets.length) options.scrubRuns = rows => {
+      for (let i = 0; i < rows.length;) {
+        if (typeof rows[i] !== 'string') { ++i; continue; }
+        const first = i;
+        let run = '';
+        while (typeof rows[i] === 'string' || rows[i] === 1) {
+          run += rows[i] === 1 ? ' ' : rows[i];
+          ++i;
+        }
+        const normalized = normalize(run), masked = redact(normalized);
+        if (masked !== normalized) {
+          if (masked.length > options.maxChars || (remaining -= masked.length - run.length) < 0) {
+            options.truncated = true;
+            rows[first] = '';
+          } else rows[first] = masked;
+          rows.fill('', first + 1, i);
+        }
+      }
+    };
+    let remaining = (options.maxChars ?? Infinity) * 2;
+    return value => {
+      value = redact(value);
+      if (value.length > options.maxChars || (remaining -= value.length) < 0) {
+        options.truncated = true;
+        return '';
+      }
+      return wireText(value);
+    };
+  };
   const lookupAria = key => lastAria[key];
   const ariaSnapshot = (root, ai, boxes, agent, sources, seq, probe) => {
     if (agent) return agent((el, options) => {
       snapshotOptions = options;
       try { return ariaSnapshot(el, false, false); }
       finally { snapshotOptions = undefined; }
-    }, agentMarks, {queryTrees,attrOf,flat,normalize,wireText,element,nameOf,locatorRoleOf,tables});
+    }, agentMarks, {queryTrees,attrOf,flat,normalize,wireText,element,nameOf,locatorRoleOf,tables,protectStrings});
     if (!root || typeOf(root) !== 1) throw new Error('Can only capture aria snapshot of Element nodes.');
     const rows = [], seen = new WeakSet(), doc = ownerDoc(root);
     const protect = snapshotOptions ? snapshotOptions.protect(doc, snapshotOptions) : wireText, budget = snapshotBudget();
@@ -124,7 +180,7 @@ pub(crate) const SNAPSHOT: &str = r#"
       const entry = {exit:node, block, show, role, start:rows.length, children:composedChildren(node, false, doc)};
       entry.semantic = role ? entry : parent.semantic;
       if (role) {
-        if (snapshotOptions && snapshotOptions.entries.length >= snapshotOptions.maxRefs) {
+        if (snapshotOptions?.entries && snapshotOptions.entries.length >= snapshotOptions.maxRefs) {
           snapshotOptions.refsFull = snapshotOptions.truncated = true;
           continue;
         }
@@ -140,7 +196,7 @@ pub(crate) const SNAPSHOT: &str = r#"
           else if (value !== undefined) row.push(i, value === true ? 1 : value);
         }
         if (ariaValue(node, 'hidden') === 'true') row.push(12);
-        if (snapshotOptions) snapshotOptions.track(node, row);
+        snapshotOptions?.track?.(node, row);
         if (ai && (frame || style.pointerEvents !== 'none') && visible(node)) {
           let prior = ariaRefs.get(node);
           if (!prior || prior.role !== role || prior.name !== name) {
@@ -294,64 +350,8 @@ pub(crate) const PROBE: &str = r#"
 // tagged by this holder, including those in shadow trees and detached subtrees.
 #[cfg(feature = "python")]
 pub(crate) const AGENT: &str = r#"
-(config, target) => (read, marks, {queryTrees,attrOf,flat,normalize,wireText,element,nameOf,locatorRoleOf,tables}) => {
+(config, target) => (read, marks, {queryTrees,attrOf,flat,normalize,wireText,element,nameOf,locatorRoleOf,tables,protectStrings}) => {
   const {attr, generation, startAt, maxRefs, maxChars, maskPasswordValues, maxDepth, keep} = config;
-  const protectStrings = (doc, options) => {
-    if (!options) return wireText;
-    const secrets = [];
-    if (options.maskPasswordValues) {
-      // An echo can precede the password control, or live in a different open shadow root.
-      for (const input of queryTrees(doc, 'input[type=password i]', {})) {
-        for (const value of [input.value, attrOf(input, 'value')]) {
-          if (!value) continue;
-          for (const form of [value, flat(value), normalize(value)])
-            if (form && !secrets.includes(form)) secrets.push(form);
-        }
-      }
-      secrets.sort((a, b) => b.length - a.length);
-    }
-    const redact = value => {
-      for (const secret of secrets) {
-        if (value === secret) return '••••••';
-        if (secret.length >= 4) value = value.replaceAll(secret, '••••••');
-      }
-      return value;
-    };
-    if (options.entries) {
-      options.title = redact(doc.title || '').slice(0, options.maxChars);
-      options.url = redact(doc.URL || '').slice(0, options.maxChars);
-    }
-    // A visible echo may cross inline elements. Scrub that run before it
-    // leaves the world, without changing the boundaries of unrelated text.
-    if (secrets.length) options.scrubRuns = rows => {
-      for (let i = 0; i < rows.length;) {
-        if (typeof rows[i] !== 'string') { ++i; continue; }
-        const first = i;
-        let run = '';
-        while (typeof rows[i] === 'string' || rows[i] === 1) {
-          run += rows[i] === 1 ? ' ' : rows[i];
-          ++i;
-        }
-        const normalized = normalize(run), masked = redact(normalized);
-        if (masked !== normalized) {
-          if (masked.length > options.maxChars || (remaining -= masked.length - run.length) < 0) {
-            options.truncated = true;
-            rows[first] = '';
-          } else rows[first] = masked;
-          rows.fill('', first + 1, i);
-        }
-      }
-    };
-    let remaining = (options.maxChars ?? Infinity) * 2;
-    return value => {
-      value = redact(value);
-      if (value.length > options.maxChars || (remaining -= value.length) < 0) {
-        options.truncated = true;
-        return '';
-      }
-      return wireText(value);
-    };
-  };
   if (config.fingerprint || config.restoreAll) {
     const snapshotOptions = {...config, protect:protectStrings};
     snapshotOptions.inspect = (root,doc,readName) => {

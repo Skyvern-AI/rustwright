@@ -430,15 +430,18 @@ impl Chain {
         }
     }
 
-    fn accepts(&self, pause: &Pause) -> bool {
-        let predecessor = self
-            .hops
+    fn last_pause(&self, session: &SessionKey, skip: usize) -> Option<&str> {
+        self.hops
             .iter()
             .rev()
-            .nth(1)
-            .and_then(|h| h.pause.as_ref())
-            .map(|p| p.fetch.as_str());
-        pause.predecessor.as_deref() == predecessor
+            .skip(skip)
+            .filter_map(|h| h.pause.as_ref())
+            .find(|p| &p.session == session)
+            .map(|p| p.fetch.as_str())
+    }
+
+    fn accepts(&self, pause: &Pause) -> bool {
+        pause.predecessor.as_deref() == self.last_pause(&pause.session, 1)
     }
 
     fn evidence(&mut self, seq: u64, input: Input) -> Option<u64> {
@@ -587,6 +590,9 @@ impl Chain {
         } else {
             value["hop_id"] = json!(hop.id);
             value["revision"] = json!(revision.min(hop.revision));
+            if let Some(pause) = &hop.pause {
+                value["pause_id"] = json!(pause.alias);
+            }
             r.headers.project(&mut value);
         }
         Some(value)
@@ -889,6 +895,7 @@ impl Handle {
 }
 
 struct Pause {
+    session: SessionKey,
     fetch: String,
     predecessor: Option<String>,
     user: bool,
@@ -1176,6 +1183,19 @@ impl NetworkStore {
         self.dropped_early += 1;
     }
 
+    fn clear_early(&mut self, session: &SessionKey, wire: &str) {
+        if let Some(wires) = self.early_index.get_mut(session) {
+            if let Some(ids) = wires.remove(wire) {
+                for id in ids {
+                    self.early_bytes -= self.early.remove(&id).unwrap().bytes;
+                }
+            }
+            if wires.is_empty() {
+                self.early_index.remove(session);
+            }
+        }
+    }
+
     fn buffer(&mut self, seq: u64, session: &SessionKey, wire: &str, mut input: Input) {
         let overhead = wire.len() + session.id.len() + std::mem::size_of::<Early>();
         if let Input::Pause(pause) = &mut input {
@@ -1295,6 +1315,7 @@ impl NetworkStore {
             .iter()
             .chain([&chain.session, &chain.origin.key])
         {
+            self.clear_early(key, &chain.wire);
             let wires = self.retired.entry(key.clone()).or_default();
             if wires.insert(chain.wire.clone(), seq) != Some(seq) {
                 self.retirement_order
@@ -1353,6 +1374,42 @@ impl NetworkStore {
         });
     }
 
+    // Some Chromium loaders restart Fetch on redirect without linking the two pauses.
+    pub(crate) fn link_pause(&mut self, seq: u64, owner: &Owner, p: &mut Value) {
+        if !p["redirectedRequestId"].is_null()
+            || !p["responseStatusCode"].is_null()
+            || !p["responseErrorReason"].is_null()
+        {
+            return;
+        }
+        let (Some(wire), Some(fetch)) = (p["networkId"].as_str(), p["requestId"].as_str()) else {
+            return;
+        };
+        self.prune(seq);
+        // Fetch can run ahead of requestWillBeSent, even by several hops.
+        let pending = self
+            .early_index
+            .get(&owner.key)
+            .and_then(|w| w.get(wire))
+            .and_then(|ids| {
+                ids.iter().rev().find_map(|id| match &self.early[id].input {
+                    Input::Pause(pause) => Some(&pause.fetch),
+                    _ => None,
+                })
+            });
+        let previous = pending.cloned().or_else(|| {
+            let shared = self.find(owner, wire, true, p)?;
+            let chain = shared.lock().unwrap();
+            if chain.hops.last()?.terminal() {
+                return None;
+            }
+            chain.last_pause(&owner.key, 0).map(str::to_owned)
+        });
+        if let Some(previous) = previous.filter(|id| !id.is_empty() && id != fetch) {
+            p["redirectedRequestId"] = Value::String(previous);
+        }
+    }
+
     pub(crate) fn apply(
         &mut self,
         seq: u64,
@@ -1376,6 +1433,7 @@ impl NetworkStore {
                 if p["responseStatusCode"].is_null() && p["responseErrorReason"].is_null() =>
             {
                 Some(Input::Pause(Pause {
+                    session: owner.key.clone(),
                     fetch: text(&p["requestId"]).unwrap_or_default(),
                     predecessor: text(&p["redirectedRequestId"]),
                     user: false,
@@ -1400,6 +1458,9 @@ impl NetworkStore {
             "requestId"
         }]
         .as_str()?;
+        if matches!(method, "Network.loadingFinished" | "Network.loadingFailed") {
+            self.clear_early(&owner.key, wire);
+        }
         self.prune(seq);
         let start = method == "Network.requestWillBeSent";
         let redirect = start && p["redirectResponse"].is_object();
@@ -1467,7 +1528,7 @@ impl NetworkStore {
         let mut publish = None;
         if let Some(input) = input {
             if let Input::Pause(pause) = &input {
-                if !chain.accepts(pause) {
+                if chain.hops.last()?.terminal() || !chain.accepts(pause) {
                     self.buffer(seq, &owner.key, wire, input);
                     return None;
                 }

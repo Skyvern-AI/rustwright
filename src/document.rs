@@ -69,7 +69,24 @@ impl PageInner {
             };
             if let Some(root) = pending {
                 // Local descendants wait on the session's root. Re-read ownership after a swap.
-                wait_for_frame_session(self, &root, None, None, deadline).await?;
+                if let Some(session) =
+                    wait_for_frame_session(self, &root, None, None, deadline).await?
+                {
+                    let state = self.frame_state.lock().unwrap();
+                    // A local return has no Target attachment to advance the swap generation.
+                    if id.as_ref() == Some(&root)
+                        && state.frame_swaps.contains_key(&root)
+                        && !state.frame_attachment_generations.contains_key(&root)
+                    {
+                        return Ok(LocatorSessionResolution {
+                            frame_scope: None,
+                            session_id: session,
+                            frame_id: id,
+                            ownership_generation: state.frame_ownership_generation,
+                            locator_json: String::new(),
+                        });
+                    }
+                }
             } else if !refreshed {
                 refreshed = true;
                 if force_refresh_on_miss {
