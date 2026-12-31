@@ -17,6 +17,18 @@ from typing import Any, Callable, Literal, Optional, Type, Union
 
 from . import _bind_exports, _rustwright
 from .sync_api import (
+    Accessibility as SyncAccessibility,
+    Clock as SyncClock,
+    FrameLocator as SyncFrameLocator,
+    Keyboard as SyncKeyboard,
+    Locator as SyncLocator,
+    Mouse as SyncMouse,
+    Playwright as SyncPlaywright,
+    Screencast as SyncScreencast,
+    Selectors as SyncSelectors,
+    Touchscreen as SyncTouchscreen,
+    WebStorage as SyncWebStorage,
+    _WebSocketServerRoute,
     _ACTION_CANCELLATION,
     _PointerCall,
     _DocumentWait,
@@ -79,6 +91,7 @@ from .sync_api import (
     LocatorAssertionsImpl as SyncLocatorAssertionsImpl,
     _Expectation as SyncExpectation,
     _MISSING,
+    _Milliseconds,
     _UNSET,
     backend_marker,
     _decode_evaluation,
@@ -87,6 +100,7 @@ from .sync_api import (
     _PreparedEvaluateArgument,
     _copy_wire_error_metadata,
     _default_timeout_for_method,
+    _effective_default_timeout_value,
     _emit_event,
     _event_handler_positional_args,
     _EVENT_DIALOG_CLAIM,
@@ -102,7 +116,9 @@ from .sync_api import (
     _network_predicate,
     _is_ignorable_close_error,
     _validate_timeout_value,
+    _to_milliseconds,
     _sync_close_wait_deadline,
+    _CLOSE_WAIT_FALLBACK_MS,
     _raise_close_wait_timeout,
     _update_sync_cleanup_complete,
     _method_timeout_error,
@@ -147,7 +163,6 @@ from ._async_generated import (
     _AsyncLocatorGetters,
     _AsyncMouseGeneratedMixin,
     _AsyncPageGeneratedMixin,
-    _AsyncPlaywrightGeneratedMixin,
     _AsyncRequestGeneratedMixin,
     _AsyncResponseGeneratedMixin,
     _AsyncRouteGeneratedMixin,
@@ -638,7 +653,7 @@ async def _native_context_page(context: SyncBrowserContext, background: Optional
         context._finish_page_creation()
 
 async def _wait_for_page_creations(context: SyncBrowserContext) -> None:
-    deadline = _sync_close_wait_deadline(context)
+    deadline = _sync_close_wait_deadline()
     while True:
         with context._rustwright_sync_close_condition:
             pending = context._rustwright_sync_close_page_creation_pending
@@ -683,7 +698,7 @@ async def _finish_native_page(context: SyncBrowserContext, core: Any) -> SyncPag
                     context._pages.remove(page)
         try:
             await _await_cleanup_completion(
-                core.close_async(page._default_timeout, False)
+                core.close_async(_CLOSE_WAIT_FALLBACK_MS, False)
             )
         except Exception as exc:
             if not _is_ignorable_close_error(_translate_error(exc)):
@@ -692,6 +707,12 @@ async def _finish_native_page(context: SyncBrowserContext, core: Any) -> SyncPag
 
 
 class _AsyncWrapper:
+    def __str__(self) -> str:
+        return str(self._sync)
+
+    def __repr__(self) -> str:
+        return repr(self._sync)
+
     def __init__(self, sync_obj: Any):
         source_loop = None
         if isinstance(sync_obj, _AsyncWrapper):
@@ -883,7 +904,7 @@ _ASYNC_WAIT_SLICE_MS = 50.0
 def _async_wait_default_timeout(sync_owner: Any) -> float:
     page = getattr(sync_owner, "_page", None)
     if page is not None:
-        return float(getattr(page, "_default_timeout", 30_000.0))
+        return float(_effective_default_timeout_value(page))
     return float(getattr(sync_owner, "_default_timeout", 30_000.0))
 
 
@@ -926,6 +947,7 @@ async def _run_sync_action(
         # These methods already report the effective navigation timeout.
         if getattr(action_func, "__name__", "") in {"goto", "go_back", "go_forward", "reload", "set_content"}:
             raise
+        timeout = _to_milliseconds(timeout)
         raw_timeout = _async_wait_default_timeout(sync_owner) if timeout is None else timeout
         message = _rewrite_sliced_wait_timeout_message(str(exc), raw_timeout)
         if message == str(exc):
@@ -947,6 +969,7 @@ async def _run_sync_wait_sliced(
     state. A wait that runs caller-supplied code is not restartable. Use
     ``_run_sync_action`` for it.
     """
+    timeout = _to_milliseconds(timeout)
     raw_timeout = _async_wait_default_timeout(sync_owner) if timeout is None else timeout
     if isinstance(raw_timeout, bool):
         return await _run_sync_call(wait_func, *args, timeout=timeout, **kwargs)
@@ -1018,7 +1041,7 @@ class AsyncScreencast(_AsyncScreencastGeneratedMixin, _AsyncWrapper):
         on_frame = options.get("on_frame")
         if on_frame is not None:
             def wrapper(frame: ScreencastFrame) -> None:
-                _run_awaitable(on_frame(AsyncScreencastFrame(frame)))
+                _run_awaitable(on_frame(_wrap_async(frame, AsyncScreencastFrame)))
 
             options["on_frame"] = wrapper
         await _run_sync_call(self._sync.start, **options)
@@ -1048,12 +1071,12 @@ class AsyncBrowserType(_AsyncBrowserTypeGeneratedMixin, _AsyncWrapper):
         handle_sigint: Optional[bool] = None,
         handle_sigterm: Optional[bool] = None,
         handle_sighup: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         env: Optional[dict[str, Any]] = None,
         headless: Optional[bool] = None,
         proxy: Optional[dict[str, Any]] = None,
         downloads_path: Optional[Any] = None,
-        slow_mo: Optional[float] = None,
+        slow_mo: Optional[_Milliseconds] = None,
         traces_dir: Optional[Any] = None,
         artifacts_dir: Optional[Any] = None,
         chromium_sandbox: Optional[bool] = None,
@@ -1066,7 +1089,7 @@ class AsyncBrowserType(_AsyncBrowserTypeGeneratedMixin, _AsyncWrapper):
             or artifacts_dir is not None
             or firefox_user_prefs is not None
         ):
-            return _wrap_async_browser(
+            return _wrap_async(
                 await _run_sync_call(
                     self._sync.launch,
                     executable_path=executable_path,
@@ -1109,7 +1132,7 @@ class AsyncBrowserType(_AsyncBrowserTypeGeneratedMixin, _AsyncWrapper):
         core = await _await_native(
             _rustwright.launch_chromium_async(json.dumps(options, separators=(",", ":")))
         )
-        return _wrap_async_browser(SyncBrowser(core, launch_options=launch_options))
+        return _wrap_async(SyncBrowser(core, browser_type=self._sync, launch_options=launch_options))
 
 
 class AsyncSelectors(_AsyncSelectorsGeneratedMixin, _AsyncWrapper):
@@ -1117,15 +1140,22 @@ class AsyncSelectors(_AsyncSelectorsGeneratedMixin, _AsyncWrapper):
         self._sync.set_test_id_attribute(attribute_name)
 
 
-class AsyncPlaywright(_AsyncPlaywrightGeneratedMixin, _AsyncWrapper):
+class AsyncPlaywright(_AsyncWrapper):
+    async def stop(self) -> None:
+        # asyncio can shut down its default executor before the exit hooks run.
+        if isinstance(self._sync, SyncPlaywright):
+            self._sync.stop()
+        else:
+            await _run_sync_call(self._sync.stop)
+
     def __init__(self, sync_obj: Any):
         super().__init__(sync_obj)
         sync_obj = self._sync
-        self._chromium = AsyncBrowserType(sync_obj.chromium)
-        self._firefox = AsyncBrowserType(sync_obj.firefox)
-        self._webkit = AsyncBrowserType(sync_obj.webkit)
-        self._request = AsyncAPIRequest(sync_obj.request)
-        self._selectors = AsyncSelectors(sync_obj.selectors)
+        self._chromium = _wrap_async(sync_obj.chromium, AsyncBrowserType)
+        self._firefox = _wrap_async(sync_obj.firefox, AsyncBrowserType)
+        self._webkit = _wrap_async(sync_obj.webkit, AsyncBrowserType)
+        self._request = _wrap_async(sync_obj.request, AsyncAPIRequest)
+        self._selectors = _wrap_async(sync_obj.selectors, AsyncSelectors)
 
     def __getitem__(self, name: str) -> AsyncBrowserType:
         return getattr(self, self._sync[name].name)
@@ -1167,7 +1197,7 @@ class _AsyncPlaywrightContextManager:
         await self._stop()
 
     async def start(self) -> AsyncPlaywright:
-        self._playwright = AsyncPlaywright(self._manager.start())
+        self._playwright = _wrap_async(self._manager.start())
         return self._playwright
 
     async def _stop(self) -> None:
@@ -1296,7 +1326,7 @@ def _wrap_async_locator_handler(handler: Any, owner: Any, registered: Any) -> An
 
     def wrapper(locator: Any) -> None:
         def call_handler() -> Any:
-            async_locator = registered if isinstance(registered, AsyncLocator) else AsyncLocator(locator)
+            async_locator = registered if isinstance(registered, AsyncLocator) else _wrap_async(locator)
             return handler(async_locator) if _async_handler_accepts_locator(handler) else handler()
 
         _run_callback_on_owner_loop(owner_loop, call_handler)
@@ -1304,122 +1334,50 @@ def _wrap_async_locator_handler(handler: Any, owner: Any, registered: Any) -> An
     return wrapper
 
 
-def _wrap_async_browser(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncBrowser):
-        return value
-    existing = getattr(value, "_rustwright_async_browser", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncBrowser(value)
-    setattr(value, "_rustwright_async_browser", wrapper)
-    return wrapper
-
-
-def _wrap_async_browser_context(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncBrowserContext):
-        return value
-    existing = getattr(value, "_rustwright_async_browser_context", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncBrowserContext(value)
-    setattr(value, "_rustwright_async_browser_context", wrapper)
-    return wrapper
-
-
-def _wrap_async_page(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncPage):
-        return value
-    existing = getattr(value, "_rustwright_async_page", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncPage(value)
-    setattr(value, "_rustwright_async_page", wrapper)
-    return wrapper
-
-
-def _wrap_async_frame(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncFrame):
-        return value
-    existing = getattr(value, "_rustwright_async_frame", None)
-    if existing is not None:
-        return existing
-    page = getattr(value, "_page", None)
-    if page is not None:
-        cache = getattr(page, "_rustwright_async_frame_cache", None)
-        if cache is None:
-            cache = {}
-            setattr(page, "_rustwright_async_frame_cache", cache)
-        is_main = bool(getattr(value, "_is_main", False))
-        frame_id = getattr(value, "_frame_id", None)
-        path = getattr(value, "_path", ())
-        if is_main:
-            key = ("main",)
-        elif frame_id:
-            key = ("id", str(frame_id))
-        elif path:
-            key = ("path", path)
-        else:
-            key = ("named", getattr(value, "_name", ""), getattr(value, "_url", ""))
-        existing = cache.get(key)
-        # A key by frame id names one frame. A key by position can name a new
-        # frame after its frame is detached, so two sync frames at one position
-        # share a wrapper only while neither of them is detached.
-        value_detached = bool(getattr(value, "_detached", False))
-        if existing is not None and (
-            existing._sync is value
-            or key[0] in ("main", "id")
-            or not (value_detached or getattr(existing._sync, "_detached", False))
-        ):
-            setattr(value, "_rustwright_async_frame", existing)
+def _wrap_async(value: Any, fallback: Any = None) -> Any:
+    wrapper_type = _ASYNC_WRAPPERS.get(type(value))
+    if wrapper_type is None:
+        return fallback(value) if fallback is not None and value is not None else value
+    with _WRAPPER_LOCK:
+        existing = getattr(value, "_rustwright_async_wrapper", None)
+        if existing is not None:
             return existing
-        wrapper = AsyncFrame(value)
-        # The cache keeps the wrapper of the frame that the page has now.
-        if existing is None or not value_detached:
-            cache[key] = wrapper
-        setattr(value, "_rustwright_async_frame", wrapper)
+        page = value._page if isinstance(value, SyncFrame) else None
+        if page is not None:
+            cache = vars(page).setdefault("_rustwright_async_frame_cache", {})
+            if value._is_main:
+                key = ("main",)
+            elif value._frame_id:
+                key = ("id", str(value._frame_id))
+            elif value._path:
+                key = ("path", value._path)
+            else:
+                key = ("named", value._name, value._url)
+            existing = cache.get(key)
+            # A key by frame id names one frame. A key by position can name a new
+            # frame after its frame is detached, so two sync frames at one position
+            # share a wrapper only while neither of them is detached.
+            if existing is not None and (
+                existing._sync is value
+                or key[0] in ("main", "id")
+                or not (value._detached or existing._sync._detached)
+            ):
+                value._rustwright_async_wrapper = existing
+                return existing
+            wrapper = wrapper_type(value)
+            # The cache keeps the wrapper of the frame that the page has now.
+            if existing is None or not value._detached:
+                cache[key] = wrapper
+        else:
+            wrapper = wrapper_type(value)
+        value._rustwright_async_wrapper = wrapper
         return wrapper
-    wrapper = AsyncFrame(value)
-    setattr(value, "_rustwright_async_frame", wrapper)
-    return wrapper
-
-
-def _wrap_async_js_handle(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncJSHandle):
-        return value
-    existing = getattr(value, "_rustwright_async_js_handle", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncJSHandle(value)
-    setattr(value, "_rustwright_async_js_handle", wrapper)
-    return wrapper
-
-
-def _wrap_async_element_handle(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncElementHandle):
-        return value
-    existing = getattr(value, "_rustwright_async_element_handle", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncElementHandle(value)
-    setattr(value, "_rustwright_async_element_handle", wrapper)
-    return wrapper
 
 
 def _wrap_async_binding_value(value: Any) -> Any:
-    if isinstance(value, SyncElementHandle):
-        return _wrap_async_element_handle(value)
-    if isinstance(value, SyncJSHandle):
-        return _wrap_async_js_handle(value)
-    if isinstance(value, dict) and {"page", "frame", "context"} & set(value):
-        mapped = dict(value)
-        if "page" in mapped:
-            mapped["page"] = _wrap_async_page(mapped["page"])
-        if "frame" in mapped:
-            mapped["frame"] = _wrap_async_frame(mapped["frame"])
-        if "context" in mapped:
-            mapped["context"] = _wrap_async_browser_context(mapped["context"])
-        return mapped
-    return value
+    if isinstance(value, dict) and {"page", "frame", "context"} & value.keys():
+        return {key: _wrap_async(item) for key, item in value.items()}
+    return _wrap_async(value)
 
 
 def _wrap_async_binding_callback(callback: Any) -> Any:
@@ -1459,191 +1417,17 @@ def _wrap_async_binding_callback(callback: Any) -> Any:
     return wrapper
 
 
-def _wrap_async_api_request_context(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncAPIRequestContext):
-        return value
-    existing = getattr(value, "_rustwright_async_api_request_context", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncAPIRequestContext(value)
-    setattr(value, "_rustwright_async_api_request_context", wrapper)
-    return wrapper
-
-
-def _wrap_async_request(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncRequest):
-        return value
-    existing = getattr(value, "_rustwright_async_request", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncRequest(value)
-    setattr(value, "_rustwright_async_request", wrapper)
-    return wrapper
-
-
-def _wrap_async_response(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncResponse):
-        return value
-    existing = getattr(value, "_rustwright_async_response", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncResponse(value)
-    setattr(value, "_rustwright_async_response", wrapper)
-    return wrapper
-
-
-def _wrap_async_dialog(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncDialog):
-        return value
-    existing = getattr(value, "_rustwright_async_dialog", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncDialog(value)
-    setattr(value, "_rustwright_async_dialog", wrapper)
-    return wrapper
-
-
-def _wrap_async_download(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncDownload):
-        return value
-    existing = getattr(value, "_rustwright_async_download", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncDownload(value)
-    setattr(value, "_rustwright_async_download", wrapper)
-    return wrapper
-
-
-def _wrap_async_file_chooser(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncFileChooser):
-        return value
-    existing = getattr(value, "_rustwright_async_file_chooser", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncFileChooser(value)
-    setattr(value, "_rustwright_async_file_chooser", wrapper)
-    return wrapper
-
-
-def _wrap_async_console_message(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncConsoleMessage):
-        return value
-    existing = getattr(value, "_rustwright_async_console_message", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncConsoleMessage(value)
-    setattr(value, "_rustwright_async_console_message", wrapper)
-    return wrapper
-
-
-def _wrap_async_web_error(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncWebError):
-        return value
-    existing = getattr(value, "_rustwright_async_web_error", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncWebError(value)
-    setattr(value, "_rustwright_async_web_error", wrapper)
-    return wrapper
-
-
-def _wrap_async_websocket(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncWebSocket):
-        return value
-    existing = getattr(value, "_rustwright_async_websocket", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncWebSocket(value)
-    setattr(value, "_rustwright_async_websocket", wrapper)
-    return wrapper
-
-
-def _wrap_async_cdp_session(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncCDPSession):
-        return value
-    existing = getattr(value, "_rustwright_async_cdp_session", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncCDPSession(value)
-    setattr(value, "_rustwright_async_cdp_session", wrapper)
-    return wrapper
-
-
-def _wrap_async_worker(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncWorker):
-        return value
-    existing = getattr(value, "_rustwright_async_worker", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncWorker(value)
-    setattr(value, "_rustwright_async_worker", wrapper)
-    return wrapper
-
-
-def _wrap_async_debugger(value: Any) -> Any:
-    if value is None or not isinstance(value, SyncDebugger):
-        return value
-    existing = getattr(value, "_rustwright_async_debugger", None)
-    if existing is not None:
-        return existing
-    wrapper = AsyncDebugger(value)
-    setattr(value, "_rustwright_async_debugger", wrapper)
-    return wrapper
-
-
-def _wrap_async_event_value(event: str, value: Any) -> Any:
-    if value is None:
-        return None
-    if isinstance(value, SyncBrowser):
-        return _wrap_async_browser(value)
-    if isinstance(value, SyncBrowserContext):
-        return _wrap_async_browser_context(value)
-    if isinstance(value, SyncPage):
-        return _wrap_async_page(value)
-    if isinstance(value, SyncFrame):
-        return _wrap_async_frame(value)
-    if isinstance(value, SyncWebSocket):
-        return _wrap_async_websocket(value)
-    if isinstance(value, SyncCDPSession):
-        return _wrap_async_cdp_session(value)
-    if event in {"request", "requestfinished", "requestfailed"}:
-        return _wrap_async_request(value)
-    if event in {"response", "navigation"}:
-        return _wrap_async_response(value)
-    if event in {"page", "popup", "crash"}:
-        return _wrap_async_page(value)
-    if event in {"load", "domcontentloaded"}:
-        return _wrap_async_page(value)
-    if event in {"framenavigated", "frameattached", "framedetached"}:
-        return _wrap_async_frame(value)
-    if event == "websocket":
-        return _wrap_async_websocket(value)
-    if event == "worker" or event == "serviceworker":
-        return _wrap_async_worker(value)
-    if event == "dialog":
-        return _wrap_async_dialog(value)
-    if event == "download":
-        return _wrap_async_download(value)
-    if event == "filechooser":
-        return _wrap_async_file_chooser(value)
-    if event == "console":
-        return _wrap_async_console_message(value)
-    if event == "weberror":
-        return _wrap_async_web_error(value)
-    return value
-
-
 def _wrap_async_event_predicate(event: str, predicate: Any = None, owner: Any = None) -> Any:
     if predicate is None or not callable(predicate):
         return predicate
 
     if event == "framenavigated":
-        return lambda frame: predicate(_wrap_async_frame(frame))
+        return lambda frame: predicate(_wrap_async(frame))
     owner_loop = getattr(owner, "_loop", None)
 
     def wrapper(value: Any) -> bool:
         def call_predicate() -> Any:
-            result = predicate(_wrap_async_event_value(event, value))
+            result = predicate(_wrap_async(value))
             scope = _NETWORK_DEADLINE.get()
             if not scope or not _should_await_callback_result(result):
                 return result
@@ -1677,6 +1461,8 @@ def _wrap_async_url_or_predicate(event: str, url_or_predicate: Any, owner: Any =
     if callable(url_or_predicate):
         return _wrap_async_event_predicate(event, url_or_predicate, owner)
     return url_or_predicate
+
+
 def _wrap_async_event_handler(owner: Any, event: str, handler: Any) -> Any:
     wrappers = getattr(owner, "_event_handler_wrappers", None)
     if wrappers is None:
@@ -1705,7 +1491,7 @@ def _wrap_async_event_handler(owner: Any, event: str, handler: Any) -> Any:
                 release(dialog_claim)
 
         def call_handler() -> Any:
-            mapped_args = tuple(_wrap_async_event_value(event, arg) for arg in args)
+            mapped_args = tuple(_wrap_async(arg) for arg in args)
             return handler(*_event_handler_positional_args(handler, mapped_args))
 
         def run_awaitable_with_state(result: Any, state: Any, loop: asyncio.AbstractEventLoop) -> None:
@@ -1888,7 +1674,7 @@ def _wrap_async_websocket_route_handler(handler: Any, owner: Any = None) -> Any:
 
     def wrapper(route: SyncWebSocketRoute) -> None:
         def call_handler() -> Any:
-            return handler(AsyncWebSocketRoute(route))
+            return handler(_wrap_async(route))
 
         _run_callback_on_owner_loop(owner_loop, call_handler)
 
@@ -1900,8 +1686,8 @@ def _wrap_async_route_handler(handler: Any, owner: Any = None) -> Any:
 
     def wrapper(route: SyncRoute, request: SyncRequest) -> None:
         def call_handler() -> Any:
-            async_route = AsyncRoute(route)
-            async_request = _wrap_async_request(request)
+            async_route = _wrap_async(route)
+            async_request = _wrap_async(request)
             try:
                 parameters = inspect.signature(handler).parameters
             except (TypeError, ValueError):
@@ -1988,19 +1774,19 @@ class AsyncRequest(_AsyncRequestGeneratedMixin, _AsyncWrapper):
     @property
     def frame(self) -> Optional["AsyncFrame"]:
         frame = self._sync.frame
-        return _wrap_async_frame(frame)
+        return _wrap_async(frame)
 
     @property
     def redirected_from(self) -> Optional["AsyncRequest"]:
-        return _wrap_async_request(self._sync.redirected_from)
+        return _wrap_async(self._sync.redirected_from)
 
     @property
     def redirected_to(self) -> Optional["AsyncRequest"]:
-        return _wrap_async_request(self._sync.redirected_to)
+        return _wrap_async(self._sync.redirected_to)
 
     @property
     def existing_response(self) -> Any:
-        return _wrap_async_response(self._sync.existing_response)
+        return _wrap_async(self._sync.existing_response)
 
     @property
     def service_worker(self) -> Any:
@@ -2037,12 +1823,12 @@ class AsyncResponse(_AsyncResponseGeneratedMixin, _AsyncWrapper):
 
     @property
     def request(self) -> Optional[AsyncRequest]:
-        return _wrap_async_request(self._sync.request)
+        return _wrap_async(self._sync.request)
 
     @property
     def frame(self) -> Optional["AsyncFrame"]:
         frame = self._sync.frame
-        return _wrap_async_frame(frame)
+        return _wrap_async(frame)
 
     @property
     def from_service_worker(self) -> bool:
@@ -2064,7 +1850,7 @@ class AsyncDialog(_AsyncDialogGeneratedMixin, _AsyncWrapper):
 
     @property
     def page(self) -> Optional["AsyncPage"]:
-        return _wrap_async_page(self._sync.page)
+        return _wrap_async(self._sync.page)
 
 
 class AsyncDownload(_AsyncDownloadGeneratedMixin, _AsyncWrapper):
@@ -2078,17 +1864,17 @@ class AsyncDownload(_AsyncDownloadGeneratedMixin, _AsyncWrapper):
 
     @property
     def page(self) -> "AsyncPage":
-        return _wrap_async_page(self._sync.page)
+        return _wrap_async(self._sync.page)
 
 
 class AsyncFileChooser(_AsyncFileChooserGeneratedMixin, _AsyncWrapper):
     @property
     def page(self) -> "AsyncPage":
-        return _wrap_async_page(self._sync.page)
+        return _wrap_async(self._sync.page)
 
     @property
     def element(self) -> "AsyncElementHandle":
-        return _wrap_async_element_handle(self._sync.element)
+        return _wrap_async(self._sync.element)
 
     def is_multiple(self) -> bool:
         return self._sync.is_multiple()
@@ -2105,7 +1891,7 @@ class AsyncConsoleMessage(_AsyncWrapper):
 
     @property
     def args(self) -> list[Any]:
-        return [_wrap_async_js_handle(arg) if isinstance(arg, SyncJSHandle) else arg for arg in self._sync.args]
+        return [_wrap_async(arg) for arg in self._sync.args]
 
     @property
     def location(self) -> dict[str, Any]:
@@ -2113,12 +1899,12 @@ class AsyncConsoleMessage(_AsyncWrapper):
 
     @property
     def page(self) -> "AsyncPage":
-        return _wrap_async_page(self._sync.page)
+        return _wrap_async(self._sync.page)
 
     @property
     def worker(self) -> Any:
         worker = self._sync.worker
-        return None if worker is None else _wrap_async_worker(worker)
+        return _wrap_async(worker)
 
     @property
     def timestamp(self) -> float:
@@ -2140,7 +1926,7 @@ class AsyncWebError(_AsyncWrapper):
 
     @property
     def page(self) -> Optional["AsyncPage"]:
-        return _wrap_async_page(self._sync.page)
+        return _wrap_async(self._sync.page)
 
 
 def _sync_assertion_target(actual: Any) -> Any:
@@ -2206,7 +1992,7 @@ class AsyncExpectation:
         self,
         expected: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         ignore_case: Optional[bool] = None,
         use_inner_text: Optional[bool] = None,
     ) -> None:
@@ -2218,7 +2004,7 @@ class AsyncExpectation:
         self,
         expected: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         ignore_case: Optional[bool] = None,
         use_inner_text: Optional[bool] = None,
     ) -> None:
@@ -2226,19 +2012,19 @@ class AsyncExpectation:
             "to_contain_text", expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
         )
 
-    async def to_be_visible(self, *, visible: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    async def to_be_visible(self, *, visible: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_be_visible", visible=visible, timeout=timeout)
 
-    async def to_be_hidden(self, *, timeout: Optional[float] = None) -> None:
+    async def to_be_hidden(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_be_hidden", timeout=timeout)
 
-    async def to_be_enabled(self, *, enabled: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    async def to_be_enabled(self, *, enabled: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_be_enabled", enabled=enabled, timeout=timeout)
 
-    async def to_be_disabled(self, *, timeout: Optional[float] = None) -> None:
+    async def to_be_disabled(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_be_disabled", timeout=timeout)
 
-    async def to_be_editable(self, *, editable: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    async def to_be_editable(self, *, editable: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_be_editable", editable=editable, timeout=timeout)
 
     async def to_be_checked(
@@ -2246,26 +2032,26 @@ class AsyncExpectation:
         *,
         checked: Optional[bool] = None,
         indeterminate: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         await self._run_assertion("to_be_checked", checked=checked, indeterminate=indeterminate, timeout=timeout)
 
-    async def to_be_attached(self, *, attached: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    async def to_be_attached(self, *, attached: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_be_attached", attached=attached, timeout=timeout)
 
-    async def to_be_empty(self, *, timeout: Optional[float] = None) -> None:
+    async def to_be_empty(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_be_empty", timeout=timeout)
 
-    async def to_be_focused(self, *, timeout: Optional[float] = None) -> None:
+    async def to_be_focused(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_be_focused", timeout=timeout)
 
-    async def to_have_count(self, count: Any, *, timeout: Optional[float] = None) -> None:
+    async def to_have_count(self, count: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_have_count", count, timeout=timeout)
 
-    async def to_have_value(self, value: Any, *, timeout: Optional[float] = None) -> None:
+    async def to_have_value(self, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_have_value", value, timeout=timeout)
 
-    async def to_have_values(self, values: Any, *, timeout: Optional[float] = None) -> None:
+    async def to_have_values(self, values: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_have_values", values, timeout=timeout)
 
     async def to_have_attribute(
@@ -2274,20 +2060,20 @@ class AsyncExpectation:
         value: Any,
         *,
         ignore_case: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         await self._run_assertion("to_have_attribute", name, value, ignore_case=ignore_case, timeout=timeout)
 
-    async def to_have_id(self, id: Any, *, timeout: Optional[float] = None) -> None:
+    async def to_have_id(self, id: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_have_id", id, timeout=timeout)
 
-    async def to_have_class(self, expected: Any, *, timeout: Optional[float] = None) -> None:
+    async def to_have_class(self, expected: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_have_class", expected, timeout=timeout)
 
-    async def to_contain_class(self, expected: Any, *, timeout: Optional[float] = None) -> None:
+    async def to_contain_class(self, expected: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_contain_class", expected, timeout=timeout)
 
-    async def to_have_role(self, role: Any, *, timeout: Optional[float] = None) -> None:
+    async def to_have_role(self, role: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_have_role", role, timeout=timeout)
 
     async def to_have_accessible_name(
@@ -2295,7 +2081,7 @@ class AsyncExpectation:
         name: Any,
         *,
         ignore_case: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         await self._run_assertion("to_have_accessible_name", name, ignore_case=ignore_case, timeout=timeout)
 
@@ -2304,7 +2090,7 @@ class AsyncExpectation:
         description: Any,
         *,
         ignore_case: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         await self._run_assertion(
             "to_have_accessible_description", description, ignore_case=ignore_case, timeout=timeout
@@ -2315,37 +2101,37 @@ class AsyncExpectation:
         error_message: Any,
         *,
         ignore_case: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         await self._run_assertion(
             "to_have_accessible_error_message", error_message, ignore_case=ignore_case, timeout=timeout
         )
 
     async def to_match_aria_snapshot(
-        self, expected: str, *, timeout: Optional[Union[float, timedelta]] = None,
+        self, expected: str, *, timeout: Optional[_Milliseconds] = None,
     ) -> None:
         await self._run_assertion("to_match_aria_snapshot", expected, timeout=timeout)
 
-    async def to_have_css(self, name: str, value: Any, *, timeout: Optional[float] = None) -> None:
+    async def to_have_css(self, name: str, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_have_css", name, value, timeout=timeout)
 
-    async def to_have_js_property(self, name: str, value: Any, *, timeout: Optional[float] = None) -> None:
+    async def to_have_js_property(self, name: str, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_have_js_property", name, value, timeout=timeout)
 
-    async def to_be_in_viewport(self, *, ratio: Optional[float] = None, timeout: Optional[float] = None) -> None:
+    async def to_be_in_viewport(self, *, ratio: Optional[float] = None, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_be_in_viewport", ratio=ratio, timeout=timeout)
 
     async def to_be_ok(self) -> None:
         await self._run_assertion("to_be_ok")
 
-    async def to_have_title(self, title_or_reg_exp: Any, *, timeout: Optional[float] = None) -> None:
+    async def to_have_title(self, title_or_reg_exp: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         await self._run_assertion("to_have_title", title_or_reg_exp, timeout=timeout)
 
     async def to_have_url(
         self,
         url_or_reg_exp: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         ignore_case: Optional[bool] = None,
     ) -> None:
         await self._run_assertion("to_have_url", url_or_reg_exp, timeout=timeout, ignore_case=ignore_case)
@@ -2354,7 +2140,7 @@ class AsyncExpectation:
 def _install_async_expectation_negated_aliases() -> None:
     def make_alias(target_name: str) -> Callable[..., Any]:
         if target_name == "to_be_checked":
-            async def alias(self: AsyncExpectation, *, timeout: Optional[float] = None) -> Any:
+            async def alias(self: AsyncExpectation, *, timeout: Optional[_Milliseconds] = None) -> Any:
                 return await self.not_to.to_be_checked(timeout=timeout)
 
             alias.__name__ = "not_to_be_checked"
@@ -2559,7 +2345,7 @@ class AsyncExpect:
         actual: Any,
         message: Optional[str] = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> AsyncAPIResponseAssertions | AsyncLocatorAssertions | AsyncPageAssertions:
         if not isinstance(actual, (AsyncPage, AsyncLocator, AsyncAPIResponse)):
             raise ValueError(f"Unsupported type: {type(actual)}")
@@ -2640,7 +2426,7 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
 
         check_loop(self._loop)
         core = await _await_native_method("Browser.new_browser_cdp_session", self._sync._core.browser_cdp_session_async())
-        return _wrap_async_cdp_session(SyncCDPSession(core, browser=self._sync, loop=self._loop))
+        return _wrap_async(SyncCDPSession(core, browser=self._sync, loop=self._loop))
 
     async def __aenter__(self) -> "AsyncBrowser":
         return self
@@ -2650,7 +2436,7 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
 
     @property
     def contexts(self) -> list["AsyncBrowserContext"]:
-        return [_wrap_async_browser_context(context) for context in self._sync.contexts]
+        return [_wrap_async(context) for context in self._sync.contexts]
 
     @property
     def _ws_endpoint(self) -> str:
@@ -2687,6 +2473,7 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
         record_har_omit_content: Optional[bool] = None,
         record_video_dir: Any = None,
         record_video_size: Any = None,
+        record_video_fps: Optional[float] = None,
         storage_state: Any = None,
         base_url: Optional[str] = None,
         strict_selectors: Optional[bool] = None,
@@ -2738,9 +2525,9 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
             context._owned_by_page = True
             page._owns_context = True
             page._rustwright_sync_close_default_context_cleaned = False
-            return _wrap_async_page(page)
+            return _wrap_async(page)
 
-        return _wrap_async_page(await _run_sync_call(self._sync.new_page, **options))
+        return _wrap_async(await _run_sync_call(self._sync.new_page, **options))
 
     async def new_context(
         self,
@@ -2773,6 +2560,7 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
         record_har_omit_content: Optional[bool] = None,
         record_video_dir: Any = None,
         record_video_size: Any = None,
+        record_video_fps: Optional[float] = None,
         storage_state: Any = None,
         base_url: Optional[str] = None,
         strict_selectors: Optional[bool] = None,
@@ -2797,7 +2585,7 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
                 context_core = await _await_native(self._sync._core.new_context_async(None))
                 context = SyncBrowserContext(context_core, browser=self._sync, options={})
                 self._sync._append_context(context, method="Browser.new_context")
-                return _wrap_async_browser_context(context)
+                return _wrap_async(context)
             except BaseException:
                 try:
                     if context_core is not None:
@@ -2807,7 +2595,7 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
                 raise
             finally:
                 self._sync._finish_context_creation()
-        return _wrap_async_browser_context(await _run_sync_call(self._sync.new_context, **options))
+        return _wrap_async(await _run_sync_call(self._sync.new_context, **options))
 
     async def close(self, *, reason: Optional[str] = None) -> None:
         if _async_close_is_terminal(self._sync):
@@ -2843,7 +2631,7 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
             await _await_cleanup_completion(_finish_cdp_disconnect(self._sync))
             return
         for context in list(self._sync._contexts):
-            await _wrap_async_browser_context(context)._close_for_browser_close(reason=normalized_reason)
+            await _wrap_async(context)._close_for_browser_close(reason=normalized_reason)
         await _await_native(self._sync._core.close_async())
         self._sync._closed = True
         self._sync._mark_owned_cdp_sessions_closed()
@@ -2859,7 +2647,7 @@ class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
 
     @property
     def browser_type(self) -> AsyncBrowserType:
-        return AsyncBrowserType(self._sync.browser_type)
+        return _wrap_async(self._sync.browser_type, AsyncBrowserType)
 
 
 class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
@@ -2871,7 +2659,7 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
         method = "BrowserContext.new_cdp_session"
         attach = _call_with_method_prefix(method, target._core.new_cdp_session_async, frame)
         core = await _await_native_method(method, attach)
-        return _wrap_async_cdp_session(SyncCDPSession(core, owner_page=target, loop=self._loop))
+        return _wrap_async(SyncCDPSession(core, owner_page=target, loop=self._loop))
 
     async def __aenter__(self) -> "AsyncBrowserContext":
         return self
@@ -2881,42 +2669,42 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
 
     @property
     def pages(self) -> list["AsyncPage"]:
-        return [_wrap_async_page(page) for page in self._sync.pages]
+        return [_wrap_async(page) for page in self._sync.pages]
 
     @property
     def browser(self) -> Optional[AsyncBrowser]:
         browser = self._sync.browser
-        return _wrap_async_browser(browser)
+        return _wrap_async(browser)
 
     @property
     def background_pages(self) -> list["AsyncPage"]:
-        return [_wrap_async_page(page) for page in self._sync.background_pages]
+        return [_wrap_async(page) for page in self._sync.background_pages]
 
     @property
     def service_workers(self) -> list["AsyncWorker"]:
-        return [_wrap_async_worker(worker) for worker in self._sync.service_workers]
+        return [_wrap_async(worker) for worker in self._sync.service_workers]
 
     @property
     def request(self) -> "AsyncAPIRequestContext":
-        return _wrap_async_api_request_context(self._sync.request)
+        return _wrap_async(self._sync.request)
 
     @property
     def tracing(self) -> "AsyncTracing":
-        return AsyncTracing(self._sync.tracing)
+        return _wrap_async(self._sync.tracing, AsyncTracing)
 
     @property
     def clock(self) -> AsyncClock:
-        return AsyncClock(self._sync.clock)
+        return _wrap_async(self._sync.clock, AsyncClock)
 
     @property
     def debugger(self) -> Any:
-        return _wrap_async_debugger(self._sync.debugger)
+        return _wrap_async(self._sync.debugger)
 
     async def new_page(self, *, background: Optional[bool] = None) -> "AsyncPage":
         if _native_page_options_supported(self._sync):
-            return _wrap_async_page(await _native_context_page(self._sync, background))
+            return _wrap_async(await _native_context_page(self._sync, background))
         options = {} if background is None else {"background": background}
-        return _wrap_async_page(await _run_sync_call(self._sync.new_page, **options))
+        return _wrap_async(await _run_sync_call(self._sync.new_page, **options))
 
     async def close(self, *, reason: Optional[str] = None) -> None:
         if _async_close_is_terminal(self._sync):
@@ -2934,7 +2722,7 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
                 not self._sync._rustwright_sync_close_har_written or any(page._har_recordings for page in self._sync.pages)
             ):
                 await _run_sync_call(self._sync._export_cdp_hars)
-            await _wrap_async_browser(browser).close(reason=normalized_reason)
+            await _wrap_async(browser).close(reason=normalized_reason)
             return
         await self._close_native(reason=reason, for_browser_close=False)
 
@@ -2961,8 +2749,11 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
                 method="BrowserContext.close",
                 name="reason",
             )
+        deadline = _sync_close_wait_deadline()
         close_started = self._sync._try_begin_async_close()
         while close_started is None:
+            if time.monotonic() >= deadline:
+                _raise_close_wait_timeout("BrowserContext.close")
             await asyncio.sleep(0)
             close_started = self._sync._try_begin_async_close()
         if not close_started:
@@ -2995,7 +2786,7 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
             if not self._sync._rustwright_async_close_pages_closed:
                 for page in list(self._sync._pages):
                     try:
-                        await _wrap_async_page(page).close(reason=normalized_reason)
+                        await _wrap_async(page).close(reason=normalized_reason)
                     except Error as exc:
                         if not _is_ignorable_close_error(exc):
                             raise
@@ -3038,10 +2829,10 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
     def is_closed(self) -> bool:
         return self._sync.is_closed()
 
-    def set_default_timeout(self, timeout: float) -> None:
+    def set_default_timeout(self, timeout: _Milliseconds) -> None:
         self._sync.set_default_timeout(timeout)
 
-    def set_default_navigation_timeout(self, timeout: float) -> None:
+    def set_default_navigation_timeout(self, timeout: _Milliseconds) -> None:
         self._sync.set_default_navigation_timeout(timeout)
 
     async def expose_function(self, name: str, callback: Any) -> None:
@@ -3061,32 +2852,32 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
         _forget_all_async_route_handlers(self)
         await _run_sync_call(self._sync.unroute_all, behavior=behavior)
 
-    def expect_page(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_page(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_page(_wrap_async_event_predicate("page", predicate, self), timeout=timeout),
-            lambda value: _wrap_async_event_value("page", value),
+            _wrap_async,
         )
 
-    def expect_console_message(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_console_message(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_console_message(_wrap_async_event_predicate("console", predicate, self), timeout=timeout),
-            _wrap_async_console_message,
+            _wrap_async,
         )
 
-    def expect_event(self, event: str, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_event(self, event: str, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_event(event, _wrap_async_event_predicate(event, predicate, self), timeout=timeout),
-            lambda value: _wrap_async_event_value(event, value),
+            _wrap_async,
         )
 
-    async def wait_for_event(self, event: str, predicate: Any = None, *, timeout: Optional[float] = None) -> Any:
+    async def wait_for_event(self, event: str, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> Any:
         value = await _run_sync_call(
             self._sync.wait_for_event,
             event,
             _wrap_async_event_predicate(event, predicate, self),
             timeout=timeout,
         )
-        return _wrap_async_event_value(event, value)
+        return _wrap_async(value)
 
     async def route_web_socket(self, url: Any, handler: Any) -> None:
         await _run_sync_call(self._sync.route_web_socket, url, _wrap_async_websocket_route_handler(handler, self))
@@ -3107,10 +2898,10 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
     def __init__(self, sync_obj: Any):
         super().__init__(sync_obj)
         sync_obj = self._sync
-        self._keyboard = AsyncKeyboard(sync_obj.keyboard)
-        self._mouse = AsyncMouse(sync_obj.mouse)
-        self._touchscreen = AsyncTouchscreen(sync_obj.touchscreen)
-        self.accessibility = AsyncAccessibility(sync_obj.accessibility)
+        self._keyboard = _wrap_async(sync_obj.keyboard, AsyncKeyboard)
+        self._mouse = _wrap_async(sync_obj.mouse, AsyncMouse)
+        self._touchscreen = _wrap_async(sync_obj.touchscreen, AsyncTouchscreen)
+        self.accessibility = _wrap_async(sync_obj.accessibility, AsyncAccessibility)
         self._event_pump_task: Optional[asyncio.Task[Any]] = getattr(
             sync_obj,
             "_rustwright_async_event_pump_task",
@@ -3194,11 +2985,11 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
     @property
     def context(self) -> Optional[AsyncBrowserContext]:
         context = self._sync.context
-        return _wrap_async_browser_context(context)
+        return _wrap_async(context)
 
     @property
     def request(self) -> "AsyncAPIRequestContext":
-        return _wrap_async_api_request_context(self._sync.request)
+        return _wrap_async(self._sync.request)
 
     @property
     def keyboard(self) -> "AsyncKeyboard":
@@ -3218,36 +3009,36 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
 
     @property
     def clock(self) -> AsyncClock:
-        return AsyncClock(self._sync.clock)
+        return _wrap_async(self._sync.clock, AsyncClock)
 
     @property
     def screencast(self) -> AsyncScreencast:
-        return AsyncScreencast(self._sync.screencast)
+        return _wrap_async(self._sync.screencast, AsyncScreencast)
 
     @property
     def video(self) -> Optional[AsyncVideo]:
         video = self._sync.video
-        return None if video is None else AsyncVideo(video)
+        return _wrap_async(video, AsyncVideo)
 
     @functools.cached_property
     def local_storage(self) -> AsyncWebStorage:
-        return AsyncWebStorage(self._sync.local_storage)
+        return _wrap_async(self._sync.local_storage, AsyncWebStorage)
 
     @functools.cached_property
     def session_storage(self) -> AsyncWebStorage:
-        return AsyncWebStorage(self._sync.session_storage)
+        return _wrap_async(self._sync.session_storage, AsyncWebStorage)
 
     @property
     def main_frame(self) -> "AsyncFrame":
-        return _wrap_async_frame(self._sync.main_frame)
+        return _wrap_async(self._sync.main_frame)
 
     @property
     def frames(self) -> list["AsyncFrame"]:
-        return [_wrap_async_frame(frame) for frame in self._sync.frames]
+        return [_wrap_async(frame) for frame in self._sync.frames]
 
     def frame(self, name: Optional[str] = None, *, url: Any = None) -> Optional["AsyncFrame"]:
         frame = self._sync.frame(name, url=url)
-        return _wrap_async_frame(frame)
+        return _wrap_async(frame)
 
     def locator(
         self,
@@ -3260,18 +3051,19 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
     ) -> "AsyncLocator":
         sync_has = has._sync if isinstance(has, _AsyncWrapper) else has
         sync_has_not = has_not._sync if isinstance(has_not, _AsyncWrapper) else has_not
-        return AsyncLocator(
+        return _wrap_async(
             self._sync.locator(
                 selector,
                 has_text=has_text,
                 has_not_text=has_not_text,
                 has=sync_has,
                 has_not=sync_has_not,
-            )
+            ),
+            AsyncLocator,
         )
 
     def frame_locator(self, selector: str) -> "AsyncFrameLocator":
-        return AsyncFrameLocator(self._sync.frame_locator(selector))
+        return _wrap_async(self._sync.frame_locator(selector))
 
     async def pause(self) -> None:
         # The pause can wait for a long time, so it gets a thread of its own.
@@ -3320,7 +3112,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         self,
         url: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         wait_until: Optional[str] = None,
         referer: Optional[str] = None,
     ) -> Optional["AsyncResponse"]:
@@ -3332,7 +3124,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
                 wait_until=wait_until,
                 referer=referer,
             )
-            return _wrap_async_response(response)
+            return _wrap_async(response)
         target = _normalize_required_string_argument(
             url,
             method="Page.goto",
@@ -3341,12 +3133,8 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         )
         navigation_timeout = _navigation_timeout_for_method(self._sync, timeout, method="Page.goto")
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Page.goto")
-        normalized_referer = (
-            None
-            if referer is None
-            else _normalize_string_option(referer, method="Page.goto", name="referer")
-        )
         target = self._sync._resolve_url(target)
+        normalized_referer = self._sync._navigation_referer(target, referer, "Page.goto")
         self._sync._mark_context_pageload_pending()
         deadline = time.monotonic() + (navigation_timeout or 86_400_000) / 1000
         await _run_sync_action(self._sync, self._sync._prepare_navigation, timeout=navigation_timeout)
@@ -3397,6 +3185,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
             if payload is None or target.lower().startswith(("about:", "data:"))
             else _response_from_payload(self._sync, payload, fallback_url=target)
         )
+        self._sync._last_url = response.url if response else target
         if response is not None:
             self._sync._remember_navigation_response(response)
         if self._sync._context is not None:
@@ -3404,12 +3193,12 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         self._sync._slow_mo()
         if normalized_state not in {"commit", "domcontentloaded"}:
             await _run_sync_call(self._sync._dispatch_context_pageload_if_pending)
-        return _wrap_async_response(response)
+        return _wrap_async(response)
 
-    async def wait_for_load_state(self, state: Optional[str] = None, *, timeout: Optional[float] = None) -> None:
+    async def wait_for_load_state(self, state: Optional[str] = None, *, timeout: Optional[_Milliseconds] = None) -> None:
         await _await_document(await _start_document_wait(self._sync, "state", state, timeout))
 
-    async def wait_for_url(self, url: Any, *, wait_until: Optional[str] = None, timeout: Optional[float] = None) -> None:
+    async def wait_for_url(self, url: Any, *, wait_until: Optional[str] = None, timeout: Optional[_Milliseconds] = None) -> None:
         await _await_document(await _start_document_wait(self._sync, "url", wait_until, timeout, url))
 
     async def evaluate(self, expression: str, arg: Any = None) -> Any:
@@ -3454,17 +3243,17 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
     async def expose_binding(self, name: str, callback: Any, *, handle: Optional[bool] = None) -> None:
         await _run_sync_call(self._sync.expose_binding, name, _wrap_async_binding_callback(callback), handle=handle)
 
-    def set_default_timeout(self, timeout: float) -> None:
+    def set_default_timeout(self, timeout: _Milliseconds) -> None:
         self._sync.set_default_timeout(timeout)
 
-    def set_default_navigation_timeout(self, timeout: float) -> None:
+    def set_default_navigation_timeout(self, timeout: _Milliseconds) -> None:
         self._sync.set_default_navigation_timeout(timeout)
 
     async def wait_for_selector(
         self,
         selector: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         state: Optional[str] = None,
         strict: Optional[bool] = None,
     ) -> Optional["AsyncElementHandle"]:
@@ -3477,7 +3266,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
                 state=state,
                 strict=strict,
             )
-            return _wrap_async_element_handle(handle)
+            return _wrap_async(handle)
         normalized_state = _normalize_wait_for_selector_state(state, method="Page.wait_for_selector")
         timeout_ms = _default_timeout_for_method(self._sync, timeout, method="Page.wait_for_selector")
         locator, lookup = _native_locator(self._sync, selector, strict, method="Page.wait_for_selector")
@@ -3492,14 +3281,14 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
             return None
         remote = SyncJSHandle(self._sync, json.loads(result), owner_frame=locator._owner_frame())
         handle = SyncElementHandle(locator, handle=remote)
-        return _wrap_async_element_handle(handle)
+        return _wrap_async(handle)
 
     async def fill(
         self,
         selector: str,
         value: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         force: Optional[bool] = None,
@@ -3558,7 +3347,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         selector: str,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Optional[str]:
         if not _native_page_hot_path_supported(self._sync):
             return await _run_sync_call(self._sync.inner_text, selector, strict=strict, timeout=timeout)
@@ -3580,46 +3369,46 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
             )
         )
 
-    def expect_request(self, url_or_predicate: Any, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_request(self, url_or_predicate: Any, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_request(_wrap_async_url_or_predicate("request", url_or_predicate, self), timeout=timeout),
-            _wrap_async_request,
+            _wrap_async,
         )
 
-    def expect_response(self, url_or_predicate: Any, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_response(self, url_or_predicate: Any, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_response(_wrap_async_url_or_predicate("response", url_or_predicate, self), timeout=timeout),
-            _wrap_async_response,
+            _wrap_async,
         )
 
-    def expect_console_message(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_console_message(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_console_message(_wrap_async_event_predicate("console", predicate, self), timeout=timeout),
-            _wrap_async_console_message,
+            _wrap_async,
         )
 
-    def expect_download(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_download(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_download(_wrap_async_event_predicate("download", predicate, self), timeout=timeout),
-            _wrap_async_download,
+            _wrap_async,
         )
 
-    def expect_file_chooser(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_file_chooser(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_file_chooser(_wrap_async_event_predicate("filechooser", predicate, self), timeout=timeout),
-            _wrap_async_file_chooser,
+            _wrap_async,
         )
 
-    def expect_popup(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_popup(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_popup(_wrap_async_event_predicate("popup", predicate, self), timeout=timeout),
-            lambda value: _wrap_async_event_value("popup", value),
+            _wrap_async,
         )
 
-    def expect_request_finished(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_request_finished(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_request_finished(_wrap_async_event_predicate("requestfinished", predicate, self), timeout=timeout),
-            _wrap_async_request,
+            _wrap_async,
         )
 
     def expect_navigation(
@@ -3627,41 +3416,41 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         *,
         url: Any = None,
         wait_until: Optional[str] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_navigation(url=url, wait_until=wait_until, timeout=timeout),
-            _wrap_async_response,
+            _wrap_async,
         )
 
-    def expect_websocket(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_websocket(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_websocket(_wrap_async_event_predicate("websocket", predicate, self), timeout=timeout),
-            _wrap_async_websocket,
+            _wrap_async,
         )
 
-    def expect_worker(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_worker(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_worker(_wrap_async_event_predicate("worker", predicate, self), timeout=timeout),
-            _wrap_async_worker,
+            _wrap_async,
         )
 
-    async def wait_for_event(self, event: str, predicate: Any = None, *, timeout: Optional[float] = None) -> Any:
+    async def wait_for_event(self, event: str, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> Any:
         if event == "framenavigated":
             match = _wrap_async_event_predicate(event, predicate, self)
-            return await _await_document(_DocumentWait(self._sync, "event", None, timeout, match), _wrap_async_frame)
+            return await _await_document(_DocumentWait(self._sync, "event", None, timeout, match), _wrap_async)
         value = await _run_sync_call(
             self._sync.wait_for_event,
             event,
             _wrap_async_event_predicate(event, predicate, self),
             timeout=timeout,
         )
-        return _wrap_async_event_value(event, value)
+        return _wrap_async(value)
 
-    def expect_event(self, event: str, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
+    def expect_event(self, event: str, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_event(event, _wrap_async_event_predicate(event, predicate, self), timeout=timeout),
-            lambda value: _wrap_async_event_value(event, value),
+            _wrap_async,
         )
 
     def on(self, event: str, f: Any) -> None:
@@ -3689,7 +3478,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
     async def screenshot(
         self,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         type: Optional[Literal["jpeg", "png", "webp"]] = None,
         path: Optional[Union[str, Path]] = None,
         quality: Optional[int] = None,
@@ -3770,7 +3559,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
 
     @property
     def workers(self) -> list["AsyncWorker"]:
-        return [_wrap_async_worker(worker) for worker in self._sync.workers]
+        return [_wrap_async(worker) for worker in self._sync.workers]
 
     async def add_locator_handler(
         self,
@@ -3850,7 +3639,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
                 try:
                     await _await_native_method(
                         "Page.close",
-                        self._sync._core.close_async(self._sync._default_timeout, unload),
+                        self._sync._core.close_async(_CLOSE_WAIT_FALLBACK_MS, unload),
                     )
                 except Error as exc:
                     if not _is_ignorable_close_error(exc):
@@ -3885,15 +3674,9 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         if first_error is not None:
             raise first_error
 class AsyncJSHandle(_AsyncJSHandleGeneratedMixin, _AsyncWrapper, _AsyncEvaluateHandle):
-    def __str__(self) -> str:
-        return str(self._sync)
-
-    def __repr__(self) -> str:
-        return repr(self._sync)
-
     def as_element(self) -> Optional["AsyncElementHandle"]:
         handle = self._sync.as_element()
-        return _wrap_async_element_handle(handle)
+        return _wrap_async(handle)
 
 
 class AsyncFrame(_AsyncLocatorGetters, _AsyncFrameGeneratedMixin, _AsyncWrapper):
@@ -3907,16 +3690,16 @@ class AsyncFrame(_AsyncLocatorGetters, _AsyncFrameGeneratedMixin, _AsyncWrapper)
 
     @property
     def page(self) -> AsyncPage:
-        return _wrap_async_page(self._sync.page)
+        return _wrap_async(self._sync.page)
 
     @property
     def parent_frame(self) -> Optional["AsyncFrame"]:
         frame = self._sync.parent_frame
-        return _wrap_async_frame(frame)
+        return _wrap_async(frame)
 
     @property
     def child_frames(self) -> list["AsyncFrame"]:
-        return [_wrap_async_frame(frame) for frame in self._sync.child_frames]
+        return [_wrap_async(frame) for frame in self._sync.child_frames]
 
     def locator(
         self,
@@ -3929,23 +3712,24 @@ class AsyncFrame(_AsyncLocatorGetters, _AsyncFrameGeneratedMixin, _AsyncWrapper)
     ) -> "AsyncLocator":
         sync_has = has._sync if isinstance(has, _AsyncWrapper) else has
         sync_has_not = has_not._sync if isinstance(has_not, _AsyncWrapper) else has_not
-        return AsyncLocator(
+        return _wrap_async(
             self._sync.locator(
                 selector,
                 has_text=has_text,
                 has_not_text=has_not_text,
                 has=sync_has,
                 has_not=sync_has_not,
-            )
+            ),
+            AsyncLocator,
         )
 
     def frame_locator(self, selector: str) -> "AsyncFrameLocator":
-        return AsyncFrameLocator(self._sync.frame_locator(selector))
+        return _wrap_async(self._sync.frame_locator(selector))
 
-    async def wait_for_load_state(self, state: Optional[str] = None, *, timeout: Optional[float] = None) -> None:
+    async def wait_for_load_state(self, state: Optional[str] = None, *, timeout: Optional[_Milliseconds] = None) -> None:
         await _await_document(await _start_document_wait(self._sync, "state", state, timeout))
 
-    async def wait_for_url(self, url: Any, *, wait_until: Optional[str] = None, timeout: Optional[float] = None) -> None:
+    async def wait_for_url(self, url: Any, *, wait_until: Optional[str] = None, timeout: Optional[_Milliseconds] = None) -> None:
         await _await_document(await _start_document_wait(self._sync, "url", wait_until, timeout, url))
 
     def is_detached(self) -> bool:
@@ -3956,11 +3740,11 @@ class AsyncFrame(_AsyncLocatorGetters, _AsyncFrameGeneratedMixin, _AsyncWrapper)
         *,
         url: Any = None,
         wait_until: Optional[str] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_navigation(url=url, wait_until=wait_until, timeout=timeout),
-            _wrap_async_response,
+            _wrap_async,
         )
 
 
@@ -3969,19 +3753,16 @@ class AsyncFrameLocator(_AsyncLocatorGetters, _AsyncWrapper):
     def _impl_obj(self) -> Any:
         return self._sync
 
-    def __repr__(self) -> str:
-        return repr(self._sync)
-
     def nth(self, index: Any) -> "AsyncFrameLocator":
-        return AsyncFrameLocator(self._sync.nth(index))
+        return _wrap_async(self._sync.nth(index))
 
     @property
     def first(self) -> "AsyncFrameLocator":
-        return AsyncFrameLocator(self._sync.first)
+        return _wrap_async(self._sync.first)
 
     @property
     def last(self) -> "AsyncFrameLocator":
-        return AsyncFrameLocator(self._sync.last)
+        return _wrap_async(self._sync.last)
 
     def locator(
         self,
@@ -3993,22 +3774,23 @@ class AsyncFrameLocator(_AsyncLocatorGetters, _AsyncWrapper):
         has_not: Optional["AsyncLocator"] = None,
     ) -> "AsyncLocator":
         sync_selector = selector_or_locator._sync if isinstance(selector_or_locator, AsyncLocator) else selector_or_locator
-        return AsyncLocator(
+        return _wrap_async(
             self._sync.locator(
                 sync_selector,
                 has_text=has_text,
                 has_not_text=has_not_text,
                 has=has._sync if isinstance(has, AsyncLocator) else has,
                 has_not=has_not._sync if isinstance(has_not, AsyncLocator) else has_not,
-            )
+            ),
+            AsyncLocator,
         )
 
     def frame_locator(self, selector: str) -> "AsyncFrameLocator":
-        return AsyncFrameLocator(self._sync.frame_locator(selector))
+        return _wrap_async(self._sync.frame_locator(selector))
 
     @property
     def owner(self) -> "AsyncLocator":
-        return AsyncLocator(self._sync.owner)
+        return _wrap_async(self._sync.owner)
 
 
 class AsyncLocator(_AsyncLocatorGetters, _AsyncLocatorGeneratedMixin, _AsyncWrapper):
@@ -4016,30 +3798,27 @@ class AsyncLocator(_AsyncLocatorGetters, _AsyncLocatorGeneratedMixin, _AsyncWrap
     def _impl_obj(self) -> Any:
         return self._sync
 
-    def __repr__(self) -> str:
-        return repr(self._sync)
-
     @property
     def page(self) -> AsyncPage:
-        return _wrap_async_page(self._sync.page)
+        return _wrap_async(self._sync.page)
 
     def nth(self, index: Any) -> "AsyncLocator":
-        return AsyncLocator(self._sync.nth(index))
+        return _wrap_async(self._sync.nth(index))
 
     @property
     def first(self) -> "AsyncLocator":
-        return AsyncLocator(self._sync.first)
+        return _wrap_async(self._sync.first)
 
     @property
     def last(self) -> "AsyncLocator":
-        return AsyncLocator(self._sync.last)
+        return _wrap_async(self._sync.last)
 
     @property
     def visible(self) -> "AsyncLocator":
-        return AsyncLocator(self._sync.visible)
+        return _wrap_async(self._sync.visible)
 
     def within(self, locator: "AsyncLocator") -> "AsyncLocator":
-        return AsyncLocator(self._sync.within(locator._sync))
+        return _wrap_async(self._sync.within(locator._sync))
 
     def filter(
         self,
@@ -4052,7 +3831,7 @@ class AsyncLocator(_AsyncLocatorGetters, _AsyncLocatorGeneratedMixin, _AsyncWrap
     ) -> "AsyncLocator":
         sync_has = has._sync if isinstance(has, AsyncLocator) else has
         sync_has_not = has_not._sync if isinstance(has_not, AsyncLocator) else has_not
-        return AsyncLocator(
+        return _wrap_async(
             self._sync.filter(
                 has_text=has_text,
                 has_not_text=has_not_text,
@@ -4065,15 +3844,15 @@ class AsyncLocator(_AsyncLocatorGetters, _AsyncLocatorGeneratedMixin, _AsyncWrap
     def and_(self, locator: "AsyncLocator") -> "AsyncLocator":
         if not isinstance(locator, AsyncLocator):
             getattr(locator, "_impl_obj")
-        return AsyncLocator(self._sync.and_(locator._sync))
+        return _wrap_async(self._sync.and_(locator._sync))
 
     def or_(self, locator: "AsyncLocator") -> "AsyncLocator":
         if not isinstance(locator, AsyncLocator):
             getattr(locator, "_impl_obj")
-        return AsyncLocator(self._sync.or_(locator._sync))
+        return _wrap_async(self._sync.or_(locator._sync))
 
     def frame_locator(self, selector: str) -> AsyncFrameLocator:
-        return AsyncFrameLocator(self._sync.frame_locator(selector))
+        return _wrap_async(self._sync.frame_locator(selector))
 
     def locator(
         self,
@@ -4092,14 +3871,15 @@ class AsyncLocator(_AsyncLocatorGetters, _AsyncLocatorGeneratedMixin, _AsyncWrap
             sync_selector = selector_or_locator
         sync_has = has._sync if isinstance(has, AsyncLocator) else has
         sync_has_not = has_not._sync if isinstance(has_not, AsyncLocator) else has_not
-        return AsyncLocator(
+        return _wrap_async(
             self._sync.locator(
                 sync_selector,
                 has_text=has_text,
                 has_not_text=has_not_text,
                 has=sync_has,
                 has_not=sync_has_not,
-            )
+            ),
+            AsyncLocator,
         )
 
     async def drag_to(
@@ -4108,7 +3888,7 @@ class AsyncLocator(_AsyncLocatorGetters, _AsyncLocatorGeneratedMixin, _AsyncWrap
         *,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         trial: Optional[bool] = None,
         source_position: Any = None,
         target_position: Any = None,
@@ -4132,10 +3912,10 @@ class AsyncLocator(_AsyncLocatorGetters, _AsyncLocatorGeneratedMixin, _AsyncWrap
     @property
     def content_frame(self) -> Optional["AsyncFrameLocator"]:
         frame_locator = self._sync.content_frame
-        return None if frame_locator is None else AsyncFrameLocator(frame_locator)
+        return _wrap_async(frame_locator)
 
     def describe(self, description: str) -> "AsyncLocator":
-        return AsyncLocator(self._sync.describe(description))
+        return _wrap_async(self._sync.describe(description))
 
     @property
     def description(self) -> Optional[str]:
@@ -4143,12 +3923,6 @@ class AsyncLocator(_AsyncLocatorGetters, _AsyncLocatorGeneratedMixin, _AsyncWrap
 
 
 class AsyncElementHandle(_AsyncElementHandleGeneratedMixin, _AsyncWrapper, _AsyncEvaluateHandle):
-    def __str__(self) -> str:
-        return str(self._sync)
-
-    def __repr__(self) -> str:
-        return repr(self._sync)
-
     def as_element(self) -> "AsyncElementHandle":
         return self
 
@@ -4195,7 +3969,7 @@ class AsyncAPIResponse(_AsyncAPIResponseGeneratedMixin, _AsyncWrapper):
 class AsyncRoute(_AsyncRouteGeneratedMixin, _AsyncWrapper):
     @property
     def request(self) -> AsyncRequest:
-        return _wrap_async_request(self._sync.request)
+        return _wrap_async(self._sync.request)
 
 
 class AsyncAPIRequest(_AsyncAPIRequestGeneratedMixin, _AsyncWrapper):
@@ -4213,7 +3987,7 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         *args: Any,
         **kwargs: Any,
     ) -> AsyncAPIResponse:
-        return AsyncAPIResponse(await _run_sync_call(request_method, *args, _api_request=True, **kwargs))
+        return _wrap_async(await _run_sync_call(request_method, *args, _api_request=True, **kwargs), AsyncAPIResponse)
 
     async def fetch(
         self,
@@ -4225,7 +3999,7 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -4258,7 +4032,7 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -4288,7 +4062,7 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -4318,7 +4092,7 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -4348,7 +4122,7 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -4378,7 +4152,7 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -4408,7 +4182,7 @@ class AsyncAPIRequestContext(_AsyncAPIRequestContextGeneratedMixin, _AsyncWrappe
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -4443,31 +4217,24 @@ class AsyncWebSocket(_AsyncWrapper):
             return None
 
         def wrapper(value: Any) -> bool:
-            mapped = self if event == "close" and value is self._sync else _wrap_async_event_value(event, value)
+            mapped = _wrap_async(value)
             return bool(_run_callback_on_owner_loop(self._loop, lambda: predicate(mapped)))
 
         return wrapper
 
-    async def wait_for_event(self, event: str, predicate: Any = None, *, timeout: Optional[float] = None) -> Any:
+    async def wait_for_event(self, event: str, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> Any:
         value = await _run_sync_call(
             self._sync.wait_for_event,
             event,
             self._event_predicate(event, predicate),
             timeout=timeout,
         )
-        if event == "close" and value is self._sync:
-            return self
-        return _wrap_async_event_value(event, value)
+        return _wrap_async(value)
 
-    def expect_event(self, event: str, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
-        def mapper(value: Any) -> Any:
-            if event == "close" and value is self._sync:
-                return self
-            return _wrap_async_event_value(event, value)
-
+    def expect_event(self, event: str, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_event(event, self._event_predicate(event, predicate), timeout=timeout),
-            mapper,
+            _wrap_async,
         )
 
 
@@ -4481,7 +4248,7 @@ class AsyncWebSocketRoute(_AsyncWebSocketRouteGeneratedMixin, _AsyncWrapper):
         return self._sync.protocols
 
     def connect_to_server(self) -> "AsyncWebSocketRoute":
-        return AsyncWebSocketRoute(self._sync.connect_to_server())
+        return _wrap_async(self._sync.connect_to_server())
 
     def send(self, message: str | bytes) -> None:
         self._sync.send(message)
@@ -4509,21 +4276,59 @@ class AsyncWorker(_AsyncWorkerGeneratedMixin, _AsyncWrapper):
             return None
 
         def wrapper(value: Any) -> bool:
-            mapped = self if event == "close" and value is self._sync else _wrap_async_event_value(event, value)
+            mapped = _wrap_async(value)
             return bool(_run_callback_on_owner_loop(self._loop, lambda: predicate(mapped)))
 
         return wrapper
 
-    def expect_event(self, event: str, predicate: Any = None, *, timeout: Optional[float] = None) -> _AsyncEventContextManager:
-        def mapper(value: Any) -> Any:
-            if event == "close" and value is self._sync:
-                return self
-            return _wrap_async_event_value(event, value)
-
+    def expect_event(self, event: str, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _AsyncEventContextManager:
         return _AsyncEventContextManager(
             self._sync.expect_event(event, self._event_predicate(event, predicate), timeout=timeout),
-            mapper,
+            _wrap_async,
         )
+
+
+_WRAPPER_LOCK = threading.RLock()
+_ASYNC_WRAPPERS = {
+    SyncAPIRequest: AsyncAPIRequest,
+    SyncAPIRequestContext: AsyncAPIRequestContext,
+    SyncAPIResponse: AsyncAPIResponse,
+    SyncAccessibility: AsyncAccessibility,
+    SyncBrowser: AsyncBrowser,
+    SyncBrowserContext: AsyncBrowserContext,
+    SyncBrowserType: AsyncBrowserType,
+    SyncCDPSession: AsyncCDPSession,
+    SyncClock: AsyncClock,
+    SyncConsoleMessage: AsyncConsoleMessage,
+    SyncDebugger: AsyncDebugger,
+    SyncDialog: AsyncDialog,
+    SyncDownload: AsyncDownload,
+    SyncElementHandle: AsyncElementHandle,
+    SyncFileChooser: AsyncFileChooser,
+    SyncFrame: AsyncFrame,
+    SyncFrameLocator: AsyncFrameLocator,
+    SyncJSHandle: AsyncJSHandle,
+    SyncKeyboard: AsyncKeyboard,
+    SyncLocator: AsyncLocator,
+    SyncMouse: AsyncMouse,
+    SyncPage: AsyncPage,
+    SyncPlaywright: AsyncPlaywright,
+    SyncRequest: AsyncRequest,
+    SyncResponse: AsyncResponse,
+    SyncRoute: AsyncRoute,
+    SyncScreencast: AsyncScreencast,
+    ScreencastFrame: AsyncScreencastFrame,
+    SyncSelectors: AsyncSelectors,
+    SyncTouchscreen: AsyncTouchscreen,
+    SyncTracing: AsyncTracing,
+    SyncVideo: AsyncVideo,
+    SyncWebError: AsyncWebError,
+    SyncWebSocket: AsyncWebSocket,
+    SyncWebSocketRoute: AsyncWebSocketRoute,
+    _WebSocketServerRoute: AsyncWebSocketRoute,
+    SyncWebStorage: AsyncWebStorage,
+    SyncWorker: AsyncWorker,
+}
 
 
 APIRequest = AsyncAPIRequest

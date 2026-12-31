@@ -446,6 +446,7 @@ DEVICE_DESCRIPTORS: dict[str, dict[str, Any]] = {'Blackberry PlayBook': {'user_a
                                  'default_browser_type': 'webkit'},
  'iPhone 12': {'user_agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 14_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like '
                              'Gecko) Version/26.4 Mobile/15E148 Safari/604.1',
+               'screen': {'width': 390, 'height': 844},
                'viewport': {'width': 390, 'height': 664},
                'device_scale_factor': 3,
                'is_mobile': True,
@@ -453,6 +454,7 @@ DEVICE_DESCRIPTORS: dict[str, dict[str, Any]] = {'Blackberry PlayBook': {'user_a
                'default_browser_type': 'webkit'},
  'iPhone 12 landscape': {'user_agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 14_4 like Mac OS X) AppleWebKit/605.1.15 '
                                        '(KHTML, like Gecko) Version/26.4 Mobile/15E148 Safari/604.1',
+                         'screen': {'width': 844, 'height': 390},
                          'viewport': {'width': 750, 'height': 340},
                          'device_scale_factor': 3,
                          'is_mobile': True,
@@ -460,6 +462,7 @@ DEVICE_DESCRIPTORS: dict[str, dict[str, Any]] = {'Blackberry PlayBook': {'user_a
                          'default_browser_type': 'webkit'},
  'iPhone 12 Pro': {'user_agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 14_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, '
                                  'like Gecko) Version/26.4 Mobile/15E148 Safari/604.1',
+                   'screen': {'width': 390, 'height': 844},
                    'viewport': {'width': 390, 'height': 664},
                    'device_scale_factor': 3,
                    'is_mobile': True,
@@ -468,6 +471,7 @@ DEVICE_DESCRIPTORS: dict[str, dict[str, Any]] = {'Blackberry PlayBook': {'user_a
  'iPhone 12 Pro landscape': {'user_agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 14_4 like Mac OS X) '
                                            'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Mobile/15E148 '
                                            'Safari/604.1',
+                             'screen': {'width': 844, 'height': 390},
                              'viewport': {'width': 750, 'height': 340},
                              'device_scale_factor': 3,
                              'is_mobile': True,
