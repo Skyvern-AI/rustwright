@@ -22,6 +22,10 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Changed
 
+- Role selectors and ARIA snapshots now agree on mixed-case roles, labels,
+  table headers, and control states. Python's `get_by_role()` also accepts
+  `description=` to filter by accessible description. When password masking is
+  on, agent snapshots also hide passwords in names and stored references.
 - Opening pages and popups takes fewer round trips over slow connections.
   Cross-site frames now receive the page's user agent, extra headers, offline
   mode and media settings.

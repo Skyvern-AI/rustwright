@@ -15,26 +15,7 @@ _WRAPPER_HEAD = "(function(el, maxDepth, aiMode) {"
 _COUNTER = "let refCounter = 0;"
 _STATE_SUFFIX_HEAD = "const stateSuffix = (node, role) => {"
 _STATE_SUFFIX_CALL = "label += stateSuffix(node, role);"
-_VALUE_DECLARATION = "let value = valueFor(node, role, semanticChildren, name);"
 _RESULT_DECLARATION = "const result = [{ kind: 'node', label, children }];"
-_SEMANTIC_CHILDREN = """const semanticElementChildren = node => {
-  const result = Array.from(node.querySelectorAll ? node.querySelectorAll('*') : [])
-    .filter(child => {
-      const owner = ariaOwnerFor(child);
-      return (!owner || owner === node) && roleOf(child) && !isHiddenForAria(child);
-    });
-  for (const child of ariaOwnedChildrenFor(node)) {
-    if (roleOf(child) && !result.includes(child)) result.push(child);
-  }
-  return result;
-};"""
-_COLLECT_CHILD_LOOP = "  for (const child of Array.from(node.childNodes || [])) {"
-_COLLECT_OWNED_LOOP = """  for (const child of ariaOwnedChildrenFor(node)) {
-    if (parentOf(child) === node) continue;
-    for (const item of snapshotNodes(child, depth)) appendSnapshotNode(result, item);
-  }"""
-_SNAPSHOT_NODES_HEAD = """const snapshotNodes = (node, depth) => {
-  if (!node || node.nodeType !== 1 || isHiddenForAria(node)) return [];"""
 _RENDER_LOOP = "  for (const node of nodes) {"
 _RENDER_NODE_BRANCH = """    } else {
       if (node.children && node.children.length) {"""
@@ -96,90 +77,6 @@ def _transformed_helper() -> str:
     )
     helper = _replace_unique(
         helper,
-        _VALUE_DECLARATION,
-        _VALUE_DECLARATION
-        + """
-  if (
-    refOptions &&
-    refOptions.maskPasswordValues &&
-    (node.tagName || '') === 'INPUT' &&
-    String(node.getAttribute('type') || '').toLowerCase() === 'password'
-  ) {
-    value = '\u2022\u2022\u2022\u2022\u2022\u2022';
-  }""",
-        "value declaration",
-    )
-    helper = _replace_unique(
-        helper,
-        _SEMANTIC_CHILDREN,
-        """const semanticElementChildren = node => {
-  const result = [];
-  const documentForNode = node && node.ownerDocument;
-  if (documentForNode && documentForNode.createTreeWalker) {
-    const walker = documentForNode.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
-    for (let child = walker.nextNode(); child; child = walker.nextNode()) {
-      if (refOptions && refOptions.semanticScanCount >= refOptions.maxWorkNodes) {
-        refOptions.truncated = true;
-        break;
-      }
-      if (refOptions) refOptions.semanticScanCount += 1;
-      const owner = ariaOwnerFor(child);
-      if ((!owner || owner === node) && roleOf(child) && !isHiddenForAria(child)) {
-        result.push(child);
-      }
-    }
-  }
-  for (const child of ariaOwnedChildrenFor(node)) {
-    if (refOptions && refOptions.semanticScanCount >= refOptions.maxWorkNodes) {
-      refOptions.truncated = true;
-      break;
-    }
-    if (refOptions) refOptions.semanticScanCount += 1;
-    if (roleOf(child) && !result.includes(child)) result.push(child);
-  }
-  return result;
-};""",
-        "semantic children",
-    )
-    helper = _replace_unique(
-        helper,
-        _COLLECT_CHILD_LOOP,
-        """  for (const child of node.childNodes || []) {
-    if (refOptions && refOptions.visitedNodeCount >= refOptions.maxWorkNodes) {
-      refOptions.truncated = true;
-      break;
-    }
-    if (refOptions && child.nodeType === Node.TEXT_NODE) refOptions.visitedNodeCount += 1;""",
-        "generic child loop",
-    )
-    helper = _replace_unique(
-        helper,
-        _COLLECT_OWNED_LOOP,
-        """  for (const child of ariaOwnedChildrenFor(node)) {
-    if (refOptions && refOptions.visitedNodeCount >= refOptions.maxWorkNodes) {
-      refOptions.truncated = true;
-      break;
-    }
-    if (parentOf(child) === node) continue;
-    for (const item of snapshotNodes(child, depth)) appendSnapshotNode(result, item);
-  }""",
-        "generic owned child loop",
-    )
-    helper = _replace_unique(
-        helper,
-        _SNAPSHOT_NODES_HEAD,
-        """const snapshotNodes = (node, depth) => {
-  if (!node || node.nodeType !== 1) return [];
-  if (refOptions && refOptions.visitedNodeCount >= refOptions.maxWorkNodes) {
-    refOptions.truncated = true;
-    return [];
-  }
-  if (refOptions) refOptions.visitedNodeCount += 1;
-  if (isHiddenForAria(node)) return [];""",
-        "snapshot node budget",
-    )
-    helper = _replace_unique(
-        helper,
         REF_HOOK,
         """  if (aiMode) {
     if (refOptions && refOptions.refs.length >= refOptions.maxRefs) {
@@ -190,9 +87,9 @@ def _transformed_helper() -> str:
       const ref = `e${refCounter}`;
       if (refOptions) {
         const entry = { ref, role, name };
-        node.setAttribute(refOptions.attr, refOptions.generation + ':' + ref);
-        refOptions.refs.push(entry);
         refOptions.tagged.push({ node, entry });
+        Element.prototype.setAttribute.call(node, refOptions.attr, refOptions.generation + ':' + ref);
+        refOptions.refs.push(entry);
         refOptions.entryByNode.set(node, entry);
       }
       parts.push('[ref=' + ref + ']');
@@ -266,13 +163,15 @@ def _transformed_helper() -> str:
     return helper
 
 
-def build_fingerprint_expression() -> str:
+def build_fingerprint_expression(mask_password_values: bool = True) -> str:
     """Return a locator expression that reuses the renderer's role/name logic."""
 
     helper = _rustwright._ARIA_SNAPSHOT
-    replacement = """const role = roleOf(el);
-return { role: role || '', name: role ? nameFor(el, role) : '' };"""
-    return _replace_unique(helper, _FINAL_RETURN, replacement, "final return")
+    replacement = """const role = snapshotRole(el);
+return { role: role || '', name: role && role !== 'iframe' ? normalize(accessibleName(el)) : '' };"""
+    helper = _replace_unique(helper, _FINAL_RETURN, replacement, "final return")
+    mask = json.dumps(mask_password_values)
+    return f"(el) => ({helper})(el, null, false, {{maskPasswordValues: {mask}, remaining: 5000}})"
 
 
 def _require_int(name: str, value: int, minimum: int) -> None:
@@ -324,15 +223,30 @@ def build_tagging_expression(
         "  const generationMarker = ':g';\n"
         "  const generationIndex = generation.lastIndexOf(generationMarker);\n"
         "  const sessionPrefix = (generationIndex < 0 ? generation : generation.slice(0, generationIndex)) + ':';\n"
-        "  for (const node of document.querySelectorAll('[' + attr + ']')) {\n"
-        "    const prior = node.getAttribute(attr);\n"
-        "    if (prior != null && prior.startsWith(sessionPrefix)) node.removeAttribute(attr);\n"
-        "  }\n"
+        """  const shadowOf = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get;
+  const clearRefs = nodes => {
+    for (const node of nodes) {
+      if (Element.prototype.getAttribute.call(node, attr)?.startsWith(sessionPrefix))
+        Element.prototype.removeAttribute.call(node, attr);
+    }
+  };
+  clearRefs(document.querySelectorAll('[' + attr + ']'));
+  const roots = [document];
+  while (roots.length) {
+    const tree = roots.pop();
+    if (tree !== document) clearRefs(tree.querySelectorAll('[' + attr + ']'));
+    const walker = document.createTreeWalker(tree, NodeFilter.SHOW_ELEMENT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const root = shadowOf.call(node);
+      if (root) roots.push(root);
+    }
+  }
+"""
         "  const helper = " + helper + ";\n"
         "  const refOptions = {\n"
         "    attr, generation, startAt, maxRefs, maskPasswordValues, refs: [], tagged: [],\n"
         "    entryByNode: new WeakMap(), droppedNodes: new WeakSet(), lineByRef: Object.create(null),\n"
-        "    maxWorkNodes: 5000, visitedNodeCount: 0, semanticScanCount: 0,\n"
+        "    remaining: 5000,\n"
         "    renderedLineCount: 0, renderedChars: 0, renderLimitReached: false,\n"
         "    refLimitLine: null, truncated: false,\n"
         "    pushLine(lines, line) {\n"
@@ -348,6 +262,7 @@ def build_tagging_expression(
         "      return true;\n"
         "    }\n"
         "  };\n"
+        "  const capture = () => {\n"
         "  const snapshotRoot = root || document.body || document.documentElement;\n"
         "  const rendered = helper(snapshotRoot, maxDepth, true, refOptions);\n"
         "  const lines = rendered ? rendered.split('\\n') : [];\n"
@@ -375,12 +290,22 @@ def build_tagging_expression(
         "    const line = refOptions.lineByRef[tagged.entry.ref];\n"
         "    if (line != null && line < keepLineCount) {\n"
         "      refs.push({ ref: tagged.entry.ref, role: tagged.entry.role, name: tagged.entry.name });\n"
-        "    } else if (tagged.node.getAttribute(attr) === generation + ':' + tagged.entry.ref) {\n"
-        "      tagged.node.removeAttribute(attr);\n"
+        "    } else if (Element.prototype.getAttribute.call(tagged.node, attr) === generation + ':' + tagged.entry.ref) {\n"
+        "      Element.prototype.removeAttribute.call(tagged.node, attr);\n"
         "    }\n"
         "  }\n"
         "  let text = lines.slice(0, keepLineCount).join('\\n');\n"
         "  if (truncated) text = text ? text + suffix : suffix.slice(1, maxChars + 1);\n"
-        "  return { text, refs, truncated };\n"
-        "}"
+        """  return { text, refs, truncated };
+  };
+  try {
+    return capture();
+  } catch (error) {
+    for (const { node, entry } of refOptions.tagged) {
+      if (Element.prototype.getAttribute.call(node, attr) === generation + ':' + entry.ref)
+        Element.prototype.removeAttribute.call(node, attr);
+    }
+    throw error;
+  }
+}"""
     )

@@ -192,19 +192,19 @@ fn validate(
     let mut levels = vec![];
     for (name, op, value, exact) in attrs {
         let key = name.as_str();
-        let roles = match key {
-            "checked" => "checkbox menuitemcheckbox menuitemradio option radio switch treeitem",
-            "pressed" => "button",
-            "selected" => "columnheader gridcell option row rowheader tab treeitem",
-            "expanded" => "application button checkbox columnheader combobox gridcell link listbox menuitem menuitemcheckbox menuitemradio row rowheader rowheader switch tab treeitem",
-            "level" => "heading listitem row treeitem",
-            "disabled" | "include-hidden" | "name" | "description" => "",
-            _ => return Err(Role(format!(r#"Unknown attribute "{key}", must be one of "checked", "description", "disabled", "expanded", "include-hidden", "level", "name", "pressed", "selected"."#))),
-        };
-        if !roles.is_empty() && !roles.split_whitespace().any(|r| r == role) {
-            let list = roles.replace(' ', "\", \"");
+        if let Some((_, roles)) = crate::aria::rules::FILTER_ROLES
+            .iter()
+            .find(|(attr, _)| *attr == key)
+        {
+            if !roles.split_whitespace().any(|r| r == role) {
+                let list = roles.replace(' ', "\", \"");
+                return Err(Role(format!(
+                    "\"{key}\" attribute is only supported for roles: \"{list}\""
+                )));
+            }
+        } else if !matches!(key, "disabled" | "include-hidden" | "name" | "description") {
             return Err(Role(format!(
-                "\"{key}\" attribute is only supported for roles: \"{list}\""
+                r#"Unknown attribute "{key}", must be one of "checked", "description", "disabled", "expanded", "include-hidden", "level", "name", "pressed", "selected"."#
             )));
         }
         if matches!(key, "name" | "description") {

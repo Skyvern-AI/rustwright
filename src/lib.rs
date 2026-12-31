@@ -730,31 +730,10 @@ const snapshot = () => {
     tagName === 'TEXTAREA' ||
     el.isContentEditable
   );
-  const checkedState = (() => {
-    if (!el) return { valid: false, checked: false, indeterminate: false, native_input: false, native_radio: false };
-    const checkedRoles = new Set(['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio', 'option', 'treeitem']);
-    const role = typeof locatorRoleOf === 'function' ? locatorRoleOf(el) : '';
-    const aria = String(el.getAttribute ? el.getAttribute('aria-checked') || '' : '').toLowerCase();
-    if (tagName === 'INPUT' && (inputType === 'checkbox' || inputType === 'radio')) {
-      const checked = !!el.checked;
-      return {
-        valid: true,
-        checked,
-        indeterminate: !!(el.indeterminate && !checked),
-        native_input: true,
-        native_radio: inputType === 'radio',
-      };
-    }
-    if (!checkedRoles.has(role)) {
-      return { valid: false, checked: false, indeterminate: false, native_input: false, native_radio: false };
-    }
-    if (aria === 'true') return { valid: true, checked: true, indeterminate: false, native_input: false, native_radio: false };
-    if (aria === 'false') return { valid: true, checked: false, indeterminate: false, native_input: false, native_radio: false };
-    if (aria === 'mixed') return { valid: true, checked: false, indeterminate: true, native_input: false, native_radio: false };
-    return { valid: true, checked: false, indeterminate: false, native_input: false, native_radio: false };
-  })();
+  const target = attached && stateTarget(el);
+  const checkedState = checkInfo(target, false);
   const visibleState = visible(el, rect);
-  const disabled = attached && disabledState(el);
+  const disabled = attached && disabledState(target);
   const hasLayout = attached && el.getClientRects().length > 0;
   return {
     count: matches.length,
@@ -762,8 +741,7 @@ const snapshot = () => {
     attached,
     visible: visibleState,
     enabled: attached && !disabled,
-    editable: attached && !disabled && !el.readOnly &&
-      (el.isContentEditable || /^(INPUT|TEXTAREA)$/.test(el.tagName)),
+    editable: attached && !disabled && readonlyState(target) === false,
     tag_name: tagName,
     input_type: inputType,
     is_select: tagName === 'SELECT',
@@ -841,37 +819,10 @@ const matchesAssertionValue = (expected, actual, normalizeText = false, contains
 const assertionTextFor = current => !current ? null :
   matcher.use_inner_text ? current.innerText : selectorText(current).full;
 const assertionClassFor = current => current ? current.classList.toString() : null;
-const assertionCheckedState = current => {
-  const tag = String(current.tagName || '').toUpperCase();
-  const type = tag === 'INPUT' ? String(current.type || 'text').toLowerCase() : '';
-  if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) {
-    const checked = !!current.checked;
-    return { valid: true, checked, indeterminate: !!(current.indeterminate && !checked) };
-  }
-  const checkedRoles = new Set([
-    'checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio', 'option', 'treeitem',
-  ]);
-  if (!checkedRoles.has(locatorRoleOf(current))) {
-    return { valid: false, checked: false, indeterminate: false };
-  }
-  const aria = String(current.getAttribute('aria-checked') || '').toLowerCase();
-  if (aria === 'true') return { valid: true, checked: true, indeterminate: false };
-  if (aria === 'mixed') return { valid: true, checked: false, indeterminate: true };
-  return { valid: true, checked: false, indeterminate: false };
-};
 const assertionAccessibleText = (current, kind) => {
   if (kind === 'accessible_name') return accessibleName(current);
-  if (kind === 'accessible_description') {
-    return normalizeAssertionText(
-      referencedText(current, 'aria-describedby') ||
-      current.getAttribute('aria-description') ||
-      current.getAttribute('title') ||
-      ''
-    );
-  }
-  const invalid = String(current.getAttribute('aria-invalid') || '').toLowerCase();
-  if (!invalid || invalid === 'false') return '';
-  return normalizeAssertionText(referencedText(current, 'aria-errormessage'));
+  if (kind === 'accessible_description') return accessibleDescription(current);
+  return accessibleError(current);
 };
 const assertionJsPropertyEqual = (expected, actual) => {
   if (!expected || typeof expected !== 'object') return false;
@@ -968,16 +919,19 @@ if (matcher.kind === 'text') {
   actual = visible(el);
   condition = !actual;
 } else if (matcher.kind === 'enabled' || matcher.kind === 'disabled') {
-  const disabled = disabledState(el);
+  const disabled = disabledState(stateTarget(el));
   actual = matcher.kind === 'enabled' ? !disabled : disabled;
   condition = actual === matcher.expected;
 } else if (matcher.kind === 'editable') {
-  actual = !disabledState(el) && !el.readOnly &&
-    (el.isContentEditable || /^(INPUT|TEXTAREA)$/.test(el.tagName));
+  actual = editableState(el);
+  if (actual === null) return { passed: false, terminal: true, actual,
+    log: 'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]' };
   condition = actual === matcher.expected;
 } else if (matcher.kind === 'checked') {
-  actual = assertionCheckedState(el);
-  condition = actual.valid && (matcher.indeterminate ? actual.indeterminate : actual.checked === matcher.checked);
+  actual = checkInfo(el);
+  if (!actual.valid && !(matcher.indeterminate && actual.indeterminate))
+    return { passed: false, terminal: true, actual: null, log: 'Not a checkbox or radio button' };
+  condition = matcher.indeterminate ? actual.indeterminate : actual.checked === matcher.checked;
 } else if (matcher.kind === 'attached') {
   actual = { attached: true, count: matches.length };
   condition = matcher.expected;
@@ -1640,11 +1594,14 @@ el.dispatchEvent(new Event('change', { bubbles: true }));
 return new Promise(resolve => setTimeout(() => resolve(result), 0));
 "#;
 
-const LOCATOR_FAST_PATH_TEMPLATE: &str = r#"
-const fastArgs = __ARGS__;
+const LOCATOR_SHADOW_FALLBACK: &str = r#"
 for (const candidate of document.querySelectorAll('*')) {
   if (candidate.shadowRoot) return { ok: false, type: 'fallback' };
 }
+"#;
+const LOCATOR_FAST_PATH_TEMPLATE: &str = r#"
+const fastArgs = __ARGS__;
+__SHADOW_FALLBACK__
 if (fastArgs.strict && matches.length > 1) {
   return { ok: false, type: 'strict', count: matches.length };
 }
@@ -1679,7 +1636,7 @@ return { ok: true, value: el.innerHTML };
 const LOCATOR_FAST_VISIBILITY_BODY: &str = "return { ok: true, value: !!el && visible(el) };";
 const LOCATOR_FAST_ENABLED_BODY: &str = r#"
 if (!el) return { ok: false, type: 'fallback' };
-return { ok: true, value: !disabledState(el) };
+return { ok: true, value: !disabledState(stateTarget(el)) };
 "#;
 const LOCATOR_FAST_BOUNDING_BOX_BODY: &str = r#"
 if (!el) return { ok: false, type: 'fallback' };
@@ -1808,7 +1765,7 @@ fn locator_select_apply_script(
 }
 
 fn locator_check_state_body() -> String {
-    format!("return ({NATIVE_CHECKED_STATE_JS})(el);")
+    format!("return {NATIVE_CHECKED_STATE_JS};")
 }
 
 fn object_field_is_present(spec: &Value, key: &str) -> bool {
@@ -1987,7 +1944,14 @@ fn locator_fast_path_body(
     ) {
         effective_args["strict"] = Value::Bool(false);
     }
+    // Role queries already visit shadow roots in selector order.
+    let fallback = if operation.starts_with("role_") {
+        ""
+    } else {
+        LOCATOR_SHADOW_FALLBACK
+    };
     let body = LOCATOR_FAST_PATH_TEMPLATE
+        .replace("__SHADOW_FALLBACK__", fallback)
         .replace("__ARGS__", &effective_args.to_string())
         .replace("__BODY__", &body);
     Ok(Some(LocatorFastPathScript { body }))
@@ -8491,7 +8455,7 @@ multiline-compatible = """4.5.6"""
             "return !!el && visible(el);"
         ));
         assert!(body_requires_full_locator_runtime(
-            "return referencedText(el, 'aria-labelledby');"
+            "return accessibleName(el);"
         ));
     }
 
@@ -40752,7 +40716,7 @@ async fn page_set_checked_actionable_async(
             EvaluationKind::EngineRead,
             &page,
             &resolved,
-            &format!("return JSON.stringify(({NATIVE_CHECKED_STATE_JS})(el));"),
+            &format!("return JSON.stringify({NATIVE_CHECKED_STATE_JS});"),
             deadline,
         )
         .await?;
@@ -40798,7 +40762,7 @@ async fn page_set_checked_actionable_async(
     // complete as one owned phase.
     dispatch_committed_physical_action(cancel.as_ref(), async {
         dispatch_actionable_pointer_action(&page, &resolved, action, deadline).await?;
-        let body = format!("return ({NATIVE_CHECKED_STATE_JS})(el).checked;");
+        let body = format!("return {NATIVE_CHECKED_STATE_JS}.checked;");
         let updated = match evaluate_resolved_locator_body(
             EvaluationKind::EngineRead,
             &page,
@@ -55132,12 +55096,12 @@ return JSON.stringify(Array.from(el.selectedOptions).map(option => option.value)
 
     /// Return whether the matching element is enabled according to the locator engine.
     pub fn is_enabled(&self, selector: &str) -> RwResult<bool> {
-        self.evaluate_locator_bool(selector, "return !!el && !disabledState(el);")
+        self.evaluate_locator_bool(selector, "return !!el && !disabledState(stateTarget(el));")
     }
 
     /// Return whether the matching checkbox, radio, or ARIA control is checked.
     pub fn is_checked(&self, selector: &str) -> RwResult<bool> {
-        let body = format!("return ({NATIVE_CHECKED_STATE_JS})(el).checked;");
+        let body = format!("return {NATIVE_CHECKED_STATE_JS}.checked;");
         self.evaluate_locator_bool(selector, &body)
     }
 
@@ -55420,30 +55384,7 @@ return waitForScrollSettle();
     }
 }
 
-const NATIVE_CHECKED_STATE_JS: &str = r#"(el) => {
-const tagName = String(el && el.tagName || '').toUpperCase();
-const inputType = tagName === 'INPUT' ? String(el.type || 'text').toLowerCase() : '';
-const checkedRoles = new Set(['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio', 'option', 'treeitem']);
-const role = el && typeof locatorRoleOf === 'function' ? locatorRoleOf(el) : '';
-const aria = String(el && el.getAttribute ? el.getAttribute('aria-checked') || '' : '').toLowerCase();
-if (tagName === 'INPUT' && (inputType === 'checkbox' || inputType === 'radio')) {
-  const checked = !!el.checked;
-  return {
-    valid: true,
-    checked,
-    indeterminate: !!(el.indeterminate && !checked),
-    native_input: true,
-    native_radio: inputType === 'radio',
-  };
-}
-if (!checkedRoles.has(role)) {
-  return { valid: false, checked: false, indeterminate: false, native_input: false, native_radio: false };
-}
-if (aria === 'true') return { valid: true, checked: true, indeterminate: false, native_input: false, native_radio: false };
-if (aria === 'false') return { valid: true, checked: false, indeterminate: false, native_input: false, native_radio: false };
-if (aria === 'mixed') return { valid: true, checked: false, indeterminate: true, native_input: false, native_radio: false };
-return { valid: true, checked: false, indeterminate: false, native_input: false, native_radio: false };
-}"#;
+const NATIVE_CHECKED_STATE_JS: &str = "checkInfo(el)";
 
 const SCROLL_SETTLE_JS: &str = r#"const waitForScrollSettle = () => {
   if (document.visibilityState !== 'visible') return Promise.resolve(true);
@@ -69110,16 +69051,19 @@ const Array = { from: globalThis.Array.from };
 const nameOf = getter('nodeName'), contains = Function.call.bind(nodeProto.contains);
 "#;
 
-// Both CSS evaluators use the same lexer and compound selectors.
-// DOM discovery is iterative; recursive matching is bounded by selector AST depth.
-const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
+const LOCATOR_CACHE: &str = r#"
   let cache;
   const data = node => {
     cache ??= new WeakMap();
-    if (!cache.has(node)) cache.set(node, {});
+    if (!cache.has(node)) cache.set(node, { __proto__: null });
     return cache.get(node);
   };
   const resetObservation = () => { cache = undefined; };
+"#;
+
+// Both CSS evaluators use the same lexer and compound selectors.
+// DOM discovery is iterative; recursive matching is bounded by selector AST depth.
+const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
   const all = current => { resetObservation(); return checkedQuery(current, locatorRoot); };
   const childrenOf = function* (el) {
     for (let c = firstElement(el); c; c = following(c)) yield c;
@@ -69460,6 +69404,33 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
     }
     return { ast, hasScope, hasRelative, flat };
   };
+  const queryTrees = (root, css, { light, fast, forRole }) => {
+    const orderedElements = [];
+    const roots = [root];
+    while (roots.length) {
+      const currentRoot = roots.pop();
+      const descendants = query(currentRoot, '*');
+      const shadowRoots = [];
+      let unusualTags = false;
+      if (!light && currentRoot === root && typeOf(root) === 1 && shadow(root)) shadowRoots.push(shadow(root));
+      if (!light) for (const element of descendants) {
+        const nested = shadow(element);
+        if (nested) shadowRoots.push(nested);
+        // Unicode case conversion can produce an ASCII tag that CSS would miss.
+        if (forRole && /[^\x00-\x7f]/.test(nameOf(element))) unusualTags = true;
+      }
+      if (currentRoot === root && !shadowRoots.length && fast) return { direct: [...query(root, fast)] };
+      if (unusualTags && css !== '*') {
+        for (const el of descendants)
+          if (nativeMatch.call(el, css) || /[^\x00-\x7f]/.test(nameOf(el))) orderedElements.push(el);
+      } else {
+        for (const el of css === '*' ? descendants : query(currentRoot, css)) orderedElements.push(el);
+      }
+      for (let index = shadowRoots.length - 1; index >= 0; index--)
+        roots.push(shadowRoots[index]);
+    }
+    return orderedElements;
+  };
   const queryAllDeep = (root, selector, sort = true, light = false) => {
     root = root || document;
     const source = String(selector);
@@ -69493,23 +69464,9 @@ const SHADOW_PIERCING_QUERY_HELPER: &str = r#"
     // A compound without combinators can run natively in each tree.
     const seed = !nativeOnly && ast.map(g => g.compounds.at(-1).native || '*');
     const css = nativeOnly ? source : seed.includes('*') ? '*' : seed.join(',');
-    const orderedElements = [];
-    const roots = [searchRoot];
-    while (roots.length) {
-      const currentRoot = roots.pop();
-      const descendants = query(currentRoot, '*');
-      const shadowRoots = [];
-      if (!light && currentRoot === searchRoot && rootType === 1 && shadow(searchRoot)) shadowRoots.push(shadow(searchRoot));
-      if (!light) for (const element of descendants) {
-        const nested = shadow(element);
-        if (nested) shadowRoots.push(nested);
-      }
-      if (currentRoot === root && !shadowRoots.length && !hasScope && !hasRelative && (flat || rootType === 9))
-        return [...query(root, source)];
-      for (const element of css === '*' ? descendants : query(currentRoot, css)) orderedElements.push(element);
-      for (let index = shadowRoots.length - 1; index >= 0; index--)
-        roots.push(shadowRoots[index]);
-    }
+    const fast = searchRoot === root && !hasScope && !hasRelative && (flat || rootType === 9);
+    const orderedElements = queryTrees(searchRoot, css, { light, fast: fast && source });
+    if (orderedElements.direct) return orderedElements.direct;
     if (nativeOnly) return sort && listOrder(ast) ? inDOMOrder(orderedElements) : orderedElements;
     if (hasScope && rootType === 1 && searchRoot === root) orderedElements.unshift(root);
     const nativeCaches = new Map();
@@ -69586,7 +69543,7 @@ const CSS_VISIBLE: &str = r#"
     range.collapse(true);
     return box.width > 0 && box.height > 0;
   };
-  const hasContents = (root, key, read, rect) => {
+  const hasContents = (root, key, read, rect, visit) => {
     const entry = data(root);
     if (!rect && entry[key] !== undefined) return entry[key];
     const single = read(root, rect);
@@ -69601,6 +69558,7 @@ const CSS_VISIBLE: &str = r#"
         child = next(parent);
         continue;
       }
+      if (visit && !visit()) return false;
       const type = typeOf(child);
       const hit = type === 1 ? (data(child)[key] ??= read(child)) : type === 3 && textBox(child);
       if (hit) {
@@ -69627,324 +69585,6 @@ const CSS_VISIBLE: &str = r#"
   const observe = MutationObserver;
 "#;
 
-const CSS_ROLE_ATTRIBUTES: &str = r#"
-  const booleanAttribute = (el, property, attribute) => {
-    if (property in el) return !!el[property];
-    const value = String(el.getAttribute(attribute) || '').toLowerCase();
-    if (value === 'true') return true;
-    if (value === 'false') return false;
-    return null;
-  };
-  const headingLevel = el => {
-    const match = /^H([1-6])$/.exec(el.tagName || '');
-    if (match) return Number(match[1]);
-    const raw = el.getAttribute('aria-level');
-    if (raw == null || String(raw).trim() === '') return 0;
-    const value = Number(raw);
-    return Number.isFinite(value) ? value : 0;
-  };
-"#;
-
-// Only input buttons take their name from a value. A button element uses its contents.
-const INPUT_BUTTON_NAME: &str = r#"
-  const inputButtonName = (node, type) => {
-    if (type === 'image') return node.getAttribute('alt') || node.getAttribute('title') || 'Submit';
-    if (type === 'file') return 'Choose File';
-    if (type === 'button' || type === 'submit' || type === 'reset')
-      return node.value || node.getAttribute('title') || (type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : '');
-    return null;
-  };
-"#;
-
-const CSS_ACCESSIBILITY: &str = r#"
-  const knownRoles = new Set([
-    'alert', 'alertdialog', 'application', 'article', 'banner', 'blockquote', 'button',
-    'caption', 'cell', 'checkbox', 'code', 'columnheader', 'combobox', 'complementary',
-    'contentinfo', 'definition', 'deletion', 'dialog', 'directory', 'document', 'emphasis',
-    'feed', 'figure', 'form', 'generic', 'grid', 'gridcell', 'group', 'heading', 'img',
-    'insertion', 'link', 'list', 'listbox', 'listitem', 'log', 'main', 'mark', 'marquee', 'math',
-    'meter', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'navigation',
-    'none', 'note', 'option', 'paragraph', 'presentation', 'progressbar', 'radio',
-    'radiogroup', 'region', 'row', 'rowgroup', 'rowheader', 'scrollbar', 'search',
-    'searchbox', 'separator', 'slider', 'spinbutton', 'status', 'strong', 'subscript',
-    'superscript', 'switch', 'tab', 'table', 'tablist', 'tabpanel', 'term', 'textbox',
-    'time', 'timer', 'toolbar', 'tooltip', 'tree', 'treegrid', 'treeitem'
-  ]);
-  const roleTag = el => typeof el.tagName === 'string' ? el.tagName.toUpperCase() : 'FORM';
-  const explicitRoleOf = el => {
-    for (const token of String(el.getAttribute('role') || '').trim().split(/\s+/).filter(Boolean)) {
-      if (knownRoles.has(token)) return token;
-    }
-    return '';
-  };
-  const presentationalRoleOf = el => {
-    const role = explicitRoleOf(el);
-    return role === 'none' || role === 'presentation' ? role : '';
-  };
-  const normalize = value => String(value ?? '').replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim();
-  const hiddenForName = (node, root, style) => {
-    if (node === root) return false;
-    if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(nameOf(node)) || node.hasAttribute('hidden')) return true;
-    if (String(node.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
-    return style.visibility === 'hidden' || style.display === 'none';
-  };
-  const descendantText = (node, root, control, show) => {
-    if (!node || node === control) return '';
-    if (typeOf(node) === 3) return node.nodeValue || '';
-    if (typeOf(node) !== 1) return '';
-    const tag = roleTag(node);
-    const style = node === root ? null : getComputedStyle(node);
-    let text = '';
-    if (show || !hiddenForName(node, root, style)) {
-      const type = String(node.getAttribute('type') || '').toLowerCase();
-      if (node !== root && node.getAttribute('aria-label')?.trim()) text = node.getAttribute('aria-label');
-      else if (tag === 'IMG') text = node.getAttribute('alt') || node.getAttribute('title') || '';
-      else if (String(tag).toLowerCase() === 'svg') {
-        const title = node.querySelector('title');
-        text = title ? title.textContent || '' : node.getAttribute('title') || '';
-      } else if (explicitRoleOf(node) === 'img') {
-        text = node.getAttribute('aria-label') || node.getAttribute('title') || '';
-      } else if (tag === 'INPUT') {
-        text = inputButtonName(node, type) ?? '';
-      } else {
-        const assigned = tag === 'SLOT' ? node.assignedNodes?.() : null;
-        if (assigned?.length) {
-          for (const child of assigned) text += descendantText(child, root, control, show);
-        } else {
-          const nested = shadow(node);
-          for (const tree of nested && show ? [node, nested] : [nested || node]) {
-            for (let child = first(tree); child; child = next(child))
-              if (!child.assignedSlot) text += descendantText(child, root, control, show);
-          }
-        }
-      }
-    }
-    if (node === root) return text;
-    const display = style.display || 'inline';
-    return display !== 'inline' || tag === 'BR' ? ` ${text} ` : text;
-  };
-  const referencedText = (el, attribute, include, read = descendantText) => {
-    const doc = el.ownerDocument || document;
-    const referencedControlText = node => {
-      const tag = node.tagName || '';
-      const type = String(node.getAttribute('type') || '').toLowerCase();
-      if (tag === 'TEXTAREA') return node.value || node.textContent || '';
-      if (tag === 'SELECT') {
-        return Array.from(node.selectedOptions || [])
-          .map(option => option.label || option.innerText || option.textContent || '')
-          .join(' ');
-      }
-      if (tag === 'INPUT') {
-        if (type === 'image') return node.getAttribute('alt') || node.getAttribute('title') || node.value || '';
-        if (['button', 'submit', 'reset'].includes(type)) {
-          if (node.value) return node.value;
-          if (type === 'submit') return 'Submit';
-          if (type === 'reset') return 'Reset';
-          return '';
-        }
-        if (type === 'hidden') return '';
-        return node.value || '';
-      }
-      return '';
-    };
-    const referencedNodeText = node => {
-      if (!node || typeOf(node) !== 1) return '';
-      const controlText = referencedControlText(node);
-      if (controlText) return controlText;
-      const ariaLabel = node.getAttribute('aria-label');
-      if (ariaLabel) return ariaLabel;
-      const tag = node.tagName || '';
-      if (tag === 'IMG') return node.getAttribute('alt') || node.getAttribute('title') || '';
-      if (String(tag).toLowerCase() === 'svg') {
-        const title = node.querySelector('title');
-        return title ? title.textContent || '' : node.getAttribute('title') || '';
-      }
-      return read(node, node, null, include?.(node));
-    };
-    return String(el.getAttribute(attribute) || '')
-      .split(/\s+/)
-      .filter(Boolean)
-      .map(id => referencedNodeText(doc.getElementById(id)))
-      .join(' ');
-  };
-  const explicitAccessibleName = (el, include) => normalize(referencedText(el, 'aria-labelledby', include) || el.getAttribute('aria-label') || '');
-"#;
-
-const CSS_ROLE: &str = r#"
-  const presentationalTableConflictNativeRoleOf = el => {
-    if (roleTag(el) !== 'TABLE') return '';
-    if (!presentationalRoleOf(el)) return '';
-    return el.hasAttribute('tabindex') || explicitAccessibleName(el) ? 'table' : '';
-  };
-  const presentationalTableAncestorRoleOf = el => {
-    const tag = roleTag(el);
-    if (!['THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH'].includes(tag)) return '';
-    let current = parentOf(el);
-    while (current) {
-      if (roleTag(current) === 'TABLE') {
-        const role = presentationalRoleOf(current);
-        return role && !presentationalTableConflictNativeRoleOf(current) ? role : '';
-      }
-      current = parentOf(current);
-    }
-    return '';
-  };
-  const presentationalConflictNativeRoleOf = el => {
-    const tag = roleTag(el);
-    const type = String(el.getAttribute('type') || 'text').toLowerCase();
-    if (tag === 'BUTTON') return 'button';
-    if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) return 'link';
-    if (tag === 'IMG' || String(tag).toLowerCase() === 'svg') return el.hasAttribute('tabindex') || explicitAccessibleName(el) ? 'img' : '';
-    if (tag === 'TABLE') return presentationalTableConflictNativeRoleOf(el);
-    if (tag === 'SELECT') return el.multiple || Number(el.getAttribute('size') || 0) > 1 ? 'listbox' : 'combobox';
-    if (tag === 'TEXTAREA') return 'textbox';
-    if (tag === 'INPUT') {
-      if (type === 'checkbox') return 'checkbox';
-      if (type === 'radio') return 'radio';
-      if (type === 'range') return 'slider';
-      if (type === 'search') return 'searchbox';
-      if (type === 'number') return 'spinbutton';
-      if (['button', 'submit', 'reset', 'image', 'file'].includes(type)) return 'button';
-      if (!['hidden', 'file', 'image'].includes(type)) return 'textbox';
-    }
-    return '';
-  };
-  const hasScopedLandmarkAncestor = el => {
-    let current = parentOf(el);
-    while (current) {
-      const tag = roleTag(current);
-      if (['ARTICLE', 'ASIDE', 'MAIN', 'NAV', 'SECTION'].includes(tag)) return true;
-      const role = explicitRoleOf(current);
-      if (['article', 'complementary', 'main', 'navigation', 'region'].includes(role)) return true;
-      current = parentOf(current);
-    }
-    return false;
-  };
-  const computeLocatorRoleOf = el => {
-    const explicit = explicitRoleOf(el);
-    if (explicit === 'none' || explicit === 'presentation') {
-      const nativeRole = presentationalConflictNativeRoleOf(el);
-      if (nativeRole) return nativeRole;
-      if (explicitAccessibleName(el)) return '';
-      return explicit;
-    }
-    if (explicit) return explicit;
-    const tag = roleTag(el);
-    const type = String(el.getAttribute('type') || 'text').toLowerCase();
-    const tablePresentationRole = presentationalTableAncestorRoleOf(el);
-    if (tablePresentationRole) return tablePresentationRole;
-    if (tag === 'HTML') return 'document';
-    if (tag === 'BUTTON') return 'button';
-    if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) return 'link';
-    if (/^H[1-6]$/.test(tag)) return 'heading';
-    if (tag === 'IMG') {
-      if (el.hasAttribute('alt') && el.getAttribute('alt') === '') {
-        const nameSource = String(el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || el.getAttribute('title') || '').trim();
-        if (!nameSource && !el.hasAttribute('tabindex')) return '';
-      }
-      return 'img';
-    }
-    if (String(tag).toLowerCase() === 'svg') return 'img';
-    if (tag === 'FIGURE') return 'figure';
-    if (tag === 'DFN' || tag === 'DT') return 'term';
-    if (tag === 'DD') return 'definition';
-    if (String(tag).toLowerCase() === 'math') return 'math';
-    if (tag === 'MARK') return 'mark';
-    if (tag === 'HEADER') return hasScopedLandmarkAncestor(el) ? '' : 'banner';
-    if (tag === 'FOOTER') return hasScopedLandmarkAncestor(el) ? '' : 'contentinfo';
-    if (tag === 'ASIDE') return 'complementary';
-    if (tag === 'ARTICLE') return 'article';
-    if (tag === 'BLOCKQUOTE') return 'blockquote';
-    if (tag === 'CAPTION') return 'caption';
-    if (tag === 'CODE') return 'code';
-    if (tag === 'DEL') return 'deletion';
-    if (tag === 'EM') return 'emphasis';
-    if (tag === 'INS') return 'insertion';
-    if (tag === 'FORM') return explicitAccessibleName(el) ? 'form' : '';
-    if (tag === 'SECTION') return explicitAccessibleName(el) ? 'region' : '';
-    if (tag === 'UL' || tag === 'OL') return 'list';
-    if (tag === 'LI') return 'listitem';
-    if (tag === 'TABLE') return 'table';
-    if (['THEAD', 'TBODY', 'TFOOT'].includes(tag)) return 'rowgroup';
-    if (tag === 'TR') return 'row';
-    if (tag === 'TD') return 'cell';
-    if (tag === 'TH') {
-      const scope = String(el.getAttribute('scope') || '').toLowerCase();
-      if (scope === 'col' || scope === 'colgroup') return 'columnheader';
-      if (scope === 'row' || scope === 'rowgroup') return 'rowheader';
-      return el.closest('thead') ? 'columnheader' : 'rowheader';
-    }
-    if (tag === 'OPTION') return 'option';
-    if (tag === 'P') return 'paragraph';
-    if (tag === 'PROGRESS') return 'progressbar';
-    if (tag === 'METER') return 'meter';
-    if (tag === 'OUTPUT') return 'status';
-    if (tag === 'SEARCH') return 'search';
-    if (tag === 'STRONG') return 'strong';
-    if (tag === 'SUB') return 'subscript';
-    if (tag === 'SUP') return 'superscript';
-    if (tag === 'TIME') return 'time';
-    if (tag === 'HR') return 'separator';
-    if (tag === 'DETAILS' || tag === 'FIELDSET') return 'group';
-    if (tag === 'DIALOG') return 'dialog';
-    if (tag === 'NAV') return 'navigation';
-    if (tag === 'MAIN') return 'main';
-    if (tag === 'SELECT') return el.multiple || Number(el.getAttribute('size') || 0) > 1 ? 'listbox' : 'combobox';
-    if (tag === 'TEXTAREA') return 'textbox';
-    if (tag === 'INPUT') {
-      if (type === 'checkbox') return 'checkbox';
-      if (type === 'radio') return 'radio';
-      if (type === 'range') return 'slider';
-      if (type === 'search') return 'searchbox';
-      if (type === 'number') return 'spinbutton';
-      if (['button', 'submit', 'reset', 'image', 'file'].includes(type)) return 'button';
-      if (!['hidden', 'file', 'image'].includes(type)) return 'textbox';
-    }
-    return '';
-  };
-  const locatorRoleOf = el => el && typeOf(el) === 1 ? (data(el).role ??= computeLocatorRoleOf(el)) : '';
-"#;
-
-const CSS_DISABLED: &str = r#"
-  const ariaDisabledRoles = new Set('application button checkbox columnheader combobox composite grid gridcell group input link listbox menu menubar menuitem menuitemcheckbox menuitemradio option radio radiogroup row rowheader scrollbar searchbox select separator slider spinbutton switch tab tablist textbox toolbar tree treegrid treeitem'.split(' '));
-  const disabledState = el => {
-    if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(el.tagName) &&
-        nativeMatch.call(el, ':disabled')) return true;
-    if (!ariaDisabledRoles.has(locatorRoleOf(el))) return false;
-    for (let current = el; current; current = parentOf(current)) {
-      const value = current.getAttribute('aria-disabled')?.toLowerCase();
-      if (value === 'true' || value === 'false') return value === 'true';
-    }
-    return false;
-  };
-"#;
-
-const CSS_VISIBLE_FOR_ROLE: &str = r#"
-  const ariaExcluded = el => {
-    const path = [];
-    let excluded = false;
-    for (let node = el; node; node = parentOf(node)) {
-      const entry = data(node);
-      if (entry.excluded !== undefined) { excluded = entry.excluded; break; }
-      path.push(entry);
-      const parent = parentNode(node);
-      if ((parent && typeOf(parent) === 1 && shadow(parent) && !node.assignedSlot) || getComputedStyle(node).display === 'none' ||
-          node.getAttribute('aria-hidden')?.toLowerCase() === 'true') { excluded = true; break; }
-    }
-    for (const entry of path) entry.excluded = excluded;
-    return excluded;
-  };
-  const roleBox = el => {
-    const tag = nameOf(el);
-    if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(tag)) return false;
-    const style = getComputedStyle(el);
-    if (tag !== 'SLOT' && style.display === 'contents') return;
-    return (tag === 'SLOT' || (tag === 'OPTION' && el.closest('select')) || hasBox(el, style)) &&
-      !ariaExcluded(el);
-  };
-  const visibleForRole = el => hasContents(el, 'aria', roleBox);
-"#;
-
 const CSS_LOCATOR: &str = r#"
   const checkedQuery = (current, root) => {
     root = root || document;
@@ -69968,9 +69608,9 @@ fn body_uses_aria_snapshot(body: &str) -> bool {
 }
 
 fn body_requires_full_locator_runtime(body: &str) -> bool {
-    body.contains("referencedText(")
-        || body.contains("headingLevel(")
-        || body.contains("booleanAttribute(")
+    body.contains("accessibleName(")
+        || body.contains("accessibleDescription(")
+        || body.contains("accessibleError(")
 }
 
 const FULL_LOCATOR_START: &str = r#"
@@ -70031,169 +69671,6 @@ const FULL_LOCATOR_END: &str = r#"
     }
     const node = engine.query(root, current.selector);
     return node && typeOf(node) === 1 ? [node] : [];
-  };
-  const labelsOf = el => {
-    if (!el.localName.includes('-'))
-      return /^(input|select|button|textarea|output|progress|meter)$/.test(el.localName) ? [...(el.labels || [])] : [];
-    const root = el.getRootNode();
-    const entry = data(root);
-    if (!entry.labels) {
-      entry.labels = new Map();
-      for (const label of query(root, 'label')) {
-        const control = label.control;
-        if (!control) continue;
-        if (!entry.labels.has(control)) entry.labels.set(control, []);
-        entry.labels.get(control).push(label);
-      }
-    }
-    return entry.labels.get(el) || [];
-  };
-  const computeAccessibleName = (el, includeHidden) => {
-    const tag = roleTag(el);
-    const role = locatorRoleOf(el);
-    if (role === 'term' || role === 'definition' || role === 'generic' || role === 'mark' || role === 'none' || role === 'presentation') return '';
-    const includeReference = node => includeHidden || !visibleForRole(node);
-    const explicit = explicitAccessibleName(el, includeReference);
-    if (explicit) return explicit;
-    if (role === 'table') {
-      if (tag === 'TABLE') {
-        const caption = el.querySelector('caption');
-        return normalize(caption ? caption.innerText || caption.textContent || '' : '');
-      }
-      return '';
-    }
-    if (role === 'group') {
-      if (tag === 'FIELDSET') {
-        const legend = el.querySelector('legend');
-        return normalize(legend ? legend.innerText || legend.textContent || '' : '');
-      }
-      return '';
-    }
-    const labels = labelsOf(el);
-    if (labels.length && !(tag === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)))
-      return normalize(labels.map(label => label.getAttribute('aria-label') || descendantText(label, label, el, includeReference(label))).join(' '));
-    if (tag === 'OPTION' || tag === 'OPTGROUP')
-      return normalize(el.getAttribute('label')) || normalize(descendantText(el, el, null, includeHidden)) ||
-        normalize(el.getAttribute('title'));
-    if (tag === 'AREA') return normalize(el.getAttribute('alt')) || normalize(el.getAttribute('title'));
-    if ([
-      'alert', 'alertdialog', 'application', 'article', 'banner', 'combobox',
-      'complementary', 'contentinfo', 'dialog', 'directory', 'document', 'feed',
-      'form', 'grid', 'list', 'listbox', 'listitem', 'log', 'main', 'marquee',
-      'menubar', 'menu', 'navigation', 'note', 'radiogroup', 'region',
-      'rowgroup', 'scrollbar', 'search', 'separator', 'status', 'tablist',
-      'tabpanel', 'timer', 'toolbar', 'tree', 'treegrid',
-    ].includes(role)) return '';
-    if (role === 'figure') {
-      const caption = el.querySelector('figcaption');
-      if (caption) return normalize(caption.innerText || caption.textContent || '');
-      return normalize(el.getAttribute('title') || '');
-    }
-    if (role === 'math') return normalize(el.getAttribute('title'));
-    if (el.getAttribute('alt')) return normalize(el.getAttribute('alt'));
-    if (tag === 'FIELDSET') {
-      const legend = el.querySelector('legend');
-      return normalize(legend ? legend.innerText || legend.textContent || '' : '');
-    }
-    if (tag === 'DETAILS') return '';
-    if (tag === 'INPUT') {
-      const type = String(el.getAttribute('type') || 'text').toLowerCase();
-      const button = inputButtonName(el, type);
-      if (button !== null) return normalize(button);
-      if (['text', 'email', 'password', 'url', 'tel', 'search', 'color', 'date', 'datetime-local', 'month', 'time', 'week'].includes(type) || !el.hasAttribute('type')) {
-        return normalize(el.getAttribute('title') || el.getAttribute('placeholder') || '');
-      }
-      return normalize(el.getAttribute('title') || '');
-    }
-    if (tag === 'TEXTAREA') {
-      return normalize(el.getAttribute('title') || el.getAttribute('placeholder') || '');
-    }
-    return normalize(descendantText(el, el, null, includeHidden) || el.getAttribute('title') || '');
-  };
-  const accessibleName = (el, includeHidden = false) => el && typeOf(el) === 1
-    ? (data(el)[includeHidden ? 'hiddenName' : 'name'] ??= computeAccessibleName(el, includeHidden)) : '';
-  const roleSelector = role => {
-    if (role === 'none' || role === 'presentation') {
-      return `[role~="${role}"],table[role~="${role}"] thead,table[role~="${role}"] tbody,table[role~="${role}"] tfoot,table[role~="${role}"] tr,table[role~="${role}"] td,table[role~="${role}"] th`;
-    }
-    const map = {
-      button: 'button,input[type="button"],input[type="submit"],input[type="reset"],input[type="image"],input[type="file"],[role="button"]',
-      link: 'a[href],area[href],[role="link"]',
-      textbox: 'textarea,input:not([type]),input[type="text"],input[type="email"],input[type="password"],input[type="url"],input[type="tel"],input[type="color"],input[type="date"],input[type="datetime-local"],input[type="month"],input[type="time"],input[type="week"],[role="textbox"]',
-      checkbox: 'input[type="checkbox"],[role="checkbox"]',
-      radio: 'input[type="radio"],[role="radio"]',
-      heading: 'h1,h2,h3,h4,h5,h6,[role="heading"]',
-      img: 'img,svg,[role="img"]',
-      banner: 'header,[role="banner"]',
-      blockquote: 'blockquote,[role="blockquote"]',
-      caption: 'caption,[role="caption"]',
-      contentinfo: 'footer,[role="contentinfo"]',
-      code: 'code,[role="code"]',
-      complementary: 'aside,[role="complementary"]',
-      article: 'article,[role="article"]',
-      deletion: 'del,[role="deletion"]',
-      emphasis: 'em,[role="emphasis"]',
-      figure: 'figure,[role="figure"]',
-      form: 'form,[role="form"]',
-      definition: 'dd,[role="definition"]',
-      insertion: 'ins,[role="insertion"]',
-      mark: 'mark,[role="mark"]',
-      math: 'math,[role="math"]',
-      region: 'section,[role="region"]',
-      term: 'dfn,dt,[role="term"]',
-      list: 'ul,ol,[role="list"]',
-      listitem: 'li,[role="listitem"]',
-      table: 'table,[role="table"]',
-      rowgroup: 'thead,tbody,tfoot,[role="rowgroup"]',
-      row: 'tr,[role="row"]',
-      cell: 'td,[role="cell"]',
-      columnheader: 'th,[role="columnheader"]',
-      rowheader: 'th,[role="rowheader"]',
-      searchbox: 'input[type="search"],[role="searchbox"]',
-      spinbutton: 'input[type="number"],[role="spinbutton"]',
-      slider: 'input[type="range"],[role="slider"]',
-      progressbar: 'progress,[role="progressbar"]',
-      meter: 'meter,[role="meter"]',
-      status: 'output,[role="status"]',
-      separator: 'hr,[role="separator"]',
-      group: 'details,fieldset,[role="group"]',
-      dialog: 'dialog,[role="dialog"]',
-      document: 'html,[role="document"]',
-      combobox: 'select,[role="combobox"]',
-      listbox: 'select[multiple],select[size],[role="listbox"]',
-      option: 'option,[role="option"]',
-      navigation: 'nav,[role="navigation"]',
-      main: 'main,[role="main"]',
-      paragraph: 'p,[role="paragraph"]',
-      search: 'search,[role="search"]',
-      strong: 'strong,[role="strong"]',
-      subscript: 'sub,[role="subscript"]',
-      superscript: 'sup,[role="superscript"]',
-      time: 'time,[role="time"]',
-    };
-    return map[role] ? `${map[role]},[role]` : '[role]';
-  };
-  const checkedStateForRoleFilter = el => {
-    const tag = el.tagName || '';
-    const type = String(el.getAttribute('type') || '').toLowerCase();
-    if (tag === 'INPUT' && type === 'checkbox' && el.indeterminate) return 'mixed';
-    const value = String(el.getAttribute('aria-checked') || '').toLowerCase();
-    if (value === 'mixed') return 'mixed';
-    return booleanAttribute(el, 'checked', 'aria-checked');
-  };
-  const expandedStateForRoleFilter = el => {
-    const value = String(el.getAttribute('aria-expanded') || '').toLowerCase();
-    if (value === 'true') return true;
-    if (value === 'false') return false;
-    if (el.hasAttribute('aria-expanded')) return false;
-    return null;
-  };
-  const pressedStateForRoleFilter = el => {
-    const value = String(el.getAttribute('aria-pressed') || '').toLowerCase();
-    if (value === 'true') return true;
-    if (value === 'false') return false;
-    if (value === 'mixed') return 'mixed';
-    return null;
   };
   const roleLevelValue = current => {
     if (current.levels) {
@@ -70637,37 +70114,17 @@ const FULL_LOCATOR_END: &str = r#"
         name: roleMatcher(current, 'name'), description: roleMatcher(current, 'description'),
         expectedLevel: roleLevelValue(current),
       };
-      return queryAllDeep(root, roleSelector(current.role), false).filter(el => {
+      return queryTrees(root, roleSelector(current.role, root), { forRole: true }).filter(el => {
         if (locatorRoleOf(el) !== current.role) return false;
-        if (!current.include_hidden && !visibleForRole(el)) return false;
-        if (name && !name(accessibleName(el, current.include_hidden))) return false;
-        if (description && !description(el.hasAttribute('aria-describedby') ? referencedText(el, 'aria-describedby')
-          : el.getAttribute('aria-description') ?? el.getAttribute('title') ?? '')) return false;
-        if (current.checked != null) {
-          const checked = checkedStateForRoleFilter(el);
-          if (current.checked === true && checked !== true) return false;
-          if (current.checked === false && (checked === true || checked === 'mixed')) return false;
-          if (current.checked === 'mixed' && checked !== 'mixed') return false;
-        }
-        if (current.selected != null) {
-          const selected = booleanAttribute(el, 'selected', 'aria-selected');
-          if (current.selected === true && selected !== true) return false;
-          if (current.selected === false && selected === true) return false;
-        }
-        if (current.expanded != null) {
-          const expanded = expandedStateForRoleFilter(el);
-          if (current.expanded === true && expanded !== true) return false;
-          if (current.expanded === false && expanded !== false) return false;
-        }
-        if (current.pressed != null) {
-          const pressed = pressedStateForRoleFilter(el);
-          if (current.pressed === true && pressed !== true) return false;
-          if (current.pressed === false && (pressed === true || pressed === 'mixed')) return false;
-          if (current.pressed === 'mixed' && pressed !== 'mixed') return false;
-        }
+        if (current.checked != null && checked(el) !== current.checked) return false;
+        if (current.pressed != null && pressed(el) !== current.pressed) return false;
+        if (current.expanded != null && expanded(el) !== current.expanded) return false;
+        if (current.selected != null && selected(el) !== current.selected) return false;
         if (current.disabled != null && disabledState(el) !== current.disabled) return false;
-        if (expectedLevel != null && headingLevel(el) !== expectedLevel) return false;
-        return true;
+        if (expectedLevel != null && level(el) !== expectedLevel) return false;
+        if (!current.include_hidden && isHiddenForAria(el)) return false;
+        if (name && !name(accessibleName(el, current.include_hidden))) return false;
+        return !description || description(accessibleDescription(el, current.include_hidden));
       });
     }
     if (current.kind === 'test_id') {
@@ -70699,12 +70156,11 @@ const FULL_LOCATOR_END: &str = r#"
     }
     if (current.kind === 'label') {
       return queryAllDeep(root, '*').filter(el => {
-        const refs = el.ariaLabelledByElements || (el.getAttribute('aria-labelledby') || '')
-          .split(/[ \t\n\f\r]+/).filter(Boolean).map(id => el.getRootNode().getElementById?.(id)).filter(Boolean);
+        const refs = labelledBy(el);
         const match = label => includesText(selectorText(label), current.value, current.exact);
         if (refs.length) return refs.some(match);
-        const aria = el.getAttribute('aria-label');
-        return aria?.trim() ? includesText(aria, current.value, current.exact) : labelsOf(el).some(match);
+        const aria = attrOf(el, 'aria-label');
+        return aria?.trim() ? includesText(aria, current.value, current.exact) : [...labelsOf(el)].some(match);
       });
     }
     if (current.kind === 'descendant') {
@@ -70748,7 +70204,7 @@ const FULL_LOCATOR_END: &str = r#"
   };
 "#;
 
-const FULL_LOCATOR_KIND: usize = 8;
+const FULL_LOCATOR_KIND: usize = 6;
 const ARIA_LOCATOR_KIND: usize = FULL_LOCATOR_KIND + 1;
 
 struct LocatorTemplate {
@@ -70764,14 +70220,14 @@ fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
         !snapshot && simple_css_locator_spec(s) && !body_requires_full_locator_runtime(body)
     }) else {
         let mut helpers = vec![
+            LOCATOR_CACHE,
             SHADOW_PIERCING_QUERY_HELPER,
             CSS_VISIBLE,
-            CSS_VISIBLE_FOR_ROLE,
-            INPUT_BUTTON_NAME,
-            CSS_ACCESSIBILITY,
-            CSS_ROLE,
-            CSS_ROLE_ATTRIBUTES,
-            CSS_DISABLED,
+            aria::rules::ROLES,
+            aria::rules::DISABLED,
+            aria::rules::HIDDEN,
+            aria::rules::STATES,
+            aria::rules::NAMES,
             FULL_LOCATOR_START,
             FULL_LOCATOR_END,
         ];
@@ -70787,36 +70243,23 @@ fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
     while let Some(base) = css.get("base") {
         css = base;
     }
-    let visible_for_role = body.contains("visibleForRole(");
-    let visible = visible_for_role || css.get("visible").is_some() || body.contains("visible(");
-    let disabled = body.contains("disabledState(");
-    let role = disabled || visible_for_role || body.contains("locatorRoleOf(");
-    let mut helpers = vec![SHADOW_PIERCING_QUERY_HELPER];
+    let visible = css.get("visible").is_some() || body.contains("visible(");
+    let disabled = body.contains("disabledState(") || body.contains("editableState(");
+    let role = disabled || body.contains("locatorRoleOf(") || body.contains("checkInfo(");
+    let mut helpers = vec![LOCATOR_CACHE, SHADOW_PIERCING_QUERY_HELPER];
     if visible {
         helpers.push(CSS_VISIBLE);
     }
     if role {
-        helpers.push(INPUT_BUTTON_NAME);
-        helpers.push(CSS_ACCESSIBILITY);
-        helpers.push(CSS_ROLE);
+        helpers.push(aria::rules::ROLES);
     }
     if disabled {
-        helpers.push(CSS_DISABLED);
-    }
-    if visible_for_role {
-        helpers.push(CSS_VISIBLE_FOR_ROLE);
+        helpers.push(aria::rules::DISABLED);
     }
     helpers.push(CSS_LOCATOR);
 
-    // Without visibleForRole there are three role modes, each with or
-    // without visible. With it, visible and role are required.
-    let mode = if visible_for_role {
-        6 + usize::from(disabled)
-    } else {
-        2 * (usize::from(role) + usize::from(disabled)) + usize::from(visible)
-    };
     LocatorTemplate {
-        kind: mode,
+        kind: 2 * (usize::from(role) + usize::from(disabled)) + usize::from(visible),
         helpers,
     }
 }
@@ -70839,13 +70282,11 @@ impl LocatorTemplate {
             let mut names = String::from("all,parentOf");
             for (helper, exports) in [
                 (CSS_VISIBLE, ",visible,observe,resetObservation"),
-                (CSS_ACCESSIBILITY, ",normalize,referencedText,typeOf"),
-                (CSS_ROLE_ATTRIBUTES, ",headingLevel,booleanAttribute"),
-                (CSS_ROLE, ",locatorRoleOf"),
-                (CSS_DISABLED, ",disabledState,lightParent,shadow,slotOf"),
-                (CSS_VISIBLE_FOR_ROLE, ",visibleForRole"),
+                (aria::rules::ROLES, ",locatorRoleOf,checkInfo,stateTarget,typeOf"),
+                (aria::rules::DISABLED, ",disabledState,editableState,readonlyState,lightParent,shadow,slotOf"),
+                (aria::rules::NAMES, ",normalize,accessibleName,accessibleDescription,accessibleError"),
                 (FULL_LOCATOR_START, ",regexFor"),
-                (FULL_LOCATOR_END, ",accessibleName,selectorText"),
+                (FULL_LOCATOR_END, ",selectorText"),
                 (aria::SNAPSHOT, ",ariaSnapshot"),
             ] {
                 if self.helpers.contains(&helper) {
@@ -70854,11 +70295,17 @@ impl LocatorTemplate {
             }
             // Only compact internal fragments with explicit semicolons and
             // whole-line comments. Keep the installer on the wrapper's first line.
-            let helpers = source
+            let compact = |source: &str| source
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.starts_with("//"))
                 .collect::<String>();
+            let helpers = compact(&source);
+            let tables = if self.helpers.contains(&aria::rules::ROLES) {
+                [aria::rules::FILTER_TABLE, &compact(aria::rules::TABLES)].concat()
+            } else {
+                String::new()
+            };
             let access = if kind == 0 { "" } else { LOCATOR_NODE_ACCESS };
             let text = if kind < 2 {
                 ""
@@ -70866,7 +70313,7 @@ impl LocatorTemplate {
                 LOCATOR_TEXT_ACCESS
             };
             let setup = [LOCATOR_ANCESTORS, LOCATOR_DOM, access, text].concat().replace('\n', "");
-            let factory = format!("(()=>{{{setup}return locatorRoot=>{{{helpers}return {{__proto__:null,{names}}};}};}})()");
+            let factory = format!("(()=>{{{setup}{tables}return locatorRoot=>{{{helpers}return {{__proto__:null,{names}}};}};}})()");
             let installer = format!("(this.locators??={{__proto__:null}})[{kind}]??={factory};");
             let declarations = format!(
                 "  const {{{names}}}=arguments[0].locators[{kind}](locatorRoot);\n"
@@ -70984,18 +70431,33 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
         LOCATOR_TARGET_STATE_TEMPLATE,
     )?;
     module.add("_LOCATOR_ANCESTORS", LOCATOR_ANCESTORS)?;
-    module.add("_INPUT_BUTTON_NAME", INPUT_BUTTON_NAME)?;
+    module.add(
+        "_ROLE_FILTERS",
+        aria::rules::FILTER_ROLES
+            .iter()
+            .copied()
+            .collect::<HashMap<_, _>>(),
+    )?;
     // The agent transforms the same function into a standalone expression.
     module.add(
         "_ARIA_SNAPSHOT",
         [
             "(() => {",
             LOCATOR_ANCESTORS,
-            INPUT_BUTTON_NAME,
-            CSS_ACCESSIBILITY,
-            CSS_ROLE_ATTRIBUTES,
+            LOCATOR_DOM,
+            LOCATOR_NODE_ACCESS,
+            LOCATOR_TEXT_ACCESS,
+            aria::rules::FILTER_TABLE,
+            aria::rules::TABLES,
+            LOCATOR_CACHE,
+            CSS_VISIBLE,
+            aria::rules::ROLES,
+            aria::rules::DISABLED,
+            aria::rules::HIDDEN,
+            aria::rules::STATES,
+            aria::rules::NAMES,
             aria::SNAPSHOT,
-            "return ariaSnapshot;})()",
+            "return (...args) => { resetObservation(); snapshotOptions = args[3]; try { return ariaSnapshot(...args); } finally { snapshotOptions = undefined; } };})()",
         ]
         .concat(),
     )?;
