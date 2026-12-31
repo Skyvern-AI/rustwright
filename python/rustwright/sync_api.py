@@ -1274,6 +1274,16 @@ def _cdp_cleanup(errors: list[BaseException], operation: Callable[..., Any], *ar
         errors.append(exc)
 
 
+def _abort_owned_requests(owner: "BrowserContext | Page", reason: Optional[str]) -> Optional[str]:
+    # A request can occupy the only worker available for HAR export or cleanup.
+    with owner._rustwright_sync_close_condition:
+        if owner._closed_reason is None:
+            owner._closed_reason = reason
+        reason = owner._closed_reason
+    owner.request._abort_requests(reason)
+    return reason
+
+
 def _is_ignorable_close_error(error: Error) -> bool:
     # Structured wire kinds first: a close racing owner or transport loss is
     # benign, while a genuine close timeout must still surface.
@@ -3704,6 +3714,18 @@ def _raise_if_owner_unavailable(
     _raise_if_owner_closed(owner, use_close_reason=use_close_reason, method=method)
 
 
+def _check_event_owner(owner: Any, timeout: Optional[_Milliseconds]) -> None:
+    if not isinstance(owner, (Page, BrowserContext, Browser)):
+        return
+    context = getattr(owner, "_context", owner)
+    for target in (owner, context, getattr(context, "_browser", None)):
+        if _owner_is_closed(target) or getattr(target, "_disconnected_emitted", False):
+            limit, _ = _event_timeout_for_target(owner, timeout, method=f"{type(owner).__name__}.wait_for_event")
+            if limit is None:
+                raise TargetClosedError(getattr(target, "_closed_reason", None) or _TARGET_CLOSED_MESSAGE)
+            return
+
+
 def _prepare_owner_event_rejection(owner: Any) -> None:
     if getattr(owner, "__class__", None).__name__ != "Page":
         return
@@ -4673,7 +4695,7 @@ def _har_content(
             mime_type = value.split(";", 1)[0].strip()
             break
     try:
-        body = response._cache_body(_CLOSE_WAIT_FALLBACK_MS)
+        body = response._cache_body(_CLOSE_WAIT_FALLBACK_MS, one_attempt=True)
     except Error:
         body = b""
     content: dict[str, Any] = {"size": -1 if har_mode == "minimal" else len(body), "mimeType": mime_type}
@@ -5224,6 +5246,7 @@ class Response(_EventEmitter):
     remote_port: InitVar[Optional[int]] = None
     _request_id: Optional[str] = field(default=None, init=False, repr=False)
     _handle: Any = field(default=None, repr=False, compare=False)
+    _pause_id: Optional[int] = field(default=None, repr=False, compare=False)
     _from_disk_cache: bool = field(default=False, init=False, repr=False)
     _protocol: Optional[str] = field(default=None, init=False, repr=False)
     _remote_ip_address: Optional[str] = field(default=None, init=False, repr=False)
@@ -5297,7 +5320,7 @@ class Response(_EventEmitter):
                 self._body_cache = decoded_body
         self._body_cache_was_populated()
 
-    def _cache_body(self, timeout_ms: Optional[float] = None) -> bytes:
+    def _cache_body(self, timeout_ms: Optional[float] = None, *, one_attempt: bool = False) -> bytes:
         page = self._page
         if page is None:
             if self._body_cache is None:
@@ -5309,18 +5332,19 @@ class Response(_EventEmitter):
             if not self._request_id:
                 self._body_cache = b""
             else:
-                fulfilled_body = page._fulfilled_route_bodies.pop(str(self._request_id), None)
-                if fulfilled_body is not None:
-                    self._body_cache = fulfilled_body
+                page._transfer_fulfilled_route_body_locked(self)
         if self._body_cache is not None:
             self._body_cache_was_populated()
             return self._body_cache
+        options = _action_cancel_kwargs()
+        if one_attempt:
+            options["one_attempt"] = True
         payload = json.loads(
             _call(
                 page._core.response_body,
                 self._request_id,
                 page._default_timeout if timeout_ms is None else timeout_ms,
-                **_action_cancel_kwargs(),
+                **options,
             )
         )
         self._set_body_from_payload(payload)
@@ -6446,9 +6470,11 @@ def _api_response(sock: Any, method: str, *, tunnel: bool = False) -> collection
     with client.HTTPResponse(sock, method=method) as response:
         fp = response.fp
         # Preserve the distinct socket errors for a connection that never replied.
-        if not fp.peek(1) and not tunnel:
+        if not tunnel and not fp.peek(1):
             raise client.RemoteDisconnected()
         try:
+            if tunnel:
+                fp.peek(1)
             response.fp = _ResponseHead(fp)
             try:
                 response.begin()
@@ -6766,6 +6792,7 @@ def _response_from_payload(
         headers=headers,
         request_id=payload.get("request_id"),
         request=request,
+        _pause_id=payload.get("pause_id"),
         from_disk_cache=bool(payload.get("from_disk_cache")),
         from_service_worker=bool(payload.get("from_service_worker")),
         protocol=None if payload.get("protocol") is None else str(payload.get("protocol")),
@@ -7662,6 +7689,7 @@ class _NativeEventContextManager:
             release()
 
     def __enter__(self) -> "_NativeEventContextManager":
+        _check_event_owner(self._target, self._timeout)
         descriptor = _event_waiter_descriptor(self._kind)
         _validate_event_matcher(self._kind, self._matcher, method=descriptor.timeout_method)
         self._deadline, self._timeout_display = _event_deadline_for_target(
@@ -7918,6 +7946,7 @@ class _ListenerEventContextManager:
         self._deadline_expired = False
 
     def __enter__(self) -> "_ListenerEventContextManager":
+        _check_event_owner(self._page, self._timeout)
         descriptor = _event_waiter_descriptor(self._kind)
         _validate_event_matcher(self._kind, self._matcher, method=descriptor.timeout_method)
         self._deadline, self._timeout_display = _event_deadline_for_target(
@@ -8112,6 +8141,12 @@ def _event_context_manager(
     raise Error(f"unsupported event context manager strategy: {strategy}")
 
 
+def _context_pages(context: Any) -> list["Page"]:
+    # Publication adds a page to _pages before dropping it from the private table.
+    preparing = list(getattr(context, "_preparing_popups", {}).values())
+    return list(dict.fromkeys([*getattr(context, "_pages", ()), *preparing]))
+
+
 class _ContextConsoleEventContextManager:
     def __init__(self, context: "BrowserContext", predicate: Any, timeout: Optional[float]):
         self._context = context
@@ -8130,7 +8165,8 @@ class _ContextConsoleEventContextManager:
         self._lock = threading.Lock()
 
     def __enter__(self) -> "_ContextConsoleEventContextManager":
-        self._known_pages = set(self._context.pages)
+        _check_event_owner(self._context, self._timeout)
+        self._known_pages = set(_context_pages(self._context))
 
         def accept_message(message: ConsoleMessage) -> None:
             if self._ready.is_set():
@@ -8248,6 +8284,7 @@ class _LocalEventContextManager:
         self._handler: Optional[Callable[..., Any]] = None
         self._reject_popup_handler: Optional[Callable[..., Any]] = None
         self._reject_close_handler: Optional[Callable[..., Any]] = None
+        self._close_event = "disconnected" if isinstance(target, Browser) else "close"
         self._page_log_sequences: dict[Page, int] = {}
         self._predicate_results: dict[int, list[tuple[Any, Any, str]]] = {}
         self._deadline: Optional[float] = None
@@ -8319,6 +8356,14 @@ class _LocalEventContextManager:
                 self._ready.set()
 
     def __enter__(self) -> "_LocalEventContextManager":
+        try:
+            return self._register()
+        except BaseException as exc:
+            self.__exit__(type(exc), exc, exc.__traceback__)
+            raise
+
+    def _register(self) -> "_LocalEventContextManager":
+        _check_event_owner(self._target, self._timeout)
         if self._event in _NETWORK_EVENTS:
             self._deadline, self._timeout_display = _event_deadline_for_target(
                 self._target, self._timeout, method=f"{self._target.__class__.__name__}.wait_for_event",
@@ -8348,7 +8393,7 @@ class _LocalEventContextManager:
         pins: list[Any] = []
         try:
             if self._event in {"request", "response"}:
-                for page in list(getattr(self._target, "_pages", [])):
+                for page in _context_pages(self._target):
                     with page._network_history_lock_for():
                         self._page_log_sequences[page] = page._network_sequence
                         page.__dict__.setdefault("_network_registrations", {})[self] = pins
@@ -8363,13 +8408,15 @@ class _LocalEventContextManager:
                 break
             if self._predicate_accepts(candidate, source="fallback"):
                 self._settle(candidate)
-        if self._event != "close" and hasattr(self._target, "on"):
+        if self._event != self._close_event and hasattr(self._target, "on"):
             def reject_on_close(*_: Any) -> None:
                 reason = self._target._closed_reason if getattr(self._target, "_disconnecting_over_cdp", False) else None
                 self._settle(error=Error(reason or _TARGET_CLOSED_MESSAGE))
 
             self._reject_close_handler = reject_on_close
-            self._target.on("close", reject_on_close)
+            self._target.on(self._close_event, reject_on_close)
+        if not self._ready.is_set():
+            _check_event_owner(self._target, self._timeout)
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -8411,7 +8458,7 @@ class _LocalEventContextManager:
                 self._target.remove_listener(self._event, self._handler)
                 self._handler = None
             if self._reject_close_handler is not None:
-                self._target.remove_listener("close", self._reject_close_handler)
+                self._target.remove_listener(self._close_event, self._reject_close_handler)
                 self._reject_close_handler = None
             with self._predicate_lock:
                 self._predicate_results.clear()
@@ -8495,18 +8542,26 @@ class Route(_EventEmitter):
                 for key, value in headers.items()
             ])
         encoded_post_data = None if post_data is None else base64.b64encode(post_data).decode("ascii")
-        _call(
-            self._page._core.fetch_continue,
-            self._route_request_id,
-            url,
-            method,
-            headers_json,
-            encoded_post_data,
-            self._page._default_timeout,
-            None if headers_json is None else list(self._original_headers.items()),
-        )
+        # The next hop can pause before Chrome replies to continueRequest.
         if headers_json is not None:
             self._page._remember_redirect_headers(self._route_request_id, headers_json)
+        try:
+            _call(
+                self._page._core.fetch_continue,
+                self._route_request_id,
+                url,
+                method,
+                headers_json,
+                encoded_post_data,
+                self._page._default_timeout,
+                None if headers_json is None else list(self._original_headers.items()),
+            )
+        except BaseException:
+            if headers_json is not None:
+                with self._page._active_route_condition:
+                    if self._page._redirect_headers.get(self._route_request_id) is headers_json:
+                        self._page._redirect_headers.pop(self._route_request_id, None)
+            raise
         self._handled = True
         self._handler_action_taken = True
 
@@ -8707,20 +8762,28 @@ class Route(_EventEmitter):
             _set_header_entries(response_headers, "content-length", str(len(payload)))
         response_status = _normalize_integer_option(status or 200, method="Route.fulfill", name="status")
         response_phrase = _http_status_phrase(response_status)
-        # Internal handlers relay a server response and must preserve its CORS policy.
-        _call(
-            self._page._core.fetch_fulfill,
-            self._route_request_id,
-            response_status,
-            json_module_dumps(response_headers),
-            base64.b64encode(payload).decode("ascii"),
-            response_phrase,
-            self._page._default_timeout,
-            None if self._internal else self._original_url,
-            None if self._internal else _request_header_value(self._original_headers, "origin"),
-        )
-        if self._request._request_id:
-            self._page._remember_fulfilled_route_body(str(self._request._request_id), payload)
+        request_id = self._request._pause_id or str(self._request._request_id or "")
+        if request_id:
+            self._page._remember_fulfilled_route_body(request_id, payload)
+        try:
+            # Internal handlers relay a server response and must preserve its CORS policy.
+            _call(
+                self._page._core.fetch_fulfill,
+                self._route_request_id,
+                response_status,
+                json_module_dumps(response_headers),
+                base64.b64encode(payload).decode("ascii"),
+                response_phrase,
+                self._page._default_timeout,
+                None if self._internal else self._original_url,
+                None if self._internal else _request_header_value(self._original_headers, "origin"),
+            )
+        except BaseException:
+            if request_id:
+                with self._page._network_history_lock_for():
+                    if self._page._fulfilled_route_bodies.get(request_id) is payload:
+                        del self._page._fulfilled_route_bodies[request_id]
+            raise
         self._handled = True
         self._handler_action_taken = True
 
@@ -8872,8 +8935,6 @@ class Dialog(_EventEmitter):
         self._handle("accept", self.default_value if prompt_text is None and self.type == "prompt" else prompt_text)
 
     def dismiss(self) -> None:
-        if _owner_is_closed(self._page):
-            return
         try:
             self._handle("dismiss", None)
         except TargetClosedError:
@@ -11380,7 +11441,7 @@ class Tracing(_EventEmitter):
         self._action_pages.clear()
         self._group_stack.clear()
         self._response_log_sequences = {
-            page: page._network_log_cursor("response") for page in self._context.pages
+            page: page._network_log_cursor("response") for page in _context_pages(self._context)
         }
         self._call_counter = 0
         self._group_counter = 0
@@ -11406,7 +11467,7 @@ class Tracing(_EventEmitter):
             },
         )
         self._recording = True
-        for page in list(self._context.pages):
+        for page in _context_pages(self._context):
             self._attach_page(page)
             self._context._ensure_page_popup_bridge(page)
 
@@ -11492,8 +11553,8 @@ class Tracing(_EventEmitter):
         def response_handler(_: Response) -> None:
             return None
 
-        self._network_handlers[page] = response_handler
-        page.on("response", response_handler)
+        if self._network_handlers.setdefault(page, response_handler) is response_handler:
+            page.on("response", response_handler)
 
     def _detach_pages(self) -> None:
         for page, handler in list(self._network_handlers.items()):
@@ -11723,7 +11784,7 @@ class Tracing(_EventEmitter):
         network_events = []
         seen: set[tuple[Optional[str], str, Optional[int]]] = set()
         monotonic_time = self._start_monotonic_ms
-        for page in list(self._context.pages):
+        for page in _context_pages(self._context):
             sequence = self._response_log_sequences.get(page, 0)
             for response in page._network_log_values_since("response", sequence):
                 if url_parse.urlparse(response.url).path == "/favicon.ico":
@@ -11762,6 +11823,8 @@ class Tracing(_EventEmitter):
 
 
 class BrowserContext:
+    _disconnecting_over_cdp = False
+
     def __repr__(self) -> str:
         return f"<BrowserContext browser={self._browser}>"
 
@@ -12083,6 +12146,8 @@ class BrowserContext:
                 if method == "BrowserContext._adopt_popup" and (page.is_closed() or _owner_is_closed(page._core)):
                     raise TargetClosedError(_TARGET_CLOSED_MESSAGE)
                 self._pages.append(page)
+                if method == "BrowserContext._adopt_popup":
+                    self._preparing_popups.pop(page._target_id, None)
         finally:
             if browser_condition is not None:
                 browser_condition.release()
@@ -12181,8 +12246,6 @@ class BrowserContext:
                 self._enable_har_recording_for_page(page)
             if self._record_video_dir:
                 page._start_video_recording(self._record_video_dir, size=self._record_video_size)
-            if self._tracing._started:
-                self._tracing._attach_page(page)
             self._register_page(page, method=method)
             registered = True
             if self._clock._installed:
@@ -12285,12 +12348,11 @@ class BrowserContext:
                 page._opener = opener
                 self._prepare_popup(page)
             if report:
+                self._tracing._attach_page(page)
                 self._register_page(page, method="BrowserContext._adopt_popup")
-                self._preparing_popups.pop(target_id, None)
         except BaseException as exc:
-            self._preparing_popups.pop(target_id, None)
             if page is not None:
-                page._stop_event_pump()
+                page._closed = True
             if isinstance(exc, TargetClosedError):
                 exc = _PopupClosedDuringSetup(str(exc))
             reservation.set_exception(exc)
@@ -12303,13 +12365,34 @@ class BrowserContext:
                 del self._popup_adoptions[target_id]
                 if not reservation.done():
                     reservation.set_result(page)
+            if page is not None and (page._closed or self._closed):
+                self._abandon_popup(page)
         return page
+
+    def _abandon_popup(self, page: "Page") -> None:
+        with self._rustwright_sync_close_condition:
+            if self._preparing_popups.get(page._target_id) is not page:
+                return
+            page._closed = True
+            # Setup may still be starting a server or video. Its finally block will clean up.
+            if page._target_id in self._popup_adoptions:
+                return
+            del self._preparing_popups[page._target_id]
+        self._web_error_bridge_handlers.pop(page, None)
+        self._page_load_bridge_handlers.pop(page, None)
+        self._page_close_bridge_handlers.pop(page, None)
+        self._tracing._network_handlers.pop(page, None)
+        self._tracing._response_log_sequences.pop(page, None)
+        page._disconnecting_over_cdp = True
+        page._stop_local_resources([])
+        page._finish_sync_close_success()
 
     def _prepare_popup(self, page: "Page") -> None:
         page.set_default_timeout(self._default_timeout)
         if self._default_navigation_timeout is not None:
             page.set_default_navigation_timeout(self._default_navigation_timeout)
         page._installing_popup_listeners = True
+        self._tracing._attach_page(page)
         for event in ("request", "response", "requestfinished", "requestfailed", "console"):
             for handler in self._event_handlers.get(event, []):
                 page.on(event, handler)
@@ -12321,8 +12404,6 @@ class BrowserContext:
             self._ensure_page_close_bridge(page)
         if self._record_har_path:
             self._enable_har_recording_for_page(page)
-        if self._tracing._started:
-            self._tracing._attach_page(page)
         page._installing_popup_listeners = False
         page._start_page_event_pump()
         if page._event_handlers.get("console"):
@@ -12427,7 +12508,8 @@ class BrowserContext:
 
     def _release_memory_buffers(self) -> None:
         self._pages.clear()
-        self._preparing_popups.clear()
+        for page in list(self._preparing_popups.values()):
+            self._abandon_popup(page)
         self._background_pages.clear()
         self._service_workers.clear()
         self._emitted_service_worker_ids.clear()
@@ -12601,11 +12683,11 @@ class BrowserContext:
         normalized_reason = None
         if reason is not None:
             normalized_reason = _normalize_string_option(reason, method="BrowserContext.close", name="reason")
-        self._closed_reason = normalized_reason
         if self._owns_browser and self._browser is not None and self._browser._connected_over_cdp:
             with self._rustwright_sync_close_condition:
                 if self._rustwright_sync_close_page_creation_threads.get(threading.get_ident(), 0):
                     return
+            normalized_reason = _abort_owned_requests(self, normalized_reason)
             self._export_cdp_hars()
             self._browser.close(reason=normalized_reason)
             return
@@ -12680,12 +12762,12 @@ class BrowserContext:
 
     def set_default_timeout(self, timeout: _Milliseconds) -> None:
         self._default_timeout = _to_milliseconds(timeout)
-        for page in self._pages:
+        for page in _context_pages(self):
             page.set_default_timeout(timeout)
 
     def set_default_navigation_timeout(self, timeout: _Milliseconds) -> None:
         self._default_navigation_timeout = _to_milliseconds(timeout)
-        for page in self._pages:
+        for page in _context_pages(self):
             page.set_default_navigation_timeout(timeout)
 
     def add_init_script(self, script: Optional[str] = None, *, path: Optional[str] = None) -> None:
@@ -13239,22 +13321,25 @@ class BrowserContext:
     def on(self, event: str, f: Callable[..., Any]) -> None:
         self.remove_listener(event, f)
         self._event_handlers.setdefault(event, []).append(f)
+        if self._closed or self._disconnecting_over_cdp:
+            return
+        pages = _context_pages(self)
         if event in {*_NETWORK_EVENTS, "console"}:
-            for page in [*self._pages, *self._preparing_popups.values()]:
+            for page in pages:
                 page.on(event, f)
         if event == "pageload":
-            for page in [*self._pages, *self._preparing_popups.values()]:
+            for page in pages:
                 self._ensure_page_load_bridge(page)
         if event == "pageclose":
-            for page in [*self._pages, *self._preparing_popups.values()]:
+            for page in pages:
                 self._ensure_page_close_bridge(page)
         if event in {"page", "dialog", "console", "weberror", *_NETWORK_EVENTS}:
-            for page in [*self._pages, *self._preparing_popups.values()]:
+            for page in pages:
                 self._ensure_page_popup_bridge(page)
         if event == "dialog":
             self._cookie_context().set_dialog_interest(len(self._event_handlers["dialog"]))
         if event == "weberror":
-            for page in [*self._pages, *self._preparing_popups.values()]:
+            for page in pages:
                 self._ensure_page_web_error_bridge(page)
         if event == "backgroundpage":
             self._ensure_background_page_thread()
@@ -13267,10 +13352,12 @@ class BrowserContext:
     def remove_listener(self, event: str, f: Callable[..., Any]) -> None:
         before = len(self._event_handlers.get(event, ()))
         removed = _remove_listener_from_handlers(self, event, f, self._event_handlers)
+        if self._closed or self._disconnecting_over_cdp:
+            return
         if event == "dialog" and before != len(self._event_handlers[event]):
             self._cookie_context().set_dialog_interest(len(self._event_handlers[event]))
         if event in {*_NETWORK_EVENTS, "console"}:
-            for page in [*self._pages, *self._preparing_popups.values()]:
+            for page in _context_pages(self):
                 page.remove_listener(event, removed)
                 if removed is not f:
                     page.remove_listener(event, f)
@@ -14476,7 +14563,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._network_sequence = 0
         self._response_log: list[Response] = []
         self._navigation_responses: list[Any] = []
-        self._fulfilled_route_bodies: dict[str, bytes] = {}
+        self._fulfilled_route_bodies: dict[int | str, bytes] = {}
         self._console_dispatch_condition = threading.Condition()
         self._console_dispatch_generation = 0
         self._routes: list[_RouteRegistration] = []
@@ -14590,6 +14677,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._event_stream = self._core.combined_event_stream()
         self._event_pump_terminal_consumed = False
         self._event_pump_thread: Optional[threading.Thread] = None
+        if context is not None and context._tracing._recording:
+            context._tracing._attach_page(self)
         if _start_event_pump:
             self._start_page_event_pump()
 
@@ -15139,7 +15228,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         ]
         self._response_log = [item for item in self._response_log if item is not response]
         if response._request_id is not None:
-            self._fulfilled_route_bodies.pop(str(response._request_id), None)
+            self._fulfilled_route_bodies.pop(response._pause_id or str(response._request_id), None)
 
     def _page_owned_bodies_locked(self) -> dict[int, bytes]:
         page_owned: dict[int, bytes] = {}
@@ -15199,23 +15288,9 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             break
 
     def _transfer_fulfilled_route_body_locked(self, response: Response) -> None:
-        request_id = None if response._request_id is None else str(response._request_id)
-        if request_id is None:
-            return
-        body = self._fulfilled_route_bodies.pop(request_id, None)
-        if body is None:
-            return
-        matching_response = response
-        for candidate in [*self._live_navigations(), *self._response_log]:
-            if (
-                candidate is not response
-                and candidate._request_id is not None
-                and str(candidate._request_id) == request_id
-            ):
-                matching_response = candidate
-                break
-        if matching_response._body_cache is None:
-            matching_response._body_cache = body
+        body = self._fulfilled_route_bodies.pop(response._pause_id or str(response._request_id), None)
+        if body is not None and response._body_cache is None:
+            response._body_cache = body
 
     def _retain_response_body(self, response: Response) -> None:
         # Only explicit recorders need a response after its listener returns.
@@ -16190,6 +16265,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         *,
         timeout: Optional[_Milliseconds] = None,
     ) -> Any:
+        _check_event_owner(self, timeout)
         if event == "request":
             return self._wait_for_network_event("request", predicate, timeout=timeout)
         if event == "response":
@@ -16397,12 +16473,22 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._ensure_auth_listener()
 
     def _ensure_auth_listener(self) -> None:
-        self._fetch_auth_enabled = True
-        self._enable_fetch_for_current_handlers()
         existing = self._auth_thread
-        if existing is not None and existing.is_alive():
+        listening = existing is not None and existing.is_alive()
+        if not listening:
+            # Fetch.enable can pause a request before its reply.
+            self._auth_waiter = self._core.auth_event_waiter()
+        was_enabled = self._fetch_auth_enabled
+        self._fetch_auth_enabled = True
+        try:
+            self._enable_fetch_for_current_handlers()
+        except BaseException:
+            self._fetch_auth_enabled = was_enabled
+            if not listening:
+                self._auth_waiter = None
+            raise
+        if listening:
             return
-        self._auth_waiter = self._core.auth_event_waiter()
         thread = threading.Thread(target=self._auth_loop, daemon=True, name="rustwright-auth-listener")
         self._auth_thread = thread
         thread.start()
@@ -18442,10 +18528,31 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 return parameter.default is inspect.Parameter.empty
         return False
 
+    def _consume_locator_handler(self, entry: dict[str, Any]) -> bool:
+        # Visibility can yield to removal and registration of an identical handler.
+        if entry.get("pending") is not None:
+            return False
+        for index, current in enumerate(self._locator_handlers):
+            if current is entry and entry["remaining"] != 0:
+                if entry["remaining"] is not None:
+                    entry["remaining"] -= 1
+                    if entry["remaining"] == 0:
+                        del self._locator_handlers[index]
+                return True
+        return False
+
+    def _finish_locator_handlers(self, owner: Any) -> None:
+        # A cancelled worker may unwind after another action has started.
+        if self._running_locator_handler is owner:
+            self._running_locator_handler = False
+            self._sync_locator_handler_interest()
+
     def _run_locator_handlers(self, deadline: float, *, cancellation=None) -> None:
         if self._running_locator_handler or not self._locator_handlers:
             return
-        self._running_locator_handler = True
+        if cancellation is None:
+            cancellation = _ACTION_CANCELLATION.get()
+        self._running_locator_handler = owner = cancellation or True
         try:
             self._sync_locator_handler_interest()
             for entry in list(self._locator_handlers):
@@ -18461,15 +18568,11 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 if time.monotonic() >= deadline or (cancellation is not None and cancellation.is_cancelled()):
                     return
                 handler = entry["handler"]
-                accepts_locator = self._handler_accepts_locator(handler)
-                # A removal can race the visibility check, even for a re-added locator.
-                if not any(current is entry for current in self._locator_handlers):
+                if not self._consume_locator_handler(entry):
                     continue
-                if entry["remaining"] is not None:
-                    entry["remaining"] -= 1
-                    if entry["remaining"] == 0:
-                        self._locator_handlers.remove(entry)
-                if accepts_locator:
+                if "_aria_handler" in getattr(handler, "__dict__", {}):
+                    handler(entry, deadline, cancellation)
+                elif self._handler_accepts_locator(handler):
                     handler(locator)
                 else:
                     handler()
@@ -18479,12 +18582,11 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     wait_ms = max((deadline - time.monotonic()) * 1000, 1.0)
                     locator._wait_for(state="hidden", timeout=wait_ms, lookup=_Lookup(strict=_selector_strict(self)))
         finally:
-            self._running_locator_handler = False
-            self._sync_locator_handler_interest()
+            self._finish_locator_handlers(owner)
 
-    def _run_locator_handlers_for_remaining(self, remaining_ms: float) -> None:
-        deadline = time.monotonic() + max(float(remaining_ms), 1.0) / 1000
-        self._run_locator_handlers(deadline)
+    def _run_locator_handlers_for_remaining(self, remaining_ms: float, *, cancellation=None) -> None:
+        deadline = time.monotonic() + max(float(remaining_ms), 0.0) / 1000
+        self._run_locator_handlers(deadline, cancellation=cancellation)
 
     def pick_locator(self) -> "Locator":
         if self._closed:
@@ -18665,11 +18767,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._rustwright_sync_close_owner = None
             self._rustwright_sync_close_condition.notify_all()
     def _note_event_batch_consumed(self, terminal: bool) -> None:
-        if terminal and self._context is not None:
-            preparing = getattr(self._context, "_preparing_popups", {})
-            if preparing.get(self._target_id) is self:
-                preparing.pop(self._target_id)
-                self._stop_event_pump()
+        if terminal and isinstance(self._context, BrowserContext):
+            self._context._abandon_popup(self)
         with self._event_dispatch_condition:
             # Native cursors track reads; several drained batches can share one.
             # Only consumption of the terminal envelope completes this barrier.
@@ -18710,6 +18809,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if not self._begin_sync_close():
             return
         try:
+            if self._owns_context:
+                normalized_reason = _abort_owned_requests(self, normalized_reason)
             self._close_impl(
                 normalized_reason=normalized_reason,
                 run_before_unload=bool(run_before_unload or False),
@@ -18727,6 +18828,12 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._closing = True
         self._rustwright_sync_close_native_disposed = True
         self._rustwright_sync_close_default_context_cleaned = True
+        self._stop_local_resources(errors)
+        _cdp_cleanup(errors, self._run_close_cleanup)
+        self._closed = True
+        self._finish_sync_close_success()
+
+    def _stop_local_resources(self, errors: list[BaseException]) -> None:
         if self._video is not None:
             _cdp_cleanup(errors, self._video._finalize)
         _cdp_cleanup(errors, self._screencast.stop)
@@ -18738,9 +18845,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         _cdp_cleanup(errors, self._detach_worker_console_propagation, force=True)
         _cdp_cleanup(errors, self._stop_worker_thread)
         _cdp_cleanup(errors, self._reap_worker_event_threads)
-        _cdp_cleanup(errors, self._run_close_cleanup)
-        self._closed = True
-        self._finish_sync_close_success()
 
     def _purge_owned_default_context(self) -> None:
         if self._rustwright_sync_close_default_context_cleaned:
@@ -19218,13 +19322,15 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._event_dispatch_condition.notify_all()
 
     def _update_dialog_interest(self) -> None:
+        if self._closed or self._disconnecting_over_cdp:
+            return
         setter = getattr(self._core, "set_dialog_interest", None)
         if setter is not None:
             setter(len(self._event_handlers.get("dialog", ())))
 
     def _update_network_interest(self) -> None:
         setter = getattr(getattr(self, "_core", None), "set_network_interest", None)
-        if setter is not None:
+        if setter is not None and not (self._closed or self._disconnecting_over_cdp):
             setter(any(self._event_handlers.get(kind) for kind in _NETWORK_EVENTS))
 
     def _snapshot_event_handlers(
@@ -19294,7 +19400,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._on(event, f)
 
     def _on(self, event: str, f: Callable[..., Any], *, original: Any = None) -> None:
-        local = getattr(self, "_installing_popup_listeners", False)
+        local = self._closed or self._disconnecting_over_cdp or self._installing_popup_listeners
         if not local and event == "console":
             self._ensure_console_thread()
         elif not local and event == "pageerror":
@@ -19351,6 +19457,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 self._event_handler_cursors.pop((event, id(f)), None)
                 if removed is not f:
                     self._event_handler_cursors.pop((event, id(removed)), None)
+            if self._closed or self._disconnecting_over_cdp:
+                return
             if event == "console" and not self._event_handlers.get("console"):
                 detach_worker_forwards = True
                 try:
@@ -19595,27 +19703,12 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 existing._failure_text = request._failure_text
             return existing
 
-    def _remember_fulfilled_route_body(self, request_id: str, body: bytes) -> None:
-        request_id = str(request_id)
-        stored_body = bytes(body)
+    def _remember_fulfilled_route_body(self, request_id: int | str, body: bytes) -> None:
         with self._network_history_lock_for():
-            if not hasattr(self, "_fulfilled_route_bodies"):
-                self._fulfilled_route_bodies = {}
-            matching_response = next(
-                (
-                    response
-                    for response in [*self._live_navigations(), *self._response_log]
-                    if response._request_id is not None
-                    and str(response._request_id) == request_id
-                ),
-                None,
-            )
-            if matching_response is None:
-                self._fulfilled_route_bodies[request_id] = stored_body
-                while len(self._fulfilled_route_bodies) > 200:
-                    self._fulfilled_route_bodies.pop(next(iter(self._fulfilled_route_bodies)))
-            elif matching_response._body_cache is None:
-                matching_response._body_cache = stored_body
+            # Earlier redirect hops can share the network id. Only the next response owns this body.
+            self._fulfilled_route_bodies[request_id] = body
+            while len(self._fulfilled_route_bodies) > 200:
+                self._fulfilled_route_bodies.pop(next(iter(self._fulfilled_route_bodies)))
             self._prune_navigation_responses_locked()
 
     def _ensure_console_thread(self) -> None:
@@ -19935,6 +20028,7 @@ class _PointerCall:
         if handle:
             self.extra["handle"] = _json(owner._handle._payload)
         self.handler_error: Optional[BaseException] = None
+        self.cancellation = _ACTION_CANCELLATION.get()
         if not options.get("force"):
             self.extra["on_poll"] = self.checkpoint
         self.options = options
@@ -19947,7 +20041,7 @@ class _PointerCall:
 
     def checkpoint(self, remaining_ms: float) -> None:
         try:
-            self.page._run_locator_handlers_for_remaining(remaining_ms)
+            self.page._run_locator_handlers_for_remaining(remaining_ms, cancellation=self.cancellation)
         except BaseException as exc:
             # Preserve the Python exception across the native callback boundary.
             self.handler_error = exc
@@ -20874,7 +20968,7 @@ class Locator(_LocatorGetters, _EventEmitter):
             bool(force),
             action,
             timeout_ms,
-            self._page._run_locator_handlers_for_remaining,
+            functools.partial(self._page._run_locator_handlers_for_remaining, cancellation=_ACTION_CANCELLATION.get()),
             **_action_cancel_kwargs(),
             **self._frame_args(),
         )
