@@ -159,6 +159,9 @@ fn filter(base: &str, args: &Value) -> String {
 }
 
 pub fn frame_child(owner: &str, child: &str) -> String {
+    if owner == "internal:control=any-frame" {
+        return format!("{owner} >> {child}");
+    }
     format!("{owner} >> internal:control=enter-frame >> {child}")
 }
 

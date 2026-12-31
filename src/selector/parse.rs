@@ -371,6 +371,15 @@ fn parse_inner(
         if outer.is_some() && name == "internal:control" && body == "any-frame" {
             return Err(composite("frameLocator() is"));
         }
+        // A frame-qualified reference already selects one frame globally.
+        if i == 0
+            && name == "internal:control"
+            && body == "any-frame"
+            && parts.get(1).is_some_and(|(kind, _)| *kind == "aria-ref")
+        {
+            owner_start = 1;
+            continue;
+        }
         if name == "internal:control" && body == "enter-frame" {
             if outer.is_some() && result.parts.is_empty() {
                 return Err(composite("Frame locators are"));
@@ -646,7 +655,7 @@ fn query(
                 "Internal error, unknown internal:control selector {body}"
             )))
         }
-        "aria-ref" => json!({"kind":"return-empty"}),
+        "aria-ref" => json!({"kind":"aria-ref","ref":body}),
         "aria-template" => return Err(Syntax("aria-template selectors are not supported".into())),
         "internal:describe" => json!({"kind":"describe"}),
         _ if engines.contains_key(name) => {

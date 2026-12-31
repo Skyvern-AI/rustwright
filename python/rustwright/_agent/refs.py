@@ -136,16 +136,22 @@ class RefRegistry:
         max_refs: int = 1000,
         mask_password_values: bool = True,
     ) -> Dict[str, Any]:
+        """Mask password field values and text in the same document that repeats them.
+
+        A value split across semantic elements or repeated in another document
+        is outside this replacement.
+        """
         depth = _validated_integer("depth", depth, 0)
         max_chars = _validated_integer("max_chars", max_chars, 1)
         max_refs = _validated_integer("max_refs", max_refs, 1)
         if not isinstance(mask_password_values, bool):
             raise AgentError("invalid_argument", "mask_password_values must be a boolean")
 
-        self._epoch += 1
+        # The allocator persists its high-water mark before dispatch, even after a crash.
+        first_ref = self.allocator.take(max_refs)
+        self._epoch = max(self._epoch + 1, first_ref)
         epoch = self._epoch
         generation = "%s:g%d" % (self.session_nonce, epoch)
-        first_ref = self.allocator.take(max_refs)
         start_at = first_ref - 1
 
         # Reserve the whole bounded range before evaluation. If evaluation fails
@@ -223,7 +229,8 @@ class RefRegistry:
             "refs": clean_refs,
             "truncated": truncated,
             "epoch": epoch,
-            "url": url,
+            "url": capture["url"],
+            "title": capture["title"],
             "generation": generation,
         }
 
@@ -277,7 +284,9 @@ def resolve(page: Any, registry: RefRegistry, ref: str) -> Locator:
     # fingerprint comparison only catches ordinary replacement and drift.
     current = None
     try:
-        value = locator._eval(build_fingerprint_expression(registry.state.mask_password_values))
+        value = locator._eval(build_fingerprint_expression(
+            registry.state.mask_password_values, marker=f"{registry.state.generation}:{normalized}",
+        ))
         if isinstance(value, dict) and isinstance(value.get("role"), str) and isinstance(value.get("name"), str):
             current = {"role": value["role"], "name": value["name"]}
     except Exception:

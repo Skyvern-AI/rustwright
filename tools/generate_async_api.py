@@ -130,6 +130,8 @@ HAND_ASYNC_HELPERS = (
     "_await_native_method",
     "_await_native_action",
     "_pointer_action",
+    "_async_snapshot",
+    "_async_snapshot.checkpoint",
     "_await_cleanup_completion",
     "_single_flight_close",
     "_single_flight_close.owned_cleanup",
@@ -457,8 +459,9 @@ def _delegating_call(
         "all_headers", "header_value", "header_values", "headers_array", "response", "sizes",
     }:
         runner = "_generated_network_call"
+    elif method.name in {"aria_snapshot", "aria_snapshot_json"}:
+        runner = "_generated_snapshot"
     elif method.name in {
-        "aria_snapshot", "aria_snapshot_json",
         "evaluate", "evaluate_handle", "evaluate_all", "eval_on_selector", "eval_on_selector_all",
         "get_property", "get_properties", "json_value", "dispatch_event",
     }:
@@ -731,6 +734,12 @@ async def _generated_network_call(func: Any, /, *args: Any) -> Any:
     if method == "header_values":
         return [h["value"] for h in payload["headers_array"] if h["name"].lower() == args[0].lower()]
     return payload[method]
+
+
+async def _generated_snapshot(func: Any, **kwargs: Any) -> Any:
+    from .async_api import _async_snapshot
+
+    return await _async_snapshot(func, **kwargs)
 
 
 async def _generated_run_cancellable_call(func: Any, /, *args: Any, **kwargs: Any) -> Any:

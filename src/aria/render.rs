@@ -153,7 +153,7 @@ impl Node {
             limits: out.limits,
         };
         key.add(&self.role)?;
-        if !self.name.is_empty() && (agent || self.name.encode_utf16().take(901).count() <= 900) {
+        if !self.name.is_empty() && (agent || super::tree::units(&self.name) <= 900) {
             key.add(" ")?;
             key.string(&self.name, true)?;
         }
@@ -172,6 +172,9 @@ impl Node {
         }
         if let Some(id) = &self.reference {
             key.add(&format!(" [ref={id}]"))?;
+            if self.cursor {
+                key.add(" [cursor=pointer]")?;
+            }
         }
         if let Some([x, y, w, h]) = self.bounds {
             key.add(&format!(" [box={x},{y},{w},{h}]"))?;
@@ -221,6 +224,9 @@ impl Node {
         }
         if let Some(id) = &self.reference {
             out.field("ref", id)?;
+            if self.cursor {
+                out.field("cursor", "pointer")?;
+            }
         }
         if let Some([x, y, w, h]) = self.bounds {
             out.add(&format!(
@@ -239,7 +245,7 @@ impl Node {
 
 impl Tree {
     #[cfg(test)]
-    fn render(&self, json: bool, limit: Option<usize>) -> String {
+    pub(super) fn render(&self, json: bool, limit: Option<usize>) -> String {
         self.write_tree(json, limit, Limits::default(), |_, _| {})
             .unwrap()
     }
@@ -258,7 +264,7 @@ impl Tree {
         if json {
             out.add("[")?;
         }
-        let mut stack = vec![self.0[0].children.iter().enumerate()];
+        let mut stack = vec![self.nodes[0].children.iter().enumerate()];
         while let Some(level) = stack.last_mut() {
             let Some((i, child)) = level.next() else {
                 stack.pop();
@@ -275,7 +281,7 @@ impl Tree {
             }
             let id = match child {
                 Child::Node(id) => *id,
-                Child::Text(text, _) => {
+                Child::Text(text) => {
                     if !json {
                         out.add("text: ")?;
                     } else if depth == 0 {
@@ -289,14 +295,14 @@ impl Tree {
                 }
             };
             record(id, out.text.len());
-            let node = &self.0[id];
+            let node = &self.nodes[id];
             let descend = !node.children.is_empty()
                 && node.text().is_none()
                 && (depth == 0 || Some(depth) != limit);
             if json {
                 node.json(&mut out, descend)?;
             } else {
-                node.yaml(&mut out, depth, descend, self.1)?;
+                node.yaml(&mut out, depth, descend, self.agent)?;
             }
             if descend {
                 stack.try_reserve(1).map_err(|_| too_large())?;
@@ -417,6 +423,11 @@ mod tests {
             tree.render(false, None),
             "- 'button \"It''s: ready\" [pressed=mixed]'"
         );
+        for len in [900, 901] {
+            let name = "\u{e000}e000".repeat(len);
+            let tree = Tree::read(&json!([["button", name], 0]).to_string()).unwrap();
+            assert_eq!(tree.render(false, None).contains('\u{e000}'), len == 900);
+        }
         for len in [450, 451] {
             let name = "😀".repeat(len);
             let tree = Tree::read(&json!([["link", name], 0]).to_string()).unwrap();

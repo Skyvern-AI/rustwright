@@ -1,11 +1,18 @@
+mod distill;
+mod frames;
 #[cfg(any(feature = "python", test))]
 mod matches;
+#[cfg(any(feature = "python", test))]
+pub(crate) use frames::contains_ref;
+pub(crate) use frames::{bind, call_params, has_ref, resolve_from, Sequences};
 mod reader;
 mod render;
 pub(crate) mod rules;
 #[cfg(any(feature = "python", test))]
 mod template;
 mod tree;
+#[cfg(any(feature = "python", test))]
+pub(crate) use reader::PROBE;
 #[cfg(any(feature = "python", test))]
 pub(crate) use template::Template;
 
@@ -56,6 +63,60 @@ impl Limits<'_> {
     }
 }
 
+pub(super) enum Poll {
+    Sync(ActionPollHook),
+    #[cfg(feature = "python")]
+    Async(pyo3::Py<pyo3::types::PyAny>),
+}
+
+#[cfg(feature = "python")]
+#[pyo3::pyclass]
+struct Resume(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<RwResult<()>>>>);
+
+#[cfg(feature = "python")]
+#[pyo3::pymethods]
+impl Resume {
+    #[pyo3(signature = (error=None))]
+    fn __call__(&self, error: Option<String>) {
+        if let Some(tx) = self.0.lock().unwrap().take() {
+            let _ = tx.send(match error {
+                Some(s) => Err(RwError::Message(s)),
+                None => Ok(()),
+            });
+        }
+    }
+}
+
+impl Poll {
+    async fn run(&self, deadline: OperationDeadline, cancel: Option<&CancelToken>) -> RwResult<()> {
+        ensure_not_cancelled(cancel)?;
+        match self {
+            Self::Sync(callback) => {
+                let callback = Arc::clone(callback);
+                let token = cancel.cloned();
+                tokio::task::spawn_blocking(move || {
+                    ensure_not_cancelled(token.as_ref())?;
+                    callback(deadline.remaining()?)
+                })
+                .await
+                .map_err(|e| RwError::Message(e.to_string()))?
+            }
+            #[cfg(feature = "python")]
+            Self::Async(callback) => {
+                use pyo3::prelude::*;
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let ms = deadline.remaining()?.as_secs_f64() * 1000.0;
+                Python::attach(|py| {
+                    let resume = Py::new(py, Resume(std::sync::Mutex::new(Some(tx))))?;
+                    callback.call1(py, (ms, resume)).map(|_| ())
+                })
+                .map_err(|e| RwError::Message(e.to_string()))?;
+                rx.await.map_err(|_| RwError::Cancelled)?
+            }
+        }
+    }
+}
+
 impl RustwrightPage {
     /// Capture the document, or one strict locator in the specified frame path.
     /// JSON is returned as a string so bindings can decode it without a depth-limited Rust DOM.
@@ -77,7 +138,7 @@ impl RustwrightPage {
         frame: &[String],
         options: AriaSnapshotOptions,
         json: bool,
-        hook: Option<ActionPollHook>,
+        hook: Option<Poll>,
         cancel: Option<&CancelToken>,
     ) -> RwResult<String> {
         let strict = selector.is_some();
@@ -119,7 +180,7 @@ impl RustwrightPage {
                 }
             },
         );
-        let wire = match deadline {
+        let (wire, frame_id) = match deadline {
             Some(d) => tokio::time::timeout_at(d.at, wait)
                 .await
                 .map_err(|_| crate::locator_wait_timeout(timeout))?,
@@ -127,7 +188,18 @@ impl RustwrightPage {
         }
         .map_err(|e| named_strict_error(e, source))?;
         let limit = options.depth.and_then(|n| usize::try_from(n).ok());
-        tree::Tree::decode(&wire, false, limits)?.write_tree(json, limit, limits, |_, _| {})
+        let mut tree = tree::Tree::decode(&wire, false, limits)?;
+        drop(wire);
+        if options.ai {
+            tree.distill(options.depth, limits)?;
+            tree.stitch(page, frame_id, options, limits).await?;
+        }
+        tree.write_tree(
+            json,
+            if options.ai { None } else { limit },
+            limits,
+            |_, _| {},
+        )
     }
 }
 
@@ -137,27 +209,45 @@ async fn read(
     selector: Option<&str>,
     options: AriaSnapshotOptions,
     deadline: OperationDeadline,
-    hook: &Option<ActionPollHook>,
+    hook: &Option<Poll>,
     cancel: Option<&CancelToken>,
-) -> RwResult<String> {
+) -> RwResult<(String, String)> {
     if let Some(callback) = page
         .locator_handler_hook(hook)
         .filter(|_| selector.is_some() && !options.ai)
     {
-        let callback = Arc::clone(callback);
-        let token = cancel.cloned();
-        tokio::task::spawn_blocking(move || {
-            ensure_not_cancelled(token.as_ref())?;
-            callback(deadline.remaining()?)
-        })
-        .await
-        .map_err(|e| RwError::Message(e.to_string()))??;
+        callback.run(deadline, cancel).await?;
         ensure_not_cancelled(cancel)?;
     }
     let resolution = resolve_locator_action_session(Arc::clone(page), locator, deadline).await?;
+    let wire = observe(page, &resolution, selector, options, deadline).await?;
+    Ok((wire, resolution.frame_id.ok_or(RwError::FrameDetached)?))
+}
+
+async fn observe(
+    page: &Arc<PageInner>,
+    resolution: &crate::LocatorSessionResolution,
+    selector: Option<&str>,
+    options: AriaSnapshotOptions,
+    deadline: OperationDeadline,
+) -> RwResult<String> {
+    let frame = resolution
+        .frame_id
+        .as_deref()
+        .ok_or(RwError::FrameDetached)?;
+    let seq = if options.ai {
+        page.frame_state.lock().unwrap().aria_sequences.get(frame)
+    } else {
+        0
+    };
+    let guard = if selector.is_some() {
+        "if(matches.length!==1)return matches.length;"
+    } else {
+        "if(!el)return 0;"
+    };
     let body = format!(
-        "if (!el || ({} && matches.length > 1)) return matches.length;\nreturn ariaSnapshot(el, {}, {});",
-        selector.is_some(), options.ai, options.boxes
+        "{guard}\nreturn ariaSnapshot(el,{},{},null,null,{seq});",
+        options.ai, options.boxes
     );
     let spec = &resolution.locator_json;
     let template = locator_template(spec, &body);
@@ -166,7 +256,7 @@ async fn read(
     let wire = evaluate_locator_resolution(
         EvaluationKind::EngineRead,
         page,
-        &resolution,
+        resolution,
         EvaluationExpression::Snapshot(script, runtime),
         deadline,
         Duration::ZERO,
@@ -204,7 +294,7 @@ pub(super) fn _render_agent_snapshot(
     let mut entries = Vec::new();
     let mut text = tree
         .write_tree(false, None, limits, |id, offset| {
-            let node = &tree.0[id];
+            let node = &tree.nodes[id];
             if let Some(key) = &node.reference {
                 let number = key[1..].parse::<u64>().unwrap_or(0);
                 entries.push((offset, number, node));

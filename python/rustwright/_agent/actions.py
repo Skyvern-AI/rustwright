@@ -74,13 +74,6 @@ def _dispatch(session: BrowserSession, operation: Callable[[], Any]) -> Any:
         raise AgentError("action_failed", "The browser action failed") from None
 
 
-def _title(page: Any) -> str:
-    try:
-        return str(page.title())
-    except Exception:
-        return ""
-
-
 def _fresh_snapshot(session: BrowserSession, message: str) -> Dict[str, Any]:
     page = session.active_page()
     registry = session.active_registry()
@@ -101,7 +94,7 @@ def _fresh_snapshot(session: BrowserSession, message: str) -> Dict[str, Any]:
     return {
         "message": message,
         "url": snap["url"],
-        "title": _title(page),
+        "title": snap["title"],
         "tab_id": session.active_tab_id,
         "epoch": snap["epoch"],
         "snapshot": snap["text"],
@@ -192,7 +185,7 @@ def snapshot(
     return {
         "message": "snapshot",
         "url": snap["url"],
-        "title": _title(page),
+        "title": snap["title"],
         "tab_id": session.active_tab_id,
         "epoch": snap["epoch"],
         "snapshot": snap["text"],

@@ -3890,7 +3890,7 @@ def _normalize_integer_option(value: Any, *, method: str, name: str) -> int:
     return int(value)
 
 
-def _capture_aria(page, locator, method, boxes, depth, mode, timeout, as_json):
+def _capture_aria(page, locator, method, boxes, depth, mode, timeout, as_json, *, schedule=None):
     if mode not in (None, "ai", "default"):
         raise Error(f"{method}: mode: expected one of (ai|default)")
     if depth is not None:
@@ -3909,12 +3909,15 @@ def _capture_aria(page, locator, method, boxes, depth, mode, timeout, as_json):
         result = _call_with_method_prefix(
             method, page._core.aria_snapshot, locator._selector if locator is not None else None,
             boxes or False, depth, mode == "ai", timeout_ms, as_json,
-            on_poll,
+            schedule or on_poll,
             **(locator._frame_args() if locator is not None else {}), **_action_cancel_kwargs(),
+            asynchronous=schedule is not None,
         )
     except TimeoutError as exc:
         log = locator._waiting_log() if locator is not None else ""
         raise _copy_wire_error_metadata(exc, TimeoutError(f"{_method_timeout_error(method, timeout_ms)}{log}")) from None
+    if schedule is not None:
+        return result, timeout_ms
     return json.loads(result) if as_json else result
 
 
@@ -14907,8 +14910,11 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             return frame
         return None
 
-    def frame_locator(self, selector: str) -> FrameLocator:
-        return FrameLocator(self, selector)
+    def get_by_ref(self, ref: str) -> Locator:
+        return self.locator(f"aria-ref={ref}")
+
+    def frame_locator(self, selector: Optional[str] = None) -> FrameLocator:
+        return FrameLocator(self, "internal:control=any-frame" if selector is None else selector)
 
     def _apply_options(
         self,

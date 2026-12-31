@@ -225,7 +225,17 @@ fn selector_grammar() {
                 "attribute_source":"button[name=/(/][name=/[a/b]/ig]"
             }),
         ),
-        ("aria-ref=e1", None, json!({"kind":"return-empty"})),
+        ("aria-ref=e1", None, json!({"kind":"aria-ref","ref":"e1"})),
+        (
+            "internal:control=any-frame >> aria-ref=f2e4",
+            None,
+            json!({"kind":"aria-ref","ref":"f2e4"}),
+        ),
+        (
+            "iframe >> internal:control=enter-frame >> aria-ref=f1e2",
+            None,
+            json!({"kind":"aria-ref","ref":"f1e2"}),
+        ),
     ] {
         let selector = parse(input).unwrap();
         assert_eq!(selector.capture, capture, "{input}");

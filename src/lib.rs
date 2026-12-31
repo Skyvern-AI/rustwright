@@ -13982,6 +13982,7 @@ return this.dataset.mainWorldOverride === "observed";
                 },
                 false,
                 1.0,
+                None,
             )
             .await
             .expect("steady assertion iteration");
@@ -13990,7 +13991,7 @@ return this.dataset.mainWorldOverride === "observed";
                 expected: expect::ExpectedText::Literal("Ready".into()),
             };
             assert!(
-                expect::expect_page(&page, title, false, 1.0)
+                expect::expect_page(&page, title, false, 1.0, None)
                     .await
                     .unwrap()
                     .matches
@@ -35238,6 +35239,7 @@ struct WorkerResumeHandoff {
 
 #[derive(Debug)]
 struct PageFrameState {
+    aria_sequences: aria::Sequences,
     main_session_id: String,
     frame_sessions: HashMap<String, String>,
     worker_sessions: HashSet<String>,
@@ -35281,6 +35283,7 @@ impl PageFrameState {
         let (session_updates, _) = watch::channel(0);
         Self {
             page: PageState::new(&main_session_id),
+            aria_sequences: Default::default(),
             main_session_id,
             frame_sessions: HashMap::new(),
             worker_sessions: HashSet::new(),
@@ -36067,6 +36070,8 @@ impl PageFrameState {
         refreshed_session_id: &str,
         mut tree: AuthoritativeFrameTree,
     ) -> AuthoritativeFrameTreeCommitEffects {
+        self.aria_sequences
+            .seed(&tree, refreshed_session_id == self.main_session_id);
         let ownership_generation_before = self.frame_ownership_generation;
         let authoritative_frame_ids = tree.frames.keys().cloned().collect::<HashSet<_>>();
         let mut removed_frame_ids = HashSet::new();
@@ -36271,6 +36276,8 @@ impl PageFrameState {
         session_id: &str,
         sequence: Option<u64>,
     ) -> FrameSessionPin {
+        self.aria_sequences
+            .add(frame_id, session_id != self.main_session_id);
         let session_changed =
             self.frame_sessions.get(frame_id).map(String::as_str) != Some(session_id);
         if session_changed {
@@ -36571,6 +36578,10 @@ impl PageFrameState {
         url: Option<String>,
         event_session_id: String,
     ) {
+        self.aria_sequences.add(
+            &frame_id,
+            parent_id.is_some() || event_session_id != self.main_session_id,
+        );
         let inferred_new_owner = !self.frame_sessions.contains_key(&frame_id)
             && !self
                 .frame_swaps
@@ -36701,6 +36712,7 @@ impl PageFrameState {
         let mut sessions = HashSet::new();
         for id in ids {
             self.frames.remove(id);
+            self.aria_sequences.forget(id);
             self.frame_loader_ids.remove(id);
             self.frame_swaps.remove(id);
             self.frame_session_errors.remove(id);
@@ -40703,7 +40715,11 @@ async fn evaluate_in_world(
             };
             let template = locator_template(&r.locator_json, body);
             runtime = Some(template.runtime());
-            let query = template.script(&r.locator_json, request.index, body, "document", runtime);
+            let mut query =
+                template.script(&r.locator_json, request.index, body, "document", runtime);
+            if aria::has_ref(&r.locator_json) {
+                aria::bind(&mut temp, &world, r, &mut args, &mut query, deadline).await?;
+            }
             if request.wait_for_handle.is_some() {
                 selected = format!("function(){{return ({query});}}");
             } else if paired {
@@ -41096,7 +41112,11 @@ async fn send_serialized_evaluate(
     let (mut first, pending) = if let Some(pair) = callback {
         let lookup = enqueue(
             declaration,
-            json!([{"objectId":serializer_object_id}]),
+            if locator.is_some_and(|runtime| runtime.bit == 1 << ARIA_LOCATOR_KIND) {
+                arguments.clone()
+            } else {
+                json!([{"objectId":serializer_object_id}])
+            },
             true,
             deadline.remaining()?,
             Some(&pair.writes[0]),
@@ -41567,6 +41587,20 @@ async fn evaluate_handle_locator_resolution(
     if world.state.lock().unwrap().gone {
         return Err(RwError::EvaluationNotDispatched);
     }
+    if aria::has_ref(&resolution.locator_json) {
+        let client = &page.browser.client;
+        let params = aria::call_params(client, &world, expression, deadline).await?;
+        let reply = client
+            .send(
+                "Runtime.callFunctionOn",
+                params,
+                Some(&resolution.session_id),
+                deadline.remaining()?,
+            )
+            .await?;
+        return check_evaluation_reply(client, &resolution.session_id, &reply, ExceptionStack::Raw)
+            .cloned();
+    }
     let result = call_expression_in_context_before(
         &page.browser.client,
         &resolution.session_id,
@@ -41709,6 +41743,19 @@ async fn resolve_locator_action_element(
 ) -> RwResult<ResolvedLocatorActionElement> {
     let resolution =
         resolve_locator_action_session(Arc::clone(page), locator_json, deadline).await?;
+    if aria::has_ref(&resolution.locator_json) {
+        let expression = locator_script(&resolution.locator_json, index, "return el;");
+        let remote =
+            evaluate_handle_locator_resolution(page, &resolution, expression, deadline).await?;
+        let object_id = remote["objectId"]
+            .as_str()
+            .ok_or(RwError::LocatorMissing)?
+            .to_owned();
+        return Ok(ResolvedLocatorActionElement {
+            resolution,
+            object_id,
+        });
+    }
     let context_id = if let Some(frame_id) = &resolution.frame_id {
         Some(
             create_isolated_world_for_frame(
@@ -43098,6 +43145,9 @@ async fn resolve_locator_session_with_frame_mode(
     include_same_origin_frames: bool,
 ) -> RwResult<LocatorSessionResolution> {
     let original_spec = selector::lowered(locator_json)?;
+    if aria::has_ref(locator_json) {
+        return aria::resolve_from(&page, original_spec, None, deadline, None).await;
+    }
     let framed = original_spec["kind"] == "frame";
     for attempt in 0..=LOCATOR_RESOLUTION_RERESOLVE_LIMIT {
         reconcile_frame_cache_invalidations(&page);
@@ -43404,14 +43454,15 @@ async fn describe_frame_owner(
     } else {
         client.root_world(session_id, None)
     };
+    let command = if aria::has_ref(&owner_json) {
+        params = aria::call_params(client, &world, expression, deadline).await?;
+        "Runtime.callFunctionOn"
+    } else {
+        "Runtime.evaluate"
+    };
     params["objectGroup"] = json!(temp.group());
     let reply = world
-        .until_retired(client.send(
-            "Runtime.evaluate",
-            params,
-            Some(session_id),
-            deadline.remaining()?,
-        ))
+        .until_retired(client.send(command, params, Some(session_id), deadline.remaining()?))
         .await;
     if let Err(error) = &reply {
         if matches!(error, RwError::Cdp { .. }) {
@@ -47472,12 +47523,12 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         )
     }
 
-    #[pyo3(signature = (selector, boxes, depth, ai, timeout_ms, json, on_poll=None, *, frame=None, cancel=None))]
+    #[pyo3(signature = (selector, boxes, depth, ai, timeout_ms, json, on_poll=None, *, frame=None, cancel=None, asynchronous=false))]
     #[allow(clippy::too_many_arguments)]
     fn aria_snapshot(
         &self,
         py: Python<'_>,
-        selector: Option<&str>,
+        selector: Option<String>,
         boxes: bool,
         depth: Option<i64>,
         ai: bool,
@@ -47486,27 +47537,50 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         on_poll: Option<Py<PyAny>>,
         frame: Option<Vec<String>>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-    ) -> PyResult<String> {
+        asynchronous: bool,
+    ) -> PyResult<Py<PyAny>> {
         let token = cancel.map(|c| c.token.clone());
-        let hook = on_poll.map(python_action_poll_hook);
+        let hook = on_poll.map(|f| {
+            if asynchronous {
+                aria::Poll::Async(f)
+            } else {
+                aria::Poll::Sync(python_action_poll_hook(f))
+            }
+        });
         let page = RustwrightPage {
             inner: Arc::clone(&self.inner),
         };
+        let browser = Arc::clone(&page.inner.browser);
         let options = AriaSnapshotOptions {
             boxes,
             depth,
             ai,
             timeout_ms: Some(timeout_ms),
         };
-        let frame = frame.unwrap_or_default();
-        wait_with_signals(
-            py,
-            &page.inner.browser,
-            cancelable(
-                token.clone(),
-                page.capture_aria(selector, &frame, options, json, hook, token.as_ref()),
-            ),
-        )
+        let operation = cancelable(token.clone(), async move {
+            page.capture_aria(
+                selector.as_deref(),
+                &frame.unwrap_or_default(),
+                options,
+                json,
+                hook,
+                token.as_ref(),
+            )
+            .await
+        });
+        if asynchronous {
+            python_future_on(
+                py,
+                browser.runtime.handle().clone(),
+                operation,
+                |py, value| Ok(value.into_pyobject(py)?.unbind().into_any()),
+            )
+        } else {
+            Ok(wait_with_signals(py, &browser, operation)?
+                .into_pyobject(py)?
+                .unbind()
+                .into_any())
+        }
     }
 
     #[pyo3(signature = (selector, strict, body, timeout_ms=None, write=false, *, frame=None))]
@@ -56784,6 +56858,16 @@ fn apply_accepted_frame_navigation_transition(
         .map(ToString::to_string);
     let is_main_frame = parent_id.is_none() && event_session_id == page_session_id;
     if is_main_frame {
+        if main_frame_id
+            .as_ref()
+            .and_then(|id| state.frames.get(id))
+            .is_some_and(|f| !f.url.is_empty() && f.url != "about:blank")
+            && loader_id
+                .as_ref()
+                .is_some_and(|loader| state.frame_loader_ids.get(frame_id) != Some(loader))
+        {
+            state.aria_sequences.navigate(frame_id);
+        }
         *main_frame_id = Some(frame_id.to_string());
         crashed.store(false, Ordering::SeqCst);
     }
@@ -67306,6 +67390,11 @@ const FULL_LOCATOR_END: &str = r#"
       return (prefix || [root]).map(el => [el, score(el)]).filter(pair => pair[1] != null)
         .sort((a, b) => a[1] - b[1]).map(pair => pair[0]);
     }
+    if (current.kind === 'aria-ref') {
+      const node = 'bound' in current ? current.bound :
+        typeof lookupAria === 'function' ? lookupAria(current.ref) : this.locators?.[7]?.(document).ariaSnapshot.lookup(current.ref);
+      return node?.isConnected ? [node] : [];
+    }
     if (current.kind === 'return-empty') return [];
     if (current.kind === 'describe' || current.kind === 'component') {
       if (typeOf(root) !== 1) return [];
@@ -67449,7 +67538,7 @@ fn full_locator_template(snapshot: bool) -> LocatorTemplate {
 fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
     let spec = selector::lowered(locator_json).ok();
     // One snapshot module per world, shared by CSS and complex selectors.
-    let snapshot = body_uses_aria_snapshot(body);
+    let snapshot = body_uses_aria_snapshot(body) || aria::has_ref(locator_json);
     if snapshot
         || !spec.as_deref().is_some_and(simple_css_locator_spec)
         || body_requires_full_locator_runtime(body)

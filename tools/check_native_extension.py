@@ -44,7 +44,7 @@ def main() -> int:
         print(f"Could not inspect Page.wait_for_selector signature: {exc}", file=sys.stderr)
         return 1
 
-    if "cancel" not in inspect.signature(_rustwright.Page.aria_snapshot).parameters:
+    if not {"cancel", "asynchronous"}.issubset(inspect.signature(_rustwright.Page.aria_snapshot).parameters):
         print("Native Page.aria_snapshot lacks cancellation support. Rebuild the extension.", file=sys.stderr)
         return 1
 

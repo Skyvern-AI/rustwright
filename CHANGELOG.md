@@ -6,6 +6,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Added
 
+- AI accessibility snapshots now show focused elements, clickable targets and
+  child frames. Use `page.get_by_ref()` to locate an element from its snapshot reference.
 - Python page and locator assertions now match ARIA snapshot templates with
   regular expressions, state filters and exact or partial child lists.
   A failed match shows the expected template and the received snapshot.
