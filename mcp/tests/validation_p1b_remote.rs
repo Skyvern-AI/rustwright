@@ -390,7 +390,7 @@ fn validation_built_binary_remote_mode_survives_death_never_falls_back_and_sanit
         "params":{"name":"browser_navigate","arguments":{"url":page_server.url()}}
     }));
     let recorded_request = stub.finish().to_ascii_lowercase();
-    assert!(recorded_request.starts_with("get /json/version http/1.1"));
+    assert!(recorded_request.starts_with("get /json/version/ http/1.1"));
     assert!(recorded_request.contains(&format!("{header_name}: {header_value}")));
     assert!(
         descendants(server.child.id()).is_empty(),
