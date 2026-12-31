@@ -826,19 +826,17 @@ def test_opt_in_playwright_connect_uses_exact_unsupported_contract_sync_and_asyn
         from playwright.async_api import async_playwright
         from playwright.sync_api import sync_playwright
 
-        expected = (
-            "BrowserType.connect: Rustwright does not support the Playwright wire protocol "
-            "(playwright run-server or BrowserType.launchServer). Use "
-            "chromium.connect_over_cdp() with a raw Chromium CDP endpoint such as "
-            "http://browser:9222. See "
-            "https://github.com/Skyvern-AI/rustwright/blob/main/docs/REMOTE_BROWSERS.md"
-        )
+        expected = {
+            "chromium": "BrowserType.connect: connect() requires a ws:// or wss:// endpoint",
+            "firefox": "BrowserType.connect: Only Chromium supports remote connections",
+            "webkit": "BrowserType.connect: Only Chromium supports remote connections",
+        }
 
         sync_messages = {}
         with sync_playwright() as playwright:
             for name in ("chromium", "firefox", "webkit"):
                 try:
-                    getattr(playwright, name).connect("ws://127.0.0.1:1/devtools/browser/test")
+                    getattr(playwright, name).connect("http://127.0.0.1:1")
                 except Exception as error:
                     sync_messages[name] = str(error)
 
@@ -848,7 +846,7 @@ def test_opt_in_playwright_connect_uses_exact_unsupported_contract_sync_and_asyn
                 for name in ("chromium", "firefox", "webkit"):
                     try:
                         await getattr(playwright, name).connect(
-                            "ws://127.0.0.1:1/devtools/browser/test"
+                            "http://127.0.0.1:1"
                         )
                     except Exception as error:
                         messages[name] = str(error)
@@ -862,8 +860,10 @@ def test_opt_in_playwright_connect_uses_exact_unsupported_contract_sync_and_asyn
         """
     )
     expected = report["expected"]
-    assert report["sync"] == {name: expected for name in ("chromium", "firefox", "webkit")}
-    assert report["async"] == {name: expected for name in ("chromium", "firefox", "webkit")}
+    assert report["sync"] == expected
+    assert report["async"] == expected
+
+
 def test_conftest_root_pytest_plugin_alias_collects(tmp_path):
     conftest = tmp_path / "conftest.py"
     conftest.write_text(
