@@ -237,7 +237,7 @@ __PREVIEW__  function blocker(target, x, y) {
         return {status:'strict',count:matches.length,previews:matches.slice(0,10).map(preview)};
       // Dropped clients may leave a pin behind. Sweep it on the next action.
       for (const [key, other] of pins) if (other.expires < now) release(key);
-      pin = {node:matches[0], helpers, logged:!!handle};
+      pin = {node:matches[0], helpers, logged:!!handle && !o.adopted};
       pins.set(id, pin);
     }
     pin.expires = now + Math.max(120000, o.lease || 0);
@@ -330,29 +330,11 @@ __PREVIEW__  function blocker(target, x, y) {
         clipped = rect.left < x || rect.top < y || rect.right > x+n.clientWidth || rect.bottom > y+n.clientHeight;
       }
     }
-    const owners = [];
-    let dx = 0, dy = 0, warped = false, w = window;
-    while (owners.length < o.depth && w.frameElement) {
-      const frame = w.frameElement, s = w.parent.getComputedStyle(frame);
-      if (!o.force && (s.visibility !== 'visible' || !frame.getClientRects().length)) return done('frame');
-      if (o.scroll && !o.resume && !align)
-        frame.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
-      const b = frame.getBoundingClientRect();
-      clipped ||= b.left < 0 || b.top < 0 || b.right > w.parent.innerWidth || b.bottom > w.parent.innerHeight;
-      warped ||= transformed(s);
-      for (let n = up(frame); n && !warped; n = up(n)) warped = transformed(w.parent.getComputedStyle(n));
-      const x = b.left+frame.clientLeft+(parseFloat(s.paddingLeft)||0);
-      const y = b.top+frame.clientTop+(parseFloat(s.paddingTop)||0);
-      owners.push({frame,x,y});
-      dx += x;
-      dy += y;
-      w = w.parent;
-    }
-    const opaque = owners.length < o.depth;
+    const opaque = o.localOwner;
     const pos = o.position;
     const offset = pos && [(parseInt(style.borderLeftWidth)||0)+pos.x, (parseInt(style.borderTopWidth)||0)+pos.y];
-    const protocol = !o.point && !o.onlyScroll && (opaque || warped || (complex && !pos && !contents && node === el));
-    const geometry = protocol ? {opaque, viewport:[w.innerWidth,w.innerHeight], offset} : undefined;
+    const protocol = !o.point && !o.onlyScroll && (opaque || (complex && !pos && !contents && node === el));
+    const geometry = protocol ? {opaque, viewport:[innerWidth,innerHeight], offset} : undefined;
     if (o.scroll && !align && !o.resume && (clipped || o.onlyScroll || opaque)) {
       pin.scrollTarget = node;
       if (contents) {
@@ -373,19 +355,11 @@ __PREVIEW__  function blocker(target, x, y) {
     if (protocol) return done('quads',geometry);
     const local = offset ? [rect.left+offset[0],rect.top+offset[1]] : center(boxes);
     if (!o.point && !local) return done('outside');
-    const xy = o.point || [local[0]+dx,local[1]+dy];
+    const xy = o.point || local;
     const [x,y] = xy.map(v => Math.trunc(v*100)/100);
     if (!o.force) {
-      let u = x, v = y;
-      for (const owner of opaque ? [] : owners.reverse()) {
-        const reason = blocker(owner.frame,u,v);
-        if (reason) return done('blocked',{reason});
-        u -= owner.x;
-        v -= owner.y;
-        if (warped) break;
-      }
-      if (!(warped || opaque) || local) {
-        const reason = blocker(target,...(warped || opaque ? local : [u,v]));
+      if (!opaque || local) {
+        const reason = blocker(target,...(opaque ? local : [x,y]));
         if (reason) return done('blocked',{reason});
       }
       arm(pin,target,o);
@@ -442,8 +416,6 @@ pub(super) struct Pin {
     id: String,
     pub cleanup: bool,
     first: bool,
-    depth: usize,
-    unchanged: Box<dyn Fn(&PageDocuments) -> bool + Send + Sync>,
 }
 
 impl Drop for Pin {
@@ -474,56 +446,26 @@ impl Pin {
         deadline: OperationDeadline,
     ) -> RwResult<Self> {
         let target = &plan.target;
-        let mut resolution = resolve_locator_action_session(
+        let resolution = resolve_locator_action_session(
             page.clone(),
             target.compiled.wire(target.strict),
             deadline,
         )
-        .await
-        .map_err(|error| match error {
-            // Only the selector's owner disappeared. until_frame_end watches the fixed frame.
-            RwError::FrameDetached => RwError::FrameOwnershipChanged,
-            other => other,
-        })?;
-        if let Some(handle) = &target.handle {
-            if let Some(frame) = handle["__rustwright_frame_id"].as_str() {
-                resolution.frame_id = Some(frame.into());
-            }
-        }
-        if resolution.frame_scope.is_some()
-            && selector::lowered(&resolution.locator_json)?["kind"] == "frame"
-        {
+        .await?;
+        if resolution.chain.missing {
             return Err(RwError::LocatorMissing);
         }
+        if target
+            .handle
+            .as_ref()
+            .and_then(|node| node["__rustwright_frame_id"].as_str())
+            .is_some_and(|id| id != resolution.frame_id)
+        {
+            return Err(RwError::FrameDetached);
+        }
         let client = &page.browser.client;
-        let frame = resolution
-            .frame_id
-            .as_deref()
-            .ok_or(RwError::FrameOwnershipChanged)?;
-        let session = &resolution.session_id;
-        page.check_route(session)?;
-        let (depth, unchanged) = {
-            let mut log = client.event_log.lock().unwrap();
-            let docs = log.documents.page(&page.session_id)?;
-            let fixed = plan
-                .options
-                .frame_id
-                .as_deref()
-                .map(|id| (id, target.compiled.owners.len()));
-            (
-                docs.pointer_frame_depth(frame, fixed)?,
-                docs.pin_documents(frame, session)?,
-            )
-        };
-        let (world, _) = selector_world(
-            &page,
-            session,
-            Some(frame),
-            Some(WorldKind::Utility),
-            deadline,
-        )
-        .await
-        .map_err(evaluation_setup_error)?;
+        let (world, _) =
+            execution_context_for_locator_resolution(&page, &resolution, deadline).await?;
         let codec = world_codec(client, &world, None, None, deadline)
             .await
             .map_err(|e| {
@@ -540,21 +482,14 @@ impl Pin {
             id: new_action_dispatch_token()?,
             cleanup: false,
             first: true,
-            depth,
-            unchanged: Box::new(unchanged),
         })
     }
 
     pub fn check_documents(&self) -> RwResult<()> {
-        self.page.check_route(&self.resolution.session_id)?;
         if self.world.state.lock().unwrap().gone {
             return Err(self.world.end_error());
         }
-        let mut log = self.page.browser.client.event_log.lock().unwrap();
-        if !(self.unchanged)(log.documents.page(&self.page.session_id)?) {
-            return Err(RwError::FrameOwnershipChanged);
-        }
-        Ok(())
+        self.resolution.check(&self.page)
     }
 
     async fn call(
@@ -600,6 +535,43 @@ impl Pin {
         Ok(reply["result"][if by_value { "value" } else { "objectId" }].take())
     }
 
+    async fn preview_blocker(&self, hit: &Value, deadline: OperationDeadline) -> RwResult<String> {
+        let client = &self.page.browser.client;
+        let session = &self.resolution.session_id;
+        let frame = hit["frameId"].as_str().ok_or(RwError::LocatorMissing)?;
+        let route = self
+            .page
+            .resolve_frame(Some(frame), deadline, false)
+            .await?;
+        if route.session_id != *session {
+            return Err(RwError::FrameOwnershipChanged);
+        }
+        let (_, ctx) =
+            execution_context_for_locator_resolution(&self.page, &route, deadline).await?;
+        let mut temp = TemporaryObjects::new(client, session);
+        let node = client.send("DOM.resolveNode", json!({
+            "backendNodeId":hit["backendNodeId"], "executionContextId":ctx, "objectGroup":temp.group()
+        }), Some(session), deadline.remaining()?).await?;
+        route.check(&self.page)?;
+        let reply = client
+            .send(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId":node["object"]["objectId"], "returnByValue":true,
+                    "functionDeclaration":format!("function(){{{PREVIEW}return preview(this)}}")
+                }),
+                Some(session),
+                deadline.remaining()?,
+            )
+            .await?;
+        Ok(
+            check_evaluation_reply(client, session, &reply, ExceptionStack::Raw)?["value"]
+                .as_str()
+                .unwrap_or("iframe")
+                .into(),
+        )
+    }
+
     async fn disarm(&self, deadline: OperationDeadline) -> RwResult<()> {
         self.call(
             "function(id){this.pointer.disarm(id)}",
@@ -632,22 +604,20 @@ impl Pin {
         let client = &self.page.browser.client;
         let session = &self.resolution.session_id;
         let mut temp = TemporaryObjects::new(client, session);
-        let frame_spec = self
-            .resolution
-            .frame_scope
-            .as_ref()
-            .map(|_| selector::lowered(&self.resolution.locator_json))
-            .transpose()?;
-        let spec = frame_spec
-            .as_deref()
-            .unwrap_or_else(|| plan.target.compiled.spec());
-        let (runtime, kind) = runtime(spec);
+        let spec = selector::lowered(&self.resolution.locator_json)?;
+        let (runtime, kind) = runtime(&spec);
         let o = &plan.options;
-        let depth = self.depth;
+        let layout = self
+            .resolution
+            .owner_layout(&self.page, o.scroll.is_none(), deadline)
+            .await?;
+        if layout.hidden && !o.force {
+            return Ok(json!({"status":"frame"}));
+        }
         let options = || {
             json!({
                 "onlyScroll":matches!(plan.operation,Operation::ScrollIntoView), "steps":o.steps.unwrap_or(1).max(1),
-                "count":o.click_count.unwrap_or(1).max(0), "depth":depth,
+                "count":o.click_count.unwrap_or(1).max(0), "localOwner":self.resolution.has_local_owner(),
                 "align":attempt % 4, "scroll":o.scroll.is_none(), "force":o.force, "trial":o.trial,
                 "kind":match plan.operation { Operation::Hover => "hover", Operation::Tap => "tap", _ => "mouse" },
                 "checked":match plan.operation { Operation::SetChecked(v) => Some(v), _ => None },
@@ -663,8 +633,8 @@ impl Pin {
             if let Some(node) = &plan.target.handle {
                 handle = Some(adopt(&mut temp, &self.world, node, deadline).await?);
             } else {
-                let engine = if frame_spec.is_some() {
-                    selector::engine_world(spec)
+                let engine = if plan.target.compiled.spec()["kind"] == "frame" {
+                    selector::engine_world(&spec)
                 } else {
                     plan.target.compiled.engine_world()
                 };
@@ -695,9 +665,10 @@ impl Pin {
                         let previews = self.call(&source, None, args, true, deadline).await?;
                         return Ok(json!({"status":"strict","count":count,"previews":previews}));
                     }
+                    data["adopted"] = true.into();
                     handle = nodes.into_iter().next();
                 } else {
-                    data["spec"] = spec.clone();
+                    data["spec"] = (*spec).clone();
                 }
                 if !o.force
                     && self.page.handlers.enabled()
@@ -749,35 +720,19 @@ impl Pin {
                         && o.force
                         && (!matches!(plan.operation, Operation::SetChecked(_)) || o.trial));
                 if status == "ready" {
-                    if let Some(hit) = hit? {
-                        if hit["frameId"].as_str() != self.resolution.frame_id.as_deref() {
-                            let backend = hit["backendNodeId"].clone();
-                            let (stopped, node) = tokio::join!(
-                                self.disarm(exchange()?),
-                                client.send(
-                                    "DOM.describeNode",
-                                    json!({"backendNodeId":backend}),
-                                    Some(session),
-                                    exchange()?.remaining()?
-                                )
-                            );
-                            stopped?;
-                            let tag = node
-                                .as_ref()
-                                .ok()
-                                .and_then(|n| n["node"]["localName"].as_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("iframe");
-                            let id = node
-                                .as_ref()
-                                .ok()
-                                .and_then(|n| n["node"]["attributes"].as_array())
-                                .and_then(|attrs| attrs.chunks_exact(2).find(|a| a[0] == "id"))
-                                .and_then(|a| a[1].as_str());
-                            let reason = match id {
-                                Some(id) => format!("<{tag} id=\"{id}\">"),
-                                None => format!("<{tag}>"),
-                            };
+                    let hit = match hit {
+                        Err(RwError::Cdp { message, .. })
+                            if message.contains("No node found at given location") =>
+                        {
+                            self.disarm(exchange()?).await?;
+                            return Ok(json!({"status":"outside"}));
+                        }
+                        result => result?,
+                    };
+                    if let Some(hit) = hit {
+                        if hit["frameId"].as_str() != Some(self.resolution.frame_id.as_str()) {
+                            self.disarm(exchange()?).await?;
+                            let reason = self.preview_blocker(&hit, exchange()?).await?;
                             reply["status"] = json!("blocked");
                             reply["reason"] = Value::String(reason);
                         }
@@ -806,6 +761,7 @@ impl Pin {
                     params["rect"] =
                         json!({"x":position["x"],"y":position["y"],"width":0,"height":0});
                 }
+                self.check_documents()?;
                 scroll = Some(client.enqueue(
                     "DOM.scrollIntoViewIfNeeded",
                     params,

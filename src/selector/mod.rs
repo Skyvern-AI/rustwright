@@ -3,7 +3,7 @@ pub mod build;
 mod compile;
 #[cfg(feature = "python")]
 pub(crate) use compile::register;
-pub(crate) use compile::{compile, compile_at, engine_world, lowered, Compiled, Fast};
+pub(crate) use compile::{compile, engine_world, lowered, Compiled, Fast};
 mod error;
 mod parse;
 
@@ -52,9 +52,14 @@ impl Selector {
                     "Selector exceeds the maximum query depth".into(),
                 ));
             }
-            let owner = chain(parts);
+            let mut owner = chain(parts);
+            for query in [&mut owner, &mut spec] {
+                if query.get("light").is_some() {
+                    query["in_chain"] = true.into();
+                }
+            }
             let source = self.owners.pop().unwrap_or_default();
-            let mut frame = json!({"kind":"frame","frame_strict":true,"frame_selector":source,"frame_display":parse::render(&source)});
+            let mut frame = json!({"kind":"frame","frame_strict":true,"frame_selector":source});
             frame["frame_selector_spec"] = owner;
             frame["inner"] = spec;
             spec = frame;

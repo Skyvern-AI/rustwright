@@ -58,7 +58,7 @@ pub(crate) struct Entry {
 #[derive(Clone)]
 pub(crate) struct Sealed {
     source: Arc<Source>,
-    pub(super) length: u64,
+    pub(crate) length: u64,
 }
 
 impl Spool {
@@ -107,6 +107,27 @@ impl Entry {
         Ok(())
     }
 
+    pub(crate) async fn append_files(
+        &mut self,
+        parts: Vec<Sealed>,
+        separator: u8,
+    ) -> io::Result<()> {
+        let mut file = self.writer.clone().lock_owned().await;
+        let start = self.length;
+        self.length = blocking(move || {
+            file.seek(SeekFrom::Start(start))?;
+            for (i, part) in parts.into_iter().enumerate() {
+                if i != 0 {
+                    file.write_all(&[separator])?;
+                }
+                part.copy_to(&mut *file)?;
+            }
+            file.stream_position()
+        })
+        .await?;
+        Ok(())
+    }
+
     // Patch a reserved field before handing out the first seal.
     pub(super) async fn overwrite(&mut self, offset: u64, bytes: Vec<u8>) -> io::Result<()> {
         if offset > self.length || bytes.len() as u64 > self.length - offset {
@@ -139,6 +160,16 @@ impl Sealed {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
         Ok(())
+    }
+
+    pub(crate) async fn bytes(&self) -> io::Result<Vec<u8>> {
+        let source = self.clone();
+        blocking(move || {
+            let mut bytes = Vec::with_capacity(source.length as usize);
+            source.copy_to(&mut bytes)?;
+            Ok(bytes)
+        })
+        .await
     }
 
     pub(crate) async fn publish(&self, path: PathBuf) -> io::Result<()> {
@@ -243,6 +274,12 @@ mod tests {
         }
         let empty = entry.seal();
         entry.append(b"later".to_vec()).await?;
+        let mut rows = spool.entry().await?;
+        rows.append(b"[".to_vec()).await?;
+        rows.append_files(vec![entry.seal(), empty.clone(), entry.seal()], b',')
+            .await?;
+        rows.append(b"]".to_vec()).await?;
+        assert_eq!(rows.seal().bytes().await?, b"[later,,later]");
         assert_eq!(
             empty.sha1().await?,
             "da39a3ee5e6b4b0d3255bfef95601890afd80709"

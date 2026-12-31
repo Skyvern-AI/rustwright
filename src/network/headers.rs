@@ -10,7 +10,10 @@ pub(crate) const ORDER: &str = "__rustwright_header_order";
 fn sources(method: &[u8]) -> &'static [&'static str] {
     match method {
         b"Network.requestWillBeSent" => &["request", "redirectResponse"],
-        b"Network.responseReceived" => &["response"],
+        b"Network.webSocketWillSendHandshakeRequest" => &["request"],
+        b"Network.responseReceived" | b"Network.webSocketHandshakeResponseReceived" => {
+            &["response"]
+        }
         b"Network.requestWillBeSentExtraInfo" | b"Network.responseReceivedExtraInfo" => &["extra"],
         b"Fetch.requestPaused" | b"Fetch.authRequired" => &["request"],
         _ => &[],
@@ -161,6 +164,7 @@ impl HeaderList {
         };
         let headers = &owner["headers"];
         let raw = source == "extra"
+            || event["method"] == "Network.webSocketHandshakeResponseReceived"
             || matches!(
                 event["method"].as_str(),
                 Some("Fetch.requestPaused" | "Fetch.authRequired")

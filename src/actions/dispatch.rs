@@ -244,6 +244,7 @@ async fn input(
     deadline: OperationDeadline,
     queued: Option<oneshot::Sender<()>>,
 ) -> RwResult<()> {
+    pin.check_documents()?;
     let session = &pin.resolution.session_id;
     let client = &pin.page.browser.client;
     let modifiers = state.modifiers;
@@ -298,11 +299,7 @@ async fn input(
 async fn wait_for_evaluation_stall(pin: &Pin, cursor: u64) -> RwResult<()> {
     let page = &pin.page;
     let session = &pin.resolution.session_id;
-    let frame = pin
-        .resolution
-        .frame_id
-        .as_deref()
-        .ok_or(RwError::FrameOwnershipChanged)?;
+    let frame = &pin.resolution.frame_id;
     loop {
         let change = {
             let mut log = page.browser.client.event_log.lock().unwrap();
@@ -432,6 +429,7 @@ pub(super) async fn perform(
     });
     let cursor = page.browser.client.event_cursor();
     let outcome = async {
+        pin.check_documents()?;
         state.modifiers(&page, desired, deadline, false).await?;
         gesture(&pin, &mut state, &plan, xy, deadline).await
     }

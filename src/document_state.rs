@@ -4,6 +4,7 @@ mod watch;
 use self::network::Document;
 pub(super) use self::watch::NavigationKind;
 use self::watch::Watch;
+use super::webmcp;
 use super::{cdp_frame_url, page_end_for_ids, PageEnd, RwError, RwResult, TargetClosedKind};
 use crate::network::record::{Handle, Owner, SessionKey};
 use serde_json::Value;
@@ -33,6 +34,7 @@ pub(super) struct Documents {
 }
 
 struct Session {
+    webmcp: Option<webmcp::Enable>,
     owner: Arc<Owner>,
     page: String,
     root: String,
@@ -42,6 +44,8 @@ struct Session {
 
 #[derive(Default)]
 pub(super) struct PageDocuments {
+    #[cfg(feature = "python")]
+    pub har_context: Option<String>,
     target: String,
     pub root_id: Option<Arc<std::sync::Mutex<Option<String>>>>,
     pub decisions: HashMap<String, (String, String)>,
@@ -54,12 +58,16 @@ pub(super) struct PageDocuments {
     pub auto_dialog_open: bool,
     initialized: bool,
     pub first_document: bool,
+    #[cfg(feature = "python")]
+    pub binding_cursor: u64,
     pub popup: bool,
     pub dialogs: Option<super::DialogInterest>,
     invalid_root: bool,
     pub main_frame: String,
     pub main_non_html: bool,
     frames: HashMap<String, FrameDocument>,
+    #[cfg(feature = "python")]
+    detached_frames: VecDeque<Value>,
     requests: HashMap<u64, Request>,
     #[cfg(test)]
     test_network: crate::network::record::NetworkStore,
@@ -84,8 +92,9 @@ struct Request {
 
 #[derive(Default)]
 struct FrameDocument {
+    webmcp: Option<Box<webmcp::Frame>>,
     parent: Option<String>,
-    children: HashSet<String>,
+    children: Vec<String>,
     waiting: HashSet<String>,
     name: String,
     target_url: String,
@@ -93,6 +102,7 @@ struct FrameDocument {
     takeover: bool,
     placeholder: Option<String>,
     swapping: bool,
+    confirmed_at: Option<u64>,
     changed_at: u64,
     url: Arc<OnceLock<String>>,
     // A replay can give us the loader before the request arrives.
@@ -118,6 +128,11 @@ struct FrameDocument {
 use NavigationKind::*;
 
 impl FrameDocument {
+    fn info(&self, id: &str, detached: bool) -> Value {
+        serde_json::json!({"id":id, "parentId":self.parent, "name":self.name,
+            "url":self.url.get().unwrap_or(&self.target_url), "detached":detached})
+    }
+
     // Snapshots of a replay share its first address, even when the tree supplies it later.
     fn set_url(&mut self, url: String) {
         if let Err(url) = self.url.set(url) {
@@ -147,6 +162,18 @@ impl FrameDocument {
 }
 
 impl Documents {
+    #[cfg(feature = "python")]
+    pub fn har_pages(&self, context: &Option<String>) -> Vec<(String, String)> {
+        let mut pages: Vec<_> = self
+            .pages
+            .iter()
+            .filter(|(_, p)| !p.crashed && &p.har_context == context)
+            .map(|(id, p)| (id.clone(), p.main_frame.clone()))
+            .collect();
+        pages.sort_by_key(|(id, _)| self.sessions.get(id).map(|s| s.owner.key.generation));
+        pages
+    }
+
     pub fn register(&mut self, session: &str, target: &str) {
         if target.is_empty() {
             return;
@@ -173,15 +200,20 @@ impl Documents {
             return false;
         };
         if !worker && session != page {
+            // Replaying an attachment must not reclaim a frame from its successor.
+            if let Some(existing) = self.sessions.get(session) {
+                return existing.page == page && existing.root == root && docs.owns(root, session);
+            }
             if root == docs.main_frame {
                 return false;
             }
-            let fallback = docs
-                .frames
-                .get(root)
-                .and_then(|f| f.parent.clone())
-                .unwrap_or_else(|| docs.main_frame.clone());
-            if !docs.take_over(root, parent.unwrap_or(&fallback), session) {
+            let Some(parent) = parent
+                .map(str::to_owned)
+                .or_else(|| docs.frames.get(root)?.parent.clone())
+            else {
+                return false;
+            };
+            if !docs.take_over(root, &parent, session) {
                 return false;
             }
         }
@@ -212,6 +244,7 @@ impl Documents {
         self.sessions.insert(
             session.into(),
             Session {
+                webmcp: None,
                 owner,
                 page: page.into(),
                 root,
@@ -255,6 +288,18 @@ impl Documents {
                 ..Default::default()
             }),
         );
+    }
+
+    pub(super) fn webmcp_session(
+        &mut self,
+        id: &str,
+    ) -> Option<(&mut Option<webmcp::Enable>, &mut PageDocuments)> {
+        let source = self.sessions.get_mut(id)?;
+        let page = self.pages.get_mut(&source.page)?;
+        if source.worker || page.crashed || !page.owns(&source.root, id) {
+            return None;
+        }
+        Some((&mut source.webmcp, page))
     }
 
     pub fn frame_session(&self, session: &str) -> bool {
@@ -314,6 +359,11 @@ impl Documents {
             let Some(page) = self.pages.get_mut(&source.page) else {
                 return;
             };
+            if source.webmcp.is_some() {
+                for frame in page.frames.values_mut().filter(|f| f.owner == session) {
+                    frame.webmcp = None;
+                }
+            }
             if source.worker {
                 let keys: Vec<_> = page
                     .requests
@@ -333,6 +383,8 @@ impl Documents {
                     return;
                 };
                 f.pending_source_ended = f.pending.is_some();
+                f.swapping = true;
+                page.changed.notify_waiters();
                 let parent = f.parent.clone();
                 if let Some(parent) = parent.as_ref().and_then(|p| page.frames.get(p)) {
                     page.decisions
@@ -355,6 +407,16 @@ impl Documents {
 
     // Auto-attach can report grandchildren before the local parents are known.
     pub fn defer_attachment(&mut self, event: &Value) -> bool {
+        // A known parent can accept the child before its own tree reply.
+        let info = &event["params"]["targetInfo"];
+        if info["type"] == "iframe"
+            && self.owner(event).is_some_and(|(page, _)| {
+                info["parentFrameId"].is_string()
+                    || self.pages[page].parent(string(info, "targetId")).is_some()
+            })
+        {
+            return false;
+        }
         let Some(queue) = self
             .sessions
             .get_mut(string(event, "sessionId"))
@@ -424,13 +486,25 @@ impl Documents {
             };
             p.changed.notify_waiters();
             p.crashed = end == PageEnd::Crashed;
+            if p.crashed {
+                for frame in p.frames.values_mut() {
+                    frame.webmcp = None;
+                }
+            }
             for w in p.watches.values_mut() {
                 w.crashed = p.crashed;
             }
             p.crashed
         });
-        self.sessions
-            .retain(|_, s| self.pages.contains_key(&s.page));
+        self.sessions.retain(|_, s| {
+            let Some(page) = self.pages.get(&s.page) else {
+                return false;
+            };
+            if page.crashed {
+                s.webmcp = None;
+            }
+            true
+        });
     }
 
     pub fn root(&mut self, session: &str, id: &str, cursor: u64) {
@@ -512,7 +586,7 @@ impl Documents {
         }
     }
 
-    pub fn attached(&mut self, session: &str, cursor: u64, url: &str) {
+    pub fn attached(&mut self, session: &str, cursor: u64, url: &str, name: Option<&str>) {
         if let Some((source, page)) = self.registered(session) {
             if let Some(f) = page
                 .frames
@@ -520,7 +594,12 @@ impl Documents {
                 .filter(|f| f.owner == session)
             {
                 f.changed_at = cursor;
-                f.target_url = url.into();
+                if f.takeover || f.url.get().is_none() {
+                    f.target_url = url.into();
+                    if let Some(name) = name {
+                        f.name = name.into();
+                    }
+                }
             }
         }
     }
@@ -534,6 +613,13 @@ impl Documents {
     ) -> Option<Arc<Notify>> {
         if let Some((source, page)) = self.registered(string(event, "sessionId")) {
             if hop.kind == Some("request") {
+                if page.popup
+                    && !page.first_document
+                    && event["params"]["type"] == "Document"
+                    && event["params"]["frameId"] == page.main_frame
+                {
+                    hop.before_popup_commit();
+                }
                 if page.history.len() == 100 {
                     page.history.pop_front();
                 }
@@ -646,6 +732,24 @@ impl PageDocuments {
             .map(|(id, frame)| (id.as_str(), frame.owner.as_str()))
     }
 
+    pub(super) fn webmcp_frame(&mut self, id: &str, session: &str) -> Option<&mut webmcp::Frame> {
+        let frame = self.frames.get_mut(id)?;
+        if frame.swapping || frame.owner != session {
+            return None;
+        }
+        Some(frame.webmcp.get_or_insert_with(Default::default))
+    }
+
+    pub(super) fn webmcp_frames<'a>(
+        &'a mut self,
+        session: &'a str,
+    ) -> impl Iterator<Item = &'a mut webmcp::Frame> {
+        self.frames
+            .values_mut()
+            .filter(move |f| f.owner == session)
+            .filter_map(|f| f.webmcp.as_deref_mut())
+    }
+
     pub fn frame_url(&self, id: &str) -> Option<&String> {
         self.frames.get(id).filter(|f| !f.takeover)?.url.get()
     }
@@ -661,6 +765,19 @@ impl PageDocuments {
             .map(|f| f.changed_at)
     }
 
+    pub(super) fn confirm_local(&mut self, id: &str, session: &str, revision: u64) -> bool {
+        if self.local_frame_revision(id, session) != Some(revision) {
+            return false;
+        }
+        self.frames.get_mut(id).unwrap().confirmed_at = Some(revision);
+        true
+    }
+
+    pub(super) fn confirmed_local(&self, id: &str, session: &str) -> bool {
+        self.local_frame_revision(id, session)
+            .is_some_and(|rev| self.frames[id].confirmed_at == Some(rev))
+    }
+
     fn frame(&mut self, id: &str, parent: Option<&str>, owner: &str) -> bool {
         if id.is_empty() {
             return false;
@@ -672,12 +789,13 @@ impl PageDocuments {
             let Some(p) = self.frames.get_mut(parent) else {
                 return false;
             };
-            p.children.insert(id.into());
+            p.children.push(id.into());
             p.waiting.insert(id.into());
             if p.fired[NetworkIdle as usize] {
                 self.stale_idle.insert(parent.into());
             }
         }
+        self.changed.notify_waiters();
         self.frames.insert(
             id.into(),
             FrameDocument {
@@ -714,9 +832,11 @@ impl PageDocuments {
         if self.frames[id].owner != owner || self.frames[id].swapping || !self.frames[id].fired[0] {
             self.remove_children(id);
             let f = self.frames.get_mut(id).unwrap();
+            f.webmcp = None;
             f.owner = owner.into();
             f.takeover = true;
             f.swapping = false;
+            f.confirmed_at = None;
             self.recalculate();
         }
         self.changed.notify_waiters();
@@ -749,33 +869,37 @@ impl PageDocuments {
         })
     }
 
-    // Return the number of owner elements between the target and its CDP session root.
-    pub(super) fn pointer_frame_depth(
-        &self,
-        frame: &str,
-        fixed: Option<(&str, usize)>,
-    ) -> RwResult<usize> {
-        let mut id = frame;
-        let mut depth = 0;
-        let mut local = 0;
-        loop {
-            let node = self.frames.get(id).ok_or(RwError::FrameOwnershipChanged)?;
-            if let Some((expected, hops)) = fixed {
-                if depth == hops && id != expected {
-                    return Err(RwError::FrameDetached);
-                }
-            }
-            let Some(parent) = &node.parent else { break };
-            if local == depth && self.owns(parent, &node.owner) {
-                local += 1;
-            }
-            id = parent;
-            depth += 1;
+    pub(super) fn parent(&self, frame: &str) -> Option<&str> {
+        self.frames.get(frame)?.parent.as_deref()
+    }
+
+    pub(super) fn session(&self, frame: &str) -> Option<&str> {
+        self.frames
+            .get(frame)
+            .filter(|f| !f.swapping)
+            .map(|f| f.owner.as_str())
+    }
+
+    pub(super) fn snapshot(&self) -> Vec<Value> {
+        let mut result = Vec::with_capacity(self.frames.len());
+        let mut stack = vec![&self.main_frame];
+        while let Some(id) = stack.pop() {
+            let frame = &self.frames[id];
+            result.push(frame.info(id, false));
+            stack.extend(frame.children.iter().rev());
         }
-        if fixed.is_some_and(|(_, hops)| hops > depth) {
-            return Err(RwError::FrameDetached);
-        }
-        Ok(local)
+        #[cfg(feature = "python")]
+        result.extend(self.detached_frames.iter().cloned());
+        result
+    }
+
+    #[cfg(feature = "python")]
+    pub(super) fn was_removed(&self, id: &str) -> bool {
+        self.detached_frames.iter().any(|info| info["id"] == id)
+    }
+
+    pub(super) fn document_number(&self, id: &str) -> Option<u64> {
+        Some(self.frames.get(id)?.counts[Commit as usize])
     }
 
     pub fn detached(&self, id: &str) -> bool {
@@ -804,6 +928,25 @@ impl PageDocuments {
     ) -> bool {
         let frame = &node["frame"];
         let id = string(frame, "id");
+        let loader = string(frame, "loaderId");
+        // An earlier lifecycle event can commit the same loader without metadata.
+        if let Some(doc) = self.frames.get_mut(id).filter(|f| {
+            f.owner == owner
+                && !f.swapping
+                && f.changed_at > cursor
+                && !loader.is_empty()
+                && f.current.loader == loader
+        }) {
+            if doc.name.is_empty() {
+                doc.name = string(frame, "name").into();
+            }
+            if doc.url.get().is_none() {
+                if let Some(url) = cdp_frame_url(frame).filter(|s| !matches!(s.as_str(), "" | ":"))
+                {
+                    doc.set_url(url);
+                }
+            }
+        }
         if self
             .frames
             .get(id)
@@ -812,8 +955,11 @@ impl PageDocuments {
         {
             return false;
         }
-        let loader = string(frame, "loaderId");
         let mut changed = self.evidence(id, loader, Some(frame), received, "tree", now);
+        let doc = self.frames.get_mut(id).unwrap();
+        if !doc.swapping {
+            doc.confirmed_at = Some(doc.changed_at);
+        }
         if let Some(children) = node["childFrames"].as_array() {
             for child in children {
                 changed |= self.seed_tree(child, owner, Some(id), cursor, received, now);
@@ -918,11 +1064,18 @@ impl PageDocuments {
         let Some(doc) = self.frames.remove(id) else {
             return;
         };
+        #[cfg(feature = "python")]
+        {
+            if self.detached_frames.len() == 128 {
+                self.detached_frames.pop_front();
+            }
+            self.detached_frames.push_back(doc.info(id, true));
+        }
         if let Some(at) = doc.idle_at {
             self.idle.remove(&(at, id.into()));
         }
         if let Some(p) = doc.parent.as_ref().and_then(|p| self.frames.get_mut(p)) {
-            p.children.remove(id);
+            p.children.retain(|child| child != id);
             if p.waiting.remove(id) {
                 self.stale_idle.insert(doc.parent.clone().unwrap());
             }
@@ -947,6 +1100,7 @@ impl PageDocuments {
         // A lifecycle commit can publish the document before frameNavigated.
         self.reset_idle(id);
         let f = self.frames.get_mut(id).unwrap();
+        f.webmcp = None;
         f.navigation_confirmed = false;
         f.child_requested_at = None;
         // B can commit after C has already become pending. Both remain live.
@@ -971,6 +1125,7 @@ impl PageDocuments {
                 .unwrap_or_else(|| Document::new(loader))
         };
         f.changed_at = cursor;
+        f.confirmed_at = None;
         f.placeholder = None;
         f.takeover = false;
         f.fired[..3].fill(false);
@@ -1027,6 +1182,9 @@ impl PageDocuments {
         let mut url = frame.and_then(cdp_frame_url);
         let opened = kind == "Page.documentOpened";
         let restore = kind == "BackForwardCacheRestore";
+        if let Some(name) = frame.and_then(|f| f["name"].as_str()) {
+            self.frames.get_mut(id).unwrap().name = name.into();
+        }
         let f = &self.frames[id];
         let blank = !opened && matches!(url.as_deref(), Some("" | ":"));
         if blank
@@ -1103,9 +1261,6 @@ impl PageDocuments {
                 self.changed.notify_waiters();
             }
         }
-        if let Some(name) = frame.and_then(|f| f["name"].as_str()) {
-            doc.name = name.into();
-        }
         let restored = restore
             && (doc.fire(DomContentLoaded, id, &self.watches) | doc.fire(Load, id, &self.watches));
         if restored {
@@ -1127,8 +1282,7 @@ impl PageDocuments {
             return false;
         }
         let committed = (name == "commit"
-            || (name == "init" && f.takeover && f.placeholder.is_none())
-            || (!f.fired[0] && f.placeholder.is_none()))
+            || ((f.takeover || !f.fired[0]) && f.placeholder.is_none()))
             && self.evidence(id, loader, None, cursor, name, now);
         let doc = self.frames.get_mut(id).unwrap();
         if doc.current.loader != loader {
@@ -1180,6 +1334,12 @@ impl PageDocuments {
             .as_str()
             .or_else(|| frame["id"].as_str())
             .unwrap_or(&source.root);
+        if method == "Page.frameNavigated" && self.frames.get(id).is_none_or(|f| f.swapping) {
+            let parent = string(frame, "parentId");
+            if self.owns(parent, session) {
+                self.take_over(id, parent, session);
+            }
+        }
         if method == "Page.frameAttached" {
             let parent = string(p, "parentFrameId");
             if self.owns(parent, session) && self.take_over(id, parent, session) {
@@ -1208,7 +1368,9 @@ impl PageDocuments {
                 if self.frames[id].owner == session {
                     self.remove_children(id);
                     let frame = self.frames.get_mut(id).unwrap();
+                    frame.webmcp = None;
                     frame.swapping = true;
+                    self.changed.notify_waiters();
                     frame.changed_at = seq + 1;
                 }
             } else {
@@ -1337,6 +1499,7 @@ mod tests {
 
     fn emit(page: &mut PageDocuments, method: &str, p: Value, now: Instant) {
         let source = Session {
+            webmcp: None,
             owner: Default::default(),
             page: "s".into(),
             root: "main".into(),
@@ -1387,7 +1550,7 @@ mod tests {
     fn replay_seeds_without_navigation_or_duplicate_events() {
         let mut docs = Documents::default();
         docs.register("s", "main");
-        docs.attached("s", 1, "");
+        docs.attached("s", 1, "", None);
         let blank = docs.page("s").unwrap();
         let now = Instant::now();
         emit(
@@ -1596,36 +1759,7 @@ mod tests {
         );
         assert!(!p.evaluation_stalled("child", "main", 2));
         assert!(p.evaluation_stalled("child", "main", 1));
-        assert_eq!(
-            p.pointer_frame_depth("nested", Some(("child", 1))).unwrap(),
-            2
-        );
-        assert!(matches!(
-            p.pointer_frame_depth("nested", Some(("other", 1))),
-            Err(RwError::FrameDetached)
-        ));
-        // Fixed-frame identity crosses sessions. Geometry stops at the local session root.
-        let ids = ["main", "one", "two", "three", "four"];
-        for split in 1..=ids.len() {
-            let mut tree = page();
-            for i in 1..ids.len() {
-                let owner = if i < split { "s" } else { "child-session" };
-                assert!(tree.frame(ids[i], Some(ids[i - 1]), owner));
-            }
-            for path in 0..=2 {
-                for steps in 0..=2 {
-                    let selector =
-                        "iframe >> internal:control=enter-frame >> ".repeat(steps) + "button";
-                    let compiled =
-                        crate::compile_selector(&selector, &vec!["iframe".into(); path]).unwrap();
-                    assert_eq!(compiled.owners.len(), steps);
-                    let fixed = Some((ids[path], compiled.owners.len()));
-                    let depth = path + steps;
-                    let local = if depth < split { depth } else { depth - split };
-                    assert_eq!(tree.pointer_frame_depth(ids[depth], fixed).unwrap(), local);
-                }
-            }
-        }
+        assert_eq!(p.parent("nested"), Some("child"));
         let first = p.watch(None, false).unwrap();
         let second = p.watch(None, false).unwrap();
         let now = Instant::now();
@@ -1806,6 +1940,65 @@ mod tests {
         let remove = json!({"frameId":"other","reason":"remove"});
         emit(&mut p, "Page.frameDetached", remove, now + QUIET);
         assert!(!idle(&p, "main"));
+    }
+
+    #[test]
+    fn frame_keeps_its_place_across_a_process_swap_and_back() {
+        let mut p = page();
+        p.seed("child", Some("main"), "c");
+        p.seed("nested", Some("child"), "n");
+        p.seed("sibling", Some("main"), "s");
+        let local = p.pin_documents("child", "s").unwrap();
+        let now = Instant::now();
+        emit(
+            &mut p,
+            "Page.frameDetached",
+            json!({"frameId":"child","reason":"swap"}),
+            now,
+        );
+        assert!(!local(&p));
+        assert!(p.detached("nested"));
+        assert!(!p.detached("child"));
+        let mut log = crate::CdpEventLog::new();
+        log.documents.register("s", "main");
+        log.documents.pages.insert("s".into(), p);
+        let attach = json!({"sessionId":"s","method":"Target.attachedToTarget",
+            "params":{"sessionId":"remote","targetInfo":{"type":"iframe","targetId":"child","parentFrameId":"main"}}});
+        assert!(!log.documents.defer_attachment(&attach));
+        log.push(attach);
+        let cursor = log.cursor();
+        for name in ["init", "load"] {
+            log.push(json!({"sessionId":"remote","method":"Page.lifecycleEvent",
+                "params":{"frameId":"child","loaderId":"d","name":name}}));
+        }
+        let tree = json!({"frame":{"id":"child","loaderId":"d","name":"child","url":"https://example.test/a"}});
+        let received = log.cursor();
+        log.documents.tree("remote", &tree, cursor, received);
+        let mut p = log.documents.pages.remove("s").unwrap();
+        assert_eq!(p.frames["child"].name, "child");
+        assert_eq!(
+            p.frames["child"].url.get().unwrap(),
+            "https://example.test/a"
+        );
+        assert!(p.frames["child"].fired[Load as usize]);
+        let remote = p.pin_documents("child", "remote").unwrap();
+        assert_eq!(p.session("child"), Some("remote"));
+        emit(
+            &mut p,
+            "Page.frameAttached",
+            json!({"frameId":"child","parentFrameId":"main"}),
+            now,
+        );
+        assert!(!remote(&p));
+        assert_eq!(p.session("child"), Some("s"));
+        assert_eq!(p.frames["main"].children, ["child", "sibling"]);
+        emit(
+            &mut p,
+            "Page.frameDetached",
+            json!({"frameId":"child","reason":"remove"}),
+            now,
+        );
+        assert!(p.detached("child"));
     }
 
     #[test]

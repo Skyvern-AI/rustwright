@@ -107,13 +107,13 @@ impl ActionPlan {
         strict: bool,
         method: &str,
         options: &str,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
         handle: Option<&str>,
     ) -> RwResult<Self> {
-        let options: Options = serde_json::from_str(options)?;
+        let mut options: Options = serde_json::from_str(options)?;
         let timeout = BrowserInner::command_timeout(options.timeout);
-        let frame = frame.unwrap_or_default();
-        let compiled = compile_selector(selector, &frame)?;
+        options.frame_id = frame.as_ref().map(|(id, _)| id.clone());
+        let compiled = compile_selector(selector, frame.as_ref())?;
         let target = ActionTarget {
             compiled,
             strict,
