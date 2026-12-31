@@ -135,6 +135,10 @@ int32_t rw_wire_graph_leaf_field(const RwWireGraph *graph,
 int32_t rw_chromium_executable_path(char **out_path);
 int32_t rw_chromium_launch(const char *options_json,
                            RwBrowser **out_browser);
+int32_t rw_chromium_connect_over_cdp(const char *endpoint,
+                                     double timeout_ms_or_nan,
+                                     const char *headers_json,
+                                     RwBrowser **out_browser);
 
 /* browser */
 int32_t rw_browser_new_page(RwBrowser *b, RwPage **out_page);
