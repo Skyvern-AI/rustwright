@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import warnings
+import weakref
 from contextlib import contextmanager as _contextmanager
 from datetime import datetime, timedelta, timezone
 from dataclasses import InitVar, dataclass, field
@@ -2440,20 +2441,12 @@ def _has_header_entry(headers: list[dict[str, str]], name: str) -> bool:
     return any(str(header.get("name") or "").lower() == wanted for header in headers)
 
 
-def _headers_map_from_array(headers_array: list[dict[str, str]]) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    for header in headers_array:
-        name = str(header.get("name") or "")
-        if not name:
-            continue
-        key = name.lower()
-        value = str(header.get("value") or "")
-        if key in headers:
-            separator = "\n" if key == "set-cookie" else ", "
-            headers[key] = f"{headers[key]}{separator}{value}"
-        else:
-            headers[key] = value
-    return headers
+def _headers_map_from_array(headers_array: list[dict[str, str]], *, response: bool = True) -> dict[str, str]:
+    pairs = [
+        (str(header["name"]), str(header.get("value") or ""))
+        for header in headers_array if header.get("name")
+    ]
+    return _rustwright._fold_headers(pairs, response)
 
 
 def _lowercase_headers(headers: Optional[dict[str, str]]) -> dict[str, str]:
@@ -2471,25 +2464,6 @@ def _headers_array_from_http_message(headers: Any) -> list[dict[str, str]]:
     return [{"name": str(name), "value": str(value)} for name, value in items]
 
 
-def _headers_array_from_text(headers_text: Any) -> Optional[list[dict[str, str]]]:
-    if not isinstance(headers_text, str) or not headers_text:
-        return None
-    headers: list[dict[str, str]] = []
-    for index, line in enumerate(headers_text.splitlines()):
-        if index == 0:
-            continue
-        if not line.strip():
-            break
-        if ":" not in line:
-            continue
-        name, value = line.split(":", 1)
-        name = name.strip()
-        if not name:
-            continue
-        headers.append({"name": name, "value": value.lstrip(" \t")})
-    return headers or None
-
-
 def _stored_property(name: str, default: Any = None) -> property:
     storage_name = f"_{name}"
 
@@ -2500,12 +2474,6 @@ def _stored_property(name: str, default: Any = None) -> property:
         setattr(self, storage_name, value)
 
     return property(getter, setter)
-
-
-def _headers_size(headers: Optional[dict[str, str]]) -> int:
-    if not headers:
-        return -1
-    return sum(len(f"{key}: {value}\r\n".encode("utf-8")) for key, value in headers.items()) + 2
 
 
 def _option_value(options: Dict[str, Any], snake_name: str, camel_name: str) -> Any:
@@ -2555,6 +2523,10 @@ def _clock_ticks_ms(value: Any, *, method: str) -> int:
     raise Error(f"{method}: Clock only understands numbers, 'mm:ss' and 'hh:mm:ss'")
 
 
+_NETWORK_EVENTS = ("request", "response", "requestfinished", "requestfailed")
+_NETWORK_DEADLINE: contextvars.ContextVar[Any] = contextvars.ContextVar("network_deadline", default=None)
+_ROUTE_DISPATCH_PAGE: contextvars.ContextVar[Any] = contextvars.ContextVar("route_dispatch_page", default=None)
+
 _EVENT_DISPATCH_SEQUENCE: contextvars.ContextVar[
     Optional[tuple[Any, Any]]
 ] = contextvars.ContextVar(
@@ -2588,7 +2560,7 @@ _EVENT_DISPATCH_DEFERRED: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 
 class _EventHandlerRegistration:
-    __slots__ = ("event", "handler", "pending", "executing", "cancelled")
+    __slots__ = ("event", "handler", "pending", "executing", "cancelled", "claimed")
 
     def __init__(self, event: str, handler: Callable[..., Any]) -> None:
         self.event = event
@@ -2596,6 +2568,7 @@ class _EventHandlerRegistration:
         self.pending = 0
         self.executing: dict[Any, int] = {}
         self.cancelled = False
+        self.claimed = False
 
 
 class _EventEmitter:
@@ -2727,6 +2700,7 @@ def _register_once_listener(owner: Any, event: str, f: Callable[..., Any]) -> No
         owner.remove_listener(event, wrapper)
         return f(*args, **kwargs)
 
+    wrapper._rustwright_once = True
     if isinstance(owner, Page):
         owner._on(event, wrapper, original=f)
         return
@@ -2784,6 +2758,7 @@ _PAUSE_CALL_LOCATION: contextvars.ContextVar[Optional[DebuggerLocation]] = conte
 
 
 internal_context.update((
+    _NETWORK_DEADLINE, _ROUTE_DISPATCH_PAGE,
     _ACTION_CANCELLATION, _EVENT_DISPATCH_SEQUENCE, _EVENT_DISPATCH_OWNER,
     _EVENT_DISPATCH_REGISTRATION, _EVENT_DISPATCH_DEFERRED, _EVENT_DIALOG_DISPATCH,
     _EVENT_DIALOG_CLAIM, _PAUSE_CALL_LOCATION,
@@ -5028,6 +5003,40 @@ def _post_data_bytes_from_payload(payload: dict[str, Any]) -> Optional[bytes]:
     return _coerce_post_data_value_to_bytes(payload.get("post_data"))
 
 
+@_contextmanager
+def _network_predicate(deadline: Optional[float]):
+    # Copied contexts share this lifetime, including tasks created by a predicate.
+    scope = [deadline, _running_asyncio_loop_and_task()[1]]
+    token = _NETWORK_DEADLINE.set(scope)
+    try:
+        yield
+    finally:
+        scope.clear()
+        _NETWORK_DEADLINE.reset(token)
+
+
+def _network_timeout_ms() -> Optional[float]:
+    scope = _NETWORK_DEADLINE.get()
+    if not scope or scope[0] is None or scope[1] is not _running_asyncio_loop_and_task()[1]:
+        return None
+    deadline = scope[0]
+    remaining = (deadline - time.monotonic()) * 1000
+    if remaining <= 0:
+        raise TimeoutError("Timeout exceeded while waiting for network event")
+    return remaining
+
+
+def _network_wait(owner: "Request | Response", field_name: str) -> dict[str, Any]:
+    raw = _call(
+        owner._page._core.network_wait,
+        owner._handle,
+        field_name,
+        timeout_ms=_network_timeout_ms(),
+        **_action_cancel_kwargs(),
+    )
+    return json.loads(raw)
+
+
 @dataclass
 class Request(_EventEmitter):
     url: str
@@ -5041,13 +5050,18 @@ class Request(_EventEmitter):
     _request_id: Optional[str] = field(default=None, init=False, repr=False)
     _frame_id: Optional[str] = field(default=None, init=False, repr=False)
     _failure_text: Optional[str] = field(default=None, init=False, repr=False)
-    _timing: Optional[dict[str, Any]] = field(default=None, repr=False)
-    _sizes: Optional[dict[str, int]] = field(default=None, repr=False)
+    _handle: Any = field(default=None, repr=False, compare=False)
+    _hop_id: Optional[int] = field(default=None, repr=False)
+    _pause_id: Optional[int] = field(default=None, repr=False)
+    _route_pin: Any = field(default=None, repr=False, compare=False)
+    _route_overrides: bool = field(default=False, repr=False)
+    _revision: int = field(default=0, repr=False)
     _response: Any = field(default=None, repr=False)
     _redirected_from: Any = field(default=None, repr=False)
     _redirected_to: Any = field(default=None, repr=False)
     _page: Optional["Page"] = field(default=None, repr=False)
     _headers_array_cache: list[dict[str, str]] = field(default_factory=list, repr=False)
+    _all_headers_cache: Optional[dict[str, str]] = field(default=None, repr=False)
     _headers_access_error: Optional[str] = field(default=None, init=False, repr=False)
     _headers_array_access_error: Optional[str] = field(default=None, init=False, repr=False)
     _post_data_buffer_cache: Optional[bytes] = field(default=None, init=False, repr=False)
@@ -5059,8 +5073,16 @@ class Request(_EventEmitter):
             object.__setattr__(self, "_post_data_buffer_cache", _coerce_post_data_value_to_bytes(value))
 
     def __getattribute__(self, name: str) -> Any:
+        if name in ("headers", "post_data"):
+            state = object.__getattribute__(self, "__dict__")
+            handle = self._field_handle() if "_handle" in state else None
+            if handle is not None:
+                if name == "headers":
+                    return json.loads(handle.headers(self._visible_revision()))
+                data = self.post_data_buffer
+                return data.decode("utf-8") if data is not None else None
         if name == "post_data":
-            cache = object.__getattribute__(self, "__dict__").get("_post_data_buffer_cache", _MISSING)
+            cache = state.get("_post_data_buffer_cache", _MISSING)
             if cache is _MISSING:
                 return object.__getattribute__(self, name)
             if cache is None:
@@ -5087,16 +5109,13 @@ class Request(_EventEmitter):
         initial_post_data = _coerce_post_data_value_to_bytes(raw_post_data)
         object.__setattr__(self, "_post_data_buffer_cache", initial_post_data)
         object.__setattr__(self, "_initial_post_data_buffer_cache", initial_post_data)
-        self._set_headers(self.headers)
-
-    def _set_headers(self, headers: Any) -> None:
-        object.__setattr__(self, "_headers_access_error", None)
-        object.__setattr__(self, "_headers_array_access_error", None)
-        original_headers = _string_headers(headers)
-        self._headers_array_cache = _headers_array(original_headers)
-        self.headers = _lowercase_headers(original_headers)
+        if self._handle is None and not self._headers_array_cache:
+            self._headers_array_cache = _headers_array(_string_headers(self.headers))
+            self.headers = _headers_map_from_array(self._headers_array_cache, response=False)
 
     def _set_fallback_headers(self, headers: Any) -> None:
+        self._route_overrides = True
+        self._all_headers_cache = None
         object.__setattr__(self, "_headers_access_error", None)
         object.__setattr__(self, "_headers_array_access_error", None)
         if not hasattr(headers, "items"):
@@ -5132,6 +5151,7 @@ class Request(_EventEmitter):
         self.headers = normalized
 
     def _set_fallback_post_data(self, post_data: bytes) -> None:
+        self._route_overrides = True
         if post_data:
             object.__setattr__(self, "_post_data_buffer_cache", bytes(post_data))
             return
@@ -5142,23 +5162,29 @@ class Request(_EventEmitter):
         )
 
     def all_headers(self) -> dict[str, str]:
-        return dict(self.headers or {})
+        if self._field_handle(raw=True) is not None:
+            return _network_wait(self, "request")["all_headers"]
+        return dict(self._all_headers_cache if self._all_headers_cache is not None else self.headers or {})
 
     def header_value(self, name: str) -> Optional[str]:
+        return self.all_headers().get(name.lower())
+
+    def header_values(self, name: str) -> list[str]:
         wanted = name.lower()
-        for key, value in (self.headers or {}).items():
-            if key.lower() == wanted:
-                return value
-        return None
+        return [h["value"] for h in self.headers_array() if h["name"].lower() == wanted]
 
     def headers_array(self) -> list[dict[str, str]]:
+        if self._field_handle(raw=True) is not None:
+            return _network_wait(self, "request")["headers_array"]
         access_error = self._headers_array_access_error
         if access_error is not None:
             raise AttributeError(access_error)
-        return list(self._headers_array_cache)
+        return [header.copy() for header in self._headers_array_cache]
 
     @property
     def post_data_buffer(self) -> Optional[bytes]:
+        if self._field_handle() is not None:
+            return self._handle.post(self._visible_revision())
         if self._post_data_buffer_cache is None:
             return None
         return bytes(self._post_data_buffer_cache)
@@ -5167,7 +5193,7 @@ class Request(_EventEmitter):
     def post_data_json(self) -> Any:
         if self.post_data is None:
             return None
-        content_type = (self.header_value("content-type") or "").lower()
+        content_type = ((self.headers or {}).get("content-type") or "").lower()
         if "application/x-www-form-urlencoded" in content_type:
             return dict(url_parse.parse_qsl(self.post_data, keep_blank_values=True))
         try:
@@ -5177,7 +5203,8 @@ class Request(_EventEmitter):
 
     @property
     def failure(self) -> Optional[str]:
-        return self._failure_text
+        handle = self._transfer_handle()
+        return handle.failure(self._visible_revision()) if handle is not None else self._failure_text
 
     @property
     def frame(self) -> Optional["Frame"]:
@@ -5201,50 +5228,61 @@ class Request(_EventEmitter):
     def redirected_to(self) -> Optional["Request"]:
         return self._redirected_to
 
+    def _visible_revision(self) -> Optional[int]:
+        dispatch = _EVENT_DISPATCH_SEQUENCE.get()
+        if not dispatch or dispatch[0] is not self._page:
+            return None
+        owner = _EVENT_DISPATCH_OWNER.get()
+        state = _EVENT_DISPATCH_REGISTRATION.get()
+        _, task = _running_asyncio_loop_and_task()
+        # A new task inherits context variables but does not own the callback.
+        if (task is not None and owner is not task) or (state is not None and owner not in state.executing):
+            return None
+        return dispatch[1]
+
     def response(self) -> Optional["Response"]:
+        if self._transfer_handle() is not None:
+            revision = self._visible_revision()
+            if revision is not None and not self._handle.response_visible(revision):
+                return None
+            if self._response is None:
+                snapshot = self._handle.snapshot(revision, "response")
+                if snapshot is not None:
+                    payload = _network_payload((snapshot, self._handle))
+                    return _response_from_payload(self._page, payload, request=self)
         return self._response
 
     @property
     def service_worker(self) -> None:
         return None
 
+    def _transfer_handle(self) -> Any:
+        # Fetch may pause before the corresponding Network start.
+        if self._handle is None and self._route_pin is not None:
+            self._handle = self._route_pin.handle()
+            if self._handle is not None:
+                self._route_pin = None
+        return self._handle
+
+    def _field_handle(self, *, raw: bool = False) -> Any:
+        if self._pause_id is not None and (
+            _ROUTE_DISPATCH_PAGE.get() is self._page or (self._route_overrides and not raw)
+        ):
+            return None
+        return self._transfer_handle()
+
     def sizes(self) -> dict[str, int]:
-        request_body_size = 0 if self._post_data_buffer_cache is None else len(self._post_data_buffer_cache)
-        request_headers_size = _headers_size(self.headers)
-        response_body_size = -1
-        response_headers_size = -1
-        if self._sizes:
-            response_body_size = int(self._sizes.get("responseBodySize", response_body_size))
-            response_headers_size = int(self._sizes.get("responseHeadersSize", response_headers_size))
-        if self._response is not None and self._response._body_cache is not None:
-            response_body_size = len(self._response._body_cache)
-        return {
-            "requestBodySize": request_body_size,
-            "requestHeadersSize": request_headers_size,
-            "responseBodySize": response_body_size,
-            "responseHeadersSize": response_headers_size,
-        }
+        if self._transfer_handle() is None:
+            raise Error("Unable to fetch sizes for failed request")
+        return _network_wait(self, "sizes")
 
     @property
     def timing(self) -> dict[str, float]:
-        if self._timing:
-            def value(name: str) -> float:
-                raw = self._timing.get(name)
-                return float(raw) if isinstance(raw, (int, float)) else -1
-
-            return {
-                "startTime": value("requestTime") * 1000 if value("requestTime") >= 0 else -1,
-                "domainLookupStart": value("dnsStart"),
-                "domainLookupEnd": value("dnsEnd"),
-                "connectStart": value("connectStart"),
-                "secureConnectionStart": value("sslStart"),
-                "connectEnd": value("connectEnd"),
-                "requestStart": value("sendStart"),
-                "responseStart": value("receiveHeadersStart"),
-                "responseEnd": value("receiveHeadersEnd"),
-            }
+        handle = self._transfer_handle()
+        if handle is not None:
+            return json.loads(handle.timing(self._visible_revision()))
         return {
-            "startTime": -1,
+            "startTime": 0,
             "domainLookupStart": -1,
             "domainLookupEnd": -1,
             "connectStart": -1,
@@ -5274,6 +5312,7 @@ class Response(_EventEmitter):
     remote_ip_address: InitVar[Optional[str]] = None
     remote_port: InitVar[Optional[int]] = None
     _request_id: Optional[str] = field(default=None, init=False, repr=False)
+    _handle: Any = field(default=None, repr=False, compare=False)
     _from_disk_cache: bool = field(default=False, init=False, repr=False)
     _protocol: Optional[str] = field(default=None, init=False, repr=False)
     _remote_ip_address: Optional[str] = field(default=None, init=False, repr=False)
@@ -5281,10 +5320,7 @@ class Response(_EventEmitter):
     _security_details: Optional[dict[str, Any]] = None
     _page: Optional["Page"] = None
     _body_cache: Optional[bytes] = None
-    _all_headers_raw: Optional[dict[str, str]] = field(default=None, repr=False)
-    _pending_headers: bool = field(default=False, repr=False)
-    _headers_array_raw: Optional[list[dict[str, str]]] = field(default=None, repr=False)
-    _all_headers_cache: dict[str, str] = field(default_factory=dict, repr=False)
+    _all_headers_cache: Optional[dict[str, str]] = field(default=None, repr=False)
     _headers_array_cache: list[dict[str, str]] = field(default_factory=list, repr=False)
 
     def __post_init__(
@@ -5300,68 +5336,32 @@ class Response(_EventEmitter):
         self._protocol = protocol
         self._remote_ip_address = remote_ip_address
         self._remote_port = remote_port
-        self._set_headers(self.headers, all_headers=self._all_headers_raw, headers_array=self._headers_array_raw)
-
-    def _set_headers(
-        self,
-        headers: Any,
-        *,
-        all_headers: Any = None,
-        headers_array: Any = None,
-    ) -> None:
-        original_headers = _string_headers(headers)
-        full_headers = _string_headers(all_headers) if isinstance(all_headers, dict) else original_headers
-        if isinstance(headers_array, list):
-            self._headers_array_cache = [
-                {"name": str(header.get("name") or ""), "value": str(header.get("value") or "")}
-                for header in headers_array
-                if isinstance(header, dict) and header.get("name")
-            ]
-        else:
-            self._headers_array_cache = _headers_array(original_headers)
-        self.headers = _lowercase_headers(original_headers)
-        self._all_headers_cache = _lowercase_headers(full_headers)
+        if self._handle is None and self._all_headers_cache is None:
+            if not self._headers_array_cache:
+                self._headers_array_cache = _headers_array(_string_headers(self.headers))
+                self.headers = _headers_map_from_array(self._headers_array_cache)
+            self._all_headers_cache = dict(self.headers or {})
 
     @property
     def ok(self) -> bool:
         return self.status is None or 200 <= self.status <= 299
 
-    def _resolve_headers(self) -> None:
-        if not self._pending_headers or self._page is None or not self._request_id:
-            return
-        raw = _call(self._page._core.navigation_headers, self._request_id)
-        if raw is None:
-            return
-        payload = json.loads(raw)
-        headers = payload.get("all_headers")
-        if isinstance(headers, dict):
-            self._all_headers_cache = _lowercase_headers(_string_headers(headers))
-            self._headers_array_cache = _headers_array_from_text(payload.get("headers_text")) or _headers_array(headers)
-        self._pending_headers = False
-
     def all_headers(self) -> dict[str, str]:
-        self._resolve_headers()
-        return dict(self._all_headers_cache or self.headers or {})
+        if self._handle is not None:
+            return _network_wait(self, "response")["all_headers"]
+        return dict(self._all_headers_cache or {})
 
     def header_value(self, name: str) -> Optional[str]:
-        self._resolve_headers()
-        wanted = name.lower()
-        for key, value in (self._all_headers_cache or self.headers or {}).items():
-            if key.lower() == wanted:
-                return value
-        return None
+        return self.all_headers().get(name.lower())
 
     def header_values(self, name: str) -> list[str]:
-        self._resolve_headers()
         wanted = name.lower()
-        if wanted == "set-cookie":
-            value = self._all_headers_cache.get(wanted)
-            return [] if value is None else value.split("\n")
-        return [value for key, value in (self._all_headers_cache or self.headers or {}).items() if key.lower() == wanted]
+        return [h["value"] for h in self.headers_array() if h["name"].lower() == wanted]
 
     def headers_array(self) -> list[dict[str, str]]:
-        self._resolve_headers()
-        return list(self._headers_array_cache)
+        if self._handle is not None:
+            return _network_wait(self, "response")["headers_array"]
+        return [header.copy() for header in self._headers_array_cache]
 
     def _body_cache_was_populated(self) -> None:
         if self._page is not None:
@@ -5378,19 +5378,9 @@ class Response(_EventEmitter):
         page = self._page
         if page is None:
             self._body_cache = decoded_body
-            if self.request is not None:
-                self.request._sizes = {
-                    **(self.request._sizes or {}),
-                    "responseBodySize": len(decoded_body),
-                }
         else:
             with page._network_history_lock_for():
                 self._body_cache = decoded_body
-                if self.request is not None:
-                    self.request._sizes = {
-                        **(self.request._sizes or {}),
-                        "responseBodySize": len(decoded_body),
-                    }
         self._body_cache_was_populated()
 
     def _cache_body(self, timeout_ms: Optional[float] = None) -> bytes:
@@ -5442,7 +5432,8 @@ class Response(_EventEmitter):
         return None if self._page is None else self._page.main_frame
 
     def http_version(self) -> str:
-        return (self._protocol or "http/1.1").strip()
+        protocol = self._protocol or "http/1.1"
+        return {"http/1.1": "HTTP/1.1", "h2": "HTTP/2.0"}.get(protocol, protocol)
 
     def security_details(self) -> Optional[dict[str, Any]]:
         if self._security_details is None:
@@ -6803,21 +6794,25 @@ def _normalize_resource_type(value: Any) -> str:
 def _request_from_payload(payload: Optional[dict[str, Any]], page: Optional["Page"] = None) -> Optional[Request]:
     if not isinstance(payload, dict):
         return None
-    post_data = _post_data_bytes_from_payload(payload)
+    hop_id = payload.get("hop_id")
+    handle = payload.get("_handle")
+    if handle is None and page is not None and hop_id is not None:
+        handle = page._core.network_handle(hop_id)
+    post_data = _post_data_bytes_from_payload(payload) if handle is None else None
     redirected_from = _request_from_payload(payload.get("redirected_from"), page)
-    encoded_data_length = payload.get("encoded_data_length")
-    response_body_size = int(encoded_data_length) if isinstance(encoded_data_length, (int, float)) else -1
     request = Request(
         url=str(payload.get("url") or ""),
         method=str(payload.get("method") or ""),
-        headers=_string_headers(payload.get("headers")),
+        headers=None if handle is not None else payload.get("headers") or {},
+        _headers_array_cache=[] if handle is not None else payload.get("headers_array") or [],
         post_data=post_data,
         resource_type=_normalize_resource_type(payload.get("resource_type")),
         request_id=payload.get("request_id"),
         frame_id=None if payload.get("frame_id") is None else str(payload.get("frame_id")),
         failure_text=None if payload.get("failure_text") is None else str(payload.get("failure_text")),
-        _timing=payload.get("timing") if isinstance(payload.get("timing"), dict) else None,
-        _sizes={"responseBodySize": response_body_size, "responseHeadersSize": -1},
+        _handle=handle,
+        _hop_id=hop_id,
+        _revision=payload.get("revision", 0),
         _redirected_from=redirected_from,
         _page=page,
     )
@@ -6831,20 +6826,30 @@ def _request_from_route_payload(payload: dict[str, Any], page: Optional["Page"] 
     return Request(
         url=str(payload.get("url") or ""),
         method=str(payload.get("method") or ""),
-        headers=_string_headers(payload.get("headers")),
+        headers=payload.get("headers") or {},
+        _headers_array_cache=payload.get("headers_array") or [],
+        _all_headers_cache=payload.get("all_headers"),
         post_data=post_data,
         resource_type=_normalize_resource_type(payload.get("resource_type")),
         request_id=payload.get("network_id"),
+        _pause_id=payload.get("pause_id"),
         frame_id=None if payload.get("frame_id") is None else str(payload.get("frame_id")),
         failure_text=None if payload.get("failure_text") is None else str(payload.get("failure_text")),
         _page=page,
     )
 
 
-def _response_from_payload(page: "Page", payload: dict[str, Any], fallback_url: str = "") -> Response:
-    request = _request_from_payload(payload.get("request"), page)
-    headers = _string_headers(payload.get("headers"))
-    headers_array = _headers_array_from_text(payload.get("headers_text"))
+def _response_from_payload(
+    page: "Page", payload: dict[str, Any], fallback_url: str = "", *, request: Optional[Request] = None,
+) -> Response:
+    if request is None:
+        request = _request_from_payload(payload.get("request"), page)
+        if request is not None and hasattr(page, "_adopt_request"):
+            request = page._adopt_request(request)
+    handle = request._handle if request is not None else payload.get("_handle")
+    if handle is None and payload.get("hop_id") is not None:
+        handle = page._core.network_handle(payload["hop_id"])
+    headers = payload.get("headers") or {}
     status = payload.get("status")
     response = Response(
         url=str(payload.get("url") or fallback_url),
@@ -6860,19 +6865,12 @@ def _response_from_payload(page: "Page", payload: dict[str, Any], fallback_url: 
         remote_port=int(payload.get("remote_port")) if isinstance(payload.get("remote_port"), (int, float)) else None,
         _security_details=payload.get("security_details") if isinstance(payload.get("security_details"), dict) else None,
         _page=page,
-        _pending_headers=bool(payload.get("pending_headers")),
-        _all_headers_raw=payload.get("all_headers") if isinstance(payload.get("all_headers"), dict) else None,
-        _headers_array_raw=headers_array,
+        _handle=handle,
+        _all_headers_cache=None if handle is not None else payload.get("all_headers"),
+        _headers_array_cache=[] if handle is not None else payload.get("headers_array") or [],
     )
     if request is not None:
         request._response = response
-        request._sizes = {
-            **(request._sizes or {}),
-            "responseBodySize": int((request._sizes or {}).get("responseBodySize", -1)),
-            "responseHeadersSize": _headers_size(headers),
-        }
-        if hasattr(page, "_link_response_request"):
-            page._link_response_request(response)
     return response
 
 
@@ -7082,6 +7080,16 @@ def _native_event_matcher(kind: str, matcher: Any) -> Optional[dict[str, Any]]:
     }
 
 
+def _network_payload(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, tuple):
+        return _json_event_payload(raw)
+    snapshot, handle = raw
+    payload = json.loads(snapshot)
+    if handle is not None and isinstance(payload, dict):
+        payload.get("request", payload)["_handle"] = handle
+    return payload
+
+
 def _network_event_from_payload(page: "Page", payload: dict[str, Any], kind: str) -> Request | Response:
     event: Request | Response
     if kind == "request":
@@ -7260,6 +7268,7 @@ def _network_event_descriptor(kind: str) -> _EventWaiterDescriptor:
         event=kind,
         timeout_method="Page.wait_for_event",
         waiter_factory=lambda page: page._core.network_event_waiter(kind),
+        decode_payload=_network_payload,
         payload_to_value=lambda page, payload: _network_event_from_payload(page, payload, kind),
         matches=_url_event_matches,
         context_state_factory=lambda page: _network_log_state(page, kind),
@@ -7616,10 +7625,19 @@ def _wait_for_descriptor_event_impl(
     native_wait_matching = getattr(waiter, "wait_matching", None)
     native_wait = kind in {"console", "pageerror"} and callable(native_wait_matching)
     native_matcher = _native_event_matcher(kind, matcher) if native_wait else None
+
+    def matches(candidate: Any) -> bool:
+        if not descriptor.apply_predicate:
+            return True
+        if kind in _NETWORK_EVENTS:
+            with _network_predicate(deadline):
+                return descriptor.matches(target, matcher, candidate)
+        return descriptor.matches(target, matcher, candidate)
+
     while True:
         if descriptor.buffered_values is not None:
             for buffered_value in descriptor.buffered_values(target, event_state):
-                if not descriptor.apply_predicate or descriptor.matches(target, matcher, buffered_value):
+                if matches(buffered_value):
                     if descriptor.on_match is not None:
                         descriptor.on_match(target, buffered_value)
                     return buffered_value
@@ -7687,7 +7705,7 @@ def _wait_for_descriptor_event_impl(
             if owner is not None:
                 _raise_if_owner_unavailable(owner, use_close_reason=True)
             continue
-        if not descriptor.apply_predicate or descriptor.matches(target, matcher, value):
+        if matches(value):
             if descriptor.on_match is not None:
                 descriptor.on_match(target, value)
             return value
@@ -7905,7 +7923,7 @@ class _DocumentWait:
                 while not _url_matches(self.page._base_url, self.expected, current):
                     current = yield "next"
             if self.mode == "navigation":
-                payload = json.loads((yield "response"))
+                payload = _network_payload((yield "response"))
                 return None if payload is None else _response_from_payload(self.page, payload)
             yield "state"
         finally:
@@ -8388,40 +8406,60 @@ class _LocalEventContextManager:
         self._reject_close_handler: Optional[Callable[..., Any]] = None
         self._page_log_sequences: dict[Page, int] = {}
         self._predicate_results: dict[int, list[tuple[Any, Any, str]]] = {}
-        self._predicate_lock = threading.Lock()
+        self._deadline: Optional[float] = None
+        self._predicate_lock = threading.RLock()
         self._settle_lock = threading.Lock()
 
     def _predicate_accepts(self, value: Any, *, source: str) -> bool:
         if self._event not in {"request", "response"}:
+            if self._event in _NETWORK_EVENTS:
+                with _network_predicate(self._deadline):
+                    return self._predicate is None or bool(self._predicate(value))
             return self._predicate is None or bool(self._predicate(value))
 
-        from concurrent.futures import Future
+        from concurrent.futures import Future, TimeoutError as FutureTimeout
 
         # The listener and history scan share one predicate call per observation.
         evaluate = False
         with self._predicate_lock:
             pending = self._predicate_results.setdefault(id(value), [])
             for index, (other, result, origin) in enumerate(pending):
-                if other is value and origin != source:
+                if other() is value and origin != source:
                     pending.pop(index)
                     if not pending:
                         del self._predicate_results[id(value)]
                     break
             else:
                 result = Future()
-                pending.append((value, result, source))
+                owner, key = weakref.ref(self), id(value)
+
+                def discard(ref: Any) -> None:
+                    manager = owner()
+                    if manager is not None:
+                        with manager._predicate_lock:
+                            entries = manager._predicate_results.get(key)
+                            if entries:
+                                entries[:] = [entry for entry in entries if entry[0] is not ref]
+                                if not entries:
+                                    del manager._predicate_results[key]
+
+                pending.append((weakref.ref(value, discard), result, source))
                 evaluate = True
         if evaluate:
             try:
-                result.set_result(self._predicate is None or bool(self._predicate(value)))
+                with _network_predicate(self._deadline):
+                    accepted = self._predicate is None or bool(self._predicate(value))
+                result.set_result(accepted)
             except BaseException as exc:
                 result.set_exception(exc)
         if not result.done():
             hand_over()
         try:
-            return result.result()
+            return result.result(None if self._deadline is None else max(0, self._deadline - time.monotonic()))
         except BaseException as exc:
             # Dispatch isolates listener errors. Deliver this one to the waiter.
+            if not result.done() and isinstance(exc, FutureTimeout):
+                exc = TimeoutError(_event_timeout_message(self._event, self._timeout_display))
             self._settle(error=exc)
             return False
 
@@ -8433,9 +8471,10 @@ class _LocalEventContextManager:
                 self._ready.set()
 
     def __enter__(self) -> "_LocalEventContextManager":
-        if self._event in {"request", "response"} and hasattr(self._target, "_pages"):
-            for page in list(getattr(self._target, "_pages", [])):
-                self._page_log_sequences[page] = page._network_log_cursor(self._event)
+        if self._event in _NETWORK_EVENTS:
+            self._deadline, self._timeout_display = _event_deadline_for_target(
+                self._target, self._timeout, method=f"{self._target.__class__.__name__}.wait_for_event",
+            )
 
         def handler(*args: Any) -> None:
             value: Any
@@ -8455,7 +8494,25 @@ class _LocalEventContextManager:
 
             self._reject_popup_handler = reject_popup
             self._target.on("_popup_error", reject_popup)
-        self._target.on(self._event, handler)
+        # Keep wrappers alive across the gap between taking the cursor and installing the listener.
+        pins: list[Any] = []
+        try:
+            if self._event in {"request", "response"}:
+                for page in list(getattr(self._target, "_pages", [])):
+                    with page._network_history_lock_for():
+                        self._page_log_sequences[page] = page._network_sequence
+                        page.__dict__.setdefault("_network_registrations", {})[self] = pins
+            self._target.on(self._event, handler)
+        finally:
+            for page in self._page_log_sequences:
+                with page._network_history_lock_for():
+                    page._network_registrations.pop(self, None)
+                    self._page_log_sequences[page] = page._network_sequence
+        for candidate in pins:
+            if self._ready.is_set():
+                break
+            if self._predicate_accepts(candidate, source="fallback"):
+                self._settle(candidate)
         if self._event != "close" and hasattr(self._target, "on"):
             def reject_on_close(*_: Any) -> None:
                 reason = self._target._closed_reason if getattr(self._target, "_disconnecting_over_cdp", False) else None
@@ -8468,12 +8525,12 @@ class _LocalEventContextManager:
     def __exit__(self, exc_type, exc, tb) -> None:
         try:
             if exc_type is None:
-                timeout_ms, timeout_display = _event_timeout_for_target(
-                    self._target,
-                    self._timeout,
-                    method=f"{self._target.__class__.__name__}.wait_for_event",
-                )
-                deadline = None if timeout_ms is None else time.monotonic() + (timeout_ms / 1000)
+                if self._event in _NETWORK_EVENTS:
+                    deadline, timeout_display = self._deadline, self._timeout_display
+                else:
+                    deadline, timeout_display = _event_deadline_for_target(
+                        self._target, self._timeout, method=f"{self._target.__class__.__name__}.wait_for_event",
+                    )
                 while not self._ready.is_set():
                     fallback = self._fallback_context_network_event()
                     if fallback is not None:
@@ -8506,6 +8563,8 @@ class _LocalEventContextManager:
             if self._reject_close_handler is not None:
                 self._target.remove_listener("close", self._reject_close_handler)
                 self._reject_close_handler = None
+            with self._predicate_lock:
+                self._predicate_results.clear()
 
     def _fallback_context_network_event(self) -> Any:
         if self._event not in {"request", "response"}:
@@ -12352,9 +12411,10 @@ class BrowserContext:
                     return adopted
 
             try:
-                page = Page(core, context=self)
+                page = Page(core, context=self, _start_event_pump=False)
                 page._opener = opener
                 self._prepare_popup(page)
+                pump = page._prepare_page_event_pump()
                 self._register_page(page, method="BrowserContext._adopt_popup")
             except TargetClosedError as exc:
                 raise _PopupClosedDuringSetup(str(exc)) from exc
@@ -12376,7 +12436,10 @@ class BrowserContext:
                 with self._rustwright_sync_close_condition:
                     if self._popup_adoptions.get(target_id) is reservation:
                         del self._popup_adoptions[target_id]
-        _emit_event(self._event_handlers, "page", page)
+        try:
+            _emit_event(self._event_handlers, "page", page)
+        finally:
+            pump.start()
         return page
 
     def _prepare_popup(self, page: "Page") -> None:
@@ -13806,7 +13869,7 @@ class Frame(_LocatorGetters, _EventEmitter):
                 )
             raise Error(f"Frame.goto: net::ERR_ABORTED at {target_url}")
         try:
-            payload = json.loads(
+            payload = _network_payload(
                 _call_wait_with_playwright_timeout(
                     "Frame.goto",
                     self._page._core.goto_frame,
@@ -14614,20 +14677,11 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._frame_event_cache: dict[str, Frame] = {}
         self._recent_detachments: dict[str, Frame] = {}
         self._network_history_lock = threading.RLock()
-        self._request_log: list[Request] = []
-        self._request_log_sequences: list[int] = []
-        self._next_request_log_sequence = 0
-        self._request_log_keys: set[tuple[str, str]] = set()
-        self._request_log_condition = threading.Condition(self._network_history_lock)
-        self._request_log_generation = 0
-        self._request_history_wait_until = 0.0
-        self._request_history_pending_keys: set[tuple[str, str]] = set()
-        self._requests_by_key: dict[tuple[str, str], Request] = {}
+        self._requests_by_key = weakref.WeakValueDictionary()
+        self._network_events: dict[str, dict[Any, tuple[int, Any]]] = {"request": {}, "response": {}}
+        self._network_sequence = 0
         self._response_log: list[Response] = []
-        self._response_log_sequences: list[int] = []
-        self._next_response_log_sequence = 0
-        self._response_log_keys: set[tuple[Any, str, Any]] = set()
-        self._navigation_responses: list[Response] = []
+        self._navigation_responses: list[Any] = []
         self._fulfilled_route_bodies: dict[str, bytes] = {}
         self._console_dispatch_condition = threading.Condition()
         self._console_dispatch_generation = 0
@@ -14739,15 +14793,19 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._event_dispatch_condition = threading.Condition(self._event_dispatch_lock)
         self._event_handler_registrations: dict[tuple[str, int], _EventHandlerRegistration] = {}
         self._event_stream = self._core.combined_event_stream()
+        self._update_network_interest()
         self._event_pump_terminal_consumed = False
         self._event_pump_thread: Optional[threading.Thread] = None
         if _start_event_pump:
-            self._event_pump_thread = threading.Thread(
-                target=self._event_pump,
-                daemon=True,
-                name="rustwright-page-events",
-            )
-            self._event_pump_thread.start()
+            self._prepare_page_event_pump().start()
+
+    def _prepare_page_event_pump(self) -> threading.Thread:
+        self._event_pump_thread = threading.Thread(
+            target=self._event_pump,
+            daemon=True,
+            name="rustwright-page-events",
+        )
+        return self._event_pump_thread
 
     def __enter__(self) -> "Page":
         return self
@@ -15216,45 +15274,27 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             lock = self.__dict__.setdefault("_network_history_lock", threading.RLock())
         return lock
 
-    def _ensure_request_log_sequences(self) -> None:
-        sequences = getattr(self, "_request_log_sequences", None)
-        if sequences is None:
-            sequences = []
-            self._request_log_sequences = sequences
-        if len(sequences) > len(self._request_log):
-            del sequences[len(self._request_log):]
-        next_sequence = max(getattr(self, "_next_request_log_sequence", 0), 0)
-        if sequences:
-            next_sequence = max(next_sequence, sequences[-1] + 1)
-        while len(sequences) < len(self._request_log):
-            sequences.append(next_sequence)
-            next_sequence += 1
-        self._next_request_log_sequence = next_sequence
-
-    def _ensure_response_log_sequences(self) -> None:
-        sequences = getattr(self, "_response_log_sequences", None)
-        if sequences is None:
-            sequences = []
-            self._response_log_sequences = sequences
-        if len(sequences) > len(self._response_log):
-            del sequences[len(self._response_log):]
-        next_sequence = max(getattr(self, "_next_response_log_sequence", 0), 0)
-        if sequences:
-            next_sequence = max(next_sequence, sequences[-1] + 1)
-        while len(sequences) < len(self._response_log):
-            sequences.append(next_sequence)
-            next_sequence += 1
-        self._next_response_log_sequence = next_sequence
-
     def _network_log_cursor(self, kind: str) -> int:
         with self._network_history_lock_for():
-            if kind == "request":
-                self._ensure_request_log_sequences()
-                return self._next_request_log_sequence
-            if kind == "response":
-                self._ensure_response_log_sequences()
-                return self._next_response_log_sequence
-            return 0
+            return self._network_sequence
+
+    def _record_network_event(self, kind: str, value: Request | Response) -> None:
+        request = value if isinstance(value, Request) else value.request
+        key = self._request_key(request) if request is not None else None
+        events = self._network_events[kind]
+        if key is not None and key in events:
+            seq, previous = events[key]
+            if previous() is None:
+                events[key] = (seq, weakref.ref(value))
+            return
+        if registrations := getattr(self, "_network_registrations", None):
+            for manager, pins in registrations.items():
+                if manager._event == kind:
+                    pins.append(value)
+        events[key or self._network_sequence] = (self._network_sequence, weakref.ref(value))
+        self._network_sequence += 1
+        if len(events) > 100:
+            events.pop(next(iter(events)))
 
     def _network_log_snapshot_since(
         self,
@@ -15262,23 +15302,10 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         sequence: int,
     ) -> tuple[list[Request | Response], int]:
         with self._network_history_lock_for():
-            if kind == "request":
-                self._ensure_request_log_sequences()
-                events = [
-                    event
-                    for event_sequence, event in zip(self._request_log_sequences, self._request_log)
-                    if event_sequence >= sequence
-                ]
-                return events, self._next_request_log_sequence
-            if kind == "response":
-                self._ensure_response_log_sequences()
-                events = [
-                    event
-                    for event_sequence, event in zip(self._response_log_sequences, self._response_log)
-                    if event_sequence >= sequence
-                ]
-                return events, self._next_response_log_sequence
-            return [], 0
+            return [
+                value for seq, ref in self._network_events.get(kind, {}).values()
+                if seq >= sequence and (value := ref()) is not None
+            ], self._network_sequence
 
     def _network_log_values_since(
         self,
@@ -15287,15 +15314,19 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     ) -> list[Request | Response]:
         return self._network_log_snapshot_since(kind, sequence)[0]
 
+    def _live_navigations(self) -> list[Response]:
+        return [
+            response for item in self._navigation_responses
+            if (response := item() if isinstance(item, weakref.ReferenceType) else item) is not None
+        ]
+
     def _remember_navigation_response(self, response: Optional[Response]) -> Optional[Response]:
         if response is None:
             return None
         with self._network_history_lock_for():
-            if response.request is not None:
-                response.request._response = response
-            self._navigation_responses.append(response)
+            self._navigation_responses.append(weakref.ref(response) if response._handle is not None else response)
             if response._request_id:
-                self._record_response(response)
+                self._transfer_fulfilled_route_body_locked(response)
             self._prune_navigation_responses_locked()
         return response
 
@@ -15304,74 +15335,17 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._drop_page_owned_response_locked(response)
 
     def _drop_page_owned_response_locked(self, response: Response) -> None:
-        if not hasattr(self, "_request_log"):
-            self._request_log = []
-        if not hasattr(self, "_request_log_keys"):
-            self._request_log_keys = set()
-        if not hasattr(self, "_request_history_pending_keys"):
-            self._request_history_pending_keys = set()
-        if not hasattr(self, "_requests_by_key"):
-            self._requests_by_key = {}
-        if not hasattr(self, "_response_log"):
-            self._response_log = []
-        if not hasattr(self, "_response_log_keys"):
-            self._response_log_keys = set()
-        if not hasattr(self, "_navigation_responses"):
-            self._navigation_responses = []
-        if not hasattr(self, "_fulfilled_route_bodies"):
-            self._fulfilled_route_bodies = {}
         self._navigation_responses = [
-            candidate for candidate in self._navigation_responses if candidate is not response
+            item for item in self._navigation_responses
+            if (item() if isinstance(item, weakref.ReferenceType) else item) is not response
         ]
-        self._ensure_response_log_sequences()
-        retained_response_entries = [
-            (event_sequence, candidate)
-            for event_sequence, candidate in zip(self._response_log_sequences, self._response_log)
-            if candidate is not response
-        ]
-        self._response_log_sequences = [event_sequence for event_sequence, _ in retained_response_entries]
-        self._response_log = [candidate for _, candidate in retained_response_entries]
-
-        associated_request_ids: set[int] = set()
-        for request in [*self._request_log, *self._requests_by_key.values()]:
-            if request is response.request or request._response is response:
-                associated_request_ids.add(id(request))
-        self._ensure_request_log_sequences()
-        retained_request_entries = [
-            (event_sequence, request)
-            for event_sequence, request in zip(self._request_log_sequences, self._request_log)
-            if id(request) not in associated_request_ids
-        ]
-        self._request_log_sequences = [event_sequence for event_sequence, _ in retained_request_entries]
-        self._request_log = [request for _, request in retained_request_entries]
-        self._requests_by_key = {
-            key: request
-            for key, request in self._requests_by_key.items()
-            if id(request) not in associated_request_ids
-        }
-        self._request_log_keys = {
-            key
-            for request in self._request_log
-            if (key := self._request_key(request)) is not None
-        }
-        retained_request_keys = self._request_log_keys | set(self._requests_by_key)
-        self._request_history_pending_keys.intersection_update(retained_request_keys)
-
-        self._response_log_keys = {
-            (candidate._request_id, candidate.url, candidate.status)
-            for candidate in self._response_log
-        }
-        request_id = None if response._request_id is None else str(response._request_id)
-        if request_id is not None and not any(
-            candidate._request_id is not None
-            and str(candidate._request_id) == request_id
-            for candidate in [*self._navigation_responses, *self._response_log]
-        ):
-            self._fulfilled_route_bodies.pop(request_id, None)
+        self._response_log = [item for item in self._response_log if item is not response]
+        if response._request_id is not None:
+            self._fulfilled_route_bodies.pop(str(response._request_id), None)
 
     def _page_owned_bodies_locked(self) -> dict[int, bytes]:
         page_owned: dict[int, bytes] = {}
-        for response in self._navigation_responses:
+        for response in self._live_navigations():
             if response._body_cache is not None:
                 page_owned.setdefault(id(response._body_cache), response._body_cache)
         for response in self._response_log:
@@ -15390,18 +15364,11 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._navigation_responses = []
         if not hasattr(self, "_response_log"):
             self._response_log = []
-        if not hasattr(self, "_response_log_keys"):
-            self._response_log_keys = set()
         if not hasattr(self, "_fulfilled_route_bodies"):
             self._fulfilled_route_bodies = {}
-        self._ensure_response_log_sequences()
         if len(self._navigation_responses) > _NAVIGATION_RESPONSE_RETENTION_COUNT:
             overflow = len(self._navigation_responses) - _NAVIGATION_RESPONSE_RETENTION_COUNT
-            evicted = self._navigation_responses[:overflow]
-            self._navigation_responses = self._navigation_responses[overflow:]
-            for response in evicted:
-                if not any(candidate is response for candidate in self._navigation_responses):
-                    self._drop_page_owned_response_locked(response)
+            del self._navigation_responses[:overflow]
         while True:
             page_owned = self._page_owned_bodies_locked()
             total_bytes = sum(len(body) for body in page_owned.values())
@@ -15410,7 +15377,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             response = next(
                 (
                     candidate
-                    for candidate in self._navigation_responses
+                    for candidate in self._live_navigations()
                     if candidate._body_cache is not None
                 ),
                 None,
@@ -15441,7 +15408,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if body is None:
             return
         matching_response = response
-        for candidate in [*self._navigation_responses, *self._response_log]:
+        for candidate in [*self._live_navigations(), *self._response_log]:
             if (
                 candidate is not response
                 and candidate._request_id is not None
@@ -15452,43 +15419,25 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if matching_response._body_cache is None:
             matching_response._body_cache = body
 
+    def _retain_response_body(self, response: Response) -> None:
+        # Only explicit recorders need a response after its listener returns.
+        self._response_log.append(response)
+        del self._response_log[:-100]
+
     def _record_response(self, response: Response) -> Response:
         with self._network_history_lock_for():
-            if response.request is not None:
-                response.request._response = response
-                response.request = self._record_request(response.request)
-            if not hasattr(self, "_response_log_keys"):
-                self._response_log_keys = set()
-            if not hasattr(self, "_response_log"):
-                self._response_log = []
-            if not hasattr(self, "_fulfilled_route_bodies"):
-                self._fulfilled_route_bodies = {}
-            self._ensure_response_log_sequences()
+            self._record_network_event("response", response)
             self._transfer_fulfilled_route_body_locked(response)
-            key = (response._request_id, response.url, response.status)
-            if key in self._response_log_keys:
-                return response
-            self._response_log.append(response)
-            self._response_log_sequences.append(self._next_response_log_sequence)
-            self._next_response_log_sequence += 1
-            self._response_log_keys.add(key)
-            overflow = len(self._response_log) - 100
-            if overflow > 0:
-                evicted = self._response_log[:overflow]
-                self._response_log = self._response_log[overflow:]
-                self._response_log_sequences = self._response_log_sequences[overflow:]
-                for old_response in evicted:
-                    if not any(candidate is old_response for candidate in self._navigation_responses):
-                        self._drop_page_owned_response_locked(old_response)
-                self._response_log_keys = {
-                    (candidate._request_id, candidate.url, candidate.status)
-                    for candidate in self._response_log
-                }
+            context = self._context
+            if self._har_recordings or (context is not None and (
+                context._record_har_path or self in context._tracing._network_handlers
+            )):
+                self._retain_response_body(response)
             return response
 
     def _retain_navigation_response_bodies(self, deadline, timeout_ms) -> None:
         with self._network_history_lock_for():
-            responses = list(self._navigation_responses)
+            responses = self._live_navigations()
         for response in responses:
             with self._network_history_lock_for():
                 if response._body_cache is not None:
@@ -15508,20 +15457,12 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             except Exception:
                 pass
         with self._network_history_lock_for():
-            self._request_log.clear()
-            self._request_log_sequences.clear()
-            self._request_log_keys.clear()
+            for events in self._network_events.values():
+                events.clear()
             self._requests_by_key.clear()
             self._response_log.clear()
-            self._response_log_sequences.clear()
-            self._response_log_keys.clear()
             self._navigation_responses.clear()
             self._fulfilled_route_bodies.clear()
-            self._request_history_pending_keys.clear()
-            self._request_history_wait_until = 0.0
-            self._request_log_generation += 1
-            with self._request_log_condition:
-                self._request_log_condition.notify_all()
         self._frame_object_cache.clear()
         self._frame_event_cache.clear()
         self._recent_detachments.clear()
@@ -15544,7 +15485,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     def _navigation_response_request_ids(self) -> list[str]:
         request_ids: list[str] = []
         with self._network_history_lock_for():
-            for response in self._navigation_responses:
+            for response in self._live_navigations():
                 if response._body_cache is not None:
                     continue
                 if response._request_id:
@@ -15562,7 +15503,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         with self._network_history_lock_for():
             responses = {
                 str(response._request_id): response
-                for response in self._navigation_responses
+                for response in self._live_navigations()
                 if response._request_id and response._body_cache is None
             }
         for request_id, body_payload in retained.items():
@@ -15657,9 +15598,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 else None
             )
             self._prepare_navigation(_remaining_navigation_ms(deadline, navigation_timeout, "Page.goto"))
-            response_cursor = self._network_log_cursor("response")
             try:
-                payload = json.loads(
+                payload = _network_payload(
                     _call_wait_with_playwright_timeout(
                         "Page.goto",
                         self._core.goto,
@@ -15694,22 +15634,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     raise crash_error from None
                 if message.startswith("Protocol error (Page.navigate):"):
                     raise Error(f"Page.goto: {message}") from None
-                if message.startswith("Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE"):
-                    request_url = target_url.partition("#")[0]
-                    until = min(deadline, time.monotonic() + 1.0)
-                    while time.monotonic() < until:
-                        _check_action_cancelled()
-                        for response in reversed(self._network_log_values_since("response", response_cursor)):
-                            if (
-                                response.url == request_url
-                                and response.request is not None
-                                and response.request.is_navigation_request()
-                                and int(response.status or 0) >= 400
-                            ):
-                                self._clear_context_pageload_pending()
-                                self._trace_end_action(call_id, result={"response": {"url": response.url, "status": response.status}})
-                                return self._remember_navigation_response(response)
-                        _sleep(0.02)
                 raise
             if lifecycle_event is not None and lifecycle_generation is not None:
                 self._wait_for_page_cdp_event_dispatch(
@@ -15781,7 +15705,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         try:
             self._prepare_navigation(_remaining_navigation_ms(deadline, limit, method))
             remaining = _remaining_navigation_ms(deadline, limit, method)
-            payload = json.loads(_call(command, state, remaining, **_action_cancel_kwargs()))
+            payload = _network_payload(_call(command, state, remaining, **_action_cancel_kwargs()))
         except BaseException as exc:
             self._clear_context_pageload_pending()
             if isinstance(exc, TimeoutError):
@@ -16574,6 +16498,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         # Serialize activation with the listener disabling Fetch after the last route.
         with self._active_route_condition:
             self._routes.append(registration)
+            self._update_user_routes()
             self._ensure_route_thread()
 
     def _remove_route_registrations(
@@ -16586,12 +16511,17 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if not registration_ids:
             return
         self._routes = [registration for registration in self._routes if id(registration) not in registration_ids]
+        self._update_user_routes()
         if _unroute_all_should_wait(behavior):
             self._wait_for_route_handlers()
         self._disable_fetch_if_no_active_routes()
 
     def _has_active_routes(self) -> bool:
         return any(registration.active for registration in self._routes)
+
+    def _update_user_routes(self) -> None:
+        active = any(not r.internal and r.active for r in self._routes)
+        self._core.set_network_routes(active)
 
     def _enable_fetch_for_current_handlers(self) -> None:
         has_routes = self._has_active_routes()
@@ -16787,6 +16717,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             else:
                 kept_routes.append(registration)
         self._routes = kept_routes
+        self._update_user_routes()
         self._disable_fetch_if_no_active_routes()
         _raise_first_route_handler_error("Page.unroute", removed)
 
@@ -16831,14 +16762,18 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     self,
                     str(payload.get("route_request_id") or ""),
                     request,
-                    original_headers=payload.get("headers"),
+                    original_headers=payload.get("original_headers"),
                     redirected_request_id=payload.get("redirected_request_id"),
                 )
                 if route._redirected_request_id is not None:
                     route._redirect_headers_json = self._redirect_headers.pop(route._redirected_request_id, None)
-                if request.method == "OPTIONS" and any(
-                    not registration.internal and registration.active for registration in self._routes
-                ):
+                if request.url.partition("#")[0].endswith("/favicon.ico"):
+                    try:
+                        route.abort("aborted")
+                    except Error:
+                        pass
+                    continue
+                if request.method == "OPTIONS":
                     try:
                         if _call(
                             self._core.fetch_fulfill_preflight,
@@ -16860,7 +16795,21 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                         continue
                     if not registration.consume():
                         continue
+                    if registration.times == 0:
+                        self._update_user_routes()
+                        if registration.scope == "context" and self._context is not None:
+                            for page in self._context.pages:
+                                if page is not self:
+                                    page._update_user_routes()
                     route._prepare_for_handler(internal=registration.internal)
+                    if (
+                        not registration.internal
+                        and request._pause_id is not None
+                        and request._handle is None
+                        and request._route_pin is None
+                    ):
+                        request._route_pin = self._core.network_user_route(request._pause_id)
+                    token = _ROUTE_DISPATCH_PAGE.set(self)
                     try:
                         self._invoke_route_handler(registration.handler, route, route.request)
                     except Exception as exc:
@@ -16870,6 +16819,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                             registration.record_handler_error(exc)
                             unhandled_handler_error = True
                         break
+                    finally:
+                        _ROUTE_DISPATCH_PAGE.reset(token)
                     if route._handled:
                         break
                     if route._fallback_requested:
@@ -16883,6 +16834,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                             continue
                         raise
             finally:
+                # The route loop may wait indefinitely for the next pause.
+                request = route = payload = None
                 self._end_route_handler()
                 listening = update_fetch()
 
@@ -18617,26 +18570,14 @@ class Page(_LocatorGetters, _CDPSessionOwner):
 
 
     def requests(self) -> list[Request]:
-        while True:
-            with self._network_history_lock_for():
-                if self._closed:
-                    break
-                deadline = self._request_history_wait_until
-                generation = self._request_log_generation
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-            with self._request_log_condition:
-                remaining = deadline - time.monotonic()
-                if self._request_log_generation != generation or remaining <= 0:
-                    break
-                hand_over()
-                self._request_log_condition.wait(timeout=remaining)
-            with self._network_history_lock_for():
-                if self._request_log_generation != generation:
-                    break
+        if not self._closed and hasattr(self._core, "page_requests"):
+            return [
+                self._adopt_request(request)
+                for raw in _call(self._core.page_requests)
+                if (request := _request_from_payload(_network_payload(raw), self)) is not None
+            ]
         with self._network_history_lock_for():
-            return list(self._request_log)
+            return self._network_log_values_since("request", 0)
 
     def console_messages(self, *, filter: Optional[str] = None) -> list[ConsoleMessage]:
         if filter not in {None, "all", "since-navigation"}:
@@ -18665,6 +18606,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     def unroute_all(self, *, behavior: Optional[str] = None) -> None:
         removed = [registration for registration in self._routes if registration.scope == "page"]
         self._routes = [registration for registration in self._routes if registration.scope != "page"]
+        self._update_user_routes()
         if _unroute_all_should_wait(behavior):
             self._wait_for_route_handlers()
         self._disable_fetch_if_no_active_routes()
@@ -19284,7 +19226,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         return owner if owner is not None else threading.get_ident()
 
     def _retire_event_handler_registration_locked(self, state: _EventHandlerRegistration) -> None:
-        if not state.cancelled or state.pending or state.executing:
+        if not (state.cancelled or state.claimed) or state.pending or state.executing:
             return
         key = (state.event, id(state.handler))
         if self._event_handler_registrations.get(key) is state:
@@ -19299,6 +19241,10 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         state = self._event_handler_registrations.get(key)
         if state is None or state.handler is not handler:
             return None
+        if state is _EVENT_DISPATCH_REGISTRATION.get() and getattr(handler, "_rustwright_once", False):
+            # The wrapper removes itself before an async callback takes ownership.
+            state.claimed = True
+            return state
         state.cancelled = True
         state.pending = 0
         self._retire_event_handler_registration_locked(state)
@@ -19380,6 +19326,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         event: str,
         handler: Callable[..., Any],
     ) -> None:
+        if _ROUTE_DISPATCH_PAGE.get() is self:
+            return
         owner = self._event_dispatch_owner()
         key = (event, id(handler))
         current_loop, current_task = _running_asyncio_loop_and_task()
@@ -19596,6 +19544,11 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 self._beforeunload_dispatch_count += 1
             self._event_dispatch_condition.notify_all()
 
+    def _update_network_interest(self) -> None:
+        setter = getattr(getattr(self, "_core", None), "set_network_interest", None)
+        if setter is not None:
+            setter(any(self._event_handlers.get(kind) for kind in _NETWORK_EVENTS))
+
     def _snapshot_event_handlers(
         self,
         event: str,
@@ -19634,6 +19587,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                         for handler in self._event_handlers.get(event, [])
                         if id(handler) not in claimed_ids
                     ]
+                    if event in _NETWORK_EVENTS:
+                        self._update_network_interest()
                     detach_worker_forwards = (
                         event == "console" and not self._event_handlers.get("console")
                     )
@@ -19672,6 +19627,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             removed = _remove_listener_from_handlers(self, event, f, self._event_handlers)
             self._cancel_event_handler_locked(event, removed)
             self._event_handlers.setdefault(event, []).append(f)
+            if event in _NETWORK_EVENTS:
+                self._update_network_interest()
             if original is not None:
                 self.__dict__.setdefault("_once_event_wrappers", []).append((event, original, f))
             if event in {"console", "pageerror"}:
@@ -19701,6 +19658,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         with self._event_dispatch_condition:
             removed = _remove_listener_from_handlers(self, event, f, self._event_handlers)
             self._cancel_event_handler_locked(event, removed)
+            if event in _NETWORK_EVENTS:
+                self._update_network_interest()
             if event in {"console", "pageerror"}:
                 self._event_handler_cursors.pop((event, id(f)), None)
                 if removed is not f:
@@ -19812,17 +19771,19 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._handle_frame_lifecycle_event(event, payload)
 
     def _handle_network_event(self, event: str, payload: dict[str, Any]) -> None:
-        value: Request | Response
-        if event == "request":
-            value = _request_from_payload(payload, self) or Request(url="", _page=self)
-            value = self._record_request(value)
-        elif event == "response":
-            value = _response_from_payload(self, payload)
-            self._record_response(value)
-        else:
-            value = _request_from_payload(payload, self) or Request(url="", _page=self)
-            value = self._adopt_request(value)
-        self._dispatch_event_handlers(event, value)
+        hop_id = payload.get("hop_id")
+        if hop_id is not None:
+            if not self._event_handlers.get(event):
+                return
+            handle = self._core.network_handle(hop_id)
+            if handle is None:
+                return
+            snapshot = handle.snapshot(payload["revision"], event)
+            if snapshot is None:
+                return
+            payload = _network_payload((snapshot, handle))
+        value = _network_event_from_payload(self, payload, event)
+        self._dispatch_event_handlers(event, value, event_sequence=payload.get("revision"))
 
     def _handle_console_event(
         self,
@@ -19920,80 +19881,18 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     def _dispatch_frame_lifecycle_event(self, event: str, frame: Frame) -> None:
         self._dispatch_event_handlers(event, frame)
 
-    def _notify_request_log_change_locked(self) -> None:
-        self._request_log_generation += 1
-        with self._request_log_condition:
-            self._request_log_condition.notify_all()
-
     def _record_request(self, request: Request) -> Request:
         with self._network_history_lock_for():
             request = self._adopt_request(request)
-            key = self._request_key(request)
-            if key is not None and request.method and key in self._request_history_pending_keys:
-                self._request_history_pending_keys.discard(key)
-                if not self._request_history_pending_keys:
-                    self._request_history_wait_until = 0.0
-            if key is not None and key in self._request_log_keys:
-                self._notify_request_log_change_locked()
-                return request
-            self._ensure_request_log_sequences()
-            self._request_log.append(request)
-            self._request_log_sequences.append(self._next_request_log_sequence)
-            self._next_request_log_sequence += 1
-            if key is not None:
-                self._request_log_keys.add(key)
-            overflow = len(self._request_log) - 100
-            if overflow > 0:
-                for old_request in self._request_log[:overflow]:
-                    old_key = self._request_key(old_request)
-                    if old_key is not None:
-                        self._request_log_keys.discard(old_key)
-                        self._request_history_pending_keys.discard(old_key)
-                self._request_log = self._request_log[overflow:]
-                self._request_log_sequences = self._request_log_sequences[overflow:]
-            self._notify_request_log_change_locked()
+            self._record_network_event("request", request)
             return request
 
     def _request_key(self, request: Request) -> Optional[tuple[str, str]]:
+        if request._hop_id is not None:
+            return ("hop", str(request._hop_id))
         if not request._request_id or not request.url:
             return None
         return (str(request._request_id), request.url)
-
-    def _merge_request_state(self, target: Request, source: Request) -> Request:
-        if not target.method and source.method:
-            target.method = source.method
-        if not target.headers and source.headers:
-            target._set_headers(source.headers)
-        if target.post_data_buffer is None and source.post_data_buffer is not None:
-            target.post_data = source.post_data_buffer
-        if not target.resource_type and source.resource_type:
-            target.resource_type = source.resource_type
-        if target._frame_id is None and source._frame_id is not None:
-            target._frame_id = source._frame_id
-        if source._failure_text is not None:
-            target._failure_text = source._failure_text
-        if source._timing:
-            target._timing = source._timing
-        if source._sizes:
-            merged = dict(target._sizes or {})
-            for key, value in source._sizes.items():
-                if value is None:
-                    continue
-                numeric_value = int(value)
-                if numeric_value < 0 and merged.get(key, -1) >= 0:
-                    continue
-                if key == "responseBodySize" and merged.get(key, -1) >= 0:
-                    continue
-                merged[key] = numeric_value
-            target._sizes = merged
-        if target._redirected_from is None and source._redirected_from is not None:
-            target._redirected_from = source._redirected_from
-            source._redirected_from._redirected_to = target
-        if target._redirected_to is None and source._redirected_to is not None:
-            target._redirected_to = source._redirected_to
-        if target._response is None and source._response is not None:
-            target._response = source._response
-        return target
 
     def _adopt_request(self, request: Request) -> Request:
         with self._network_history_lock_for():
@@ -20003,25 +19902,11 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             existing = self._requests_by_key.get(key)
             if existing is None:
                 self._requests_by_key[key] = request
-                if len(self._requests_by_key) > 300:
-                    for old_key in list(self._requests_by_key)[:-300]:
-                        self._requests_by_key.pop(old_key, None)
                 return request
-            return self._merge_request_state(existing, request)
-
-    def _link_response_request(self, response: Response) -> None:
-        with self._network_history_lock_for():
-            if response.request is None:
-                return
-            request = self._adopt_request(response.request)
-            response.request = request
-            request._response = response
-            self._record_request(request)
-            if not request.method and request._request_id:
-                key = self._request_key(request)
-                if key is not None:
-                    self._request_history_pending_keys.add(key)
-                self._request_history_wait_until = time.monotonic() + _HISTORY_EVENT_DRAIN_TIMEOUT_SECONDS
+            if existing._handle is None and request._revision >= existing._revision:
+                existing._revision = request._revision
+                existing._failure_text = request._failure_text
+            return existing
 
     def _remember_fulfilled_route_body(self, request_id: str, body: bytes) -> None:
         request_id = str(request_id)
@@ -20032,7 +19917,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             matching_response = next(
                 (
                     response
-                    for response in [*self._navigation_responses, *self._response_log]
+                    for response in [*self._live_navigations(), *self._response_log]
                     if response._request_id is not None
                     and str(response._request_id) == request_id
                 ),
