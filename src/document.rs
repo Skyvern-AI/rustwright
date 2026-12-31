@@ -12,7 +12,7 @@ impl PageInner {
             let target = resolve_locator_action_session(Arc::clone(self), path, deadline).await?;
             let remaining: Value = serde_json::from_str(&target.locator_json)?;
             if remaining["kind"] == "frame" {
-                return Err(RwError::Message("Frame was detached".into()));
+                return Err(RwError::FrameDetached);
             }
             return Ok(target);
         }
@@ -86,7 +86,7 @@ impl PageInner {
                 )
                 .await?;
             } else {
-                return Err(RwError::Message("Frame was detached".into()));
+                return Err(RwError::FrameDetached);
             }
         }
     }

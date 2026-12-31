@@ -672,6 +672,33 @@ impl PageDocuments {
         true
     }
 
+    // Child and sibling attachments leave the documents on this path untouched.
+    #[cfg(any(feature = "python", test))]
+    pub(super) fn pin_documents(
+        &self,
+        frame: &str,
+        session: &str,
+    ) -> RwResult<impl Fn(&Self) -> bool + use<>> {
+        let mut path = Vec::new();
+        let mut id = frame;
+        loop {
+            let node = self.frames.get(id).ok_or(RwError::FrameOwnershipChanged)?;
+            if node.swapping || (path.is_empty() && node.owner != session) {
+                return Err(RwError::FrameOwnershipChanged);
+            }
+            path.push((id.to_owned(), node.owner.clone(), node.current.clone()));
+            let Some(parent) = &node.parent else { break };
+            id = parent;
+        }
+        Ok(move |docs: &Self| {
+            path.iter().all(|(id, owner, document)| {
+                docs.frames.get(id).is_some_and(|node| {
+                    !node.swapping && &node.owner == owner && Arc::ptr_eq(document, &node.current)
+                })
+            })
+        })
+    }
+
     pub fn detached(&self, id: &str) -> bool {
         !self.frames.contains_key(id)
     }
@@ -1445,6 +1472,9 @@ mod tests {
         let mut p = page();
         p.seed("child", Some("main"), "c");
         p.seed("nested", Some("child"), "d");
+        let unchanged = p.pin_documents("nested", "s").unwrap();
+        p.seed("sibling", Some("main"), "e");
+        assert!(unchanged(&p));
         let first = p.watch(None, false).unwrap();
         let second = p.watch(None, false).unwrap();
         let now = Instant::now();
@@ -1458,6 +1488,7 @@ mod tests {
             emit(&mut p, "Network.requestWillBeSent", req, now);
         }
         navigate(&mut p, "main", now);
+        assert!(!unchanged(&p));
         assert_eq!(p.frames.len(), 1);
         assert_eq!(p.requests.len(), 2);
         let frame = &p.frames["main"];
