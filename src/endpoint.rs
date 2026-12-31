@@ -1,8 +1,10 @@
 use super::*;
-use reqwest::{header::HeaderMap, Client, Response, StatusCode, Url};
+use crate::http::{self, Client, ProxyOptions, Reply, Trust};
 use std::io::ErrorKind;
 use tokio_tungstenite::tungstenite::handshake::{client::generate_key, derive_accept_key};
+use tokio_tungstenite::tungstenite::http::{HeaderMap, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::Role;
+use url::Url;
 
 pub(super) const DEFAULT_USER_AGENT: &str = concat!("Rustwright/", env!("CARGO_PKG_VERSION"));
 
@@ -79,32 +81,26 @@ fn transport(url: &Url, step: ConnectionStep, cause: &'static str) -> RwError {
     .into()
 }
 
-fn request_error(url: &Url, error: reqwest::Error) -> RwError {
+fn request_error(url: &Url, error: std::io::Error) -> RwError {
     use ConnectionStep::*;
-    // Inspect the cause chain, but never print it. It can contain complete URLs.
-    let mut source = std::error::Error::source(&error);
-    while let Some(err) = source {
-        let kind = err
-            .downcast_ref::<std::io::Error>()
-            .map(std::io::Error::kind);
-        let text = err.to_string().to_ascii_lowercase();
-        if kind == Some(ErrorKind::ConnectionRefused) {
-            return transport(url, Tcp, "connect ECONNREFUSED");
+    // Never include raw transport errors. They may contain credentials.
+    match error.kind() {
+        ErrorKind::ConnectionRefused => transport(url, Tcp, "connect ECONNREFUSED"),
+        ErrorKind::NotFound => transport(url, NameLookup, "getaddrinfo ENOTFOUND"),
+        _ if error
+            .get_ref()
+            .is_some_and(|e| e.is::<http::ConnectError>()) =>
+        {
+            transport(url, Tcp, "TCP connection failed")
         }
-        if text.contains("dns error") || text.contains("lookup address") {
-            return transport(url, NameLookup, "getaddrinfo ENOTFOUND");
+        _ if error.to_string() == "Invalid TLS certificate bundle" => {
+            transport(url, Tls, "Invalid TLS certificate bundle")
         }
-        if text.contains("certificate") || text.contains("tls") || text.contains("invalid peer") {
-            return transport(url, Tls, "TLS handshake failed");
+        _ if error.to_string().starts_with("TLS ") => transport(url, Tls, "TLS handshake failed"),
+        _ if matches!(url.scheme(), "ws" | "wss") => {
+            transport(url, Upgrade, "WebSocket Upgrade failed")
         }
-        source = err.source();
-    }
-    if error.is_connect() {
-        transport(url, Tcp, "TCP connection failed")
-    } else if matches!(url.scheme(), "ws" | "wss") {
-        transport(url, Upgrade, "WebSocket Upgrade failed")
-    } else {
-        transport(url, Discovery, "HTTP discovery request failed")
+        _ => transport(url, Discovery, "HTTP discovery request failed"),
     }
 }
 
@@ -127,8 +123,8 @@ pub(super) struct Environment {
     http: Option<String>,
     https: Option<String>,
     bypass: String,
-    insecure: bool,
-    ca_files: Vec<PathBuf>,
+    pub(super) trust: Trust,
+    user_agent: Option<String>,
     profile: Option<PathBuf>,
     config: Option<PathBuf>,
     #[cfg(feature = "test-support")]
@@ -139,8 +135,17 @@ pub(super) struct Environment {
 #[pymethods]
 impl Environment {
     #[new]
-    fn new() -> Self {
-        Self::capture()
+    pub(super) fn new() -> Self {
+        let mut env = Self::capture();
+        env.trust.roots = Some(api_request::binding::roots);
+        env
+    }
+
+    fn with_user_agent(&self, user_agent: String) -> Self {
+        Self {
+            user_agent: Some(user_agent),
+            ..self.clone()
+        }
     }
 }
 
@@ -165,12 +170,8 @@ impl Environment {
             http: proxy("HTTP_PROXY").or_else(|| proxy("ALL_PROXY")),
             https: proxy("HTTPS_PROXY").or_else(|| proxy("ALL_PROXY")),
             bypass: proxy("NO_PROXY").unwrap_or_default().to_ascii_lowercase(),
-            insecure: setting("NODE_TLS_REJECT_UNAUTHORIZED").as_deref() == Some("0"),
-            ca_files: ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"]
-                .into_iter()
-                .filter_map(setting)
-                .map(PathBuf::from)
-                .collect(),
+            trust: Trust::capture(),
+            user_agent: None,
             profile: setting("CHROME_USER_DATA_DIR").map(PathBuf::from),
             config,
             #[cfg(feature = "test-support")]
@@ -228,7 +229,7 @@ impl Environment {
         })
     }
 
-    fn proxy(&self, url: &Url) -> Option<&str> {
+    pub(super) fn proxy(&self, url: &Url) -> Option<&str> {
         let host = url.host_str()?;
         let port = url.port_or_known_default()?;
         for entry in self
@@ -404,7 +405,11 @@ impl Dialer {
     pub(super) fn new(env: Environment, pairs: Vec<(String, String)>) -> RwResult<Self> {
         let allow_text = pairs.is_empty();
         let mut headers = HeaderMap::new();
-        headers.insert("user-agent", HeaderValue::from_static(DEFAULT_USER_AGENT));
+        let agent = env.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_str(agent).map_err(|_| invalid())?,
+        );
         for (name, value) in pairs {
             let bad =
                 || RwError::InvalidInput("CDP headers contain an invalid name or value".into());
@@ -421,43 +426,30 @@ impl Dialer {
         })
     }
 
-    async fn get(&mut self, url: &Url, key: Option<&str>) -> RwResult<Response> {
+    async fn get(&mut self, url: &Url, key: Option<&str>) -> RwResult<Reply> {
         let mut target = url.clone();
         let tls = matches!(url.scheme(), "https" | "wss");
         target
             .set_scheme(if tls { "https" } else { "http" })
             .map_err(|_| invalid())?;
         self.allow_text &= !sensitive(url);
-        let mut builder = Client::builder()
-            .no_proxy()
-            .http1_only()
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some(server) = self.env.proxy(url) {
+        let proxy = if let Some(server) = self.env.proxy(url) {
             let proxy = proxy_url(server).map_err(|_| invalid())?;
             self.allow_text &= !sensitive(&proxy);
-            builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|_| invalid())?);
-        }
-        if tls {
-            let bad_ca = || transport(url, ConnectionStep::Tls, "Invalid TLS certificate bundle");
-            builder = builder.danger_accept_invalid_certs(self.env.insecure);
-            for path in &self.env.ca_files {
-                let path = path.clone();
-                let pem = tokio::task::spawn_blocking(move || fs::read(path))
-                    .await
-                    .map_err(|_| bad_ca())?
-                    .map_err(|_| bad_ca())?;
-                for cert in reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| bad_ca())? {
-                    builder = builder.add_root_certificate(cert);
-                }
-            }
-            #[cfg(feature = "test-support")]
-            if let Some(pem) = &self.env.test_ca {
-                builder = builder.add_root_certificate(
-                    reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|_| bad_ca())?,
-                );
-            }
-        }
-        let client = builder.build().map_err(|e| request_error(url, e))?;
+            Some(ProxyOptions {
+                server: server.to_owned(),
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        let trust = self.env.trust.clone();
+        #[cfg(feature = "test-support")]
+        let trust = Trust {
+            extra_pem: self.env.test_ca.clone(),
+            ..trust
+        };
+        let client = Client::new(trust, vec![], proxy, key.is_none());
         let mut headers = self.headers.clone();
         if let Some(key) = key {
             headers.insert("connection", HeaderValue::from_static("Upgrade"));
@@ -477,24 +469,38 @@ impl Dialer {
                 CONNECT_DISCOVERY_REQUEST_COUNT.fetch_add(1, Ordering::SeqCst);
             }
         }
+        let mut fields = headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.as_bytes().iter().copied().map(char::from).collect(),
+                )
+            })
+            .collect();
+        http::url_auth(&target, &mut fields)?;
         client
-            .get(target)
-            .headers(headers)
-            .send()
+            .send(
+                &target,
+                "GET",
+                &mut fields,
+                &[],
+                self.env.trust.node_insecure,
+            )
             .await
             .map_err(|e| request_error(url, e))
     }
 
     async fn discover(&mut self, url: &Url) -> RwResult<Url> {
-        let response = self.get(url, None).await?;
-        if response.status() != StatusCode::OK {
+        let mut response = self.get(url, None).await?;
+        if response.head.status != 200 {
             return Err(ConnectionError::DiscoveryStatus {
                 address: address(url),
-                status: response.status().as_u16(),
+                status: response.head.status,
             }
             .into());
         }
-        let bytes = response.bytes().await.map_err(|e| request_error(url, e))?;
+        let bytes = response.body().await.map_err(|e| request_error(url, e))?;
         let failure = match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(object)) => {
                 return object
@@ -527,9 +533,14 @@ impl Dialer {
                 .strip_suffix("/version")
                 .unwrap_or("/json"),
         );
-        if let Ok(reply) = self.get(&probe, None).await {
-            if reply.status() == StatusCode::OK {
-                if let Ok(value) = reply.json::<Value>().await {
+        if let Ok(mut reply) = self.get(&probe, None).await {
+            if reply.head.status == 200 {
+                if let Some(value) = reply
+                    .body()
+                    .await
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                {
                     if value["wsEndpointPath"]
                         .as_str()
                         .is_some_and(|s| !s.is_empty())
@@ -582,24 +593,18 @@ impl Dialer {
     ) -> RwResult<Arc<CdpClient>> {
         let key = generate_key();
         let mut response = self.get(url, Some(&key)).await?;
-        let status = response.status();
+        let status = StatusCode::from_u16(response.head.status).map_err(|_| invalid())?;
         if status != StatusCode::SWITCHING_PROTOCOLS {
             let mut body = String::new();
-            let plain = response.headers().get("content-type").is_none_or(|v| {
-                v.to_str().is_ok_and(|s| {
+            let plain = http::values(&response.head.headers, "content-type")
+                .next()
+                .is_none_or(|s| {
                     s.split(';')
                         .next()
                         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"))
-                })
-            });
-            if self.allow_text && plain && response.content_length() != Some(0) {
-                let mut bytes = Vec::new();
-                while let Ok(Some(chunk)) = response.chunk().await {
-                    bytes.extend_from_slice(&chunk[..chunk.len().min(1024 - bytes.len())]);
-                    if bytes.len() == 1024 {
-                        break;
-                    }
-                }
+                });
+            if self.allow_text && plain {
+                let bytes = response.preview().await;
                 if let Some(text) = std::str::from_utf8(&bytes).ok().and_then(peer_text) {
                     body = format!("\n{text}");
                 }
@@ -611,24 +616,17 @@ impl Dialer {
             }
             .into());
         }
-        let headers = response.headers();
-        let token = |name: &str, expected: &str| {
-            headers
-                .get_all(name)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .any(|v| {
-                    v.split(',')
-                        .any(|s| s.trim().eq_ignore_ascii_case(expected))
-                })
-        };
-        if !token("upgrade", "websocket")
-            || !token("connection", "upgrade")
-            || !headers
-                .get("sec-websocket-accept")
-                .is_some_and(|v| v.as_bytes() == derive_accept_key(key.as_bytes()).as_bytes())
-            || headers.contains_key("sec-websocket-extensions")
-            || headers.contains_key("sec-websocket-protocol")
+        let headers = &response.head.headers;
+        let accept = derive_accept_key(key.as_bytes());
+        if !http::token(headers, "upgrade", "websocket")
+            || !http::token(headers, "connection", "upgrade")
+            || !http::values(headers, "sec-websocket-accept").eq([accept.as_str()])
+            || http::values(headers, "sec-websocket-extensions")
+                .next()
+                .is_some()
+            || http::values(headers, "sec-websocket-protocol")
+                .next()
+                .is_some()
         {
             return Err(transport(
                 url,
@@ -636,12 +634,10 @@ impl Dialer {
                 "Invalid WebSocket Upgrade response",
             ));
         }
-        let io = response
-            .upgrade()
-            .await
-            .map_err(|e| request_error(url, e))?;
-        let stream = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        let (io, prefix) = response.upgrade();
+        let stream = tokio_tungstenite::WebSocketStream::from_partially_read(
             io,
+            prefix,
             Role::Client,
             Some(websocket_config()),
         )

@@ -22,6 +22,12 @@ const CRC_TABLE: [u32; 256] = {
     table
 };
 
+pub(crate) fn crc32(crc: u32, bytes: &[u8]) -> u32 {
+    bytes.iter().fold(crc, |sum, &byte| {
+        CRC_TABLE[(sum as u8 ^ byte) as usize] ^ (sum >> 8)
+    })
+}
+
 struct Checksum<'a, W> {
     output: &'a mut W,
     crc: u32,
@@ -30,9 +36,7 @@ struct Checksum<'a, W> {
 impl<W: Write> Write for Checksum<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let n = self.output.write(bytes)?;
-        for &byte in &bytes[..n] {
-            self.crc = CRC_TABLE[(self.crc as u8 ^ byte) as usize] ^ (self.crc >> 8);
-        }
+        self.crc = crc32(self.crc, &bytes[..n]);
         Ok(n)
     }
 

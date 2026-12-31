@@ -1,4 +1,5 @@
 use super::call_log::{CallLog, Event};
+use super::frames::stalled;
 use super::{
     capture_screenshot_when_ready, checkpoint, duration_millis_u64, screenshot_capture_params_json,
     write_output_file, BrowserInner, LocatorSessionResolution, OperationDeadline, PageInner,
@@ -719,29 +720,6 @@ impl Frame {
     }
 }
 
-// A navigation may leave a live context in a renderer that no longer answers.
-// Listen before submitting work, including while creating a lazy utility world.
-async fn stalled(page: &PageInner, id: &str, session: &str, cursor: u64) -> RwResult<()> {
-    loop {
-        let change = {
-            let mut log = page.browser.client.event_log.lock().unwrap();
-            if log.active_dialogs.contains_key(session)
-                || log.active_dialogs.contains_key(&page.session_id)
-            {
-                return Ok(());
-            }
-            let docs = log.documents.page(&page.session_id)?;
-            if docs.local_frame_revision(id, session).is_none()
-                || docs.evaluation_stalled(id, &docs.main_frame, cursor)
-            {
-                return Ok(());
-            }
-            docs.changed.clone().notified_owned()
-        };
-        change.await;
-    }
-}
-
 fn timeout(deadline: OperationDeadline, reason: &str) -> RwError {
     let ms = super::duration_millis_u64(deadline.timeout);
     let message = format!("Timeout {ms}ms exceeded.\nCall log:\n  - {reason}");
@@ -1088,6 +1066,7 @@ pub(super) async fn page_screenshot_async(
             let font_frame = match &target {
                 Some(target)
                     if target.spec()["kind"] == "frame"
+                        || target.spec()["any_frame"] == true
                         || target.spec().get("start").is_some()
                         || super::aria::has_ref(target.wire(true)) =>
                 {

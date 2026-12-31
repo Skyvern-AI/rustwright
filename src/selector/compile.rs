@@ -175,7 +175,9 @@ fn lower(mut selector: Selector) -> Result<(Value, Fast), SelectorError> {
                 || matches!(fast_kind(q), Fast::Css | Fast::Attribute | Fast::Text))
     };
     let index = match selector.parts.as_slice() {
-        [Part::Query(q), Part::Nth(n)] if selector.frames.is_empty() && n.is_i64() && fold(q) => {
+        [Part::Query(q), Part::Nth(n)]
+            if !selector.any_frame && selector.frames.is_empty() && n.is_i64() && fold(q) =>
+        {
             Some(n.clone())
         }
         _ => None,
@@ -207,8 +209,11 @@ fn compile_uncached(
         other => other,
     })?;
     let (spec, fast) = lower(selector)?;
-    let relaxed = if spec["kind"] == "frame" {
+    let relaxed = if spec["kind"] == "frame" || spec["any_frame"] == true {
         let mut copy = spec.clone();
+        if spec["any_frame"] == true {
+            copy["relaxed"] = true.into();
+        }
         let mut current = &mut copy;
         while current["kind"] == "frame" {
             current["frame_strict"] = false.into();

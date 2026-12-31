@@ -25,7 +25,7 @@ pub(crate) struct Transfer<'a> {
 
 impl Transfer<'_> {
     pub fn sizes(&self) -> Value {
-        let path_len = reqwest::Url::parse(self.url)
+        let path_len = url::Url::parse(self.url)
             .map(|url| units(url.path()))
             .unwrap_or_default();
         let request = 12 + units(self.method) + path_len + fields(self.request);

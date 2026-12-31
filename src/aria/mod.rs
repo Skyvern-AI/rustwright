@@ -174,9 +174,28 @@ async fn read(
             .await
             .map_err(|e| crate::checkpoint::with_log(e, &log))?;
     }
-    let resolution = resolve_locator_action_session(Arc::clone(page), locator, deadline).await?;
-    let wire = observe(page, &resolution, selector, options, deadline).await?;
-    Ok((wire, resolution.frame_id))
+    let (route, result) = if let Some(plan) = crate::frames::any::plan(locator)? {
+        let (route, value) =
+            crate::frames::any::search(page, &plan, deadline, |route| async move {
+                match observe(page, &route, selector, options, deadline).await {
+                    Ok(wire) => Ok((true, Some(wire))),
+                    Err(RwError::LocatorMissing) => Ok((false, None)),
+                    Err(error) => Err(error),
+                }
+            })
+            .await?;
+        (route, value.flatten().ok_or(RwError::LocatorMissing))
+    } else {
+        let route = resolve_locator_action_session(Arc::clone(page), locator, deadline).await?;
+        let result = observe(page, &route, selector, options, deadline).await;
+        (route, result)
+    };
+    match (result, selector) {
+        (Err(RwError::LocatorMissing), Some(s)) if options.ai => Err(RwError::Message(format!(
+            "Selector \"{s}\" does not match any element"
+        ))),
+        (result, _) => Ok((result?, route.frame_id)),
+    }
 }
 
 async fn observe(
@@ -215,12 +234,7 @@ async fn observe(
     )
     .await?;
     match wire.parse::<u64>() {
-        Ok(0) => match selector {
-            Some(s) if options.ai => Err(RwError::Message(format!(
-                "Selector \"{s}\" does not match any element"
-            ))),
-            _ => Err(RwError::LocatorMissing),
-        },
+        Ok(0) => Err(RwError::LocatorMissing),
         Ok(count) => Err(RwError::AmbiguousLocator {
             count,
             action: "aria snapshot".into(),

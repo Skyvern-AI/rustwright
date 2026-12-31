@@ -36,7 +36,7 @@ fn identifying(role: &str) -> bool {
     )
 }
 
-fn shorten(href: &mut String, base: &reqwest::Url) {
+fn shorten(href: &mut String, base: &url::Url) {
     if href.starts_with("data:") {
         return;
     }
@@ -87,7 +87,7 @@ impl Tree {
         let base = nodes[0]
             .props
             .first()
-            .and_then(|(_, s)| reqwest::Url::parse(s).ok());
+            .and_then(|(_, s)| url::Url::parse(s).ok());
         let seq = self.sequence;
         let mut pending = HashSet::new();
         let mut stack = vec![(

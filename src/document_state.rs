@@ -869,6 +869,18 @@ impl PageDocuments {
         })
     }
 
+    pub(super) fn children(&self, frame: &str) -> &[String] {
+        self.frames
+            .get(frame)
+            .map_or(&[], |f| f.children.as_slice())
+    }
+
+    pub(super) fn has_document(&self, frame: &str) -> bool {
+        self.frames
+            .get(frame)
+            .is_some_and(|f| f.navigation_confirmed || f.url.get().is_some() || f.has_lifecycle)
+    }
+
     pub(super) fn parent(&self, frame: &str) -> Option<&str> {
         self.frames.get(frame)?.parent.as_deref()
     }

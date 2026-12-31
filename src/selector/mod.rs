@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Selector {
+    any_frame: bool,
     frames: Vec<Vec<Part>>,
     owners: Vec<String>,
     parts: Vec<Part>,
@@ -63,6 +64,9 @@ impl Selector {
             frame["frame_selector_spec"] = owner;
             frame["inner"] = spec;
             spec = frame;
+        }
+        if self.any_frame {
+            spec["any_frame"] = true.into();
         }
         // Count containers, including regex objects and arrays, as serde_json does.
         fn fits(v: &Value, depth: usize) -> bool {
@@ -141,7 +145,12 @@ fn selector_grammar() {
         ("!cannot start", "internal:control=enter-frame >> b"),
         ("!cannot end", "a >> internal:control=enter-frame"),
         ("!Can not capture", "*css=a >> internal:control=enter-frame >> b"),
-        ("!any-frame", "internal:control=any-frame"),
+        ("css", "internal:control=any-frame >> button"),
+        ("css nth css", "internal:control=any-frame >> div >> nth=1 >> span"),
+        ("!frameLocator() is not allowed", r##"internal:control=any-frame >> #f >> internal:control=enter-frame >> a >> internal:or="internal:control=any-frame >> #f >> internal:control=enter-frame >> b""##),
+        ("!cannot be empty after frameLocator()", "internal:control=any-frame"),
+        ("!only allowed as the first selector token", "a >> internal:control=any-frame >> b;iframe >> internal:control=enter-frame >> internal:control=any-frame >> b"),
+        ("!cannot end", "internal:control=any-frame >> iframe >> internal:control=enter-frame"),
         ("!unexpected symbol", "role=button[];role=button[name={x}];role=foo/bar"),
         ("!Unexpected end", "role=button[name=/x;role=button[name='x"),
         ("!cannot use", "role=button[name*=/x/];role=button[disabled*=true]"),
@@ -263,7 +272,25 @@ fn selector_grammar() {
     ] {
         assert_eq!(parse(input).unwrap_err().to_string(), error);
     }
+    for (selector, expected) in [
+        ("internal:control=any-frame", "frame_locator()"),
+        (
+            "internal:control=any-frame >> #x >> internal:control=enter-frame >> button",
+            r##"frame_locator().locator("#x").content_frame.locator("button")"##,
+        ),
+        (
+            r#"button >> internal:or="internal:control=any-frame >> a""#,
+            r#"locator("button").or_(frame_locator().locator("a"))"#,
+        ),
+    ] {
+        assert_eq!(render(selector), expected);
+    }
     for op in ["and", "or", "chain", "has", "has-not"] {
+        for outer in ["", "internal:control=any-frame >> "] {
+            let input = format!(r#"{outer}div >> internal:{op}="internal:control=any-frame >> a""#);
+            let error = compile(&input).err().unwrap().to_string();
+            assert_eq!(error, format!("frameLocator() is not allowed inside composite locators, while querying \"{}\"", render(&input)));
+        }
         for prefix in ["", "iframe >> "] {
             let input =
                 format!(r#"div >> internal:{op}="{prefix}internal:control=enter-frame >> a""#);
@@ -276,6 +303,21 @@ fn selector_grammar() {
 fn locator_trees() {
     for (input, path, expected) in [
         ("button", "", json!({"kind":"css","selector":"button"})),
+        (
+            "internal:control=any-frame >> button",
+            "/any_frame",
+            json!(true),
+        ),
+        (
+            "internal:control=any-frame >> *css=div >> span",
+            "/steps/1/has/selector",
+            json!("span"),
+        ),
+        (
+            r##"internal:control=any-frame >> #f >> internal:control=enter-frame >> a >> internal:or="#f >> internal:control=enter-frame >> b""##,
+            "/inner/steps/1/right/selector",
+            json!("b"),
+        ),
         ("a,b >> c", "/steps/0/selector", json!("a,b")),
         (
             "css = div >> css = span",

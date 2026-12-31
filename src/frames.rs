@@ -1,5 +1,35 @@
 use super::*;
 
+pub(super) mod any;
+
+// A navigation may leave a live context in a renderer that no longer answers.
+// Listen before submitting work, including while creating a lazy utility world.
+pub(super) async fn stalled(
+    page: &PageInner,
+    id: &str,
+    session: &str,
+    cursor: u64,
+) -> RwResult<()> {
+    loop {
+        let change = {
+            let mut log = page.browser.client.event_log.lock().unwrap();
+            if log.active_dialogs.contains_key(session)
+                || log.active_dialogs.contains_key(&page.session_id)
+            {
+                return Ok(());
+            }
+            let docs = log.documents.page(&page.session_id)?;
+            if docs.local_frame_revision(id, session).is_none()
+                || docs.evaluation_stalled(id, &docs.main_frame, cursor)
+            {
+                return Ok(());
+            }
+            docs.changed.clone().notified_owned()
+        };
+        change.await;
+    }
+}
+
 #[derive(Clone)]
 struct Owner {
     child: String,
@@ -16,6 +46,7 @@ pub(super) struct FrameChain {
     current: Option<Arc<dyn Fn(&PageDocuments) -> bool + Send + Sync>>,
     pub(super) root: Option<Value>,
     pub(super) missing: bool,
+    pub(super) any_frame: bool,
     pub(super) main_world: bool,
 }
 
@@ -299,7 +330,13 @@ pub(super) fn resolve_selector(
     Box::pin(async move {
         let spec = selector::lowered(wire)?;
         for attempt in 0..=LOCATOR_RESOLUTION_RERESOLVE_LIMIT {
-            let walk = std::pin::pin!(resolve_chain(&page, &spec, deadline, visibility));
+            let walk = std::pin::pin!(async {
+                if spec["any_frame"] == true {
+                    return Box::pin(any::resolve(&page, &spec, deadline)).await;
+                }
+                let route = starting_route(&page, &spec, deadline).await?;
+                resolve_chain(&page, &spec, route, deadline, visibility, None).await
+            });
             let result = tokio::time::timeout_at(
                 deadline.at,
                 page.until_frame_end(spec["start"].as_str(), walk),
@@ -350,11 +387,10 @@ pub(super) async fn resolve_locator_action_session(
     Ok(route)
 }
 
-async fn resolve_chain(
+async fn starting_route(
     page: &Arc<PageInner>,
     spec: &Value,
     deadline: OperationDeadline,
-    visibility: bool,
 ) -> RwResult<LocatorSessionResolution> {
     let mut route = page
         .resolve_frame(spec["start"].as_str(), deadline, false)
@@ -372,33 +408,69 @@ async fn resolve_chain(
         }
         route.chain.root = Some(root.clone());
     }
+    Ok(route)
+}
+
+async fn resolve_chain(
+    page: &Arc<PageInner>,
+    spec: &Value,
+    mut route: LocatorSessionResolution,
+    deadline: OperationDeadline,
+    visibility: bool,
+    candidates: Option<&HashMap<String, LocatorSessionResolution>>,
+) -> RwResult<LocatorSessionResolution> {
     let mut part = spec;
     loop {
         if let Some(id) = aria::reference_frame(page, part)? {
             if route.frame_id != id {
-                if spec.get("start").is_some() || !std::ptr::eq(part, spec) {
+                if let Some(routes) = candidates {
+                    let Some(target) = routes.get(&id) else {
+                        route.chain.missing = true;
+                        break;
+                    };
+                    route = target.clone();
+                } else if spec.get("start").is_some() || !std::ptr::eq(part, spec) {
                     return Err(RwError::InvalidSelector(
                         "Reference belongs to another frame".into(),
                     ));
+                } else {
+                    route = page.resolve_frame(Some(&id), deadline, false).await?;
                 }
-                route = page.resolve_frame(Some(&id), deadline, false).await?;
             }
         }
         if part["kind"] != "frame" {
             break;
         }
-        let Some((id, backend, visible)) = route
-            .chain
-            .while_current(
-                page,
-                describe_owner(page, &route, part, deadline, visibility),
-            )
-            .await?
-        else {
+        let lookup = route.chain.while_current(
+            page,
+            describe_owner(page, &route, part, deadline, visibility),
+        );
+        let found = if candidates.is_some() {
+            any::responsive(page, &route, lookup).await?.flatten()
+        } else {
+            lookup.await?
+        };
+        let Some((id, backend, visible)) = found else {
             route.chain.missing = true;
             break;
         };
         route.check(page)?;
+        if let Some(routes) = candidates {
+            let Some(child) = routes.get(&id).filter(|child| {
+                child
+                    .chain
+                    .owners
+                    .first()
+                    .is_some_and(|o| o.parent == route.frame_id)
+            }) else {
+                route.chain.missing = true;
+                break;
+            };
+            route = child.clone();
+            route.chain.owners[0].backend = backend;
+            part = &part["inner"];
+            continue;
+        }
         if !known_child(page, &id, &route, deadline).await? {
             route.chain.missing = true;
             break;
@@ -442,6 +514,10 @@ async fn resolve_chain(
     if let Some(map) = query.as_object_mut() {
         map.remove("start");
         map.remove("root");
+        if candidates.is_some() {
+            map.remove("any_frame");
+            map.remove("relaxed");
+        }
     }
     route.locator_json = query.to_string();
     Ok(route)
