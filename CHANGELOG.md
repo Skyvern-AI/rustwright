@@ -61,6 +61,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- ARIA snapshots now work in frames that loaded before the first snapshot
+  and leave no global variable on the page.
 - In Python, timeout errors from `is_enabled()` and `is_disabled()` now show
   the method you called and the timeout you set, even when the first check
   times out.
