@@ -2,10 +2,11 @@ from urllib.parse import quote
 
 import pytest
 
+from rustwright import _rustwright
 from rustwright._agent.errors import AgentError
 from rustwright._agent.refs import RefAllocator, RefRegistry, resolve
 from rustwright._agent.snapshot_js import REF_HOOK, assert_hook_unique, build_tagging_expression
-from rustwright.sync_api import Locator, sync_playwright
+from rustwright.sync_api import sync_playwright
 
 
 def _data_url(markup):
@@ -31,8 +32,7 @@ def _ref_for(snapshot, role, name):
 
 
 def test_hook_unique():
-    helper = Locator._aria_snapshot_helper_function_script()
-    assert helper.count(REF_HOOK) == 1
+    assert _rustwright._ARIA_SNAPSHOT.count(REF_HOOK) == 1
     assert_hook_unique()
 
 

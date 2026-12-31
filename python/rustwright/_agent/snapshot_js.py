@@ -3,7 +3,7 @@
 import json
 from typing import Optional
 
-from rustwright.sync_api import Locator
+from rustwright import _rustwright
 
 
 REF_HOOK = """  if (aiMode) {
@@ -30,7 +30,7 @@ _SEMANTIC_CHILDREN = """const semanticElementChildren = node => {
 };"""
 _COLLECT_CHILD_LOOP = "  for (const child of Array.from(node.childNodes || [])) {"
 _COLLECT_OWNED_LOOP = """  for (const child of ariaOwnedChildrenFor(node)) {
-    if (child.parentNode === node) continue;
+    if (parentOf(child) === node) continue;
     for (const item of snapshotNodes(child, depth)) appendSnapshotNode(result, item);
   }"""
 _SNAPSHOT_NODES_HEAD = """const snapshotNodes = (node, depth) => {
@@ -44,14 +44,10 @@ _LEAF_LINE = "lines.push(`${prefix}- ${yamlLabel(node.label)}`);"
 _FINAL_RETURN = "return render(snapshotNodes(el, 0)).join('\\n');"
 
 
-def _canonical_helper() -> str:
-    return Locator._aria_snapshot_helper_function_script()
-
-
 def assert_hook_unique(helper: Optional[str] = None) -> None:
     """Fail loudly when the canonical renderer's ref hook has drifted."""
 
-    source = _canonical_helper() if helper is None else helper
+    source = _rustwright._ARIA_SNAPSHOT if helper is None else helper
     occurrences = source.count(REF_HOOK)
     if occurrences != 1:
         raise RuntimeError(
@@ -71,7 +67,7 @@ def _replace_unique(source: str, needle: str, replacement: str, label: str) -> s
 
 
 def _transformed_helper() -> str:
-    helper = _canonical_helper()
+    helper = _rustwright._ARIA_SNAPSHOT
     assert_hook_unique(helper)
 
     helper = _replace_unique(
@@ -164,7 +160,7 @@ def _transformed_helper() -> str:
       refOptions.truncated = true;
       break;
     }
-    if (child.parentNode === node) continue;
+    if (parentOf(child) === node) continue;
     for (const item of snapshotNodes(child, depth)) appendSnapshotNode(result, item);
   }""",
         "generic owned child loop",
@@ -273,7 +269,7 @@ def _transformed_helper() -> str:
 def build_fingerprint_expression() -> str:
     """Return a locator expression that reuses the renderer's role/name logic."""
 
-    helper = _canonical_helper()
+    helper = _rustwright._ARIA_SNAPSHOT
     replacement = """const role = roleOf(el);
 return { role: role || '', name: role ? nameFor(el, role) : '' };"""
     return _replace_unique(helper, _FINAL_RETURN, replacement, "final return")

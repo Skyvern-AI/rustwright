@@ -44,6 +44,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream};
 
+mod aria;
 mod delivery;
 mod document;
 mod document_state;
@@ -8620,6 +8621,19 @@ multiline-compatible = """4.5.6"""
         assert_eq!(full.matches("const queryAllDeep =").count(), 1);
         assert_eq!(full.matches("const lex =").count(), 1);
         assert_eq!(full.matches("const createCssEvaluator =").count(), 1);
+        let capture = "return ariaSnapshot(el, null, false);";
+        let snapshot = locator_template(&locator_json, capture).runtime();
+        assert!(snapshot.installer.contains("const ariaSnapshot ="));
+        assert!(!snapshot.declarations.contains("snapshotNodes"));
+        assert_eq!(
+            snapshot.bit,
+            locator_template(&full_json, capture).runtime().bit
+        );
+        for spec in [&locator_json, &full_json] {
+            let read = locator_template(spec, "return el.getAttribute('ariaSnapshot(');").runtime();
+            assert_ne!(read.bit, snapshot.bit);
+            assert!(!read.installer.contains("snapshotNodes"));
+        }
         for (selector, extended) in [
             (r#"[data-label=":visible"]"#, false),
             (r#"button:\74 ext("Save")"#, true),
@@ -42791,9 +42805,13 @@ async fn evaluate_locator_for_page(
 ) -> RwResult<String> {
     let deadline = OperationDeadline::new(timeout);
     run_evaluation(&page, kind, deadline, || async {
-        let resolution = resolve_locator_session(Arc::clone(&page), &locator_json, deadline)
-            .await
-            .map_err(evaluation_setup_error)?;
+        // Snapshots need an explicit utility world even for the main document.
+        let resolution = if body_uses_aria_snapshot(&body) {
+            resolve_locator_action_session(Arc::clone(&page), &locator_json, deadline).await
+        } else {
+            resolve_locator_session(Arc::clone(&page), &locator_json, deadline).await
+        }
+        .map_err(evaluation_setup_error)?;
         let expression = cached_locator_script(&resolution.locator_json, index, &body);
         evaluate_locator_resolution(
             kind,
@@ -69659,6 +69677,10 @@ const CSS_ACCESSIBILITY: &str = r#"
     }
     return '';
   };
+  const presentationalRoleOf = el => {
+    const role = explicitRoleOf(el);
+    return role === 'none' || role === 'presentation' ? role : '';
+  };
   const normalize = value => String(value ?? '').replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim();
   const hiddenForName = (node, root, style) => {
     if (node === root) return false;
@@ -69701,11 +69723,11 @@ const CSS_ACCESSIBILITY: &str = r#"
     const display = style.display || 'inline';
     return display !== 'inline' || tag === 'BR' ? ` ${text} ` : text;
   };
-  const referencedText = (el, attribute, include) => {
+  const referencedText = (el, attribute, include, read = descendantText) => {
     const doc = el.ownerDocument || document;
     const referencedControlText = node => {
-      const tag = node && node.tagName || '';
-      const type = String(node && node.getAttribute('type') || '').toLowerCase();
+      const tag = node.tagName || '';
+      const type = String(node.getAttribute('type') || '').toLowerCase();
       if (tag === 'TEXTAREA') return node.value || node.textContent || '';
       if (tag === 'SELECT') {
         return Array.from(node.selectedOptions || [])
@@ -69737,7 +69759,7 @@ const CSS_ACCESSIBILITY: &str = r#"
         const title = node.querySelector('title');
         return title ? title.textContent || '' : node.getAttribute('title') || '';
       }
-      return descendantText(node, node, null, include?.(node));
+      return read(node, node, null, include?.(node));
     };
     return String(el.getAttribute(attribute) || '')
       .split(/\s+/)
@@ -69749,10 +69771,6 @@ const CSS_ACCESSIBILITY: &str = r#"
 "#;
 
 const CSS_ROLE: &str = r#"
-  const presentationalRoleOf = el => {
-    const role = explicitRoleOf(el);
-    return role === 'none' || role === 'presentation' ? role : '';
-  };
   const presentationalTableConflictNativeRoleOf = el => {
     if (roleTag(el) !== 'TABLE') return '';
     if (!presentationalRoleOf(el)) return '';
@@ -69945,15 +69963,14 @@ const CSS_LOCATOR: &str = r#"
   };
 "#;
 
-fn body_can_use_fast_common_accessibility(body: &str) -> bool {
-    body.contains("ariaSnapshotKnownRoles") && body.contains("snapshotNodes")
+fn body_uses_aria_snapshot(body: &str) -> bool {
+    body.starts_with("return ariaSnapshot(") || body.contains("\nreturn ariaSnapshot(")
 }
 
 fn body_requires_full_locator_runtime(body: &str) -> bool {
-    (body.contains("referencedText(")
+    body.contains("referencedText(")
         || body.contains("headingLevel(")
-        || body.contains("booleanAttribute("))
-        && !body_can_use_fast_common_accessibility(body)
+        || body.contains("booleanAttribute(")
 }
 
 const FULL_LOCATOR_START: &str = r#"
@@ -70731,7 +70748,8 @@ const FULL_LOCATOR_END: &str = r#"
   };
 "#;
 
-const FULL_LOCATOR_KIND: usize = 16;
+const FULL_LOCATOR_KIND: usize = 8;
+const ARIA_LOCATOR_KIND: usize = FULL_LOCATOR_KIND + 1;
 
 struct LocatorTemplate {
     kind: usize,
@@ -70740,25 +70758,30 @@ struct LocatorTemplate {
 
 fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
     let spec = serde_json::from_str::<Value>(locator_json).ok();
-    let Some(mut css) = spec
-        .as_ref()
-        .filter(|s| simple_css_locator_spec(s) && !body_requires_full_locator_runtime(body))
-    else {
-        return LocatorTemplate {
-            kind: FULL_LOCATOR_KIND,
-            helpers: vec![
-                SHADOW_PIERCING_QUERY_HELPER,
-                CSS_VISIBLE,
-                CSS_VISIBLE_FOR_ROLE,
-                INPUT_BUTTON_NAME,
-                CSS_ACCESSIBILITY,
-                CSS_ROLE,
-                CSS_ROLE_ATTRIBUTES,
-                CSS_DISABLED,
-                FULL_LOCATOR_START,
-                FULL_LOCATOR_END,
-            ],
+    // One snapshot module per world, shared by CSS and complex selectors.
+    let snapshot = body_uses_aria_snapshot(body);
+    let Some(mut css) = spec.as_ref().filter(|s| {
+        !snapshot && simple_css_locator_spec(s) && !body_requires_full_locator_runtime(body)
+    }) else {
+        let mut helpers = vec![
+            SHADOW_PIERCING_QUERY_HELPER,
+            CSS_VISIBLE,
+            CSS_VISIBLE_FOR_ROLE,
+            INPUT_BUTTON_NAME,
+            CSS_ACCESSIBILITY,
+            CSS_ROLE,
+            CSS_ROLE_ATTRIBUTES,
+            CSS_DISABLED,
+            FULL_LOCATOR_START,
+            FULL_LOCATOR_END,
+        ];
+        let kind = if snapshot {
+            helpers.push(aria::SNAPSHOT);
+            ARIA_LOCATOR_KIND
+        } else {
+            FULL_LOCATOR_KIND
         };
+        return LocatorTemplate { kind, helpers };
     };
 
     while let Some(base) = css.get("base") {
@@ -70768,19 +70791,13 @@ fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
     let visible = visible_for_role || css.get("visible").is_some() || body.contains("visible(");
     let disabled = body.contains("disabledState(");
     let role = disabled || visible_for_role || body.contains("locatorRoleOf(");
-    let common = body_can_use_fast_common_accessibility(body);
     let mut helpers = vec![SHADOW_PIERCING_QUERY_HELPER];
     if visible {
         helpers.push(CSS_VISIBLE);
     }
-    if common || role {
+    if role {
         helpers.push(INPUT_BUTTON_NAME);
         helpers.push(CSS_ACCESSIBILITY);
-    }
-    if common {
-        helpers.push(CSS_ROLE_ATTRIBUTES);
-    }
-    if role {
         helpers.push(CSS_ROLE);
     }
     if disabled {
@@ -70799,7 +70816,7 @@ fn locator_template(locator_json: &str, body: &str) -> LocatorTemplate {
         2 * (usize::from(role) + usize::from(disabled)) + usize::from(visible)
     };
     LocatorTemplate {
-        kind: 2 * mode + usize::from(common),
+        kind: mode,
         helpers,
     }
 }
@@ -70813,8 +70830,8 @@ struct LocatorRuntime {
 
 impl LocatorTemplate {
     fn runtime(&self) -> &'static LocatorRuntime {
-        static RUNTIMES: [std::sync::OnceLock<LocatorRuntime>; FULL_LOCATOR_KIND + 1] =
-            [const { std::sync::OnceLock::new() }; FULL_LOCATOR_KIND + 1];
+        static RUNTIMES: [std::sync::OnceLock<LocatorRuntime>; ARIA_LOCATOR_KIND + 1] =
+            [const { std::sync::OnceLock::new() }; ARIA_LOCATOR_KIND + 1];
         RUNTIMES[self.kind].get_or_init(|| {
             let kind = self.kind;
             let source = self.helpers.concat();
@@ -70828,10 +70845,8 @@ impl LocatorTemplate {
                 (CSS_DISABLED, ",disabledState,lightParent,shadow,slotOf"),
                 (CSS_VISIBLE_FOR_ROLE, ",visibleForRole"),
                 (FULL_LOCATOR_START, ",regexFor"),
-                (
-                    FULL_LOCATOR_END,
-                    ",accessibleName,selectorText",
-                ),
+                (FULL_LOCATOR_END, ",accessibleName,selectorText"),
+                (aria::SNAPSHOT, ",ariaSnapshot"),
             ] {
                 if self.helpers.contains(&helper) {
                     names.push_str(exports);
@@ -70845,7 +70860,7 @@ impl LocatorTemplate {
                 .filter(|line| !line.starts_with("//"))
                 .collect::<String>();
             let access = if kind == 0 { "" } else { LOCATOR_NODE_ACCESS };
-            let text = if kind == 0 || kind == 2 {
+            let text = if kind < 2 {
                 ""
             } else {
                 LOCATOR_TEXT_ACCESS
@@ -70876,7 +70891,7 @@ impl LocatorTemplate {
         let mut script = format!(
             "\n(() => {{\n  const spec = {locator_json};\n  const index = {index};\n  const locatorRoot = {locator_root};\n"
         );
-        if self.kind != FULL_LOCATOR_KIND {
+        if self.kind < FULL_LOCATOR_KIND {
             script.push_str("\n\n\n\n\n");
         }
         if let Some(runtime) = runtime {
@@ -70970,6 +70985,20 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add("_LOCATOR_ANCESTORS", LOCATOR_ANCESTORS)?;
     module.add("_INPUT_BUTTON_NAME", INPUT_BUTTON_NAME)?;
+    // The agent transforms the same function into a standalone expression.
+    module.add(
+        "_ARIA_SNAPSHOT",
+        [
+            "(() => {",
+            LOCATOR_ANCESTORS,
+            INPUT_BUTTON_NAME,
+            CSS_ACCESSIBILITY,
+            CSS_ROLE_ATTRIBUTES,
+            aria::SNAPSHOT,
+            "return ariaSnapshot;})()",
+        ]
+        .concat(),
+    )?;
     module.add("_LOCATOR_FILL_TEMPLATE", LOCATOR_FILL_TEMPLATE)?;
     module.add("_LOCATOR_INNER_TEXT", LOCATOR_INNER_TEXT)?;
     module.add("_DISPATCH_EVENT", DISPATCH_EVENT)?;
