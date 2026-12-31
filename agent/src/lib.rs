@@ -2496,7 +2496,7 @@ impl BrowserState {
     /// as well would be a second implementation of the same rule that no
     /// reachable route exercises, free to drift from the first.
     fn modal_response(&mut self, result: &str, _request: &ActorRequest) -> String {
-        self.poll_events();
+        // The caller polled before redaction. Render that same set of dialogs.
         let active_target = self.page.as_ref().map(ActivePageHandle::target_id);
         let mut lines = Vec::new();
         let mut recovery = Vec::new();
@@ -2841,50 +2841,34 @@ impl BrowserState {
         sensitive_value: &str,
         request: &ActorRequest,
     ) -> TextResult {
-        // Both steps below evaluate in the page, so a dialog opened by the write
-        // itself blocks either one. The resolve runs first and fails first, which
-        // is why the modal check has to cover both rather than sitting after a
-        // `?` on the resolve.
-        // The resolved progress only matters on the error paths that have to
-        // classify how much of the write landed; here the write already returned
-        // `Ok`, so the resolve is called for the taints it applies.
-        let snapshot = self
-            .resolve_sensitive_snapshot_tracking(sensitive_value, request)
-            .and_then(|_progress| {
-                self.snapshot_with_sensitive_modal_redaction(sensitive_value, request)
-            });
-        // A dialog opened by the write races the modal check at the top of
-        // `snapshot_options`: the renderer blocks before the CDP dialog event has
-        // been polled in, so the attempt evaluates into the block and can only
-        // fail. Re-check once it returns, the same way the click path does, so the
-        // caller gets the redacted modal notice instead of a bare capture failure,
-        // and the secret the dialog is displaying is masked while the value is
-        // still in hand.
-        //
-        // Taint resolution cannot have run in that case -- the renderer stays
-        // blocked until the dialog is handled, and the secret is not retained past
-        // this call -- so an echo left in the DOM is not masked in a snapshot taken
-        // after `browser_handle_dialog`. That is the same point-in-time limit
-        // documented for echoes appearing after the resolve, reached by a different
-        // route, and it is why the dialog message itself is redacted here rather
-        // than left to the snapshot renderer.
-        if self.has_pending_modal() {
-            // Mask the stored message, not just the reply below. This is the
-            // only moment the secret and the dialog are both in hand: the
-            // message outlives this call, and the generic modal gate that
-            // fronts every other tool renders it knowing nothing about
-            // secrets. Redacting here is what stops a plain `browser_snapshot`
-            // issued before `browser_handle_dialog` from handing back verbatim
-            // what this write just masked.
-            self.redact_pending_dialogs(sensitive_value);
-            if snapshot.is_err() {
-                return Ok(self.modal_response(
-                    "Snapshot deferred until the pending modal is handled.",
-                    request,
-                ));
+        // A dialog can block taint resolution before snapshot_options gets a chance to run.
+        let snapshot = match self.resolve_sensitive_snapshot_tracking(sensitive_value, request) {
+            Ok(_) => self.snapshot_with_sensitive_modal_redaction(sensitive_value, request),
+            Err(error) => {
+                if let Some(notice) = self.snapshot_modal(request, Some(sensitive_value)) {
+                    return Ok(notice);
+                }
+                Err(error)
             }
-        }
+        };
         committed_snapshot_result(snapshot)
+    }
+
+    fn snapshot_modal(
+        &mut self,
+        request: &ActorRequest,
+        sensitive_value: Option<&str>,
+    ) -> Option<String> {
+        if !self.has_pending_modal() {
+            return None;
+        }
+        if let Some(value) = sensitive_value {
+            self.redact_pending_dialogs(value);
+        }
+        Some(self.modal_response(
+            "Snapshot deferred until the pending modal is handled.",
+            request,
+        ))
     }
 
     fn snapshot_options(
@@ -2897,20 +2881,10 @@ impl BrowserState {
         remaining_override: Option<Duration>,
         sensitive_value: Option<&str>,
     ) -> TextResult {
-        if self.has_pending_modal() {
-            // A dialog opened after taint resolution returned reaches this gate
-            // before the caller's own post-action modal check, so the secret is
-            // masked in storage here too rather than only in the reply. Both
-            // sites call the one masking rule; neither renders its own.
-            if let Some(value) = sensitive_value {
-                self.redact_pending_dialogs(value);
-            }
-            return Ok(self.modal_response(
-                "Snapshot deferred until the pending modal is handled.",
-                request,
-            ));
+        if let Some(notice) = self.snapshot_modal(request, sensitive_value) {
+            return Ok(notice);
         }
-        let (value, start_ref) = self.evaluate_snapshot(
+        let result = self.evaluate_snapshot(
             request,
             target,
             depth,
@@ -2918,7 +2892,12 @@ impl BrowserState {
             cancel,
             remaining_override,
             None,
-        )?;
+        );
+        // The click can finish before the chooser or dialog event reaches the actor.
+        if let Some(notice) = self.snapshot_modal(request, sensitive_value) {
+            return Ok(notice);
+        }
+        let (value, start_ref) = result?;
         let outline = value
             .get("outline")
             .and_then(Value::as_str)
@@ -3218,8 +3197,8 @@ impl BrowserState {
         regex: Option<&RegexSpec>,
         request: &ActorRequest,
     ) -> TextResult {
-        if self.has_pending_modal() {
-            return self.snapshot(request);
+        if let Some(notice) = self.snapshot_modal(request, None) {
+            return Ok(notice);
         }
         let query = if let Some(text) = text {
             json!({"kind": "text", "value": text})
@@ -3228,7 +3207,7 @@ impl BrowserState {
         } else {
             json!({"kind": "text", "value": ""})
         };
-        let (value, start_ref) = self.evaluate_snapshot(
+        let result = self.evaluate_snapshot(
             request,
             None,
             None,
@@ -3236,7 +3215,11 @@ impl BrowserState {
             Some(&request.cancellation.engine),
             None,
             Some(query),
-        )?;
+        );
+        if let Some(notice) = self.snapshot_modal(request, None) {
+            return Ok(notice);
+        }
+        let (value, start_ref) = result?;
         self.commit_snapshot_refs(&value, start_ref)?;
         let find = value.get("find").ok_or_else(|| {
             BrowserError::Message(format!("constructed find returned no result: {value}"))
