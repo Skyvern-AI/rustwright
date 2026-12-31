@@ -37,6 +37,7 @@ from .sync_api import (
     _DocumentWait,
     _NavigationContextManager,
     _TARGET_CLOSED_MESSAGE,
+    _call,
     _call_with_method_prefix,
     APIRequest as SyncAPIRequest,
     APIRequestContext as SyncAPIRequestContext,
@@ -129,12 +130,9 @@ from .sync_api import (
     _update_sync_cleanup_complete,
     _method_timeout_error,
     _navigation_timeout_for_method,
-    _remaining_navigation_ms,
     _normalize_action_boolean,
     _normalize_lifecycle_state,
-    _normalize_path_arg,
     _normalize_required_string_argument,
-    _normalize_screenshot_options,
     _normalize_selector_option,
     _normalize_string_option,
     _normalize_wait_for_selector_state,
@@ -962,12 +960,11 @@ async def _run_sync_action(
     the native calls observe. The native call then stops waiting for the
     browser; code that already runs in the page is not interrupted.
     """
+    if getattr(action_func, "__name__", "") in {"goto", "go_back", "go_forward", "reload", "set_content"}:
+        return await _run_cancellable_call(action_func, *args, timeout=timeout, **kwargs)
     try:
         return await _run_cancellable_call(action_func, *args, timeout=timeout, **kwargs)
     except TimeoutError as exc:
-        # These methods already report the effective navigation timeout.
-        if getattr(action_func, "__name__", "") in {"goto", "go_back", "go_forward", "reload", "set_content"}:
-            raise
         timeout = _to_milliseconds(timeout)
         raw_timeout = _async_wait_default_timeout(sync_owner) if timeout is None else timeout
         message = _rewrite_sliced_wait_timeout_message(str(exc), raw_timeout)
@@ -3022,8 +3019,8 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         referer: Optional[str] = None,
     ) -> Optional["AsyncResponse"]:
         if not _native_page_hot_path_supported(self._sync):
-            response = await _run_sync_action(
-                self._sync, self._sync.goto,
+            response = await _run_cancellable_call(
+                self._sync.goto,
                 url,
                 timeout=timeout,
                 wait_until=wait_until,
@@ -3039,10 +3036,10 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         navigation_timeout = _navigation_timeout_for_method(self._sync, timeout, method="Page.goto")
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Page.goto")
         target = self._sync._resolve_url(target)
-        normalized_referer = self._sync._navigation_referer(target, referer, "Page.goto")
+        normalized_referer = self._sync._navigation_referer(target, referer, "Page.goto", normalized_state)
         self._sync._mark_context_pageload_pending()
         deadline = time.monotonic() + (navigation_timeout or 86_400_000) / 1000
-        await _run_sync_action(self._sync, self._sync._prepare_navigation, timeout=navigation_timeout)
+        await _run_cancellable_call(self._sync._prepare_navigation, navigation_timeout)
         download_waiter = (
             await _run_sync_call(self._sync._download_event_waiter)
             if target.lower().startswith(("http://", "https://"))
@@ -3050,21 +3047,18 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         )
         try:
             payload = _network_payload(
-                await _await_native_method(
-                    "Page.goto",
+                await _await_native(
                     self._sync._core.goto_async(
                         target,
                         normalized_state,
-                        _remaining_navigation_ms(deadline, navigation_timeout, "Page.goto"),
+                        (deadline - time.monotonic()) * 1000,
                         normalized_referer,
+                        navigation_timeout,
                     ),
                 )
             )
         except Error as exc:
             await _run_sync_call(self._sync._clear_context_pageload_pending)
-            if isinstance(exc, TimeoutError):
-                error = _method_timeout_error("Page.goto", navigation_timeout)
-                raise _copy_wire_error_metadata(exc, error) from None
             message = str(exc).splitlines()[0]
             # See the same check in the sync `Page.goto`.
             if (
@@ -3078,7 +3072,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
                     timeout=min(1_000.0, (deadline - time.monotonic()) * 1000),
                 )
             ):
-                raise Error("Page.goto: Download is starting") from None
+                _call(self._sync._core.goto_error, "Page.goto", target, normalized_state, navigation_timeout, "download")
             if self._sync._crashed or (
                 target.lower().startswith("chrome://crash")
                 and message.startswith("Page.goto: net::ERR_ABORTED")
@@ -3394,10 +3388,8 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
             sync_mask = sync_mask._sync
         elif isinstance(sync_mask, (list, tuple)):
             sync_mask = [item._sync if isinstance(item, _AsyncWrapper) else item for item in sync_mask]
-        if not _native_page_hot_path_supported(self._sync) or any(
-            value is not None for value in (animations, caret, scale, mask, mask_color, style)
-        ):
-            return await _run_sync_call(
+        if not _native_page_hot_path_supported(self._sync) or mask is not None:
+            return await _run_cancellable_call(
                 self._sync.screenshot,
                 timeout=timeout,
                 type=type,
@@ -3413,42 +3405,21 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
                 mask_color=mask_color,
                 style=style,
             )
-        normalized_path = _normalize_path_arg(path)
-        normalized_full_page = False if full_page is None else bool(
-            _normalize_action_boolean(full_page, method="Page.screenshot", name="full_page")
+        options = self._sync._screenshot_options(
+            "Page.screenshot", path=path, full_page=full_page, clip=clip, image_type=type, quality=quality,
+            omit_background=omit_background, style=style, mask_color=mask_color,
+            animations=animations, caret=caret, scale=scale,
         )
-        normalized_omit_background = _normalize_action_boolean(
-            omit_background,
-            method="Page.screenshot",
-            name="omit_background",
-        )
-        normalized_timeout = (
+        options["timeout"] = (
             self._sync._default_timeout
             if timeout is None
             else _validate_timeout_value(timeout, method="Page.screenshot")
         )
-        image_type, normalized_quality = _normalize_screenshot_options(
-            method="Page.screenshot",
-            path=normalized_path,
-            image_type=type,
-            quality=quality,
-        )
-        normalized_clip = self._sync._normalize_screenshot_clip(clip, method="Page.screenshot")
         return await _await_native_method(
             "Page.screenshot",
             self._sync._core.screenshot_async(
-                normalized_path,
-                normalized_full_page,
-                None
-                if normalized_clip is None
-                else json.dumps(normalized_clip, separators=(",", ":")),
-                normalized_timeout,
-                image_type,
-                normalized_quality,
-                normalized_omit_background,
-                self._sync._screenshot_viewport(),
-                self._sync._has_touch,
-            )
+                json.dumps(options, separators=(",", ":")), self._sync._screenshot_viewport(), self._sync._has_touch,
+            ),
         )
 
     def is_closed(self) -> bool:
