@@ -272,7 +272,7 @@ pub(crate) mod request {
     }
 
     // RFC 6265 §5.1.1. A date token can have a non-numeric suffix.
-    pub(super) fn cookie_date(date: &str) -> Option<i64> {
+    pub(crate) fn cookie_date(date: &str) -> Option<i64> {
         fn digits(s: &str) -> &str {
             &s[..s.bytes().take_while(u8::is_ascii_digit).count()]
         }

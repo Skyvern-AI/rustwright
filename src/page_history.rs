@@ -5,8 +5,8 @@
 //! history lock before taking another lock or awaiting a reply.
 
 use super::{
-    console_from_event, lock_unpoisoned, page_error_event_text, CdpClient, CdpOutgoing,
-    CdpRuntimeState, ConsoleArgs, PageInner,
+    console_from_event, lock_unpoisoned, page_error_event_text, CdpClient, CdpRuntimeState,
+    ConsoleArgs, PageInner,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -301,30 +301,7 @@ pub(super) fn release(page: &PageInner) {
     sessions.pages.remove(&page.session_id);
 }
 
-// Like serializer releases, these commands have no caller waiting on a CDP
-// receiver. The dispatcher owns their ids even if the Python call has ended.
-pub(super) fn send(
-    client: &CdpClient,
-    session: Option<&str>,
-    method: &str,
-    params: Value,
-) -> Option<u64> {
-    let id = super::next_private_command_id(&client.next_id);
-    let mut payload = json!({"id": id, "method": method, "params": params});
-    if let Some(session) = session {
-        payload["sessionId"] = json!(session);
-    }
-    let outgoing = CdpOutgoing::Text {
-        payload: payload.to_string(),
-        tracker: None,
-        diagnostic_id: None,
-    };
-    // The writer closes the connection. Re-entering shutdown here would
-    // take the transport gate and runtime lock that the caller already holds.
-    client.write_tx.send(outgoing).ok()?;
-    client.record_sent_command(method);
-    Some(id)
-}
+pub(super) use super::send_private as send;
 
 impl HistoryReaders {
     pub(super) fn is_attaching(&self) -> bool {
@@ -817,12 +794,14 @@ async fn request_read(page: &PageInner, request: Request, deadline: Instant) -> 
 }
 
 pub(super) async fn prepare_navigation(page: &PageInner, timeout: Duration) {
-    request_read(
-        page,
-        Request::Navigate,
-        Instant::now() + timeout.min(ATTACH_TIMEOUT),
-    )
-    .await;
+    let deadline = Instant::now() + timeout.min(ATTACH_TIMEOUT);
+    if let Some(number) = request_read(page, Request::Navigate, deadline).await {
+        // Do not let the next commit erase an outgoing document's pending replay.
+        let committed = page.console_capture.history.state.lock().unwrap().document != 0;
+        if committed && !has_dialog(page) {
+            wait_for_read(page, number, deadline).await;
+        }
+    }
 }
 
 pub(super) async fn clear(page: &PageInner, kind: Kind) {
@@ -865,22 +844,24 @@ pub(super) fn replay_world(page: &PageInner, document: u64) -> super::RwResult<s
     Ok(world)
 }
 
+async fn wait_for_read(page: &PageInner, number: u64, deadline: Instant) {
+    let history = &page.console_capture.history;
+    loop {
+        let changed = history.changed.notified();
+        let complete = history.state.lock().unwrap().finished >= number;
+        if complete || page.has_ended() || timeout_at(deadline, changed).await.is_err() {
+            return;
+        }
+    }
+}
+
 pub(super) async fn read(page: &PageInner, kind: Kind, all: bool) -> String {
     let history = &page.console_capture.history;
     let deadline = Instant::now() + READ_TIMEOUT;
     if !has_dialog(page) {
         if let Some(number) = request_read(page, Request::Read, deadline).await {
             let _wait = ReadWait { history, number };
-            let _ = timeout_at(deadline, async {
-                loop {
-                    let changed = history.changed.notified();
-                    if history.state.lock().unwrap().finished >= number || page.has_ended() {
-                        break;
-                    }
-                    changed.await;
-                }
-            })
-            .await;
+            wait_for_read(page, number, deadline).await;
         }
     }
     let entries = snapshot(history, kind, all);

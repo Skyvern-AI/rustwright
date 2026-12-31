@@ -47,14 +47,12 @@ _LAZY_IMPORTS = {
     "subprocess": ("subprocess", None),
     "zipfile": ("zipfile", None),
     "escape": ("html", "escape"),
-    "_BindingServer": ("._binding_server", "_BindingServer"),
     "_DEVICE_DESCRIPTORS": ("._devices", "DEVICE_DESCRIPTORS"),
 }
 _LAZY_LOADED: dict[str, Any] = {}
 
 # These writers can run after Python has disabled imports.
 _FEATURE_IMPORTS = {
-    "har": ("zipfile", "hashlib", "mimetypes"),
     "trace": ("zipfile", "hashlib"),
     "video": ("subprocess",),
 }
@@ -320,6 +318,19 @@ class SourceLocation(TypedDict):
     columnNumber: int
 
 
+class WebMCPToolAnnotations(TypedDict, total=False):
+    readOnly: Optional[bool]
+    untrustedContent: Optional[bool]
+    consequential: Optional[bool]
+
+
+class WebMCPTool(TypedDict, total=False):
+    name: str
+    description: str
+    inputSchema: Optional[Any]
+    annotations: Optional[WebMCPToolAnnotations]
+
+
 class WebStorageItem(TypedDict):
     name: str
     value: str
@@ -357,6 +368,8 @@ for _typed_dict in (
     PdfMargins,
     ResourceTiming,
     SourceLocation,
+    WebMCPToolAnnotations,
+    WebMCPTool,
     WebStorageItem,
     WebErrorLocation,
     DebuggerLocation,
@@ -1182,15 +1195,22 @@ def _is_target_closed_message(message: str) -> bool:
 
 
 def _translate_error(exc: Exception) -> Error:
+    error = _translate_error_cause(exc)
+    if log := getattr(exc, "_rustwright_wait_log", None):
+        message = str(error)
+        if isinstance(error, TimeoutError) and getattr(error, _WIRE_ERROR_KIND_ATTRIBUTE, None) == "timeout":
+            message = f"Timeout {error._rustwright_error_payload['ms']}ms exceeded."
+        error = _copy_wire_error_metadata(error, type(error)(message + log))
+        error._rustwright_wait_log = log
+    return error
+
+
+def _translate_error_cause(exc: Exception) -> Error:
     message = str(exc)
     wire_error = _decode_wire_error(message)
     if wire_error is not None:
         if isinstance(wire_error, TargetClosedError) and (reason := getattr(exc, "_rustwright_close_reason", None)):
             return _copy_wire_error_metadata(wire_error, TargetClosedError(f"{wire_error}: {reason}"))
-        if isinstance(wire_error, TimeoutError) and (log := getattr(exc, "_rustwright_wait_log", None)):
-            ms = wire_error._rustwright_error_payload["ms"]
-            wire_error = _copy_wire_error_metadata(wire_error, TimeoutError(f"Timeout {ms}ms exceeded.{log}"))
-            wire_error._rustwright_wait_log = log
         return wire_error
     if _is_target_closed_message(message):
         return TargetClosedError(message)
@@ -1436,7 +1456,6 @@ def _is_context_cleanup_complete(context: Any) -> bool:
     return all(
         bool(getattr(context, name, False))
         for name in (
-            "_rustwright_sync_close_har_written",
             "_rustwright_sync_close_default_context_cleaned",
             "_rustwright_sync_close_pages_closed",
             "_rustwright_sync_close_request_disposed",
@@ -1673,10 +1692,6 @@ def _raise_first_route_handler_error(method: str, registrations: Iterable["_Rout
 
 def _build_selector(operation: str, base: str = "", **arguments: Any) -> str:
     return _rustwright._selector_build(operation, base, _json(arguments))
-
-
-def _frame_at(index: int) -> str:
-    return _build_selector("nth", "iframe,frame", value=str(index))
 
 
 @dataclass(frozen=True)
@@ -2784,6 +2799,43 @@ class Debugger(_EventEmitter):
         self.resume()
 
 
+class WebMCP:
+    """List and call the WebMCP tools registered by one frame."""
+
+    def __init__(self, frame: "Frame"):
+        self._frame = frame
+
+    def _args(self, method: str, timeout: Optional[_Milliseconds], name: Any = None, input: Any = None):
+        frame = self._frame
+        if frame._detached or (not frame._is_main and not frame._frame_id):
+            raise Error(f"{method}: Frame was detached")
+        ms = _default_timeout_for_method(frame._page, timeout, method=method)
+        if method == "WebMCP.call_tool":
+            name = _normalize_string_option(name, method=method, name="name")
+        return ms, None if frame._is_main else frame._frame_id, name, (
+            None if input is None else json.dumps(input, allow_nan=False)
+        )
+
+    def _invoke(self, method: str, *args: Any) -> Any:
+        try:
+            raw = _call_with_method_prefix(method, self._frame._page._core.webmcp, *args)
+        except TimeoutError:
+            raise _method_timeout_error(method, args[0]) from None
+        return json.loads(raw)
+
+    def tools(self, *, timeout: Optional[_Milliseconds] = None) -> list[WebMCPTool]:
+        """Return this frame's tools in browser order."""
+        method = "WebMCP.tools"
+        return self._invoke(method, *self._args(method, timeout))
+
+    def call_tool(
+        self, name: str, input: Any = None, *, timeout: Optional[_Milliseconds] = None,
+    ) -> Any:
+        """Return the tool's result, including any isError field."""
+        method = "WebMCP.call_tool"
+        return self._invoke(method, *self._args(method, timeout, name, input))
+
+
 class WebStorage:
     """Access the current main document's local or session storage."""
 
@@ -2840,197 +2892,50 @@ class WebError(_EventEmitter):
         return self._page
 
 
-def _binding_install_script(
-    name: str,
-    endpoint: str,
-    dispatch_name: str,
-    *,
-    seq_name: str,
-    callbacks_name: str,
-    resolve_name: str,
-    handle_store_name: str,
-    handle_marker_name: str,
-    handle: bool,
-) -> str:
-    binding_name = json.dumps(str(name))
-    endpoint_json = json.dumps(str(endpoint))
-    dispatch_name_json = json.dumps(str(dispatch_name))
-    seq_name_json = json.dumps(str(seq_name))
-    callbacks_name_json = json.dumps(str(callbacks_name))
-    resolve_name_json = json.dumps(str(resolve_name))
-    handle_store_name_json = json.dumps(str(handle_store_name))
-    handle_marker_name_json = json.dumps(str(handle_marker_name))
-    handle_json = "true" if handle else "false"
+def _binding_install_script(name: str, token: str, handle: bool, *, websocket: bool) -> str:
     return f"""
 (() => {{
-  const name = {binding_name};
-  const endpoint = {endpoint_json};
-  const dispatchName = {dispatch_name_json};
-  const seqName = {seq_name_json};
-  const callbacksName = {callbacks_name_json};
-  const resolveName = {resolve_name_json};
-  const handleStoreName = {handle_store_name_json};
-  const handleMarkerName = {handle_marker_name_json};
-  const wantsHandle = {handle_json};
-  const frameMessageType = `${{dispatchName}}:frame`;
-  const frameMessageQueueName = `${{dispatchName}}:frameQueue`;
-  const frameMessageInstalledName = `${{dispatchName}}:frameInstalled:${{name}}`;
-  const frameBridgeName = `${{dispatchName}}:frameBridge:${{name}}`;
-  const root = globalThis;
-  const defineHidden = (property, value) => {{
-    if (Object.prototype.hasOwnProperty.call(root, property)) return;
-    Object.defineProperty(root, property, {{
-      configurable: true,
-      enumerable: false,
-      writable: true,
-      value,
-    }});
-  }};
-  defineHidden(seqName, 0);
-  defineHidden(callbacksName, new Map());
-  defineHidden(handleStoreName, new Map());
-  defineHidden(frameMessageQueueName, Promise.resolve());
-  defineHidden(resolveName, (id, response) => {{
-    const callbacks = root[callbacksName];
-    const callback = callbacks.get(id);
-    if (!callback) return false;
-    callbacks.delete(id);
-    if (response && response.ok) {{
-      callback.resolve(response.value);
-    }} else {{
-      callback.reject(new Error(String((response && response.error) || `binding ${{name}} failed`)));
-    }}
-    return true;
-  }});
-  const parseResponse = (status, text) => {{
-    if (status < 200 || status >= 300) {{
-      throw new Error(text || `binding ${{name}} failed`);
-    }}
-    const response = JSON.parse(text || '{{}}');
-    if (!response.ok) throw new Error(String(response.error || `binding ${{name}} failed`));
-    return response.value;
-  }};
-  const sourceInfo = () => {{
-    let url = '';
-    let frameName = '';
-    let isMainFrame = false;
-    let frameIndex = -1;
-    try {{ url = String(globalThis.location && globalThis.location.href || ''); }} catch (_) {{}}
-    try {{ frameName = String(globalThis.name || ''); }} catch (_) {{}}
-    try {{ isMainFrame = globalThis === globalThis.top; }} catch (_) {{}}
-    try {{
-      const frameElement = globalThis.frameElement;
-      if (frameElement && frameElement.ownerDocument) {{
-        const frames = Array.from(frameElement.ownerDocument.querySelectorAll('iframe,frame'));
-        frameIndex = frames.indexOf(frameElement);
-        frameName = frameElement.getAttribute('name') || frameElement.id || frameName;
-      }}
-    }} catch (_) {{}}
-    return {{ url, name: frameName, isMainFrame, frameIndex }};
-  }};
-  const invokeAsync = (payloadArgs, source = sourceInfo()) => new Promise((resolve, reject) => {{
-    const dispatch = root[dispatchName];
-    if (typeof dispatch !== 'function') {{
-      reject(new Error(`binding ${{name}} async dispatch is not available`));
+  const name = {json.dumps(name)}, token = {json.dumps(token)}, handle = {json.dumps(handle)};
+  let send = globalThis[name];
+  const pending = new Map();
+  const documentId = Math.random().toString(36);
+  let sequence = 0;
+  const wrapper = (...args) => {{
+    if (args[0] === token) {{
+      const [, id, response] = args, call = pending.get(id);
+      if (!call) return;
+      if (!response) return call.value;
+      pending.delete(id);
+      if (response.ok) call.resolve(response.value);
+      else call.reject(new Error(response.error));
       return;
     }}
-    const id = `${{Date.now()}}:${{++root[seqName]}}`;
-    root[callbacksName].set(id, {{ resolve, reject }});
-    try {{
-      dispatch(JSON.stringify({{ id, name, args: payloadArgs, source, callbackSource: sourceInfo() }}));
-    }} catch (dispatchError) {{
-      root[callbacksName].delete(id);
-      reject(dispatchError);
-    }}
-  }});
-  const invokeHttpSync = (payloadArgs, source) => {{
-    const body = JSON.stringify({{ name, args: payloadArgs, source }});
-    const request = new XMLHttpRequest();
-    request.open('POST', endpoint, false);
-    request.setRequestHeader('Content-Type', 'text/plain;charset=utf-8');
-    request.send(body);
-    return parseResponse(request.status, request.responseText);
-  }};
-  const invokeHttpAsync = (payloadArgs, source) => {{
-    const body = JSON.stringify({{ name, args: payloadArgs, source }});
-    return fetch(endpoint, {{
-      method: 'POST',
-      headers: {{ 'Content-Type': 'text/plain;charset=utf-8' }},
-      body,
-    }}).then(async response => parseResponse(response.status, await response.text()));
-  }};
-  defineHidden(frameBridgeName, payload => invokeHttpAsync((payload && payload.args) || [], (payload && payload.source) || sourceInfo()));
-  if (!root[frameMessageInstalledName]) {{
-    defineHidden(frameMessageInstalledName, true);
-    root.addEventListener('message', event => {{
-      const data = event.data;
-      if (!data || data.type !== frameMessageType || data.direction !== 'request' || data.name !== name) return;
-      const responseTarget = event.source;
-      const respond = () => invokeHttpAsync(data.args || [], data.source || {{}}).then(value => {{
-        responseTarget && responseTarget.postMessage({{
-          type: frameMessageType,
-          direction: 'response',
-          id: data.id,
-          response: {{ ok: true, value }},
-        }}, '*');
-      }}, error => {{
-        try {{
-          responseTarget && responseTarget.postMessage({{
-            type: frameMessageType,
-            direction: 'response',
-            id: data.id,
-            response: {{ ok: false, error: String(error && error.message || error) }},
-          }}, '*');
-        }} catch (_) {{}}
-      }});
-      root[frameMessageQueueName] = Promise.resolve(root[frameMessageQueueName]).then(respond, respond);
+    return new Promise((resolve, reject) => {{
+      if (handle && args.length !== 1) throw new Error('exposeBinding handle mode supports exactly one argument');
+      const id = documentId + ':' + (++sequence);
+      pending.set(id, {{resolve, reject, value:handle ? args[0] : null}});
+      try {{ send(JSON.stringify({{token, id, name, args:handle ? [] : args}})); }}
+      catch (error) {{ pending.delete(id); reject(error); }}
     }});
-  }}
-  const invokeParentFrame = (payloadArgs, source) => new Promise((resolve, reject) => {{
-    const id = `${{Date.now()}}:${{++root[seqName]}}`;
-    const listener = event => {{
-      const data = event.data;
-      if (!data || data.type !== frameMessageType || data.direction !== 'response' || data.id !== id) return;
-      root.removeEventListener('message', listener);
-      const response = data.response || {{}};
-      if (response.ok) resolve(response.value);
-      else reject(new Error(String(response.error || `binding ${{name}} failed`)));
-    }};
-    root.addEventListener('message', listener);
-    try {{
-      root.parent.postMessage({{
-        type: frameMessageType,
-        direction: 'request',
-        id,
-        name,
-        args: payloadArgs,
-        source,
-      }}, '*');
-    }} catch (error) {{
-      root.removeEventListener('message', listener);
-      reject(error);
+  }};
+  {_websocket_route_install_script() if websocket else ""}
+  // V8 installs the native function again when it restores a cached context.
+  const nativeBinding = value => typeof value === 'function' &&
+    Function.prototype.toString.call(value).includes('[native code]');
+  const install = () => Object.defineProperty(globalThis, name, {{
+    configurable: true, enumerable: true, get: () => wrapper,
+    set(value) {{
+      if (nativeBinding(value)) send = value;
+      else Object.defineProperty(globalThis, name, {{value, writable:true, configurable:true, enumerable:true}});
+    }},
+  }});
+  install();
+  globalThis.addEventListener('pageshow', event => {{
+    if (event.persisted && globalThis[name] !== wrapper && nativeBinding(globalThis[name])) {{
+      send = globalThis[name];
+      install();
     }}
   }});
-  root[name] = (...args) => {{
-    const source = sourceInfo();
-    let payloadArgs = args;
-    if (wantsHandle) {{
-      if (args.length !== 1) throw new Error(`exposeBinding handle mode supports exactly one argument`);
-      const handleId = `${{Date.now()}}:${{++root[seqName]}}`;
-      root[handleStoreName].set(handleId, args[0]);
-      payloadArgs = [{{ [handleMarkerName]: handleId }}];
-      return source.isMainFrame ? invokeAsync(payloadArgs, source) : invokeParentFrame(payloadArgs, source);
-    }}
-    if (!source.isMainFrame) {{
-      return invokeParentFrame(payloadArgs, source);
-    }}
-    try {{
-      return invokeHttpSync(payloadArgs, source);
-    }} catch (error) {{
-      return invokeAsync(payloadArgs, source);
-    }}
-  }};
-  return true;
 }})()
 """
 
@@ -3121,52 +3026,40 @@ def _popup_console_forward_script(binding_name: str, install_name: str, target_m
 """
 
 
-def _websocket_route_install_script(binding_name: str, *, installed_name: str, deliver_name: str) -> str:
-    binding_name_json = json.dumps(str(binding_name))
-    installed_name_json = json.dumps(str(installed_name))
-    deliver_name_json = json.dumps(str(deliver_name))
-    return f"""
-(() => {{
+def _websocket_route_install_script() -> str:
+    return r"""
   const root = globalThis;
-  const installedName = {installed_name_json};
-  const deliverName = {deliver_name_json};
-  if (root[installedName]) return true;
+  delete root[name];
   const NativeWebSocket = root.WebSocket;
-  const bindingName = {binding_name_json};
   if (!NativeWebSocket) return false;
-  const sockets = new Map();
+  const sockets = new Map(), native = new WeakMap(), opening = new WeakMap();
+  const callBinding = wrapper;
 
-  const callBinding = (payload) => {{
-    const binding = root[bindingName];
-    if (typeof binding !== 'function') return {{ routed: false }};
-    return binding(payload) || {{ routed: false }};
-  }};
-
-  const makeEvent = (type, props) => {{
-    try {{
-      if (type === 'message') return new MessageEvent('message', props || {{}});
-      if (type === 'close') return new CloseEvent('close', props || {{}});
+  const makeEvent = (type, props) => {
+    try {
+      if (type === 'message') return new MessageEvent('message', props || {});
+      if (type === 'close') return new CloseEvent('close', props || {});
       return new Event(type);
-    }} catch (_) {{
-      const event = {{ type }};
-      Object.assign(event, props || {{}});
+    } catch (_) {
+      const event = { type };
+      Object.assign(event, props || {});
       return event;
-    }}
-  }};
+    }
+  };
 
-  const dispatch = (socket, event) => {{
+  const dispatch = (socket, event) => {
     event.target = event.target || socket;
     event.currentTarget = event.currentTarget || socket;
     const listeners = Array.from(socket.__rwListeners[event.type] || []);
-    const propertyHandler = socket[`on${{event.type}}`];
+    const propertyHandler = socket[`on${event.type}`];
     if (typeof propertyHandler === 'function') propertyHandler.call(socket, event);
-    for (const listener of listeners) {{
+    for (const listener of listeners) {
       if (typeof listener === 'function') listener.call(socket, event);
       else if (listener && typeof listener.handleEvent === 'function') listener.handleEvent(event);
-    }}
-  }};
+    }
+  };
 
-  const decodeData = (command) => {{
+  const decodeData = (command) => {
     if (!command || !command.base64) return command ? command.data : undefined;
     const binary = atob(String(command.data || ''));
     const bytes = new Uint8Array(binary.length);
@@ -3174,334 +3067,280 @@ def _websocket_route_install_script(binding_name: str, *, installed_name: str, d
     if (command.socket && command.socket.binaryType === 'arraybuffer') return bytes.buffer;
     if (typeof Blob === 'function') return new Blob([bytes.buffer]);
     return bytes.buffer;
-  }};
+  };
 
-  const finishClose = (socket, code, reason) => {{
+  const finishClose = (socket, code, reason) => {
     if (socket.readyState === RoutedWebSocket.CLOSED) return;
     socket.readyState = RoutedWebSocket.CLOSED;
     sockets.delete(socket.__rwId);
-    dispatch(socket, makeEvent('close', {{
+    dispatch(socket, makeEvent('close', {
       code: code == null ? 1000 : Number(code),
       reason: reason == null ? '' : String(reason),
       wasClean: true,
-    }}));
-  }};
+    }));
+  };
 
-  const applyCommand = (socket, command) => {{
+  const applyCommand = (socket, command) => {
     if (!socket || !command) return;
-    if (command.type === 'protocol') {{
+    if (command.type === 'protocol') {
       socket.protocol = command.protocol == null ? '' : String(command.protocol);
       return;
-    }}
-    if (command.type === 'message') {{
+    }
+    if (command.type === 'message') {
       if (socket.readyState !== RoutedWebSocket.OPEN) return;
-      dispatch(socket, makeEvent('message', {{ data: decodeData({{ ...command, socket }}) }}));
+      dispatch(socket, makeEvent('message', { data: decodeData({ ...command, socket }) }));
       return;
-    }}
-    if (command.type === 'close') {{
+    }
+    if (command.type === 'close') {
       finishClose(socket, command.code, command.reason);
-    }}
-  }};
+    }
+  };
 
-  const applyCommands = (socket, commands) => {{
+  const applyCommands = (socket, commands) => {
     for (const command of Array.isArray(commands) ? commands : []) applyCommand(socket, command);
-  }};
+  };
 
-  const encodeBinaryMessage = (bytes) => {{
+  const encodeBinaryMessage = (bytes) => {
     let binary = '';
     for (const byte of bytes) binary += String.fromCharCode(byte);
-    return {{ base64: btoa(binary) }};
-  }};
+    return { base64: btoa(binary) };
+  };
 
-  const normalizeProtocols = (protocols) => {{
+  const normalizeProtocols = (protocols) => {
     if (protocols === undefined) return [];
     if (typeof protocols === 'string') return [protocols];
-    try {{
+    try {
       return Array.from(protocols, item => String(item));
-    }} catch (_) {{
+    } catch (_) {
       return [];
-    }}
-  }};
+    }
+  };
 
-  const validateCloseArguments = (code, reason) => {{
+  const validateCloseArguments = (code, reason) => {
     let closeCode = code == null ? 1000 : Number(code);
-    if (code != null && (!Number.isInteger(closeCode) || (closeCode !== 1000 && (closeCode < 3000 || closeCode > 4999)))) {{
-      throw new Error(`Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. ${{closeCode}} is neither.`);
-    }}
+    if (code != null && (!Number.isInteger(closeCode) || (closeCode !== 1000 && (closeCode < 3000 || closeCode > 4999)))) {
+      throw new Error(`Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. ${closeCode} is neither.`);
+    }
     const closeReason = reason == null ? '' : String(reason);
-    return {{ code: closeCode, reason: closeReason }};
-  }};
+    return { code: closeCode, reason: closeReason };
+  };
 
-  const blobToArrayBuffer = (blob) => {{
+  const blobToArrayBuffer = (blob) => {
     if (blob && typeof blob.arrayBuffer === 'function') return blob.arrayBuffer();
-    return new Promise((resolve, reject) => {{
+    return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);
       reader.onerror = () => reject(reader.error || new Error('Could not read Blob'));
       reader.readAsArrayBuffer(blob);
-    }});
-  }};
+    });
+  };
 
-  function RoutedWebSocket(url, protocols) {{
+  function RoutedWebSocket(url, protocols) {
+    if (!new.target && url === token) {
+      if (protocols === null) return applyCommands(sockets.get(arguments[2]), arguments[3]);
+      return wrapper(...arguments);
+    }
     const base = root.document?.baseURI || root.location?.href;
     const absoluteUrl = new URL(String(url), base).href.replace(/^http/, 'ws');
     const protocolList = normalizeProtocols(protocols);
-    const response = callBinding({{ type: 'create', url: absoluteUrl, protocols: protocolList }});
-    if (!response || !response.routed) {{
-      return protocols === undefined ? new NativeWebSocket(url) : new NativeWebSocket(url, protocols);
-    }}
     const socket = Object.create(RoutedWebSocket.prototype);
-    socket.__rwId = String(response.id);
     socket.__rwListeners = Object.create(null);
     socket.url = absoluteUrl;
     socket.readyState = RoutedWebSocket.CONNECTING;
     socket.bufferedAmount = 0;
     socket.extensions = '';
-    socket.protocol = response.protocol == null ? '' : String(response.protocol);
+    socket.protocol = '';
     socket.binaryType = 'blob';
     socket.onopen = null;
     socket.onmessage = null;
     socket.onerror = null;
     socket.onclose = null;
-    sockets.set(socket.__rwId, socket);
-    setTimeout(() => {{
+    const fail = () => {
+      dispatch(socket, makeEvent('error'));
+      finishClose(socket, 1006, '');
+    };
+    const created = callBinding({type:'create', url:absoluteUrl, protocols:protocolList});
+    opening.set(socket, created);
+    created.then(response => {
+      if (!response?.routed) {
+        const ws = protocols === undefined ? new NativeWebSocket(url) : new NativeWebSocket(url, protocols);
+        native.set(socket, ws);
+        ws.binaryType = socket.binaryType;
+        for (const type of ['open', 'message', 'error', 'close']) ws.addEventListener(type, event => {
+          socket.readyState = ws.readyState;
+          socket.protocol = ws.protocol;
+          socket.extensions = ws.extensions;
+          dispatch(socket, event);
+        });
+        return;
+      }
+      socket.__rwId = String(response.id);
+      socket.protocol = response.protocol == null ? '' : String(response.protocol);
       if (socket.readyState !== RoutedWebSocket.CONNECTING) return;
+      sockets.set(socket.__rwId, socket);
       socket.readyState = RoutedWebSocket.OPEN;
       applyCommands(socket, response.commands);
       if (socket.readyState === RoutedWebSocket.OPEN) dispatch(socket, makeEvent('open'));
-    }}, 0);
+    }).catch(fail);
     return socket;
-  }}
+  }
 
-  Object.defineProperties(RoutedWebSocket, {{
-    CONNECTING: {{ value: 0 }},
-    OPEN: {{ value: 1 }},
-    CLOSING: {{ value: 2 }},
-    CLOSED: {{ value: 3 }},
-  }});
-  Object.defineProperties(RoutedWebSocket.prototype, {{
-    CONNECTING: {{ value: 0 }},
-    OPEN: {{ value: 1 }},
-    CLOSING: {{ value: 2 }},
-    CLOSED: {{ value: 3 }},
-  }});
+  Object.defineProperties(RoutedWebSocket, {
+    CONNECTING: { value: 0 },
+    OPEN: { value: 1 },
+    CLOSING: { value: 2 },
+    CLOSED: { value: 3 },
+  });
+  Object.defineProperties(RoutedWebSocket.prototype, {
+    CONNECTING: { value: 0 },
+    OPEN: { value: 1 },
+    CLOSING: { value: 2 },
+    CLOSED: { value: 3 },
+  });
 
-  RoutedWebSocket.prototype.addEventListener = function(type, listener) {{
+  RoutedWebSocket.prototype.addEventListener = function(type, listener) {
     (this.__rwListeners[String(type)] ||= []).push(listener);
-  }};
-  RoutedWebSocket.prototype.removeEventListener = function(type, listener) {{
+  };
+  RoutedWebSocket.prototype.removeEventListener = function(type, listener) {
     const listeners = this.__rwListeners[String(type)] || [];
     this.__rwListeners[String(type)] = listeners.filter((item) => item !== listener);
-  }};
-  RoutedWebSocket.prototype.dispatchEvent = function(event) {{
+  };
+  RoutedWebSocket.prototype.dispatchEvent = function(event) {
     dispatch(this, event);
     return true;
-  }};
-  RoutedWebSocket.prototype.send = function(data) {{
+  };
+  RoutedWebSocket.prototype.send = function(data) {
     if (this.readyState !== RoutedWebSocket.OPEN) throw new Error('WebSocket is not open');
-    const sendMessage = (message) => {{
-      const response = callBinding({{ type: 'message', id: this.__rwId, message }});
-      applyCommands(this, response && response.commands);
-    }};
-    if (typeof Blob === 'function' && data instanceof Blob) {{
+    if (native.has(this)) return native.get(this).send(data);
+    const sendMessage = (message) => {
+      callBinding({ type: 'message', id: this.__rwId, message }).then(
+        response => applyCommands(this, response?.commands),
+        () => dispatch(this, makeEvent('error')),
+      );
+    };
+    if (typeof Blob === 'function' && data instanceof Blob) {
       const socket = this;
       const size = Number(data.size) || 0;
       socket.bufferedAmount += size;
-      blobToArrayBuffer(data).then((buffer) => {{
+      blobToArrayBuffer(data).then((buffer) => {
         socket.bufferedAmount = Math.max(0, socket.bufferedAmount - size);
         if (socket.readyState !== RoutedWebSocket.OPEN) return;
         sendMessage(encodeBinaryMessage(new Uint8Array(buffer)));
-      }}).catch(() => {{
+      }).catch(() => {
         socket.bufferedAmount = Math.max(0, socket.bufferedAmount - size);
         if (socket.readyState === RoutedWebSocket.OPEN) dispatch(socket, makeEvent('error'));
-      }});
+      });
       return;
-    }}
+    }
     let message = data;
-    if (message instanceof ArrayBuffer) {{
+    if (message instanceof ArrayBuffer) {
       message = encodeBinaryMessage(new Uint8Array(message));
-    }} else if (ArrayBuffer.isView(message)) {{
+    } else if (ArrayBuffer.isView(message)) {
       message = encodeBinaryMessage(new Uint8Array(message.buffer, message.byteOffset, message.byteLength));
-    }} else {{
+    } else {
       message = String(message);
-    }}
+    }
     sendMessage(message);
-  }};
-  RoutedWebSocket.prototype.close = function(code, reason) {{
-    if (this.readyState === RoutedWebSocket.CLOSING || this.readyState === RoutedWebSocket.CLOSED) return;
+  };
+  RoutedWebSocket.prototype.close = function(code, reason) {
+    if (this.readyState >= RoutedWebSocket.CLOSING) return;
     const close = validateCloseArguments(code, reason);
     this.readyState = RoutedWebSocket.CLOSING;
-    const response = callBinding({{
-      type: 'close',
-      id: this.__rwId,
-      code: close.code,
-      reason: close.reason,
-    }});
-    applyCommands(this, response && response.commands);
-    finishClose(this, close.code, close.reason);
-  }};
-
-  Object.defineProperty(root, deliverName, {{
-    configurable: true,
-    enumerable: false,
-    writable: true,
-    value: (id, commands) => {{
-    applyCommands(sockets.get(String(id)), commands);
-    }},
-  }});
+    opening.get(this).then(async () => {
+      if (native.has(this)) return native.get(this).close(code, reason);
+      const result = await callBinding({ type:'close', id:this.__rwId, ...close });
+      applyCommands(this, result?.commands);
+      finishClose(this, close.code, close.reason);
+    }).catch(() => finishClose(this, 1006, ''));
+  };
   root.WebSocket = RoutedWebSocket;
-  Object.defineProperty(root, installedName, {{
-    configurable: true,
-    enumerable: false,
-    writable: true,
-    value: true,
-  }});
   return true;
-}})()
 """
 
 
-def _load_har_entries(path: Any, *, method: str = "route_from_har") -> dict[tuple[str, str], dict[str, Any]]:
-    har_path = Path(str(path))
-    if not har_path.exists():
-        raise Error(f"{method}: ENOENT: no such file or directory, open '{har_path}'")
-    attachments: dict[str, bytes] = {}
+def _make_har_route_handler(har, *, not_found, method):
+    path = Path(str(har))
+    if not path.is_file():
+        raise Error(f"{method}: ENOENT: no such file or directory, open '{path}'")
+    path = path.resolve()
     zipfile = _api.zipfile
+    zipped = path.suffix.lower() == ".zip" or zipfile.is_zipfile(path)
+
+    def validate(name):
+        if (not name or name.startswith("/") or ".." in name.split("/")
+                or any(c in name for c in ("\\", ":", "\0"))):
+            raise Error(f"invalid relative path: {name}")
+
     try:
-        if zipfile.is_zipfile(har_path):
-            with zipfile.ZipFile(har_path) as archive:
+        if zipped:
+            with zipfile.ZipFile(path) as archive:
+                for item in archive.infolist():
+                    validate(item.orig_filename)
                 names = archive.namelist()
-                har_names = [name for name in names if name.endswith(".har")]
-                if not har_names:
+                if len(set(names)) != len(names):
+                    raise Error("Duplicate file name in HAR archive")
+                document = next((n for n in names if n.lower().endswith(".har")), None)
+                if not document:
                     raise Error("HAR archive does not contain a .har file")
-                har_name = "har.har" if "har.har" in har_names else har_names[0]
-                har = json.loads(archive.read(har_name).decode("utf-8"))
-                attachments = {
-                    name: archive.read(name)
-                    for name in names
-                    if name != har_name and not name.endswith("/")
-                }
+                text = archive.read(document).decode("utf-8-sig")
         else:
-            har = json.loads(har_path.read_text(encoding="utf-8"))
-            for sidecar in har_path.parent.iterdir():
-                if sidecar.is_file() and sidecar.name != har_path.name:
-                    try:
-                        attachments[sidecar.name] = sidecar.read_bytes()
-                    except OSError:
-                        continue
-    except json.JSONDecodeError as exc:
+            text = path.read_text(encoding="utf-8-sig")
+        replay = _call(_rustwright._HarReplay, text)
+    except (OSError, UnicodeError, zipfile.BadZipFile, RuntimeError) as exc:
         raise Error(f"invalid HAR file: {exc}") from exc
-    except zipfile.BadZipFile as exc:
-        raise Error(f"invalid HAR archive: {exc}") from exc
-    entries = har.get("log", {}).get("entries", [])
-    if not isinstance(entries, list):
-        raise Error("HAR file does not contain log.entries")
-    by_request: dict[tuple[str, str], dict[str, Any]] = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        request = entry.get("request")
-        response = entry.get("response")
-        if not isinstance(request, dict) or not isinstance(response, dict):
-            continue
-        method = str(request.get("method") or "GET").upper()
-        url = str(request.get("url") or "")
-        if url:
-            if attachments:
-                entry = copy.deepcopy(entry)
-                entry["_rustwright_har_attachments"] = attachments
-            by_request[(method, url)] = entry
-    return by_request
 
+    def read(name):
+        validate(name)
+        if zipped:
+            with zipfile.ZipFile(path) as archive:
+                if name not in names:
+                    name = (Path(document).parent / name).as_posix()
+                return archive.read(name)
+        file = (path.parent / name).resolve()
+        if path.parent not in file.parents:
+            raise Error(f"invalid relative path: {name}")
+        return file.read_bytes()
 
-def _har_response_parts(entry: dict[str, Any]) -> tuple[int, dict[str, str], bytes, Optional[str]]:
-    response = entry.get("response") if isinstance(entry, dict) else {}
-    if not isinstance(response, dict):
-        response = {}
-    status = int(response.get("status") or 200)
-    headers: dict[str, str] = {}
-    for header in response.get("headers") or []:
-        if not isinstance(header, dict):
-            continue
-        name = str(header.get("name") or "")
-        if not name:
-            continue
-        if name.lower() in {"content-length", "content-encoding", "transfer-encoding"}:
-            continue
-        headers[name] = str(header.get("value") or "")
-    content = response.get("content") if isinstance(response.get("content"), dict) else {}
-    text = content.get("text") if isinstance(content, dict) else None
-    encoding = str(content.get("encoding") or "").lower() if isinstance(content, dict) else ""
-    mime_type = str(content.get("mimeType") or "") if isinstance(content, dict) else ""
-    attachment_name = str(content.get("_file") or "") if isinstance(content, dict) else ""
-    attachments = entry.get("_rustwright_har_attachments") if isinstance(entry, dict) else None
-    if attachment_name and isinstance(attachments, dict) and attachment_name in attachments:
-        body = attachments[attachment_name]
-    elif text is None:
-        body = b""
-    elif encoding == "base64":
-        body = base64.b64decode(str(text))
-    else:
-        body = str(text).encode("utf-8")
-    return status, headers, body, mime_type or None
+    def load(content):
+        if content.get("_file"):
+            return read(content["_file"])
+        text = content.get("text") or ""
+        return base64.b64decode(text) if content.get("encoding") == "base64" else text.encode()
 
-
-def _make_har_route_handler(
-    har: Any,
-    *,
-    not_found: Optional[str] = None,
-    update: bool = False,
-    method: str = "route_from_har",
-) -> Callable[["Route", Request], None]:
-    if update:
-        def update_handler(route: "Route", request: Request) -> None:
-            route.continue_()
-
-        return update_handler
-    not_found_mode = "abort" if not_found is None or str(not_found).replace("-", "_").lower() == "abort" else "fallback"
-    entries = _load_har_entries(har, method=method)
-
-    def handler(route: "Route", request: Request) -> None:
-        entry = entries.get(((request.method or "GET").upper(), request.url))
-        if entry is None:
-            if not_found_mode == "fallback":
-                route.continue_()
-            else:
-                route.abort("failed")
-            return
-        status, headers, body, content_type = _har_response_parts(entry)
-        route.fulfill(status=status, headers=headers, body=body, content_type=content_type)
+    def handler(route, request):
+        headers = [(h["name"], h["value"]) for h in request.headers_array()]
+        try:
+            reply = _call(
+                replay.lookup, request.url, request.method, headers, request.post_data_buffer,
+                lambda data: load(json.loads(data)),
+            )
+            if reply:
+                target, payload = reply
+                if target != request.url and request.is_navigation_request():
+                    return route.fulfill(status=302, headers={"location": target})
+                response = json.loads(payload)
+                if response.get("status") == -1:
+                    # Leave the Fetch pause open until the browser cancels it.
+                    route._handled = True
+                    return
+                headers = _headers_map_from_array(response.get("headers") or [])
+                for name in ("content-length", "content-encoding", "transfer-encoding"):
+                    headers.pop(name, None)
+                content = response.get("content") or {}
+                if "content-type" not in headers and content.get("mimeType") not in (None, "x-unknown"):
+                    headers["content-type"] = content["mimeType"]
+                body = load(content)
+        except (KeyError, OSError, ValueError, Error, zipfile.BadZipFile):
+            reply = None
+        if reply is None:
+            return route.fallback() if not_found == "fallback" else route.abort()
+        route.fulfill(status=response.get("status", 200), headers=headers, body=body)
 
     return handler
 
 
-def _har_header_array(headers: Optional[dict[str, str]]) -> list[dict[str, str]]:
-    return [{"name": str(name), "value": str(value)} for name, value in (headers or {}).items()]
-
-
-def _har_query_array(url: str) -> list[dict[str, str]]:
-    parsed = url_parse.urlsplit(url)
-    return [{"name": name, "value": value} for name, value in url_parse.parse_qsl(parsed.query, keep_blank_values=True)]
-
-
-def _har_post_data(request: Request) -> Optional[dict[str, Any]]:
-    post_data = request.post_data_buffer
-    if post_data is None:
-        return None
-    mime_type = ""
-    for name, value in request.headers.items():
-        if name.lower() == "content-type":
-            mime_type = value
-            break
-    try:
-        text = post_data.decode("utf-8")
-        return {"mimeType": mime_type, "text": text}
-    except UnicodeDecodeError:
-        return {"mimeType": mime_type, "text": base64.b64encode(post_data).decode("ascii"), "encoding": "base64"}
-
-
 def _default_har_content_mode(path: str | Path) -> str:
-    return "attach" if Path(path).suffix.lower() == ".zip" else "embed"
+    return "attach" if str(path).lower().endswith(".zip") else "embed"
 
 
 def _normalize_har_content_mode(value: Any, *, path: str | Path, allow_omit: bool, label: str) -> str:
@@ -3828,7 +3667,6 @@ def _wait_for_ready_event_or_owner_close(
 
 
 _WAIT_FOR_FUNCTION_RAF_POLL_INTERVAL = 0.01
-_FRAME_DETACH_CHECK_TIMEOUT_MS = 1000.0
 
 
 def _normalize_wait_for_function_polling(value: Any, *, method: str) -> float:
@@ -4621,160 +4459,34 @@ def _normalize_record_har_options(options: Dict[str, Any], *, method: str) -> No
     )
 
 
-def _har_attachment_extension(mime_type: str) -> str:
-    normalized = mime_type.split(";", 1)[0].strip().lower()
-    if normalized == "application/javascript":
-        return ".js"
-    if normalized == "application/json":
-        return ".json"
-    extension = _api.mimetypes.guess_extension(normalized or "application/octet-stream") or ".bin"
-    return ".jpg" if extension == ".jpe" else extension
-
-
-def _har_attachment_name(body: bytes, mime_type: str) -> str:
-    return f"{_api.hashlib.sha1(body).hexdigest()}{_har_attachment_extension(mime_type)}"
-
-
-def _har_content(
-    response: Response,
-    *,
-    content_mode: str = "embed",
-    har_mode: str = "full",
-    attachments: Optional[dict[str, bytes]] = None,
-) -> dict[str, Any]:
-    headers = response.headers or {}
-    mime_type = ""
-    for name, value in headers.items():
-        if name.lower() == "content-type":
-            mime_type = value.split(";", 1)[0].strip()
-            break
+def _stop_har(recording: Any) -> None:
     try:
-        body = response._cache_body(_CLOSE_WAIT_FALLBACK_MS, one_attempt=True)
-    except Error:
-        body = b""
-    content: dict[str, Any] = {"size": -1 if har_mode == "minimal" else len(body), "mimeType": mime_type}
-    if body and har_mode != "minimal":
-        content["compression"] = 0
-    if content_mode == "omit":
-        return content
-    if content_mode == "attach" and body:
-        name = _har_attachment_name(body, mime_type)
-        if attachments is not None:
-            attachments[name] = body
-        content["_file"] = name
-        return content
-    if body:
-        try:
-            content["text"] = body.decode("utf-8")
-        except UnicodeDecodeError:
-            content["text"] = base64.b64encode(body).decode("ascii")
-            content["encoding"] = "base64"
-    else:
-        content["text"] = ""
-    return content
+        _call(recording.stop)
+    except OSError as exc:
+        import errno
+        raise Error(f"{errno.errorcode.get(exc.errno, 'EIO')} {exc}") from exc
 
 
-def _har_entry_from_response(
-    response: Response,
-    *,
-    content_mode: str = "embed",
-    har_mode: str = "full",
-    attachments: Optional[dict[str, bytes]] = None,
-) -> dict[str, Any]:
-    request = response.request or Request(url=response.url, method="GET")
-    request_body = request.post_data_buffer
-    request_body_size = 0 if request_body is None else len(request_body)
-    content = _har_content(response, content_mode=content_mode, har_mode=har_mode, attachments=attachments)
-    entry_request: dict[str, Any] = {
-        "method": request.method or "GET",
-        "url": request.url or response.url,
-        "httpVersion": "HTTP/1.1",
-        "cookies": [],
-        "headers": _har_header_array(request.headers),
-        "queryString": _har_query_array(request.url or response.url),
-        "headersSize": -1,
-        "bodySize": request_body_size,
-    }
-    post_data = _har_post_data(request)
-    if post_data is not None:
-        entry_request["postData"] = post_data
-    return {
-        "startedDateTime": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "time": -1,
-        "request": entry_request,
-        "response": {
-            "status": response.status or 0,
-            "statusText": response.status_text,
-            "httpVersion": response.http_version(),
-            "cookies": [],
-            "headers": _har_header_array(response.headers),
-            "content": content,
-            "redirectURL": "",
-            "headersSize": -1,
-            "bodySize": -1 if har_mode == "minimal" else content.get("size", -1),
-        },
-        "cache": {},
-        "timings": {"send": -1, "wait": -1, "receive": -1},
-    }
+class _HarSession:
+    def __init__(self, tracing, recording):
+        self.tracing, self.recording = tracing, recording
 
+    def dispose(self):
+        if self.tracing._har is self.recording:
+            self.tracing.stop_har()
 
-def _write_har(
-    path: str | Path,
-    pages: list["Page"],
-    url_filter: Any = None,
-    *,
-    content_mode: Optional[str] = None,
-    har_mode: Optional[str] = None,
-) -> None:
-    output = Path(path)
-    resolved_content_mode = _normalize_har_content_mode(
-        content_mode,
-        path=output,
-        allow_omit=True,
-        label="record_har_content",
-    )
-    resolved_har_mode = _normalize_har_mode(har_mode, label="record_har_mode")
-    entries: list[dict[str, Any]] = []
-    attachments: dict[str, bytes] = {}
-    seen: set[tuple[Optional[str], str, Optional[int]]] = set()
-    for page in pages:
-        for response in page._response_log:
-            if not _url_matches(page._base_url, url_filter, response.url):
-                continue
-            key = (response._request_id, response.url, response.status)
-            if key in seen:
-                continue
-            seen.add(key)
-            entries.append(
-                _har_entry_from_response(
-                    response,
-                    content_mode=resolved_content_mode,
-                    har_mode=resolved_har_mode,
-                    attachments=attachments,
-                )
-            )
-    log: dict[str, Any] = {
-        "version": "1.2",
-        "creator": {"name": "Rustwright", "version": "0.3.3"},
-        "entries": entries,
-    }
-    if resolved_har_mode != "minimal":
-        log["pages"] = []
-    har = {
-        "log": log
-    }
-    _ensure_parent_directory(output)
-    if output.suffix.lower() == ".zip":
-        with _api.zipfile.ZipFile(output, "w", compression=_api.zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("har.har", json.dumps(har, indent=2))
-            if resolved_content_mode == "attach":
-                for name, body in attachments.items():
-                    archive.writestr(name, body)
-        return
-    output.write_text(json.dumps(har, indent=2), encoding="utf-8")
-    if resolved_content_mode == "attach":
-        for name, body in attachments.items():
-            (output.parent / name).write_bytes(body)
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.dispose()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        from .async_api import _run_sync_call
+        await _run_sync_call(self.dispose)
 
 
 def _json_safe(value: Any, active=None) -> Any:
@@ -5095,16 +4807,13 @@ class Request(_EventEmitter):
 
     @property
     def frame(self) -> Optional["Frame"]:
-        if self._page is None:
-            return None
         if isinstance(self._page, _UnreportedNetwork) or getattr(self._page, "_preparing_network", False):
             raise Error("Frame for this navigation request is not available, because the request was issued before the frame was created.")
-        if self._frame_id:
-            return self._page._frame_for_id(self._frame_id)
-        frame = self._page._frame_for_request_url(self.url)
-        if frame is not None:
-            return frame
-        return self._page.main_frame
+        if self._page is not None and self._frame_id:
+            return self._page._frame_by_id(self._frame_id)
+        if self.is_navigation_request():
+            raise Error("Frame for this navigation request is not available")
+        return None
 
     def is_navigation_request(self) -> bool:
         return self.resource_type.lower() == "document"
@@ -5276,7 +4985,7 @@ class Response(_EventEmitter):
                 self._body_cache = decoded_body
         self._body_cache_was_populated()
 
-    def _cache_body(self, timeout_ms: Optional[float] = None, *, one_attempt: bool = False) -> bytes:
+    def _cache_body(self, timeout_ms: Optional[float] = None) -> bytes:
         page = self._page
         if page is None:
             if self._body_cache is None:
@@ -5294,17 +5003,12 @@ class Response(_EventEmitter):
             return self._body_cache
         if getattr(self, "_redirect", False):
             raise Error("Response body is unavailable for redirect responses")
-        options = _action_cancel_kwargs()
-        if one_attempt:
-            options["one_attempt"] = True
-        payload = json.loads(
-            _call(
-                page._core.response_body,
-                self._request_id,
-                page._default_timeout if timeout_ms is None else timeout_ms,
-                **options,
-            )
-        )
+        timeout = page._default_timeout if timeout_ms is None else timeout_ms
+        if self._handle is not None and self._handle.recording_body():
+            raw = _call(page._core.network_wait, self._handle, "body", timeout_ms=timeout, **_action_cancel_kwargs())
+        else:
+            raw = _call(page._core.response_body, self._request_id, timeout, **_action_cancel_kwargs())
+        payload = json.loads(raw)
         self._set_body_from_payload(payload)
         return self._body_cache
 
@@ -7537,18 +7241,6 @@ _EVENT_WAITER_DESCRIPTORS: dict[str, _EventWaiterDescriptor] = {
         on_context_enter=_enter_page_cdp_event_context,
         on_context_exit=_exit_page_cdp_event_context,
     ),
-    "frameattached": _EventWaiterDescriptor(
-        event="frameattached",
-        timeout_method="Page.wait_for_event",
-        waiter_factory=lambda page: _call(page._core.cdp_session).event_waiter("Page.frameAttached"),
-        payload_to_value=lambda page, payload: page._frame_from_attached_payload(payload),
-    ),
-    "framedetached": _EventWaiterDescriptor(
-        event="framedetached",
-        timeout_method="Page.wait_for_event",
-        waiter_factory=lambda page: _call(page._core.cdp_session).event_waiter("Page.frameDetached"),
-        payload_to_value=lambda page, payload: page._frame_from_detached_payload(payload),
-    ),
     "backgroundpage": _EventWaiterDescriptor(
         event="backgroundpage",
         timeout_method="BrowserContext.wait_for_event",
@@ -8654,6 +8346,13 @@ class Route(_EventEmitter):
         if self._handled or self._handler_action_taken:
             raise Error("Route is already handled!")
 
+    def _har_decision(self, action):
+        if not self._internal and self._request._pause_id and (
+            self._page._har_recordings or (self._page._context and self._page._context._har_recordings)
+        ):
+            return {"har": (self._request._pause_id, action)}
+        return {}
+
     def _send_continue(
         self,
         *,
@@ -8661,6 +8360,7 @@ class Route(_EventEmitter):
         method: Optional[str] = None,
         headers: Optional[dict[str, str]] = None,
         post_data: Optional[bytes] = None,
+        explicit: bool = False,
     ) -> None:
         if self._redirected_request_id is not None:
             url = method = post_data = None
@@ -8684,6 +8384,7 @@ class Route(_EventEmitter):
                 encoded_post_data,
                 self._page._default_timeout,
                 None if headers_json is None else list(self._original_headers.items()),
+                **self._har_decision("_wasContinued" if explicit else ""),
             )
         except BaseException:
             if headers_json is not None:
@@ -8729,7 +8430,7 @@ class Route(_EventEmitter):
             method = _normalize_string_option(method, method="Route.continue_", name="method")
         if headers is not None:
             headers = _normalize_set_extra_http_headers(headers, method="Route.continue_")
-        self._send_continue(url=url, method=method, headers=headers, post_data=post_data)
+        self._send_continue(url=url, method=method, headers=headers, post_data=post_data, explicit=True)
 
     def fallback(
         self,
@@ -8839,7 +8540,7 @@ class Route(_EventEmitter):
         reason = reasons.get(error_code)
         if reason is None:
             raise Error(f"Route.abort: Unknown error code: {error_code}")
-        _call(self._page._core.fetch_fail, self._route_request_id, reason, self._page._default_timeout)
+        _call(self._page._core.fetch_fail, self._route_request_id, reason, self._page._default_timeout, **self._har_decision("_wasAborted"))
         self._handled = True
         self._handler_action_taken = True
 
@@ -8877,9 +8578,11 @@ class Route(_EventEmitter):
             # Chromium needs a separate entry for each Set-Cookie field.
             response_headers = response.headers_array
         else:
-            response_headers = _headers_array({
-                key.lower(): _request_value(value) for key, value in (headers or {}).items()
-            })
+            response_headers = []
+            for key, raw in (headers or {}).items():
+                name, value = key.lower(), _request_value(raw)
+                for part in value.split("\n") if name == "set-cookie" else [value]:
+                    response_headers.append({"name": name, "value": part})
         if content_type:
             _set_header_entries(response_headers, "content-type", _request_value(content_type))
         elif json is not None:
@@ -8907,6 +8610,7 @@ class Route(_EventEmitter):
                 self._page._default_timeout,
                 None if self._internal else self._original_url,
                 None if self._internal else _request_header_value(self._original_headers, "origin"),
+                **self._har_decision("_wasFulfilled"),
             )
         except BaseException:
             if request_id:
@@ -9229,7 +8933,6 @@ class FileChooser(_EventEmitter):
         *,
         method: str,
         command_timeout_ms: float,
-        mutation: bool,
     ) -> "ElementHandle":
         core_session = (
             _call_with_method_prefix(
@@ -9259,13 +8962,10 @@ class FileChooser(_EventEmitter):
             raise Error(f"{method}: JSHandle is not an Element")
         if self._session_id:
             remote["__rustwright_session_id"] = self._session_id
-        owner_frame = (
-            self._page.main_frame
-            if mutation or not self._frame_id
-            else self._page._frame_for_id(self._frame_id)
-        )
+        remote["__rustwright_frame_id"] = self._frame_id
+        owner_frame = self._page._frame_by_id(self._frame_id)
         handle = JSHandle(self._page, remote, owner_frame=owner_frame)
-        return ElementHandle(owner_frame.locator("*").nth(0), handle=handle)
+        return ElementHandle(owner_frame.locator(":scope"), handle=handle)
 
     def _mutation_element(self, *, deadline: float, timeout_ms: float) -> "ElementHandle":
         command_timeout_ms = _file_chooser_remaining_ms(deadline, timeout_ms)
@@ -9274,15 +8974,8 @@ class FileChooser(_EventEmitter):
                 return self._resolve_backend_node_element(
                     method="FileChooser.set_files",
                     command_timeout_ms=command_timeout_ms,
-                    mutation=True,
                 )
-            locator = self._page.locator("input[type=file]").first
-            handle = locator._evaluate_handle_with_method(
-                "(element) => element",
-                timeout=command_timeout_ms,
-                method="FileChooser.set_files",
-            )
-            return ElementHandle(locator, handle=handle)
+            raise Error("FileChooser.set_files: File chooser has no input node")
         except TimeoutError:
             raise _method_timeout_error("FileChooser.set_files", timeout_ms) from None
 
@@ -9298,16 +8991,9 @@ class FileChooser(_EventEmitter):
 
     @property
     def element(self) -> "ElementHandle":
-        if self._backend_node_id:
-            try:
-                return self._resolve_backend_node_element(
-                    method="FileChooser.element",
-                    command_timeout_ms=30_000.0,
-                    mutation=False,
-                )
-            except Exception:
-                pass
-        return _element_handle_from_locator(self._page.locator("input[type=file]").first)
+        if not self._backend_node_id:
+            raise Error("FileChooser.element: File chooser has no input node")
+        return self._resolve_backend_node_element(method="FileChooser.element", command_timeout_ms=30_000.0)
 
     def set_files(self, files: Any, *, timeout: Optional[_Milliseconds] = None, no_wait_after: Optional[bool] = None) -> None:
         timeout_ms = _default_timeout_for_method(self._page, timeout, method="FileChooser.set_files")
@@ -9457,15 +9143,11 @@ class JSHandle(_EventEmitter):
         self._payload = payload
         self._object_id = payload.get("objectId")
         self._session_id = payload.get("__rustwright_session_id")
-        self._frame_hint = owner_frame
+        frame_id = payload.get("__rustwright_frame_id")
+        self._owner_frame = owner_frame
+        if frame_id and isinstance(page, Page) and getattr(owner_frame, "_frame_id", None) != frame_id:
+            self._owner_frame = page._frame_by_id(frame_id)
         self._disposed = False
-
-    @property
-    def _owner_frame(self) -> Optional["Frame"]:
-        frame_id = self._payload.get("__rustwright_frame_id")
-        if frame_id and getattr(self._frame_hint, "_frame_id", None) != frame_id:
-            self._frame_hint = self._page._known_frame_for_id(frame_id, self._frame_hint)
-        return self._frame_hint
 
     def _session_args(self) -> tuple[str, ...]:
         return () if self._session_id is None or isinstance(self._page, Worker) else (str(self._session_id),)
@@ -9504,7 +9186,7 @@ class JSHandle(_EventEmitter):
     def json_value(self) -> Any:
         self._ensure_not_disposed("json_value")
         if self._object_id:
-            return _evaluate_value(self._page, self._frame_hint, "", None, "JSHandle.json_value", receiver=self, snapshot=True)
+            return _evaluate_value(self._page, self._owner_frame, "", None, "JSHandle.json_value", receiver=self, snapshot=True)
         if self._payload.get("type") == "undefined":
             return None
         if "value" in self._payload:
@@ -9517,7 +9199,7 @@ class JSHandle(_EventEmitter):
         self._ensure_not_disposed("get_property")
         method = "JSHandle.get_property"
         name = _normalize_string_option(property_name, method=method, name="name")
-        return _evaluate_value(self._page, self._frame_hint, "", name, method, receiver=self,
+        return _evaluate_value(self._page, self._owner_frame, "", name, method, receiver=self,
                                by_value=False, property_read=True, timeout=self._page._default_timeout)
 
     def get_properties(self) -> dict[str, "JSHandle"]:
@@ -9545,13 +9227,26 @@ class JSHandle(_EventEmitter):
             return {str(index): self.get_property(str(index)) for index in range(len(value))}
         return {}
 
+    def _resolve_owner(self, method: str) -> None:
+        if not self._payload.get("__rustwright_resolve_owner"):
+            return
+        frame_id = _call_with_method_prefix(
+            method, self._page._core.node_frame, self._object_id, False,
+            self._page._default_timeout, *self._session_args(),
+        )
+        if not frame_id:
+            raise Error(f"{method}: Frame was detached")
+        self._owner_frame = self._page._frame_by_id(frame_id)
+        self._payload["__rustwright_frame_id"] = frame_id
+        self._payload.pop("__rustwright_resolve_owner", None)
+
     def as_element(self) -> Optional["ElementHandle"]:
-        if not self._object_id or not hasattr(self._page, "locator"):
+        if not self._object_id or not hasattr(self._page, "locator") or self._payload.get("subtype") != "node":
             return None
-        if self._payload.get("subtype") != "node":
-            return None
-        scope = self._owner_frame if self._owner_frame is not None else self._page
-        return ElementHandle(scope.locator("*").nth(0), handle=self)
+        if not self._payload.get("__rustwright_frame_id"):
+            self._payload["__rustwright_resolve_owner"] = True
+        self._resolve_owner("JSHandle.as_element")
+        return ElementHandle(self._owner_frame.locator(":scope"), handle=self)
 
     def _evaluate_with_method(
         self,
@@ -9564,7 +9259,7 @@ class JSHandle(_EventEmitter):
     ) -> Any:
         expression = _normalize_string_option(expression, method=method, name="expression")
         return _evaluate_value(
-            self._page, self._frame_hint, expression, arg, method, receiver=self, by_value=True, timeout=timeout_ms, kind=kind
+            self._page, self._owner_frame, expression, arg, method, receiver=self, by_value=True, timeout=timeout_ms, kind=kind
         )
 
     def evaluate(self, expression: str, arg: Any = None) -> Any:
@@ -9574,7 +9269,7 @@ class JSHandle(_EventEmitter):
     def _evaluate_handle_with_method(self, expression: str, arg: Any = None, *, method: str) -> "JSHandle":
         expression = _normalize_string_option(expression, method=method, name="expression")
         return _evaluate_value(
-            self._page, self._frame_hint, expression, arg, method, receiver=self, by_value=False, timeout=None
+            self._page, self._owner_frame, expression, arg, method, receiver=self, by_value=False, timeout=None
         )
 
     def evaluate_handle(self, expression: str, arg: Any = None) -> "JSHandle":
@@ -11052,6 +10747,7 @@ class Clock(_EventEmitter):
                 "([name, method, value]) => globalThis[name](method, value)",
                 [self._control_name, method, value],
             )
+            page._wait_for_binding_calls()
 
     def install(self, *, time: Any = None) -> None:
         self._installed = True
@@ -11495,7 +11191,7 @@ class Tracing(_EventEmitter):
         self._artifact_resources: dict[str, bytes] = {}
         self._action_pages: dict[str, "Page"] = {}
         self._group_stack: list[str] = []
-        self._response_log_sequences: dict["Page", int] = {}
+        self._responses: dict[Page, list[Response]] = {}
         self._call_counter = 0
         self._group_counter = 0
         self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
@@ -11505,6 +11201,25 @@ class Tracing(_EventEmitter):
         self._source_file_indexes: dict[str, int] = {}
         self._source_files: list[str] = []
         self._source_stacks: list[list[Any]] = []
+        self._har = None
+
+    def start_har(
+        self, path: str | Path, *, content: Optional[str] = None, mode: Optional[str] = None,
+        url_filter: Any = None, resources_dir: Optional[str | Path] = None,
+    ) -> Any:
+        with self._context._rustwright_sync_close_condition:
+            if self._har is not None:
+                raise Error("HAR recording has already been started")
+            self._har = self._context._start_har(path, url_filter, content, mode, "Tracing.start_har", resources_dir)
+            return _HarSession(self, self._har)
+
+    def stop_har(self) -> None:
+        with self._context._rustwright_sync_close_condition:
+            recording, self._har = self._har, None
+            if recording is None:
+                raise Error("HAR recording has not been started")
+            self._context._har_recordings.remove(recording)
+        _stop_har(recording)
 
     def start(
         self,
@@ -11548,9 +11263,7 @@ class Tracing(_EventEmitter):
         self._artifact_resources.clear()
         self._action_pages.clear()
         self._group_stack.clear()
-        self._response_log_sequences = {
-            page: page._network_log_cursor("response") for page in _context_pages(self._context)
-        }
+        self._responses.clear()
         self._call_counter = 0
         self._group_counter = 0
         self._source_file_indexes.clear()
@@ -11584,6 +11297,8 @@ class Tracing(_EventEmitter):
                 self._started = False
             if path is not None:
                 self._write_trace_zip(path, data)
+            else:
+                self._responses.clear()
             return
         if path is not None:
             raise Error("tracing chunk has not been started")
@@ -11599,6 +11314,8 @@ class Tracing(_EventEmitter):
         data = self._stop_collect()
         if path is not None:
             self._write_trace_zip(path, data)
+        else:
+            self._responses.clear()
 
     def group(self, name: str, *, location: Optional[dict[str, Any]] = None) -> None:
         if not self._recording:
@@ -11654,7 +11371,7 @@ class Tracing(_EventEmitter):
     def _attach_page(self, page: "Page") -> None:
         if not self._recording or page in self._network_handlers:
             return
-        self._response_log_sequences.setdefault(page, page._network_log_cursor("response"))
+        self._responses.setdefault(page, [])
 
         def response_handler(_: Response) -> None:
             return None
@@ -11784,7 +11501,7 @@ class Tracing(_EventEmitter):
             return False
         if not isinstance(payload, dict):
             return False
-        frame_id = page.main_frame._frame_id or page._main_frame_id_from_cdp() or page._trace_page_id
+        frame_id = page.main_frame._frame_id or page._trace_page_id
         viewport = payload.get("viewport") if isinstance(payload.get("viewport"), dict) else {}
         self._action_events.append(
             {
@@ -11873,9 +11590,8 @@ class Tracing(_EventEmitter):
         network_events = []
         seen: set[tuple[Optional[str], str, Optional[int]]] = set()
         monotonic_time = self._start_monotonic_ms
-        for page in _context_pages(self._context):
-            sequence = self._response_log_sequences.get(page, 0)
-            for response in page._network_log_values_since("response", sequence):
+        for responses in self._responses.values():
+            for response in responses:
                 if url_parse.urlparse(response.url).path == "/favicon.ico":
                     continue
                 key = (response._request_id, response.url, response.status)
@@ -11890,6 +11606,7 @@ class Tracing(_EventEmitter):
                         resources=resources,
                     )
                 )
+        self._responses.clear()
         trace_body = "\n".join(json.dumps(event, separators=(",", ":")) for event in trace_events) + "\n"
         network_body = "\n".join(json.dumps(event, separators=(",", ":")) for event in network_events)
         if network_body:
@@ -11944,40 +11661,10 @@ class BrowserContext:
         self._inventory_budget: Optional[tuple[Optional[float], float]] = None
         self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
         self._routes: list[_RouteRegistration] = []
-        self._har_routes: list[_RouteRegistration] = []
         self._websocket_routes: list[tuple[Any, Callable[..., Any]]] = []
         self._bindings: list[tuple[str, Callable[..., Any], bool, bool]] = []
         self._storage_state_origins: dict[str, dict[str, Any]] = {}
-        self._record_har_path = _option_value(self._options, "record_har_path", "recordHarPath")
-        self._record_har_url_filter = _option_value(
-            self._options,
-            "record_har_url_filter",
-            "recordHarUrlFilter",
-        )
-        record_har_content = _option_value(self._options, "record_har_content", "recordHarContent")
-        record_har_omit_content = _option_value(self._options, "record_har_omit_content", "recordHarOmitContent")
-        if record_har_content is None and record_har_omit_content:
-            record_har_content = "omit"
-        self._record_har_content = (
-            _normalize_har_content_mode(
-                record_har_content,
-                path=self._record_har_path,
-                allow_omit=True,
-                label="record_har_content",
-            )
-            if self._record_har_path
-            else None
-        )
-        self._record_har_mode = (
-            _normalize_har_mode(
-                _option_value(self._options, "record_har_mode", "recordHarMode"),
-                label="record_har_mode",
-            )
-            if self._record_har_path
-            else None
-        )
-        if self._record_har_path:
-            _load_feature("har")
+        self._har_recordings: list[Any] = []
         self._record_video_dir = _option_value(self._options, "record_video_dir", "recordVideoDir")
         record_video = self._options.get("recordVideo")
         if self._record_video_dir is None and isinstance(record_video, dict):
@@ -12007,7 +11694,6 @@ class BrowserContext:
         self._rustwright_sync_close_waiters: dict[int, int] = {}
         self._rustwright_sync_close_page_creation_pending = 0
         self._rustwright_sync_close_page_creation_threads: dict[int, int] = {}
-        self._rustwright_sync_close_har_written = not bool(self._record_har_path)
         self._rustwright_sync_close_default_context_cleaned = False
         self._rustwright_sync_close_pages_closed = False
         self._rustwright_sync_close_request_disposed = False
@@ -12015,7 +11701,6 @@ class BrowserContext:
         self._rustwright_sync_close_native_disposed = False
         self._rustwright_async_close_state = "open"
         self._rustwright_async_close_task: Any = None
-        self._rustwright_async_close_har_written = not bool(self._record_har_path)
         self._rustwright_async_close_default_context_cleaned = False
         self._rustwright_async_close_pages_closed = False
         self._rustwright_async_close_cleanup_complete = False
@@ -12037,6 +11722,12 @@ class BrowserContext:
             browser_context=self,
         )
         self._tracing = Tracing(self)
+        har = _option_value(self._options, "record_har_path", "recordHarPath")
+        if har:
+            self._start_har(
+                har, _option_value(self._options, "record_har_url_filter", "recordHarUrlFilter"),
+                self._options.get("record_har_content"), self._options.get("record_har_mode"), "BrowserContext",
+            )
         initial_storage_state = _option_value(self._options, "storage_state", "storageState")
         if initial_storage_state is not None:
             self.set_storage_state(initial_storage_state)
@@ -12318,8 +12009,6 @@ class BrowserContext:
         self._install_client_certificate_route(page)
         for registration in self._routes:
             page._add_route_registration(registration)
-        for registration in self._har_routes:
-            page._add_route_registration(registration)
         for matcher, handler in self._websocket_routes:
             page._add_websocket_route(matcher, handler)
         for name, callback, needs_source, wants_handle in self._bindings:
@@ -12337,8 +12026,6 @@ class BrowserContext:
             self._ensure_page_load_bridge(page)
         if self._event_handlers.get("pageclose"):
             self._ensure_page_close_bridge(page)
-        if self._record_har_path:
-            self._enable_har_recording_for_page(page)
         if self._record_video_dir:
             page._start_video_recording(self._record_video_dir, size=self._record_video_size)
 
@@ -12458,7 +12145,7 @@ class BrowserContext:
         self._page_load_bridge_handlers.pop(page, None)
         self._page_close_bridge_handlers.pop(page, None)
         self._tracing._network_handlers.pop(page, None)
-        self._tracing._response_log_sequences.pop(page, None)
+        self._tracing._responses.pop(page, None)
         page._disconnecting_over_cdp = True
         page._stop_local_resources([])
         page._finish_sync_close_success()
@@ -12475,15 +12162,11 @@ class BrowserContext:
             self._ensure_page_load_bridge(page)
         if self._event_handlers.get("pageclose"):
             self._ensure_page_close_bridge(page)
-        if self._record_har_path:
-            self._enable_har_recording_for_page(page)
         if self._record_video_dir:
             page._start_video_recording(self._record_video_dir, size=self._record_video_size)
         page._start_page_event_pump()
         self._install_client_certificate_route(page)
         for registration in self._routes:
-            page._add_route_registration(registration)
-        for registration in self._har_routes:
             page._add_route_registration(registration)
         for matcher, handler in self._websocket_routes:
             page._add_websocket_route(matcher, handler)
@@ -12524,10 +12207,10 @@ class BrowserContext:
 
     def _needs_popup_events(self) -> bool:
         return bool(
-            self._record_har_path or self._tracing._started or self._bindings
+            self._har_recordings or self._tracing._started or self._bindings
             or self._clock._installed or self._record_video_dir or self._service_workers_policy == "block"
             or self.request._http_credentials or "username" in (self._options.get("proxy") or {})
-            or self._routes or self._har_routes or self._websocket_routes
+            or self._routes or self._websocket_routes
             or any(self._event_handlers.get(event) for event in ("page", "dialog", "console", "weberror"))
             or (hasattr(self, "_network_emitter") and self._network_emitter.listening())
         )
@@ -12602,7 +12285,6 @@ class BrowserContext:
         self._page_load_bridge_handlers.clear()
         self._page_close_bridge_handlers.clear()
         self._routes.clear()
-        self._har_routes.clear()
         self._websocket_routes.clear()
         self._bindings.clear()
         self._storage_state_origins.clear()
@@ -12689,17 +12371,7 @@ class BrowserContext:
             self._set_page_close_reason(normalized_reason)
         self.request._abort_requests(normalized_reason)
         self._wait_for_page_creations()
-        if not self._rustwright_sync_close_har_written:
-            if self._record_har_path:
-                _write_har(
-                    self._record_har_path,
-                    list(self._pages),
-                    self._record_har_url_filter,
-                    content_mode=self._record_har_content,
-                    har_mode=self._record_har_mode,
-                )
-            self._rustwright_sync_close_har_written = True
-            _update_sync_cleanup_complete(self)
+        har_error = self._export_hars()
         if not self._rustwright_sync_close_default_context_cleaned:
             if not for_browser_close or self._owns_browser:
                 self._cleanup_default_context_state()
@@ -12740,26 +12412,38 @@ class BrowserContext:
         _emit_event(self._event_handlers, "close", self)
         self._release_memory_buffers()
 
+        if har_error:
+            raise har_error
+
     @_internal_calls
-    def _export_cdp_hars(self) -> None:
+    def _export_hars(self) -> Optional[Error]:
+        with self._rustwright_sync_close_condition:
+            self._tracing._har = None
+            pending, self._har_recordings = self._har_recordings, []
+            for page in self._pages:
+                if getattr(page, "_har_recordings", None):
+                    pending.extend(page._har_recordings)
+                    page._har_recordings = []
+        first = None
+        for recording in pending:
+            try:
+                _stop_har(recording)
+            except Error as exc:
+                first = first or exc
+        _update_sync_cleanup_complete(self)
+        return first
+
+    @_internal_calls
+    def _export_cdp_hars(self) -> Optional[Error]:
         with self._cdp_har_lock:
-            if self._browser is None or not self._browser.is_connected():
-                return
-            if not self._rustwright_sync_close_har_written:
-                _write_har(
-                    self._record_har_path, self.pages, self._record_har_url_filter,
-                    content_mode=self._record_har_content, har_mode=self._record_har_mode,
-                )
-                self._rustwright_sync_close_har_written = self._rustwright_async_close_har_written = True
-            for page in self.pages:
-                while page._har_recordings:
-                    path, url_filter, content_mode, har_mode = page._har_recordings[0]
-                    _write_har(path, [page], url_filter, content_mode=content_mode, har_mode=har_mode)
-                    del page._har_recordings[:1]
+            return self._export_hars()
 
     def _close_on_disconnect(self, errors: list[BaseException]) -> None:
         if not self._begin_close():
             return
+        error = self._export_hars()
+        if error:
+            errors.append(error)
         for page in list(self._pages):
             _cdp_cleanup(errors, page._close_on_disconnect, errors)
         _cdp_cleanup(errors, self.request.dispose)
@@ -12782,8 +12466,10 @@ class BrowserContext:
                 if self._rustwright_sync_close_page_creation_threads.get(threading.get_ident(), 0):
                     return
             normalized_reason = _abort_owned_requests(self, normalized_reason)
-            self._export_cdp_hars()
+            error = self._export_cdp_hars()
             self._browser.close(reason=normalized_reason)
+            if error:
+                raise error
             return
         if not self._begin_close():
             return
@@ -12849,9 +12535,32 @@ class BrowserContext:
         else:
             self._finish_close_success()
 
-    def _enable_har_recording_for_page(self, page: "Page") -> None:
-        page.on("request", lambda _: None)
-        page.on("response", lambda _: None)
+    def _start_har(self, path, url, content, mode, method, resources_dir=None, page=None):
+        path = os.path.abspath(str(path))
+        zipped = path.lower().endswith(".zip")
+        if resources_dir and zipped:
+            raise Error("resourcesDir option is not compatible with a .zip har file")
+        relative = os.path.relpath(resources_dir, os.path.dirname(path)) if resources_dir else "."
+        _validate_url_glob(self._base_url, url, method=method)
+        options = dict(
+            path=path, zip=zipped, base=self._base_url, glob=url if isinstance(url, str) else None,
+            prefix="" if relative == "." else Path(relative).as_posix() + "/",
+            content=_normalize_har_content_mode(content, path=path, allow_omit=True, label=f"{method}: options.content"),
+            full=_normalize_har_mode(mode, label=f"{method}: options.mode") == "full",
+        )
+        with self._rustwright_sync_close_condition:
+            if (self._closed or self._rustwright_sync_close_state != _SYNC_CLOSE_OPEN
+                    or self._rustwright_async_close_state != "open"):
+                raise TargetClosedError(_TARGET_CLOSED_MESSAGE)
+            recording = _call(
+                self._browser._core.start_har, json.dumps(options), self._core,
+                page._core if page else None, url if hasattr(url, "search") else None,
+            )
+            (page or self)._har_recordings.append(recording)
+        if page is None:
+            for current in self._pages:
+                self._ensure_page_popup_bridge(current)
+        return recording
 
     def is_closed(self) -> bool:
         return self._closed
@@ -12969,47 +12678,21 @@ class BrowserContext:
     ) -> None:
         route_url = "**/*" if url is None else url
         _validate_url_glob(self._base_url, route_url, method="BrowserContext.route_from_har")
-        update_enabled = bool(update)
-        if update_enabled:
-            har_path = str(har)
-            content_mode = _normalize_har_content_mode(
-                update_content,
-                path=har_path,
-                allow_omit=True,
-                label="BrowserContext.route_from_har: options.content",
+        if update:
+            self._start_har(
+                har, route_url, "attach" if update_content is None else update_content,
+                "minimal" if update_mode is None else update_mode, "BrowserContext.route_from_har",
             )
-            har_mode = _normalize_har_mode(
-                update_mode,
-                label="BrowserContext.route_from_har: options.mode",
-            )
-            _load_feature("har")
-            with self._rustwright_sync_close_condition:
-                if (
-                    self._closed
-                    or self._rustwright_sync_close_state != _SYNC_CLOSE_OPEN
-                    or self._rustwright_async_close_state != "open"
-                ):
-                    return
-                self._record_har_path = har_path
-                self._record_har_url_filter = route_url
-                self._record_har_content = content_mode
-                self._record_har_mode = har_mode
-                self._rustwright_sync_close_har_written = False
-                self._rustwright_async_close_har_written = False
-            for page in self._pages:
-                self._enable_har_recording_for_page(page)
-                self._ensure_page_popup_bridge(page)
             return
         handler = _make_har_route_handler(
             har,
             not_found=not_found,
-            update=update_enabled,
             method="BrowserContext.route_from_har",
         )
         registration = _RouteRegistration(
             route_url, handler, None, self._base_url, "context", sees_redirect_hops=True
         )
-        self._har_routes.append(registration)
+        self._routes.append(registration)
         for page in self._pages:
             page._add_route_registration(registration)
             self._ensure_page_popup_bridge(page)
@@ -13023,21 +12706,13 @@ class BrowserContext:
             else:
                 kept_routes.append(registration)
         self._routes = kept_routes
-        kept_har_routes = []
-        for registration in self._har_routes:
-            if registration.matcher == url and (handler is None or registration.handler == handler):
-                removed.append(registration)
-            else:
-                kept_har_routes.append(registration)
-        self._har_routes = kept_har_routes
         for page in self._pages:
             page._remove_route_registrations(removed)
         _raise_first_route_handler_error("BrowserContext.unroute", removed)
 
     def unroute_all(self, *, behavior: Optional[str] = None) -> None:
-        removed = [*self._routes, *self._har_routes]
+        removed = list(self._routes)
         self._routes.clear()
-        self._har_routes.clear()
         for page in self._pages:
             page._remove_route_registrations(removed, behavior=behavior)
         _raise_first_route_handler_error("BrowserContext.unroute_all", removed)
@@ -13335,7 +13010,7 @@ class BrowserContext:
             return page, None
         if not isinstance(page, Frame):
             raise Error("BrowserContext.new_cdp_session: page: expected Page or Frame")
-        if page._detached or (not page._is_main and not page._frame_id):
+        if page._detached:
             raise Error("BrowserContext.new_cdp_session: Frame was detached or has no frame id")
         return page._page, None if page._is_main else page._frame_id
 
@@ -13491,6 +13166,10 @@ class _LocatorGetters:
 
 
 class Frame(_LocatorGetters, _EventEmitter):
+    @functools.cached_property
+    def webmcp(self) -> WebMCP:
+        return WebMCP(self)
+
     def __repr__(self) -> str:
         url = self._url
         if self._is_main:
@@ -13499,101 +13178,27 @@ class Frame(_LocatorGetters, _EventEmitter):
             url = self._page._cached_url(self._frame_id) or url
         return f"<Frame name={self._name} url={url!r}>"
 
-    def __init__(
-        self,
-        page: "Page",
-        *,
-        path: tuple[str, ...] = (),
-        name: str = "",
-        url: str = "",
-        is_main: bool = False,
-        frame_id: Optional[str] = None,
-        detached: bool = False,
-    ):
+    def __init__(self, page: "Page", *, frame_id: str, is_main: bool = False):
         self._page = page
-        self._path = path
-        self._name = name
-        self._url = url
-        self._is_main = is_main
         self._frame_id = frame_id
-        self._detached = detached
-        # The parent of this frame when the page listed the frame last. A
-        # detached frame keeps it.
-        self._bound_parent: Optional["Frame"] = None
-        self._child_frame_cache: list["Frame"] = []
-
-    @property
-    def _locator_path(self) -> tuple[str, ...]:
-        if self._detached:
-            raise Error("Frame was detached")
-        if self._is_main or self._path:
-            return self._path
-        # An attachment event can precede enumeration of the frame's owner.
-        if self._frame_id:
-            for frame in self._page.frames:
-                if frame._frame_id == self._frame_id and frame._path and not frame._detached:
-                    self._path = frame._path
-                    self._bound_parent = frame._bound_parent
-                    return self._path
-        self._mark_detached()
-        raise Error("Frame was detached")
+        self._is_main = is_main
+        self._name = self._url = ""
+        self._parent: Optional[Frame] = None
+        self._children: list[Frame] = []
+        self._detached = False
 
     def _same_live_frame(self, other: "Frame") -> bool:
-        return self is other or (
-            self._page is other._page and not self._detached and not other._detached
-            and self._frame_id is not None and self._frame_id == other._frame_id
-        )
-
-    def _remember_child_frame(self, frame: "Frame") -> None:
-        frame._bound_parent = self
-        if all(existing is not frame for existing in self._child_frame_cache):
-            self._child_frame_cache.append(frame)
-
-    def _mark_detached(self) -> None:
-        if self._detached:
-            return
-        self._detached = True
-        for child in list(self._child_frame_cache):
-            child._mark_detached()
+        return self is other
 
     @property
     def name(self) -> str:
+        self._page._sync_frames()
         return self._name
 
     @property
     def url(self) -> str:
-        if self._is_main:
-            return self._page.url
-        if self._detached:
-            return self._url
-        if self._frame_id:
-            entry = self._page._cdp_frame_entry_for_id(self._frame_id)
-            if entry is not None:
-                self._url = str(entry.get("url") or self._url)
-                return self._url
-        if not self._path:
-            try:
-                self._url = str(self.evaluate("() => location.href"))
-            except Error:
-                pass
-            return self._url
-        if self._url:
-            parsed = url_parse.urlsplit(self._url)
-            if parsed.scheme and parsed.netloc and _url_origin(self._url) != _url_origin(self._page.url):
-                if self._frame_id:
-                    entry = self._page._cdp_frame_entry_for_id(self._frame_id)
-                    if entry is not None:
-                        self._url = str(entry.get("url") or self._url)
-                return self._url
-        try:
-            self._url = str(self.evaluate("() => location.href"))
-            return self._url
-        except Error:
-            if self._frame_id:
-                entry = self._page._cdp_frame_entry_for_id(self._frame_id)
-                if entry is not None:
-                    self._url = str(entry.get("url") or self._url)
-            return self._url
+        self._page._sync_frames()
+        return self._url
 
     @property
     def page(self) -> "Page":
@@ -13601,95 +13206,13 @@ class Frame(_LocatorGetters, _EventEmitter):
 
     @property
     def parent_frame(self) -> Optional["Frame"]:
-        if not self._is_main and not self._detached and self._bound_parent is None and self._frame_id:
-            entry = self._page._cdp_frame_entry_for_id(self._frame_id)
-            if entry and entry.get("parentId"):
-                self._bound_parent = self._page._known_frame_for_id(str(entry["parentId"]), None)
-        return self._bound_parent
+        self._page._sync_frames()
+        return self._parent
 
     @property
     def child_frames(self) -> list["Frame"]:
-        if self._detached:
-            return list(self._child_frame_cache)
-        if not self._is_main:
-            try:
-                if self.is_detached():
-                    return list(self._child_frame_cache)
-            except Error:
-                pass
-        children = []
-        for entry in self._child_frame_entries():
-            frame_index = int(entry.get("frame_index") or 0)
-            frame = self._page._frame_from_path((*self._path, _frame_at(frame_index)), live=True)
-            frame._name = str(entry.get("name") or "")
-            frame._url = str(entry.get("url") or "")
-            frame_id = entry.get("id")
-            if frame_id:
-                frame._frame_id = str(frame_id)
-            frame._bound_parent = self
-            children.append(frame)
-        self._child_frame_cache = children
-        return children
-
-    def _child_frame_entries(self) -> list[dict[str, Any]]:
-        if self._detached or (not self._is_main and not self._path):
-            return []
-        parent_frame_id = self._frame_id
-        if self._is_main and parent_frame_id is None:
-            parent_frame_id = self._page._main_frame_id_from_cdp()
-            self._frame_id = parent_frame_id
-        cdp_children = self._page._cdp_child_frame_entries(parent_frame_id)
-        if not self._is_main and self._url:
-            parsed = url_parse.urlsplit(self._url)
-            if parsed.scheme and parsed.netloc and _url_origin(self._url) != _url_origin(self._page.url):
-                return [
-                    {
-                        "id": child.get("id"),
-                        "name": child.get("name") or "",
-                        "url": child.get("url") or "",
-                        "frame_index": index,
-                    }
-                    for index, child in enumerate(cdp_children)
-                    if isinstance(child, dict)
-                ]
-        try:
-            entries = self.evaluate(
-                """() => Array.from(document.querySelectorAll('iframe,frame')).map((frame, index) => {
-                  let url = frame.getAttribute('src') || '';
-                  try {
-                    if (frame.contentWindow) url = frame.contentWindow.location.href;
-                  } catch (error) {}
-                  return {
-                    name: frame.getAttribute('name') || frame.id || '',
-                    url,
-                    frame_index: index,
-                  };
-                })"""
-            )
-        except Error:
-            return [
-                {
-                    "id": child.get("id"),
-                    "name": child.get("name") or "",
-                    "url": child.get("url") or "",
-                    "frame_index": index,
-                }
-                for index, child in enumerate(cdp_children)
-                if isinstance(child, dict)
-            ]
-        if isinstance(entries, list):
-            for index, entry in enumerate(entries):
-                if not isinstance(entry, dict) or index >= len(cdp_children):
-                    continue
-                cdp_frame = cdp_children[index]
-                frame_id = cdp_frame.get("id")
-                if frame_id:
-                    entry["id"] = str(frame_id)
-                if not entry.get("url") and cdp_frame.get("url"):
-                    entry["url"] = str(cdp_frame.get("url") or "")
-                if not entry.get("name") and cdp_frame.get("name"):
-                    entry["name"] = str(cdp_frame.get("name") or "")
-        return entries if isinstance(entries, list) else []
+        self._page._sync_frames()
+        return self._children.copy()
 
     def locator(
         self,
@@ -13700,8 +13223,6 @@ class Frame(_LocatorGetters, _EventEmitter):
         has: Optional["Locator"] = None,
         has_not: Optional["Locator"] = None,
     ) -> "Locator":
-        if not self._is_main:
-            self.is_detached()
         return _apply_locator_options(
             Locator(self, selector),
             {"has_text": has_text, "has_not_text": has_not_text, "has": has, "has_not": has_not},
@@ -13717,8 +13238,7 @@ class Frame(_LocatorGetters, _EventEmitter):
     def query_selector(self, selector: str, *, strict: Optional[bool] = None) -> Optional["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="Frame.query_selector")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._ensure_single("query_selector", lookup=lookup)
-        return _element_handle_from_locator(locator, lookup=lookup) if locator.count() > 0 else None
+        return _query_node(locator, lookup.method, lookup.strict)
 
     def query_selector_all(self, selector: str) -> list["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="Frame.query_selector_all")
@@ -13789,12 +13309,8 @@ class Frame(_LocatorGetters, _EventEmitter):
     def content(self, *, include_shadow: Optional[bool] = None) -> str:
         """Return the frame HTML, optionally including open shadow roots as templates."""
         shadow = _normalize_action_boolean(include_shadow, method="Frame.content", name="include_shadow")
-        if self._detached:
-            raise Error("Frame.content: Frame was detached")
-        path = None if self._is_main or self._frame_id else self._locator_path
         return _call_with_method_prefix(
-            "Frame.content", self._page._core.content, bool(shadow),
-            None if self._is_main else self._frame_id, path,
+            "Frame.content", self._page._core.content, bool(shadow), self._document_frame_id("Frame.content"),
         )
 
     def title(self) -> str:
@@ -13821,18 +13337,12 @@ class Frame(_LocatorGetters, _EventEmitter):
         )
 
     def _navigation_frame_id(self) -> Optional[str]:
-        if self._is_main:
-            return None
-        if self._frame_id is None:
-            _ = self._page.frames
-        # Only None selects the main frame. Let the native wait report detachment.
-        return "" if self._detached else self._frame_id or ""
+        return None if self._is_main else self._frame_id
 
-    def _document_frame_id(self) -> Optional[str]:
-        frame_id = self._navigation_frame_id()
-        if frame_id == "":
-            raise Error("Frame was detached")
-        return frame_id
+    def _document_frame_id(self, method: Optional[str] = None) -> Optional[str]:
+        if not self._is_main and self.is_detached():
+            raise Error(f"{method}: Frame was detached" if method else "Frame was detached")
+        return self._navigation_frame_id()
 
     def goto(
         self,
@@ -14372,46 +13882,15 @@ class Frame(_LocatorGetters, _EventEmitter):
             raise Error("main frame does not have a frame element")
         if self.is_detached():
             raise Error("Frame.frame_element: Frame has been detached.")
-        selector = self._locator_path[-1]
-        parent = self.parent_frame or self._page.main_frame
-        return _element_handle_from_locator(parent.locator(selector))
+        payload = json.loads(_call_with_method_prefix(
+            "Frame.frame_element", self._page._core.frame_element, self._frame_id, self._page._default_timeout,
+        ))
+        parent = self._page._frame_by_id(payload["__rustwright_frame_id"])
+        return ElementHandle(parent.locator(":scope"), JSHandle(self._page, payload, owner_frame=parent))
 
     def is_detached(self) -> bool:
-        if self._detached:
-            return True
-        if self._is_main:
-            return False
-        if self._frame_id and self._page._cdp_frame_entry_for_id(self._frame_id) is None:
-            self._mark_detached()
-            return True
-        selector = self._locator_path[-1]
-        parent = self.parent_frame or self._page.main_frame
-        if parent._detached:
-            self._mark_detached()
-            return True
-        locator = Locator(parent, selector)
-        try:
-            count_timeout = max(float(getattr(parent._page, "_default_timeout", 30_000.0)), _FRAME_DETACH_CHECK_TIMEOUT_MS)
-            missing = (
-                int(
-                    _call_with_method_prefix(
-                        "Locator.count",
-                        parent._page._core.count,
-                        locator._selector, False, count_timeout,
-                        **locator._frame_args(),
-                    )
-                )
-                == 0
-            )
-        except Error as exc:
-            if "Frame was detached" in str(exc):
-                self._mark_detached()
-                return True
-            raise
-        if missing:
-            self._mark_detached()
-            return True
-        return False
+        self._page._sync_frames()
+        return self._detached
 
     def expect_navigation(
         self,
@@ -14533,21 +14012,20 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._event_handler_cursors: dict[tuple[str, int], Optional[int]] = {}
         self._context_pageload_lock = threading.Lock()
         self._context_pageload_pending = False
-        self._main_frame = Frame(self, name="", url="", is_main=True)
-        self._frame_object_cache: dict[tuple[str, ...], Frame] = {}
-        self._frame_event_cache: dict[str, Frame] = {}
-        self._recent_detachments: dict[str, Frame] = {}
+        self._main_frame = Frame(self, frame_id=getattr(core, "main_frame_id", None) or self._target_id, is_main=True)
+        self._frames_lock = threading.RLock()
+        self._frames_by_id = weakref.WeakValueDictionary()
+        self._live_frames: list[Frame] = []
         self._network_history_lock = threading.RLock()
         self._requests_by_key = weakref.WeakValueDictionary()
         self._network_events: dict[str, dict[Any, tuple[int, Any]]] = {"request": {}, "response": {}}
         self._network_sequence = 0
-        self._response_log: list[Response] = []
         self._navigation_responses: list[Any] = []
         self._fulfilled_route_bodies: dict[int | str, bytes] = {}
         self._console_dispatch_condition = threading.Condition()
         self._console_dispatch_generation = 0
         self._routes: list[_RouteRegistration] = []
-        self._har_recordings: list[tuple[str | Path, Any, Optional[str], Optional[str]]] = []
+        self._har_recordings: list[Any] = []
         self._route_thread: Optional[threading.Thread] = None
         self._route_waiter: Any = None
         self._redirect_headers: dict[str, str] = {}
@@ -14590,10 +14068,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._websocket_route_objects: dict[str, WebSocketRoute] = {}
         self._websocket_route_next_id = 0
         self._websocket_route_binding_installed = False
-        self._websocket_route_script_installed = False
         self._websocket_route_binding_name = _page_internal_global("routeWebSocket")
-        self._websocket_route_installed_name = _page_internal_global("webSocketRoutingInstalled")
-        self._websocket_route_deliver_name = _page_internal_global("webSocketRouteDeliver")
         self._locator_callbacks: dict[int, Callable[[], Any]] = {}
         self._pick_locator_state_name = _page_internal_global("pickLocator")
         self._pick_locator_cancelled = threading.Event()
@@ -14612,16 +14087,11 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._worker_core_interest = False
         self._bindings: dict[str, tuple[Callable[..., Any], bool, bool]] = {}
         self._context_binding_names: set[str] = set()
-        self._binding_server: Optional[_api._BindingServer] = None
-        self._binding_endpoint: Optional[str] = None
-        self._binding_dispatch_name: Optional[str] = None
-        self._binding_seq_name = _page_internal_global("bindingSeq")
-        self._binding_callbacks_name = _page_internal_global("bindingCallbacks")
-        self._binding_resolve_name = _page_internal_global("bindingResolve")
-        self._binding_handles_name = _page_internal_global("bindingHandles")
-        self._binding_handle_marker_name = _page_internal_global("bindingHandle")
+        self._binding_token = os.urandom(24).hex()
         self._binding_dispatch_thread: Optional[threading.Thread] = None
         self._binding_dispatch_waiter: Any = None
+        self._binding_delivered = 0
+        self._binding_condition = threading.Condition()
         self._clock = Clock(page=self)
         self._clock_script_names: set[str] = set()
         self._clock_initialized: set[str] = set()
@@ -14766,224 +14236,56 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         return WebStorage(self, session=True)
 
     @property
+    def webmcp(self) -> WebMCP:
+        return self.main_frame.webmcp
+
+    @property
     def main_frame(self) -> Frame:
         return self._main_frame
 
-    def _frame_from_path(
-        self, path: tuple[str, ...], *, live: bool = False, frame_id: Optional[str] = None,
-    ) -> Frame:
-        if not path:
-            return self.main_frame
-        frame = self._frame_object_cache.get(path)
-        # A detached object stays detached. `live` says that the page has a
-        # frame at this position now. That frame is a different frame, so it
-        # gets an object of its own.
-        if (
-            frame is None
-            or (live and frame._detached)
-            or (frame_id is not None and frame._frame_id not in (None, frame_id))
-        ):
-            frame = Frame(self, path=path)
-            self._frame_object_cache[path] = frame
-        if frame_id is not None:
-            frame._frame_id = frame_id
+    def _intern_frame(self, frame_id: str) -> Frame:
+        frame = self._frames_by_id.get(frame_id)
+        if frame is None:
+            frame = self._frames_by_id[frame_id] = Frame(self, frame_id=frame_id)
+            frame._detached = True
         return frame
 
-    def _cdp_frame_tree_root(self) -> Optional[dict[str, Any]]:
-        try:
-            payload = json.loads(_call(self._core.frame_tree, self._default_timeout))
-        except Exception:
-            # A cancelled action did not read the tree. "No tree" would tell
-            # the caller that every frame of the page is gone.
-            _check_action_cancelled()
-            return None
-        root = payload.get("frameTree") if isinstance(payload, dict) else None
-        if not isinstance(root, dict):
-            return None
-        return root
+    def _sync_frames(self) -> list[Frame]:
+        with self._frames_lock:
+            if self._closed:
+                return []
+            records = json.loads(_call(self._core.frame_tree))
+            main_id = records[0]["id"]
+            if self._main_frame._frame_id != main_id:
+                self._frames_by_id.pop(self._main_frame._frame_id, None)
+                self._main_frame._frame_id = main_id
+            self._frames_by_id[main_id] = self._main_frame
+            live = []
+            for info in records:
+                frame = self._intern_frame(info["id"])
+                frame._name, frame._url = info["name"], info["url"]
+                parent = info["parentId"]
+                frame._parent = self._intern_frame(parent) if parent else None
+                frame._detached = info["detached"]
+                if not frame._detached:
+                    frame._children = []
+                    if frame._parent:
+                        frame._parent._children.append(frame)
+                    live.append(frame)
+            for gone in set(self._live_frames).difference(live):
+                gone._detached = True
+            self._live_frames = live
+            return live.copy()
 
-    def _main_frame_id_from_cdp(self) -> Optional[str]:
-        root = self._cdp_frame_tree_root()
-        frame = root.get("frame") if isinstance(root, dict) else None
-        frame_id = frame.get("id") if isinstance(frame, dict) else None
-        return None if frame_id is None else str(frame_id)
-
-    def _cdp_child_frame_entries(self, parent_frame_id: Optional[str]) -> list[dict[str, Any]]:
-        root = self._cdp_frame_tree_root()
-        if not isinstance(root, dict):
-            return []
-
-        parent = None
-        pending = [root]
-        visited: set[str] = set()
-        while pending:
-            node = pending.pop()
-            frame = node.get("frame")
-            frame_id = frame.get("id") if isinstance(frame, dict) else None
-            visit_key = str(frame_id or id(node))
-            if visit_key in visited:
-                continue
-            visited.add(visit_key)
-            if parent_frame_id is None or str(frame_id or "") == str(parent_frame_id):
-                parent = node
-                break
-            children = node.get("childFrames")
-            if isinstance(children, list):
-                pending.extend(child for child in reversed(children) if isinstance(child, dict))
-        children = parent.get("childFrames") if isinstance(parent, dict) else None
-        if not isinstance(children, list):
-            return []
-        frames: list[dict[str, Any]] = []
-        for child in children:
-            frame = child.get("frame") if isinstance(child, dict) else None
-            if isinstance(frame, dict):
-                frames.append(frame)
-        return frames
-
-    def _cdp_frame_entries(self) -> list[dict[str, Any]]:
-        root = self._cdp_frame_tree_root()
-        if not isinstance(root, dict):
-            return []
-        entries: list[dict[str, Any]] = []
-        pending = [root]
-        visited: set[str] = set()
-        while pending:
-            node = pending.pop()
-            frame = node.get("frame")
-            if isinstance(frame, dict):
-                visit_key = str(frame.get("id") or id(node))
-                if visit_key in visited:
-                    continue
-                visited.add(visit_key)
-                entries.append(frame)
-            children = node.get("childFrames")
-            if isinstance(children, list):
-                pending.extend(child for child in reversed(children) if isinstance(child, dict))
-        return entries
-
-    def _cdp_frame_entry_for_id(self, frame_id: str) -> Optional[dict[str, Any]]:
-        wanted = str(frame_id)
-        for entry in self._cdp_frame_entries():
-            if str(entry.get("id") or "") == wanted:
-                return entry
-        return None
-
-    def _known_frame_for_id(self, frame_id: str, hint: Optional[Frame]) -> Frame:
-        # Enumerating live frames would run script while reading console history.
-        # Chrome uses the page's target ID as its main frame ID.
-        if frame_id == self._main_frame._frame_id or frame_id == self._target_id:
-            return self._main_frame
-        for frame in list(self._frame_object_cache.values()):
-            if frame._frame_id == frame_id:
-                return frame
-        # A locator can resolve a nested frame before the page has listed its children.
-        if hint is not None and hint._path:
-            return self._frame_from_path(hint._path, live=True, frame_id=frame_id)
-        return self._frame_event_cache.get(frame_id) or Frame(self, frame_id=frame_id)
-
-    def _frame_for_id(self, frame_id: str) -> Frame:
-        wanted = str(frame_id)
-        if self._main_frame._frame_id == wanted:
-            return self._main_frame
-        for frame in self.frames:
-            if frame._frame_id == wanted:
-                return frame
-
-        entries = self._cdp_frame_entries()
-        if not entries:
-            return self.main_frame
-        if str(entries[0].get("id") or "") == wanted:
-            self._main_frame._frame_id = wanted
-            return self._main_frame
-        if self._main_frame._frame_id is None and entries:
-            self._main_frame._frame_id = str(entries[0].get("id") or "") or None
-
-        frames = [frame for frame in self.frames if not frame._is_main]
-        used: set[int] = set()
-        for entry in entries[1:]:
-            entry_id = str(entry.get("id") or "")
-            if not entry_id:
-                continue
-            for index, frame in enumerate(frames):
-                if index in used:
-                    continue
-                if frame._frame_id == entry_id:
-                    used.add(index)
-                    if entry_id == wanted:
-                        return frame
-                    break
-            else:
-                entry_url = str(entry.get("url") or "")
-                entry_name = str(entry.get("name") or "")
-                matched_index = None
-                for index, frame in enumerate(frames):
-                    if index in used or frame._frame_id is not None:
-                        continue
-                    try:
-                        frame_url = frame.url
-                    except Error:
-                        frame_url = frame._url
-                    url_matches = not entry_url or frame_url == entry_url
-                    name_matches = not entry_name or frame.name == entry_name
-                    if url_matches and name_matches:
-                        matched_index = index
-                        break
-                if matched_index is None:
-                    for index, frame in enumerate(frames):
-                        if index not in used and frame._frame_id is None:
-                            matched_index = index
-                            break
-                if matched_index is None:
-                    continue
-                frame = frames[matched_index]
-                frame._frame_id = entry_id
-                used.add(matched_index)
-                if entry_id == wanted:
-                    return frame
-        return self.main_frame
-
-    def _frame_for_request_url(self, request_url: str) -> Optional[Frame]:
-        request_origin = _url_origin(request_url)
-        if not request_origin or request_origin == _url_origin(self.url):
-            return None
-        for frame in self.frames:
-            if frame._is_main:
-                continue
-            frame_url = frame._url
-            if frame._frame_id:
-                entry = self._cdp_frame_entry_for_id(frame._frame_id)
-                if entry is not None:
-                    frame_url = str(entry.get("url") or frame_url)
-                    frame._url = frame_url
-            candidate_url = frame_url
-            parsed = url_parse.urlsplit(frame_url)
-            if not (parsed.scheme and parsed.netloc and _url_origin(frame_url) != _url_origin(self.url)):
-                try:
-                    candidate_url = frame.url
-                except Error:
-                    candidate_url = frame_url
-            if _url_origin(candidate_url) == request_origin:
-                return frame
-        return None
+    def _frame_by_id(self, frame_id: str) -> Frame:
+        with self._frames_lock:
+            frame = self._intern_frame(frame_id)
+            self._sync_frames()
+            return self._frames_by_id.get(frame_id, frame)
 
     @property
     def frames(self) -> list[Frame]:
-        try:
-            self._main_frame._url = str(self.url)
-        except Error:
-            self._main_frame._url = ""
-        frames = [self._main_frame]
-        pending = list(self._main_frame.child_frames)
-        visited = {str(self._main_frame._frame_id or id(self._main_frame))}
-        while pending:
-            frame = pending.pop(0)
-            visit_key = str(frame._frame_id or id(frame))
-            if visit_key in visited:
-                continue
-            visited.add(visit_key)
-            frames.append(frame)
-            pending.extend(frame.child_frames)
-        return frames
+        return self._sync_frames()
 
     def frame(
         self,
@@ -14993,9 +14295,9 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     ) -> Optional[Frame]:
         _validate_url_glob(self._base_url, url)
         for frame in self.frames:
-            if name is not None and frame.name != name:
+            if name is not None and frame._name != name:
                 continue
-            if url is not None and not _url_matches(self._base_url, url, frame.url):
+            if url is not None and not _url_matches(self._base_url, url, frame._url):
                 continue
             return frame
         return None
@@ -15105,16 +14407,12 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             item for item in self._navigation_responses
             if (item() if isinstance(item, weakref.ReferenceType) else item) is not response
         ]
-        self._response_log = [item for item in self._response_log if item is not response]
         if response._request_id is not None:
             self._fulfilled_route_bodies.pop(response._pause_id or str(response._request_id), None)
 
     def _page_owned_bodies_locked(self) -> dict[int, bytes]:
         page_owned: dict[int, bytes] = {}
         for response in self._live_navigations():
-            if response._body_cache is not None:
-                page_owned.setdefault(id(response._body_cache), response._body_cache)
-        for response in self._response_log:
             if response._body_cache is not None:
                 page_owned.setdefault(id(response._body_cache), response._body_cache)
         for body in self._fulfilled_route_bodies.values():
@@ -15128,8 +14426,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     def _prune_navigation_responses_locked(self) -> None:
         if not hasattr(self, "_navigation_responses"):
             self._navigation_responses = []
-        if not hasattr(self, "_response_log"):
-            self._response_log = []
         if not hasattr(self, "_fulfilled_route_bodies"):
             self._fulfilled_route_bodies = {}
         if len(self._navigation_responses) > _NAVIGATION_RESPONSE_RETENTION_COUNT:
@@ -15148,15 +14444,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 ),
                 None,
             )
-            if response is None:
-                response = next(
-                    (
-                        candidate
-                        for candidate in self._response_log
-                        if candidate._body_cache is not None
-                    ),
-                    None,
-                )
             if response is not None:
                 self._drop_page_owned_response_locked(response)
                 continue
@@ -15171,20 +14458,15 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if body is not None and response._body_cache is None:
             response._body_cache = body
 
-    def _retain_response_body(self, response: Response) -> None:
-        # Only explicit recorders need a response after its listener returns.
-        self._response_log.append(response)
-        del self._response_log[:-100]
-
     def _record_response(self, response: Response) -> Response:
         with self._network_history_lock_for():
             self._record_network_event("response", response)
             self._transfer_fulfilled_route_body_locked(response)
             context = self._context
-            if self._har_recordings or (context is not None and (
-                context._record_har_path or self in context._tracing._network_handlers
-            )):
-                self._retain_response_body(response)
+            if context is not None and self in context._tracing._network_handlers:
+                responses = context._tracing._responses.setdefault(self, [])
+                responses.append(response)
+                del responses[:-100]
             return response
 
     @_internal_calls
@@ -15217,12 +14499,12 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             for events in self._network_events.values():
                 events.clear()
             self._requests_by_key.clear()
-            self._response_log.clear()
             self._navigation_responses.clear()
             self._fulfilled_route_bodies.clear()
-        self._frame_object_cache.clear()
-        self._frame_event_cache.clear()
-        self._recent_detachments.clear()
+        with self._frames_lock:
+            for frame in self._live_frames:
+                frame._detached = True
+            self._live_frames.clear()
         with self._worker_state_lock:
             self._workers.clear()
             self._closed_workers_by_session.clear()
@@ -15234,6 +14516,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self._websocket_routes.clear()
         self._bindings.clear()
         self._har_recordings.clear()
+        if self._context is not None:
+            self._context._tracing._responses.pop(self, None)
         self._locator_callbacks.clear()
         self._clock_script_names.clear()
         self._clock_initialized.clear()
@@ -15244,6 +14528,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         with self._network_history_lock_for():
             for response in self._live_navigations():
                 if response._body_cache is not None:
+                    continue
+                if response._handle is not None and response._handle.recording_body():
                     continue
                 if response._request_id:
                     request_ids.append(str(response._request_id))
@@ -15570,11 +14856,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         frame_id = str(frame_id)
         if not frame_id:
             return True
-        if self._main_frame._frame_id is None:
-            self._main_frame._frame_id = self._main_frame_id_from_cdp()
-        if self._main_frame._frame_id == frame_id:
-            return True
-        return self._cdp_frame_entry_for_id(frame_id) is not None
+        return any(frame._frame_id == frame_id for frame in self.frames)
 
     def _wait_for_download_event(
         self,
@@ -15953,129 +15235,17 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         )
 
     def _frame_from_navigated_payload(self, params: dict[str, Any]) -> Frame:
-        frame_payload = params.get("frame")
-        if frame_payload is None:
-            frame_id = params.get("frameId")
-            if not frame_id:
-                return self.main_frame
-            frame = self._known_frame_for_id(str(frame_id), None)
-            frame._url = str(params.get("url") or frame._url)
-            if frame._is_main:
-                self._last_url = frame._url
-            return frame
-        frame_id = None if frame_payload.get("id") is None else str(frame_payload.get("id"))
-        url = str(frame_payload.get("url") or "")
-        name = str(frame_payload.get("name") or "")
-        if not frame_payload.get("parentId"):
-            self._main_frame._frame_id = frame_id or self._main_frame._frame_id
-            self._last_url = self._main_frame._url = url
-            return self.main_frame
-        if frame_id is not None:
-            cached = self._frame_event_cache.get(frame_id)
-            if cached is not None:
-                cached._name = name or cached._name
-                cached._url = url or cached._url
-                cached._detached = False
-                return cached
-        for frame in self.frames:
-            if not frame._is_main and frame_id and frame._frame_id == frame_id:
-                frame._name = name or frame._name
-                frame._url = url or frame._url
-                snapshot = self._snapshot_frame(frame, frame_id=frame_id)
-                self._frame_event_cache[frame_id] = snapshot
-                return snapshot
-            if not frame_id and not frame._is_main and ((url and frame.url == url) or (name and frame.name == name)):
-                frame._name = name or frame._name
-                frame._url = url or frame._url
-                return self._snapshot_frame(frame)
-        frame = Frame(self, name=name, url=url, is_main=False, frame_id=frame_id)
-        frame._bound_parent = self._known_frame_for_id(str(frame_payload["parentId"]), None)
-        if frame_id is not None:
-            self._frame_event_cache[frame_id] = frame
-        return frame
-
-    def _snapshot_frame(self, frame: Frame, *, frame_id: Optional[str] = None) -> Frame:
-        snapshot = Frame(
-            self, path=frame._path, name=frame.name, url=frame._url,
-            is_main=frame._is_main, frame_id=frame_id or frame._frame_id,
-        )
-        snapshot._bound_parent = frame._bound_parent
-        return snapshot
+        info = params.get("frame") or params
+        return self._frame_by_id(str(info.get("id") or info.get("frameId") or ""))
 
     def _frame_from_attached_payload(self, payload: dict[str, Any]) -> Frame:
-        params = payload.get("params", payload) if isinstance(payload, dict) else {}
-        frame_id = None if not isinstance(params, dict) else params.get("frameId")
-        frame_id = None if frame_id is None else str(frame_id)
-        cached = self._frame_event_cache.get(frame_id) if frame_id is not None else None
-        entry = self._cdp_frame_entry_for_id(frame_id) if frame_id is not None else None
-        frame = cached or Frame(
-            self,
-            name=str((entry or {}).get("name") or ""),
-            url=str((entry or {}).get("url") or ""),
-            frame_id=frame_id,
-        )
-        snapshot = self._snapshot_frame(frame, frame_id=frame_id)
-        parent_id = params.get("parentFrameId") or (entry or {}).get("parentId")
-        if parent_id:
-            snapshot._bound_parent = self._known_frame_for_id(str(parent_id), None)
-        if frame_id is not None:
-            self._recent_detachments.pop(frame_id, None)
-            self._frame_event_cache[frame_id] = snapshot
-        return snapshot
+        return self._frame_by_id(str(payload.get("params", payload)["frameId"]))
 
     def _frame_from_detached_payload(self, payload: dict[str, Any]) -> Frame:
-        params = payload.get("params", payload) if isinstance(payload, dict) else {}
-        frame_id = None if not isinstance(params, dict) else params.get("frameId")
-        frame_id = None if frame_id is None else str(frame_id)
-        if frame_id is None:
-            return Frame(self, detached=True)
-        # The event stream and an explicit waiter can observe the same detach.
-        cached = self._frame_event_cache.get(frame_id) or self._recent_detachments.get(frame_id)
-        if cached is None:
-            cached = self._known_frame_for_id(frame_id, None)
-            if cached._is_main:
-                return Frame(self, frame_id=frame_id, detached=True)
-        cached._mark_detached()
-        self._recent_detachments[frame_id] = cached
-        self._frame_event_cache.pop(frame_id, None)
-        if len(self._recent_detachments) > 128:
-            self._recent_detachments.pop(next(iter(self._recent_detachments)), None)
-        return cached
-
-    def _wait_for_frame_lifecycle_event(
-        self,
-        event: str,
-        method: str,
-        predicate: Any = None,
-        *,
-        timeout: Optional[float] = None,
-        waiter: Any = None,
-        reject_on_close: bool = True,
-    ) -> Frame:
-        return _wait_for_descriptor_event(
-            self,
-            event,
-            predicate,
-            timeout=timeout,
-            waiter=waiter,
-            reject_on_close=reject_on_close,
-        )
+        return self._frame_from_attached_payload(payload)
 
     def _frame_from_watched_navigation(self, event):
-        info = event["frame"]
-        if not info["parentId"]:
-            return self._frame_from_navigated_payload(event)
-        frame_id = info["id"]
-        frame = self._frame_event_cache.get(frame_id)
-        if frame is None:
-            frame = next((f for f in self._frame_object_cache.values() if f._frame_id == frame_id), None)
-        if frame is None:
-            frame = Frame(self, frame_id=frame_id)
-        frame._name, frame._url = info["name"], info["url"]
-        frame._bound_parent = self._known_frame_for_id(str(info["parentId"]), None)
-        if event["detached"]:
-            frame._mark_detached()
-        return frame
+        return self._frame_by_id(event["frame"]["id"])
 
     def wait_for_event(
         self,
@@ -16117,18 +15287,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             return self._wait_for_page_cdp_event("Page.domContentEventFired", predicate, timeout=timeout)
         if event == "framenavigated":
             return _DocumentWait(self, "event", None, timeout, predicate).run()
-        if event == "frameattached":
-            return self._wait_for_frame_lifecycle_event("frameattached", "Page.frameAttached", predicate, timeout=timeout)
-        if event == "framedetached":
-            return self._wait_for_frame_lifecycle_event("framedetached", "Page.frameDetached", predicate, timeout=timeout)
-        if event == "close":
-            with _LocalEventContextManager(self, event, predicate, timeout) as event_info:
-                pass
-            return event_info.value
-        if event == "crash":
-            with _LocalEventContextManager(self, event, predicate, timeout) as event_info:
-                pass
-            return event_info.value
         with _LocalEventContextManager(self, event, predicate, timeout) as event_info:
             pass
         return event_info.value
@@ -16168,14 +15326,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             return _event_context_manager(self, "domcontentloaded", predicate, timeout)
         if event == "framenavigated":
             return _FrameNavigationEvent(self, predicate, timeout)
-        if event == "frameattached":
-            return _event_context_manager(self, event, predicate, timeout)
-        if event == "framedetached":
-            return _event_context_manager(self, event, predicate, timeout)
-        if event == "close":
-            return _LocalEventContextManager(self, event, predicate, timeout)
-        if event == "crash":
-            return _LocalEventContextManager(self, event, predicate, timeout)
         return _LocalEventContextManager(self, event, predicate, timeout)
 
     def route(
@@ -16366,25 +15516,15 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     ) -> None:
         url = "**/*" if url is None else url
         _validate_url_glob(self._base_url, url, method="Page.route_from_har")
-        update_enabled = bool(update)
-        if update_enabled:
-            har_path = str(har)
-            content_mode = _normalize_har_content_mode(
-                update_content,
-                path=har_path,
-                allow_omit=True,
-                label="Page.route_from_har: options.content",
+        if update:
+            self._context._start_har(
+                har, url, "attach" if update_content is None else update_content,
+                "minimal" if update_mode is None else update_mode, "Page.route_from_har", page=self,
             )
-            har_mode = _normalize_har_mode(update_mode, label="Page.route_from_har: options.mode")
-            _load_feature("har")
-            self._har_recordings.append((har_path, url, content_mode, har_mode))
-            self.on("request", lambda _: None)
-            self.on("response", lambda _: None)
             return
         handler = _make_har_route_handler(
             har,
             not_found=not_found,
-            update=update_enabled,
             method="Page.route_from_har",
         )
         self._add_route_registration(
@@ -16670,156 +15810,83 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if binding_name in self._bindings and not allow_existing:
             raise Error(f'Function "{binding_name}" has been already registered')
         self._bindings[binding_name] = (callback, needs_source, wants_handle)
-        endpoint = self._ensure_binding_server()
-        dispatch_name = self._ensure_binding_dispatcher()
-        source = _binding_install_script(
-            binding_name,
-            endpoint,
-            dispatch_name,
-            seq_name=self._binding_seq_name,
-            callbacks_name=self._binding_callbacks_name,
-            resolve_name=self._binding_resolve_name,
-            handle_store_name=self._binding_handles_name,
-            handle_marker_name=self._binding_handle_marker_name,
-            handle=wants_handle,
+        if self._binding_dispatch_waiter is None:
+            self._binding_dispatch_waiter = self._core.binding_event_waiter(self._binding_token)
+            thread = threading.Thread(target=self._binding_dispatch_loop, daemon=True, name="rustwright-binding-dispatch")
+            self._binding_dispatch_thread = thread
+            thread.start()
+        _call(self._core.add_binding, binding_name, self._default_timeout, self._installing_popup_listeners)
+        self._add_init_script_source(
+            _binding_install_script(binding_name, self._binding_token, wants_handle,
+                                    websocket=binding_name == self._websocket_route_binding_name),
+            run_immediately=True,
         )
-        self._add_init_script_source(source, run_immediately=True)
 
-    def _ensure_binding_server(self) -> str:
-        if self._binding_endpoint:
-            return self._binding_endpoint
-
-        server = _api._BindingServer(self._handle_binding_payload)
-        self._binding_server = server
-        self._binding_endpoint = server.endpoint
-        return self._binding_endpoint
-
-    def _ensure_binding_dispatcher(self) -> str:
-        if self._binding_dispatch_name:
-            return self._binding_dispatch_name
-        self._binding_dispatch_name = _page_internal_global("bindingDispatch")
-        _call(
-            self._core.add_binding, self._binding_dispatch_name, self._default_timeout, self._installing_popup_listeners,
-        )
-        self._binding_dispatch_waiter = self._core.binding_event_waiter(self._binding_dispatch_name)
-        thread = threading.Thread(target=self._binding_dispatch_loop, daemon=True, name="rustwright-binding-dispatch")
-        self._binding_dispatch_thread = thread
-        thread.start()
-        return self._binding_dispatch_name
+    def _wait_for_binding_calls(self) -> None:
+        waiter = self._binding_dispatch_waiter
+        if waiter is None or threading.current_thread() is self._binding_dispatch_thread:
+            return
+        # A timer or input listener can call an exposed function without awaiting it.
+        cursor = waiter.cursor()
+        with self._binding_condition:
+            self._binding_condition.wait_for(
+                lambda: self._binding_delivered >= cursor or not self._event_listeners_active(),
+                timeout=min(5.0, (self._default_timeout or 5000) / 1000),
+            )
 
     def _binding_dispatch_loop(self) -> None:
         while self._event_listeners_active():
             try:
-                raw_payload = self._binding_dispatch_waiter.wait(500.0)
+                raw_payload = _call(self._binding_dispatch_waiter.wait, 500.0)
             except TimeoutError:
                 continue
             except Error:
-                if self._closed:
-                    break
-                continue
-            except Exception:
                 break
-            payload: Any = None
-            source_frame: Frame = self.main_frame
             try:
                 payload = json.loads(raw_payload)
-                callback_id = str(payload.get("id") or "")
-                if isinstance(payload, dict):
-                    source_frame = self._binding_callback_frame(payload)
-                response = self._handle_binding_payload(payload)
-            except Exception as exc:
-                callback_id = str(payload.get("id") or "") if isinstance(payload, dict) else ""
-                response = {"ok": False, "error": str(exc)}
-            if not callback_id:
-                continue
-            try:
-                self._resolve_binding_callback(source_frame, callback_id, response)
-            except Error:
+                origin = (payload["sessionId"], payload["context"])
+                key = [payload["name"], self._binding_token, payload["id"]]
+                try:
+                    callback, needs_source, wants_handle = self._bindings[payload["name"]]
+                    args = payload["args"]
+                    if needs_source or wants_handle:
+                        if not payload["frameId"]:
+                            raise Error("Frame was detached")
+                        frame = self._frame_by_id(payload["frameId"])
+                        if wants_handle:
+                            remote = self._call_binding(origin, key)
+                            remote.update(__rustwright_session_id=origin[0], __rustwright_frame_id=payload["frameId"])
+                            args = [JSHandle(self, remote, owner_frame=frame)]
+                        if needs_source:
+                            args.insert(0, {"page": self, "frame": frame, "context": self._context})
+                    if payload["name"] == self._websocket_route_binding_name:
+                        key[0] = "WebSocket"
+                        args.insert(0, origin)
+                    response = {"ok": True, "value": callback(*args)}
+                    json.dumps(response, allow_nan=False)
+                except Exception as exc:
+                    response = {"ok": False, "error": str(exc)}
+                with self._binding_condition:
+                    self._binding_delivered = payload["cursor"]
+                    self._binding_condition.notify_all()
+                self._call_binding(origin, [*key, response])
+            except (Error, KeyError, ValueError, TypeError):
                 if self._closed:
                     break
 
     @_internal_calls
-    def _resolve_binding_callback(self, frame: Frame, callback_id: str, response: Dict[str, Any]) -> None:
-        expression = "([name, id, response]) => globalThis[name]?.(id, response)"
-        arg_json = json.dumps([self._binding_resolve_name, callback_id, response])
-        if frame._is_main:
-            _call(self._core.evaluate, expression, arg_json, self._default_timeout)
-            return
-        frame.evaluate(expression, [self._binding_resolve_name, callback_id, response])
-
-    @_internal_calls
-    def _binding_callback_frame(self, payload: Dict[str, Any]) -> Frame:
-        callback_source = payload.get("callbackSource")
-        if not isinstance(callback_source, dict):
-            return self._binding_source_frame(payload)
-        callback_payload = {"source": callback_source}
-        return self._binding_source_frame(callback_payload)
-
-    def _handle_binding_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        binding_name = str(payload.get("name") or "")
-        callback_info = self._bindings.get(binding_name)
-        if callback_info is None:
-            raise Error(f"binding {binding_name!r} is not registered")
-        callback, needs_source, wants_handle = callback_info
-        args = list(payload.get("args") or [])
-        source_frame = self._binding_source_frame(payload)
-        if wants_handle:
-            args = [self._binding_handle_from_payload(args, source_frame)]
-        if needs_source:
-            result = callback(
-                {"page": self, "frame": source_frame, "context": self._context},
-                *args,
-            )
-        else:
-            result = callback(*args)
-        json.dumps(result)
-        return {"ok": True, "value": result}
-
-    @_internal_calls
-    def _binding_source_frame(self, payload: Dict[str, Any]) -> Frame:
-        source = payload.get("source")
-        if not isinstance(source, dict):
-            return self.main_frame
-        if source.get("isMainFrame"):
-            return self.main_frame
-        source_url = str(source.get("url") or "")
-        source_name = str(source.get("name") or "")
-        frame_index = source.get("frameIndex")
-        if isinstance(frame_index, (int, float)) and int(frame_index) >= 0:
-            frame = self._frame_from_path((_frame_at(int(frame_index)),), live=True)
-            frame._name = source_name
-            frame._url = source_url
-            return frame
-        if not source_url and not source_name:
-            return self.main_frame
-        for frame in list(self._frame_object_cache.values()):
-            if frame._is_main:
-                continue
-            frame_url = frame._url
-            frame_name = frame.name
-            url_matches = bool(source_url) and frame_url == source_url
-            name_matches = bool(source_name) and frame_name == source_name
-            if url_matches and (not source_name or name_matches):
-                return frame
-        return self.main_frame
-
-    @_internal_calls
-    def _binding_handle_from_payload(self, args: list[Any], source_frame: Frame) -> JSHandle:
-        if len(args) != 1 or not isinstance(args[0], dict):
-            raise Error("expose_binding(handle=True) expects exactly one handle argument")
-        handle_id = args[0].get(self._binding_handle_marker_name)
-        if not handle_id:
-            raise Error("expose_binding(handle=True) missing handle payload")
-        return source_frame.evaluate_handle(
-            """([storeName, handleId]) => {
-            const store = globalThis[storeName];
-            if (!store || !store.has(handleId)) throw new Error('binding handle is no longer available');
-            const value = store.get(handleId);
-            store.delete(handleId);
-            return value;
-            }""",
-            [self._binding_handles_name, str(handle_id)],
-        )
+    def _call_binding(self, origin: tuple[str, dict[str, Any]], args: list[Any]) -> dict[str, Any]:
+        # The original evaluate may itself be waiting for this reply.
+        session = _call(self._core.cdp_session_for_id, origin[0])
+        params = {
+            **origin[1],
+            "functionDeclaration": "function(name, ...args) { return globalThis[name]?.(...args); }",
+            "arguments": [{"value": value} for value in args],
+        }
+        reply = json.loads(_call(session.send, "Runtime.callFunctionOn", json.dumps(params), 5000.0))
+        if "exceptionDetails" in reply:
+            raise Error("Binding context was destroyed")
+        return reply["result"]
 
     def _navigation_referer(self, url: str, referer: Optional[str], method: str, state: str) -> Optional[str]:
         if referer is not None:
@@ -17123,8 +16190,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     def query_selector(self, selector: str, *, strict: Optional[bool] = None) -> Optional["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="Page.query_selector")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
-        locator._ensure_single("query_selector", lookup=lookup)
-        return _element_handle_from_locator(locator, lookup=lookup) if locator.count() > 0 else None
+        return _query_node(locator, lookup.method, lookup.strict)
 
     def query_selector_all(self, selector: str) -> list["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="Page.query_selector_all")
@@ -17713,8 +16779,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                         raise Error("mask must be a sequence of Locator")
                     if item._page is not self:
                         raise Error("mask locator must belong to the same page")
-                    if not item._frame._detached:
-                        masks.append(locator_spec(item))
+                    masks.append(locator_spec(item))
                 options["mask"] = masks
             options["timeout"] = remaining()
             return _call_with_method_prefix(
@@ -17913,23 +16978,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if not self._websocket_route_binding_installed:
             self.expose_function(self._websocket_route_binding_name, self._handle_websocket_route_payload)
             self._websocket_route_binding_installed = True
-        if not self._websocket_route_script_installed:
-            source = _websocket_route_install_script(
-                self._websocket_route_binding_name,
-                installed_name=self._websocket_route_installed_name,
-                deliver_name=self._websocket_route_deliver_name,
-            )
-            if self._installing_popup_listeners:
-                self._add_init_script_source(source, run_immediately=True)
-            else:
-                self.add_init_script(source)
-                try:
-                    self.evaluate(source)
-                except Error:
-                    pass
-            self._websocket_route_script_installed = True
 
-    def _handle_websocket_route_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _handle_websocket_route_payload(self, origin: tuple[str, dict[str, Any]], payload: Dict[str, Any]) -> Dict[str, Any]:
         kind = str(payload.get("type") or "")
         if kind == "create":
             url = str(payload.get("url") or "")
@@ -17941,6 +16991,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             self._websocket_route_next_id += 1
             route_id = str(self._websocket_route_next_id)
             route = WebSocketRoute(self, route_id, url, protocols=protocols)
+            route._origin = origin
             self._websocket_route_objects[route_id] = route
             route._callback_depth += 1
             try:
@@ -17954,7 +17005,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 "commands": route._take_commands(),
             }
         route = self._websocket_route_objects.get(str(payload.get("id") or ""))
-        if route is None:
+        if route is None or route._origin != origin:
             return {"ok": False, "commands": []}
         if kind == "message":
             route._dispatch_message(payload.get("message"))
@@ -18338,9 +17389,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if self._video is not None:
             _cdp_cleanup(errors, self._video._finalize)
         _cdp_cleanup(errors, self._screencast.stop)
-        if self._binding_server is not None:
-            _cdp_cleanup(errors, self._binding_server.stop)
-            self._binding_server = None
         self._crash_session = self._crash_waiter = None
         _cdp_cleanup(errors, self._stop_event_pump)
         _cdp_cleanup(errors, self._detach_worker_console_propagation, force=True)
@@ -18424,8 +17472,10 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             if self._video is not None:
                 self._video._finalize()
             self._screencast.stop()
-            for har_path, url_filter, content_mode, har_mode in self._har_recordings:
-                _write_har(har_path, [self], url_filter, content_mode=content_mode, har_mode=har_mode)
+            recordings = self._har_recordings
+            while recordings:
+                _stop_har(recordings[0])
+                recordings.pop(0)
             # Bounded wait: a blocked route handler must not stall close. Without the lock,
             # the Fetch flags can race the route thread; close accepts that.
             hand_over()
@@ -18441,10 +17491,6 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             finally:
                 if acquired:
                     self._active_route_condition.release()
-            if self._binding_server is not None:
-                hand_over()
-                self._binding_server.stop()
-                self._binding_server = None
             if self._crash_session is not None:
                 try:
                     self._crash_session.detach()
@@ -19493,8 +18539,6 @@ class _PointerCall:
         locator._check_selector_input(method)
         self.locator = locator
         self.selector = "*" if handle else locator._selector
-        if isinstance(locator._frame, Frame) and not locator._frame._is_main:
-            options["frame_id"] = locator._frame._document_frame_id()
         self.extra = locator._frame_args()
         if handle:
             self.extra["handle"] = _json(owner._handle._payload)
@@ -19572,6 +18616,7 @@ class Locator(_LocatorGetters, _EventEmitter):
     def __init__(self, frame_or_page: Frame | Page, selector: str):
         self._frame = getattr(frame_or_page, "_main_frame", frame_or_page)
         self._selector = selector
+        self._root: Optional[JSHandle] = None
 
     @property
     def _impl_obj(self) -> "Locator":
@@ -19589,8 +18634,9 @@ class Locator(_LocatorGetters, _EventEmitter):
         return f"<Locator frame={self._frame!r} selector={self._selector!r}>"
 
     def _frame_args(self) -> dict[str, Any]:
-        path = getattr(self._frame, "_locator_path", ())
-        return {"frame": path} if path else {}
+        if self._root is None and (not isinstance(self._frame, Frame) or self._frame._is_main):
+            return {}
+        return {"frame": (self._frame._frame_id, _json(self._root._payload) if self._root else None)}
 
     def nth(self, index: Any) -> "Locator":
         return Locator(self._frame, _build_selector("nth", self._selector, value=str(index)))
@@ -19710,7 +18756,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         _call_with_method_prefix(method, _rustwright._selector_validate, self._selector)
 
     def _check_selector_input(self, method: str) -> None:
-        if getattr(self._frame, "_detached", False):
+        if isinstance(self._frame, Frame) and not self._frame._is_main and self._frame.is_detached():
             raise Error(f"{method}: Frame was detached")
         if not isinstance(self._selector, str):
             raise Error(f"{method}: selector: expected string, got {_playwright_type_name(self._selector)}")
@@ -20197,17 +19243,6 @@ class Locator(_LocatorGetters, _EventEmitter):
             raise Error(f"{method}: Element is not visible")
         return info
 
-    def _owner_frame(self) -> Frame:
-        owners = _call(_rustwright._selector_frames, self._selector)
-        if not owners:
-            return self._frame
-        parent = self._frame
-        for owner in owners:
-            frame = self._page._frame_from_path((*parent._locator_path, owner))
-            frame._bound_parent = parent
-            parent = frame
-        return parent
-
     def _evaluate_with_method(
         self,
         expression: str,
@@ -20223,7 +19258,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         expression = _normalize_string_option(expression, method=method, name="expression")
         self._validate_selector(method)
         return _evaluate_value(
-            self._page, self._owner_frame(), expression, arg, method, locator=self, by_value=True, kind=kind,
+            self._page, self._frame, expression, arg, method, locator=self, by_value=True, kind=kind,
             lookup_selector=lookup_selector, report_miss=report_miss, strict=lookup.strict,
             timeout=self._page._default_timeout if timeout is None else _to_milliseconds(timeout),
         )
@@ -20242,7 +19277,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         expression = _normalize_string_option(expression, method=method, name="expression")
         self._validate_selector(method)
         return _evaluate_value(
-            self._page, self._owner_frame(), expression, arg, method, locator=self, by_value=False,
+            self._page, self._frame, expression, arg, method, locator=self, by_value=False,
             timeout=self._page._default_timeout if timeout is None else _to_milliseconds(timeout),
         )
 
@@ -20265,7 +19300,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         expression = _normalize_string_option(expression, method=method, name="expression")
         self._validate_selector(method)
         return _evaluate_value(
-            self._page, self._owner_frame(), expression, arg, method, locator=self, all_matches=True, kind=kind,
+            self._page, self._frame, expression, arg, method, locator=self, all_matches=True, kind=kind,
             timeout=self._page._default_timeout if kind == "engine_read" else None,
         )
 
@@ -20372,7 +19407,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         if target is not None:
             action.update(
                 targetLocator=target._selector,
-                targetFrame=target._frame._locator_path,
+                targetFrame=target._frame_args().get("frame"),
             )
             if target_position is not None:
                 action["targetPosition"] = {
@@ -20921,6 +19956,7 @@ return true;
             method=method,
             lookup=lookup,
         )
+        self._page._wait_for_binding_calls()
         self._page._slow_mo()
 
     def set_input_files(
@@ -21228,7 +20264,7 @@ return { ok: false };
         return [self.nth(index) for index in range(self.count())]
 
     def element_handles(self) -> list["ElementHandle"]:
-        return [_element_handle_from_locator(self, index, lookup=_COLLECTION_CALL) for index in range(self.count())]
+        return _query_nodes(self, "Locator.element_handles")
 
     def bounding_box(self, *, timeout: Optional[_Milliseconds] = None) -> Optional[dict[str, float]]:
         return self._bounding_box(timeout=timeout)
@@ -21391,20 +20427,38 @@ return true;
         state = _normalize_wait_for_selector_state(state, method=method)
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
         self._check_selector_input(method)
-        # Only the starting frame is fixed. A FrameLocator can still find a new child.
-        frame_id = self._frame._document_frame_id() if isinstance(self._frame, Frame) else None
         result = _call_wait_with_playwright_timeout(
             method, self._page._core.wait_for_selector,
             self._selector, lookup.strict, state, timeout_ms,
-            frame_id=frame_id, return_handle=return_handle, **self._frame_args(), **_action_cancel_kwargs(),
+            return_handle=return_handle, **self._frame_args(), **_action_cancel_kwargs(),
         )
         if return_handle and state in {"attached", "visible"}:
-            handle = JSHandle(self._page, json.loads(result), owner_frame=self._owner_frame())
+            handle = JSHandle(self._page, json.loads(result), owner_frame=self._frame)
             return ElementHandle(self, handle=handle)
         return None
 
     def element_handle(self, *, timeout: Optional[_Milliseconds] = None) -> Optional["ElementHandle"]:
-        return self._wait_for(state="attached", timeout=timeout, return_handle=True)
+        return self._wait_for(state="attached", timeout=timeout, lookup=_Lookup("Locator.element_handle"), return_handle=True)
+
+
+def _query_node(locator: Locator, method: str, strict: bool) -> Optional["ElementHandle"]:
+    handle = _evaluate_value(locator._page, locator._frame, "node => node", None, method,
+                             locator=locator, by_value=False, strict=strict, kind="engine_read",
+                             timeout=locator._page._default_timeout)
+    return ElementHandle(locator, handle) if handle._object_id else None
+
+
+def _query_nodes(locator: Locator, method: str) -> list["ElementHandle"]:
+    array = _evaluate_value(locator._page, locator._frame, "nodes => nodes", None, method,
+                            locator=locator, by_value=False, all_matches=True, kind="engine_read",
+                            timeout=locator._page._default_timeout)
+    try:
+        properties = array.get_properties()
+        return [ElementHandle(locator, properties[str(i)]) for i in range(len(properties)) if str(i) in properties]
+    finally:
+        array.dispose()
+
+
 
 
 def _element_handle_from_locator(
@@ -21412,15 +20466,16 @@ def _element_handle_from_locator(
 ) -> "ElementHandle":
     # Index the completed query. Appending nth to a capture would change the selector.
     handle = _evaluate_value(
-        locator._page, locator._owner_frame(), "(element) => element", None, lookup.method or "Locator.evaluate_handle",
-        locator=locator, by_value=False, strict=lookup.strict, match_index=index, timeout=locator._page._default_timeout,
+        locator._page, locator._frame, "(element) => element", None, lookup.method or "Locator.evaluate_handle",
+        locator=locator, by_value=False, strict=lookup.strict, match_index=index, timeout=locator._page._default_timeout, kind="engine_read",
     )
     return ElementHandle(locator, handle=handle)
 
 
 class ElementHandle(_EventEmitter):
     def __init__(self, locator: Locator, handle: JSHandle):
-        self._locator = locator
+        owner = handle._owner_frame
+        self._locator = Locator(owner, ":scope") if owner is not None else locator
         self._handle = handle
         self._disposed = False
 
@@ -21433,51 +20488,24 @@ class ElementHandle(_EventEmitter):
     def _ensure_not_disposed(self, method: str) -> None:
         if self._disposed or self._handle._disposed:
             raise TargetClosedError(f"ElementHandle.{method}: {_TARGET_CLOSED_MESSAGE}")
-
-    def _remote_element_snapshot(self, method: str, timeout: Optional[float]) -> dict[str, Any]:
-        self._ensure_not_disposed(method)
-        snapshot = self._handle._evaluate_with_method(
-            "(node) => {" + _rustwright._LOCATOR_ANCESTORS + """
-            const isElement = !!node && typeOf(node) === 1 && typeof node.tagName === 'string';
-            if (!isElement) return { is_element: false, attached: false, selector: null };
-            const parts = [];
-            let current = node;
-            while (current && typeOf(current) === 1) {
-                const tag = current.tagName.toLowerCase();
-                let index = 1;
-                let sibling = preceding(current);
-                while (sibling) {
-                    if (sibling.tagName === current.tagName) index += 1;
-                    sibling = preceding(sibling);
-                }
-                parts.unshift(`${tag}:nth-of-type(${index})`);
-                if (tag === 'html') break;
-                current = parentOf(current);
-            }
-            return { is_element: true, attached: !!node.isConnected, selector: parts.join(' > ') };
-            }""",
-            method="JSHandle.evaluate" if timeout is None else f"ElementHandle.{method}",
-            timeout_ms=timeout,
-            kind="engine_read",
-        )
-        if not isinstance(snapshot, dict) or not snapshot.get("is_element"):
-            raise Error(f"ElementHandle.{method}: JSHandle is not an Element")
-        return snapshot
+        owner = self._handle._owner_frame
+        if isinstance(owner, Frame) and not owner._is_main and owner.is_detached():
+            raise Error(f"ElementHandle.{method}: Frame was detached")
 
     def _live_locator(
         self, method: str, *, require_attached: bool = True, timeout: Optional[float] = None,
     ) -> Optional[Locator]:
-        snapshot = self._remote_element_snapshot(method, timeout)
-        if not snapshot.get("attached"):
+        self._ensure_not_disposed(method)
+        owner = self._handle._owner_frame
+        if owner is None or not self._handle._evaluate_with_method(
+            "node => node.isConnected", method=f"ElementHandle.{method}", timeout_ms=timeout, kind="engine_read",
+        ):
             if require_attached:
                 raise Error(f"ElementHandle.{method}: Element is not attached to the DOM")
             return None
-        selector = snapshot.get("selector")
-        if not selector:
-            raise Error(f"ElementHandle.{method}: Element is not attached to the DOM")
-        owner = self.owner_frame()
-        # The snapshot already checked attachment in the element's own document.
-        return Locator(owner, str(selector))
+        locator = Locator(owner, ":scope")
+        locator._root = self._handle
+        return locator
 
     def as_element(self) -> "ElementHandle":
         return self
@@ -21607,7 +20635,7 @@ class ElementHandle(_EventEmitter):
         method: str,
         kind: str = "user",
     ) -> Any:
-        self._ensure_not_disposed("evaluate")
+        self._ensure_not_disposed(method.rsplit(".", 1)[-1])
         return self._handle._evaluate_with_method(
             expression, arg, method=method, kind=kind, timeout_ms=timeout_ms,
         )
@@ -21620,59 +20648,15 @@ class ElementHandle(_EventEmitter):
         self._ensure_not_disposed("evaluate_handle")
         return self._handle._evaluate_handle_with_method(expression, arg, method="ElementHandle.evaluate_handle")
 
-    def _query_selector_handle(
-        self, method: str, selector: str, *, all_matches: bool, strict: bool = False,
-    ) -> JSHandle:
+    def _rooted(self, method: str, selector: str) -> Locator:
         self._ensure_not_disposed(method)
-        object_id = self._handle._object_id
-        if not object_id:
-            raise Error(f"ElementHandle.{method}: JSHandle is not an Element")
-        payload = json.loads(
-            _call_with_method_prefix(
-                f"ElementHandle.{method}",
-                self._locator._page._core.element_handle_query_selector,
-                object_id,
-                selector, strict,
-                all_matches,
-                self._locator._page._default_timeout,
-                *self._handle._session_args(),
-                main_world=method == "eval_on_selector_all",
-                **_action_cancel_kwargs(),
-            )
-        )
-        return JSHandle(
-            self._locator._page,
-            payload,
-            owner_frame=self._handle._owner_frame,
-        )
-
-    def _element_handle_from_remote(
-        self,
-        selector: str,
-        index: int,
-        handle: JSHandle,
-    ) -> Optional["ElementHandle"]:
-        if not handle._object_id:
-            handle.dispose()
-            return None
-        return ElementHandle(self._locator.locator(selector).nth(index), handle=handle)
+        locator = Locator(self._locator._frame, selector)
+        locator._root = self._handle
+        return locator
 
     def query_selector_all(self, selector: str) -> list["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="ElementHandle.query_selector_all")
-        array_handle = self._query_selector_handle("query_selector_all", selector, all_matches=True)
-        try:
-            properties = array_handle.get_properties()
-        finally:
-            array_handle.dispose()
-        result = []
-        for index in range(len(properties)):
-            handle = properties.get(str(index))
-            if handle is None:
-                continue
-            element = self._element_handle_from_remote(selector, index, handle)
-            if element is not None:
-                result.append(element)
-        return result
+        return _query_nodes(self._rooted("query_selector_all", selector), "ElementHandle.query_selector_all")
 
     def eval_on_selector(self, selector: str, expression: str, arg: Any = None) -> Any:
         selector = _normalize_selector_option(selector, method="ElementHandle.eval_on_selector")
@@ -21681,15 +20665,10 @@ class ElementHandle(_EventEmitter):
             method="ElementHandle.eval_on_selector",
             name="expression",
         )
-        handle = self._query_selector_handle(
-            "eval_on_selector", selector, all_matches=False, strict=_selector_strict(self._locator._page),
-        )
-        try:
-            if not handle._object_id:
-                raise Error(f'ElementHandle.eval_on_selector: Failed to find element matching selector "{selector}"')
-            return handle._evaluate_with_method(expression, arg, method="ElementHandle.eval_on_selector")
-        finally:
-            handle.dispose()
+        locator = self._rooted("eval_on_selector", selector)
+        return _evaluate_value(locator._page, locator._frame, expression, arg, "ElementHandle.eval_on_selector",
+                               locator=locator, lookup_selector=selector, strict=_selector_strict(locator._page),
+                               timeout=locator._page._default_timeout)
 
     def eval_on_selector_all(self, selector: str, expression: str, arg: Any = None) -> Any:
         selector = _normalize_selector_option(selector, method="ElementHandle.eval_on_selector_all")
@@ -21698,19 +20677,14 @@ class ElementHandle(_EventEmitter):
             method="ElementHandle.eval_on_selector_all",
             name="expression",
         )
-        handle = self._query_selector_handle("eval_on_selector_all", selector, all_matches=True)
-        try:
-            return handle._evaluate_with_method(expression, arg, method="ElementHandle.eval_on_selector_all")
-        finally:
-            handle.dispose()
+        locator = self._rooted("eval_on_selector_all", selector)
+        return _evaluate_value(locator._page, locator._frame, expression, arg, "ElementHandle.eval_on_selector_all",
+                               locator=locator, all_matches=True, timeout=locator._page._default_timeout)
 
     def query_selector(self, selector: str) -> Optional["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="ElementHandle.query_selector")
-        return self._query_one("query_selector", selector, _selector_strict(self._locator._page))
-
-    def _query_one(self, method: str, selector: str, strict: bool) -> Optional["ElementHandle"]:
-        handle = self._query_selector_handle(method, selector, all_matches=False, strict=strict)
-        return self._element_handle_from_remote(selector, 0, handle)
+        locator = self._rooted("query_selector", selector)
+        return _query_node(locator, "ElementHandle.query_selector", _selector_strict(self._locator._page))
 
     def wait_for_selector(
         self,
@@ -21724,21 +20698,8 @@ class ElementHandle(_EventEmitter):
         normalized_state = _normalize_wait_for_selector_state(state, method="ElementHandle.wait_for_selector")
         strict = _selector_strict(self._locator._page, {"strict": strict, "strict_method": "ElementHandle.wait_for_selector"})
         timeout = self._timeout_for_method(timeout, "ElementHandle.wait_for_selector")
-        self._ensure_not_disposed("wait_for_selector")
-        object_id = self._handle._object_id
-        if not object_id:
-            raise Error("ElementHandle.wait_for_selector: JSHandle is not an Element")
-        result = _call_wait_with_playwright_timeout(
-            "ElementHandle.wait_for_selector",
-            self._locator._page._core.element_handle_wait_for_selector,
-            object_id,
-            selector, strict, normalized_state, timeout,
-            *self._handle._session_args(), **_action_cancel_kwargs(),
-        )
-        if normalized_state in {"hidden", "detached"}:
-            return None
-        handle = JSHandle(self._locator._page, json.loads(result), owner_frame=self._handle._owner_frame)
-        return self._element_handle_from_remote(selector, 0, handle)
+        locator = self._rooted("wait_for_selector", selector)
+        return locator._wait_for(state=normalized_state, timeout=timeout, lookup=_Lookup("ElementHandle.wait_for_selector", strict), return_handle=True)
 
     def focus(self) -> None:
         locator = self._live_locator("focus")
@@ -21825,20 +20786,20 @@ class ElementHandle(_EventEmitter):
 
     def text_content(self) -> Optional[str]:
         self._ensure_not_disposed("text_content")
-        return self.evaluate("(el) => el.textContent")
+        return self._handle._evaluate_with_method("(el) => el.textContent", method="ElementHandle.text_content", kind="engine_read")
 
     def inner_text(self) -> Optional[str]:
         self._ensure_not_disposed("inner_text")
-        return self.evaluate(f"el => {{{_rustwright._LOCATOR_INNER_TEXT}}}")
+        return self._handle._evaluate_with_method(f"el => {{{_rustwright._LOCATOR_INNER_TEXT}}}", method="ElementHandle.inner_text", kind="engine_read")
 
     def inner_html(self) -> Optional[str]:
         self._ensure_not_disposed("inner_html")
-        return self.evaluate("(el) => el.innerHTML")
+        return self._handle._evaluate_with_method("(el) => el.innerHTML", method="ElementHandle.inner_html", kind="engine_read")
 
     def get_attribute(self, name: str) -> Optional[str]:
         self._ensure_not_disposed("get_attribute")
         name = _normalize_required_string_argument(name, method="ElementHandle.get_attribute", name="name")
-        return self.evaluate("(el, name) => el.getAttribute(name)", name)
+        return self._handle._evaluate_with_method("(el, name) => el.getAttribute(name)", name, method="ElementHandle.get_attribute", kind="engine_read")
 
     def is_visible(self) -> bool:
         locator = self._live_locator("is_visible", require_attached=False)
@@ -21865,14 +20826,14 @@ class ElementHandle(_EventEmitter):
 
     def input_value(self, *, timeout: Optional[_Milliseconds] = None) -> str:
         self._ensure_not_disposed("input_value")
-        result = self._handle.evaluate(
+        result = self._handle._evaluate_with_method(
             """(el) => {
             const tagName = String((el && el.tagName) || '').toUpperCase();
             if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
                 return { ok: true, value: el.value };
             }
             return { ok: false };
-            }"""
+            }""", method="ElementHandle.input_value", kind="engine_read",
         )
         if isinstance(result, dict) and result.get("ok"):
             value = result.get("value")
@@ -21976,39 +20937,35 @@ class ElementHandle(_EventEmitter):
         self._ensure_not_disposed("json_value")
         return self._handle.json_value()
 
-    def content_frame(self) -> Optional[Frame]:
-        # A handle returned by evaluate_handle can have a wildcard locator.
-        locator = self._live_locator("content_frame", require_attached=False)
-        if locator is None:
-            return None
-        frame_index = _call_with_method_prefix(
-            "ElementHandle.content_frame",
-            locator._page._core.locator_frame_index,
-            locator._selector, True, locator._page._default_timeout,
-            **locator._frame_args(),
+    def _node_frame(self, content: bool) -> Optional[Frame]:
+        method = "content_frame" if content else "owner_frame"
+        self._ensure_not_disposed(method)
+        page = self._locator._page
+        frame_id = _call_with_method_prefix(
+            f"ElementHandle.{method}", page._core.node_frame, self._handle._object_id,
+            content, page._default_timeout, *self._handle._session_args(), owner_id=self._locator._frame._frame_id,
         )
-        if frame_index < 0:
+        if not frame_id:
             return None
-        owner_frame = self.owner_frame()
-        frame = self._locator._page._frame_from_path((*owner_frame._locator_path, _frame_at(frame_index)), live=True)
-        if owner_frame._frame_id is None:
-            if owner_frame._is_main:
-                owner_frame._frame_id = self._locator._page._main_frame_id_from_cdp()
-            else:
-                _ = self._locator._page.frames
-        cdp_children = self._locator._page._cdp_child_frame_entries(owner_frame._frame_id)
-        if 0 <= frame_index < len(cdp_children):
-            cdp_frame = cdp_children[frame_index]
-            frame_id = cdp_frame.get("id")
-            if frame_id:
-                frame._frame_id = str(frame_id)
-            frame._url = str(cdp_frame.get("url") or frame._url)
-            frame._name = str(cdp_frame.get("name") or frame._name)
-        owner_frame._remember_child_frame(frame)
+        frame = page._frame_by_id(frame_id)
+        if frame.is_detached() and page._context is not None:
+            for candidate in page._context.pages:
+                if candidate is not page:
+                    for related in candidate.frames:
+                        if related._frame_id == frame_id:
+                            return related
         return frame
 
-    def owner_frame(self) -> Frame:
-        return self._handle._owner_frame or self._locator._owner_frame()
+    def content_frame(self) -> Optional[Frame]:
+        return self._node_frame(True)
+
+    def owner_frame(self) -> Optional[Frame]:
+        frame = self._node_frame(False)
+        if frame is not None and frame.page is self._locator._page:
+            self._handle._owner_frame = frame
+            self._handle._payload["__rustwright_frame_id"] = frame._frame_id
+            self._locator = Locator(frame, ":scope")
+        return frame
 
     def _dispose_with_timeout(self, timeout_ms: Optional[float]) -> None:
         self._handle._dispose_with_timeout(timeout_ms)
@@ -22152,21 +21109,20 @@ def _evaluation_options(page, prepared, method, frame=None, receiver=None, locat
     if property_read:
         options["property_read"] = True
     if receiver is not None:
+        receiver._resolve_owner(method)
+        frame = receiver._owner_frame
         options["receiver"] = receiver._payload
-    if locator is not None:
-        if all_matches and isinstance(locator._frame, Frame) and not locator._frame._is_main:
-            options["frame"] = locator._frame._frame_id
-        options.update(locator=locator._selector, index=match_index, all=all_matches, report_miss=report_miss,
-                       strict=strict and not all_matches, scope=getattr(locator._frame, "_locator_path", ()))
-    elif frame is not None and not frame._is_main and receiver is None:
-        if frame._detached:
-            raise Error(f"{method}: Frame was detached")
-        if frame._frame_id:
+        if isinstance(frame, Frame) and not frame._is_main:
             options["frame"] = frame._frame_id
-        elif frame._path:
-            options["scope"] = frame._path
-        else:
-            raise Error(f"{method}: Frame was detached")
+    if locator is not None:
+        if locator._root is not None or (isinstance(locator._frame, Frame) and not locator._frame._is_main):
+            options["frame"] = locator._frame._frame_id
+        if locator._root is not None:
+            options["root"] = locator._root._payload
+        options.update(locator=locator._selector, index=match_index, all=all_matches, report_miss=report_miss,
+                       strict=strict and not all_matches)
+    elif isinstance(frame, Frame) and not frame._is_main and receiver is None:
+        options["frame"] = frame._document_frame_id(method)
     handles = []
     for handle in prepared.handles:
         if handle._disposed:
@@ -22177,6 +21133,7 @@ def _evaluation_options(page, prepared, method, frame=None, receiver=None, locat
             raise Error("ElementHandle is disposed: no object with guid")
         if handle._object_id and handle._page is not page:
             raise Error(f"{method}: JSHandles can be evaluated only in the context they were created!")
+        handle._resolve_owner(method)
         handles.append(handle._payload)
     options["handles"] = handles
     return json_module_dumps(options)
@@ -23149,6 +22106,7 @@ class _WebSocketServerRoute(_EventEmitter):
 
 class WebSocketRoute(_EventEmitter):
     def __init__(self, page: Page, route_id: str, url: str, *, protocols: Optional[list[str]] = None):
+        self._origin: tuple[str, dict[str, Any]]
         self._page = page
         self._route_id = str(route_id)
         self._url = str(url)
@@ -23235,9 +22193,9 @@ class WebSocketRoute(_EventEmitter):
         if not commands:
             return
         try:
-            self._page.evaluate(
-                "([name, id, commands]) => globalThis[name]?.(id, commands)",
-                [self._page._websocket_route_deliver_name, self._route_id, commands],
+            self._page._call_binding(
+                self._origin,
+                ["WebSocket", self._page._binding_token, None, self._route_id, commands],
             )
         except Error:
             return
@@ -23707,11 +22665,7 @@ class _Expectation:
         if locator is not None:
             try:
                 locator._check_selector_input(api)
-                frame = locator._frame
-                if isinstance(frame, Frame) and not frame._is_main and frame._frame_id:
-                    scope = {"frame_id": frame._frame_id}
-                else:
-                    scope = locator._frame_args()
+                scope = locator._frame_args()
             except Error as exc:
                 return self._fail(method, matcher, want, {"message": str(exc)}, locator._page, locator)
         return self._dispatch(api, matcher, want, ms, scope)
@@ -24341,6 +23295,9 @@ __all__ = [
     "sync_playwright",
     "WebSocket",
     "WebSocketRoute",
+    "WebMCP",
+    "WebMCPTool",
+    "WebMCPToolAnnotations",
     "WebStorage",
     "WebStorageItem",
     "Worker",

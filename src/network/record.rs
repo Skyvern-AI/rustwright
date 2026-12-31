@@ -13,6 +13,9 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+#[cfg(feature = "python")]
+mod capture;
+
 const GRACE: Duration = Duration::from_secs(5);
 const EARLY_LIMIT: usize = 1024;
 const EARLY_BYTES: usize = 4 << 20;
@@ -138,10 +141,13 @@ struct Response {
 }
 
 struct Hop {
+    #[cfg(feature = "python")]
+    capture: Option<Arc<crate::har::Body>>,
     id: u64,
     observed_start: bool,
     revision: u64,
     frame: Option<String>,
+    before_popup_commit: bool,
     loader: Option<String>,
     head: Head,
     response: Option<Response>,
@@ -180,10 +186,13 @@ impl Hop {
         let p = &event["params"];
         let request = &p["request"];
         Self {
+            #[cfg(feature = "python")]
+            capture: None,
             // The first sequence is zero. Each event starts at most one hop.
             id: seq + 1,
             observed_start: event["method"] == "Network.requestWillBeSent",
             revision: seq,
+            before_popup_commit: false,
             frame: text(&p["frameId"]).or_else(|| owner.worker.then(|| owner.frame.to_string())),
             loader: text(&p["loaderId"]),
             head: Head {
@@ -540,6 +549,9 @@ impl Chain {
                 "timestamp": hop.timestamp, "wall_time": hop.wall_time,
                 "is_navigation_request": head.resource == "Document",
             });
+            if hop.before_popup_commit {
+                value["frame_id"] = Value::Null;
+            }
             if navigation {
                 value["post_data"] = Value::Null;
                 value["post_data_entries"] = Value::Null;
@@ -620,6 +632,10 @@ impl Handle {
     pub(crate) fn route_turn(&self) -> Option<Arc<crate::delivery::Operation>> {
         let mut chain = self.chain.lock().unwrap();
         std::mem::take(&mut chain.hops[self.index].route_turn).upgrade()
+    }
+
+    pub(crate) fn before_popup_commit(&self) {
+        self.chain.lock().unwrap().hops[self.index].before_popup_commit = true;
     }
 
     pub(crate) fn stored(&self) -> Stored {
@@ -857,6 +873,17 @@ impl Handle {
 
     #[cfg(feature = "python")]
     async fn wait_for_field(&self, page: &crate::PageInner, field: &str) -> RwResult<String> {
+        if field == "body" {
+            let (_live, stop) = tokio::sync::watch::channel(u64::MAX);
+            let body = self
+                .recorded_body(&page.browser.client, stop)
+                .await?
+                .ok_or_else(|| RwError::Message("Response body is unavailable".into()))?;
+            return Ok(
+                json!({"body":STANDARD.encode(body.bytes().await?), "base64Encoded":true})
+                    .to_string(),
+            );
+        }
         let mut alive = page.browser.client.alive_tx.subscribe();
         let mut lifecycle = page.lifecycle.changed.subscribe();
         loop {
@@ -910,6 +937,8 @@ impl Handle {
 }
 
 struct Pause {
+    #[cfg(feature = "python")]
+    decision: Option<Box<Value>>,
     session: SessionKey,
     fetch: String,
     predecessor: Option<String>,
@@ -967,6 +996,10 @@ struct Retained {
 #[derive(Default)]
 pub(crate) struct NetworkStore {
     pub(crate) live: crate::delivery::Network,
+    #[cfg(feature = "python")]
+    pub(crate) har: crate::har::Registry,
+    #[cfg(feature = "python")]
+    pub(crate) sockets: super::socket::Sockets,
     disconnected: bool,
     // Wire IDs can collide across sessions. Never select a chain by ID alone.
     active: HashMap<Arc<str>, Vec<(SessionKey, Shared)>>,
@@ -1297,6 +1330,10 @@ impl NetworkStore {
     }
 
     pub(crate) fn close_with_reason(&mut self, seq: u64, session: &str, reason: &'static str) {
+        #[cfg(feature = "python")]
+        for id in self.sockets.close(session) {
+            self.har.close_socket(id);
+        }
         self.retired.retain(|key, _| &*key.id != session);
         self.routes.remove(session);
         self.live.close(session, reason);
@@ -1373,6 +1410,13 @@ impl NetworkStore {
         }
         let method = event["method"].as_str()?;
         let p = &event["params"];
+        #[cfg(feature = "python")]
+        if method.starts_with("Network.webSocket") && !self.har.is_empty() {
+            if let Some((id, update)) = self.sockets.observe(seq, owner, event) {
+                self.har.socket(owner, id, update);
+            }
+            return None;
+        }
         let input = match method {
             "Network.requestWillBeSentExtraInfo" => {
                 Some(Input::Extra(0, HeaderEvidence::from_event(event)))
@@ -1384,6 +1428,8 @@ impl NetworkStore {
                 if p["responseStatusCode"].is_null() && p["responseErrorReason"].is_null() =>
             {
                 Some(Input::Pause(Pause {
+                    #[cfg(feature = "python")]
+                    decision: None,
                     session: owner.key.clone(),
                     fetch: text(&p["requestId"]).unwrap_or_default(),
                     predecessor: text(&p["redirectedRequestId"]),
@@ -1530,6 +1576,11 @@ impl NetworkStore {
             chain.hops.push(hop);
             let handle = chain.handle(&shared, chain.hops.len() - 1, "request");
             self.by_id.insert(seq + 1, handle.stored());
+            #[cfg(feature = "python")]
+            if start && (!chain.hidden || owner.service_worker.is_some()) {
+                let hop = chain.hops.last_mut()?;
+                hop.capture = self.har.admit(owner, &handle);
+            }
             if !self.early.is_empty() {
                 let mut pending = Vec::new();
                 let sources = std::iter::successors(Some(owner.as_ref()), |s| {

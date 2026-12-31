@@ -372,7 +372,6 @@ def _memory_test_page() -> Page:
     page._network_sequence = 0
     page._network_events = {"request": {}, "response": {}}
     page._requests_by_key = {}
-    page._response_log = []
     page._context = None
     page._har_recordings = []
     page._fulfilled_route_bodies = {}
@@ -431,7 +430,7 @@ def test_navigation_response_eviction_releases_page_owned_graph_without_clearing
 
     page_owned_responses = {
         id(response): response
-        for response in [*page._navigation_responses, *page._response_log]
+        for response in page._navigation_responses
     }
     page_owned_bodies = {
         id(response._body_cache): response._body_cache
@@ -447,7 +446,6 @@ def test_navigation_response_eviction_releases_page_owned_graph_without_clearing
     assert held_response is not None
     assert held_request is not None
     assert held_response not in page._navigation_responses
-    assert held_response not in page._response_log
     assert held_request not in page._network_log_values_since("request", 0)
     assert all(key[0] != "request-0" for key in page._requests_by_key)
     assert "request-0" not in page._fulfilled_route_bodies
@@ -539,7 +537,6 @@ def test_network_history_pruning_serializes_event_pump_append() -> None:
     assert not prune_thread.is_alive()
     assert not append_thread.is_alive()
     assert appended in page._navigation_responses
-    assert appended not in page._response_log
     assert page._network_log_values_since("response", 0) == []
 
 
@@ -578,7 +575,6 @@ def test_navigation_response_body_cache_prunes_post_hoc() -> None:
 
     assert late.body() == late_body
     assert responses[0] not in page._navigation_responses
-    assert responses[0] not in page._response_log
     assert responses[0].body() == b"x" * body_size
     assert sum(
         len(response._body_cache)

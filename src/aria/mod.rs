@@ -2,9 +2,7 @@ mod distill;
 mod frames;
 #[cfg(any(feature = "python", test))]
 mod matches;
-#[cfg(any(feature = "python", test))]
-pub(crate) use frames::contains_ref;
-pub(crate) use frames::{bind, call_params, has_ref, resolve_from, Sequences};
+pub(crate) use frames::{bind, call_params, has_ref, reference_frame, Sequences};
 mod reader;
 mod render;
 pub(crate) mod rules;
@@ -64,7 +62,7 @@ impl Limits<'_> {
 }
 
 impl RustwrightPage {
-    /// Capture the document, or one strict locator in the specified frame path.
+    /// Capture the document, or one strict locator in the specified frame.
     /// JSON is returned as a string so bindings can decode it without a depth-limited Rust DOM.
     pub fn aria_snapshot(
         &self,
@@ -73,15 +71,28 @@ impl RustwrightPage {
         options: AriaSnapshotOptions,
         json: bool,
     ) -> RwResult<String> {
-        self.inner
-            .browser
-            .block_on_raw(self.capture_aria(selector, frame, options, json, None))
+        let scope = match frame {
+            [] => None,
+            [id] => Some((id.clone(), None)),
+            _ => {
+                return Err(RwError::InvalidSelector(
+                    "Expected one starting frame id".into(),
+                ))
+            }
+        };
+        self.inner.browser.block_on_raw(self.capture_aria(
+            selector,
+            scope.as_ref(),
+            options,
+            json,
+            None,
+        ))
     }
 
     pub(super) async fn capture_aria(
         &self,
         selector: Option<&str>,
-        frame: &[String],
+        frame: Option<&super::FrameScope>,
         options: AriaSnapshotOptions,
         json: bool,
         cancel: Option<&CancelToken>,
@@ -105,16 +116,14 @@ impl RustwrightPage {
         let mut delay = 0;
         let page = &self.inner;
         let locator = compiled.wire(strict);
-        let wait = run_locator_wait_with_backoff(
+        let wait = Box::pin(run_locator_wait_with_backoff(
             Arc::clone(page),
             deadline,
             |budget| read(page, locator, selector, options, budget, cancel),
             |error| {
                 if matches!(
                     error,
-                    RwError::LocatorMissing
-                        | RwError::FrameNotReady(_)
-                        | RwError::AttachmentLost { .. }
+                    RwError::LocatorMissing | RwError::AttachmentLost { .. }
                 ) || (deadline.is_none()
                     && matches!(error, RwError::Timeout(_) | RwError::WaitTimeout(..)))
                     || EvaluationKind::EngineRead.can_retry(error)
@@ -125,7 +134,8 @@ impl RustwrightPage {
                     None
                 }
             },
-        );
+        ));
+        let wait = page.until_frame_end(frame.map(|f| f.0.as_str()), wait);
         let (wire, frame_id) = match deadline {
             Some(d) => tokio::time::timeout_at(d.at, wait)
                 .await
@@ -166,7 +176,7 @@ async fn read(
     }
     let resolution = resolve_locator_action_session(Arc::clone(page), locator, deadline).await?;
     let wire = observe(page, &resolution, selector, options, deadline).await?;
-    Ok((wire, resolution.frame_id.ok_or(RwError::FrameDetached)?))
+    Ok((wire, resolution.frame_id))
 }
 
 async fn observe(
@@ -176,10 +186,7 @@ async fn observe(
     options: AriaSnapshotOptions,
     deadline: OperationDeadline,
 ) -> RwResult<String> {
-    let frame = resolution
-        .frame_id
-        .as_deref()
-        .ok_or(RwError::FrameDetached)?;
+    let frame = &resolution.frame_id;
     let seq = if options.ai {
         page.frame_state.lock().unwrap().aria_sequences.get(frame)
     } else {
@@ -197,7 +204,7 @@ async fn observe(
     let spec = &resolution.locator_json;
     let template = locator_template(spec, &body);
     let runtime = template.runtime();
-    let script = template.script(spec, 0, &body, "document", Some(runtime));
+    let script = template.script(spec, 0, &body, resolution.root_argument(), Some(runtime));
     let wire = evaluate_locator_resolution(
         EvaluationKind::EngineRead,
         page,

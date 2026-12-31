@@ -12,7 +12,7 @@ fn fields(list: &HeaderList) -> i64 {
         .sum()
 }
 
-pub(super) struct Transfer<'a> {
+pub(crate) struct Transfer<'a> {
     pub url: &'a str,
     pub method: &'a str,
     pub post_len: usize,

@@ -63,10 +63,15 @@ mod delivery;
 mod document;
 mod document_state;
 mod endpoint;
+mod frames;
 use document_state::{Documents, LoadState, NavigationKind, PageDocuments};
 pub use endpoint::{ConnectionError, ConnectionStep};
+use frames::*;
 #[cfg(any(feature = "python", test))]
 mod expect;
+#[cfg(any(feature = "python", test))]
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
+mod har;
 #[cfg(any(feature = "python", test))]
 mod interception;
 mod network;
@@ -90,6 +95,7 @@ mod telemetry;
 #[cfg(any(feature = "python", test))]
 mod url_glob;
 mod user_session;
+mod webmcp;
 use user_session::{UserCommand, UserSession, UserSessions};
 
 pub use aria::AriaSnapshotOptions;
@@ -1601,6 +1607,11 @@ fn locator_fast_path_body(
     args_json: &str,
 ) -> RwResult<Option<LocatorFastPathScript>> {
     let mut args: Value = serde_json::from_str(args_json)?;
+    if matches!(operation, "css_immediate_state" | "css_bounding_box")
+        && (compiled.spec()["kind"] == "frame" || compiled.spec().get("start").is_some())
+    {
+        return Ok(None);
+    }
     let text;
     let body: &str = match (compiled.fast, operation) {
         (Fast::Css, "css_count") | (Fast::Role, "role_count") | (Fast::Label, "label_count") => {
@@ -2252,6 +2263,8 @@ pub enum RwError {
     ClosedWithReason(String),
     #[error("Timeout {0}ms exceeded.{1}")]
     WaitTimeout(u64, String),
+    #[error("{0}{1}")]
+    WaitFailed(#[source] Box<RwError>, String),
     #[cfg(feature = "python")]
     #[error("Python listener failed")]
     Listener(PyErr),
@@ -2265,8 +2278,6 @@ pub enum RwError {
     AmbiguousLocator { count: u64, action: String },
     #[error("{0}")]
     InvalidSelector(String),
-    #[error("{0}")]
-    FrameNotReady(String),
     #[error("iframe session detached during attachment")]
     AttachmentLost { frame_id: String, generation: u64 },
     #[error("Frame was detached")]
@@ -2340,7 +2351,7 @@ pub enum RwError {
 impl RwError {
     pub fn failure_metadata(&self) -> FailureMetadata {
         match self {
-            Self::Navigation { cause, .. } => cause.failure_metadata(),
+            Self::Navigation { cause, .. } | Self::WaitFailed(cause, _) => cause.failure_metadata(),
             Self::ClosedWithReason(_) => {
                 Self::TargetClosed(TargetClosedKind::Page).failure_metadata()
             }
@@ -2491,6 +2502,15 @@ fn ffi_error_message(error: RwError) -> String {
 }
 
 #[cfg(feature = "python")]
+fn py_wait_error(cause: RwError, log: String) -> PyErr {
+    let error = py_err(cause);
+    Python::attach(|py| {
+        let _ = error.value(py).setattr("_rustwright_wait_log", log);
+    });
+    error
+}
+
+#[cfg(feature = "python")]
 fn py_err(error: RwError) -> PyErr {
     if let RwError::Listener(error) = error {
         return error;
@@ -2522,16 +2542,9 @@ fn py_err(error: RwError) -> PyErr {
             });
             error
         }
-        RwError::WaitTimeout(ms, log) => {
-            let error = py_err(RwError::Timeout(ms));
-            Python::attach(|py| {
-                let _ = error.value(py).setattr("_rustwright_wait_log", log);
-            });
-            error
-        }
-        RwError::Message(message) | RwError::FrameNotReady(message) => {
-            PyRuntimeError::new_err(message)
-        }
+        RwError::WaitTimeout(ms, log) => py_wait_error(RwError::Timeout(ms), log),
+        RwError::WaitFailed(cause, log) => py_wait_error(*cause, log),
+        RwError::Message(message) => PyRuntimeError::new_err(message),
         RwError::InvalidSelector(message) => PyRuntimeError::new_err(format!(
             "__rustwright_selector__:{}",
             json!({"message":message})
@@ -3057,7 +3070,7 @@ mod tests {
         pending_fill_confirmation: bool,
         lose_fill_guard_after_pending: bool,
         fill_guard_lost: bool,
-        delay_resolution_after_guard_loss: bool,
+        withhold_resolution_after_guard_loss: bool,
         drop_insert_text_after_guard_loss: bool,
         /// The browser rejects each `Runtime.addBinding`.
         reject_add_binding: bool,
@@ -3203,6 +3216,9 @@ mod tests {
                                 })
                             }
                         } else if expression.contains("type: 'insert-text'") {
+                            if self.fill_guard_lost && self.withhold_resolution_after_guard_loss {
+                                return command;
+                            }
                             let start = expression
                                 .find("__rustwright_fill_guard_")
                                 .expect("fill guard key in public fill expression");
@@ -3259,17 +3275,7 @@ mod tests {
                 }
                 _ => json!({}),
             };
-            let response_delay = if installing_serializer {
-                None
-            } else if self.fill_guard_lost
-                && self.delay_resolution_after_guard_loss
-                && command["method"] == "Page.getFrameTree"
-            {
-                Some(Duration::from_millis(100))
-            } else {
-                self.response_delay
-            };
-            if let Some(delay) = response_delay {
+            if let Some(delay) = self.response_delay.filter(|_| !installing_serializer) {
                 tokio::time::sleep(delay).await;
             }
             let lose_context = (evaluation_source.contains("commitment: 'commencing'")
@@ -3398,7 +3404,7 @@ mod tests {
                 pending_fill_confirmation: false,
                 lose_fill_guard_after_pending: false,
                 fill_guard_lost: false,
-                delay_resolution_after_guard_loss: false,
+                withhold_resolution_after_guard_loss: false,
                 drop_insert_text_after_guard_loss: false,
                 reject_add_binding: false,
                 lose_context_after_commencing_receipt: false,
@@ -6612,22 +6618,6 @@ multiline-compatible = """4.5.6"""
                 detach_session_on_drop: AtomicBool::new(false),
             }),
         };
-        *page.inner.main_frame_id.lock().unwrap() = Some("main-frame".to_string());
-        page.inner.frame_state.lock().unwrap().record_frame(
-            "main-frame".to_string(),
-            None,
-            None,
-            None,
-            "test-session".to_string(),
-        );
-        (page, write_rx)
-    }
-
-    fn assert_selection_uses_caller_timeout(
-        helper: &str,
-        operation: impl FnOnce(&RustwrightPage, &CancelToken) -> RwResult<Vec<String>>,
-    ) {
-        let (page, mut unanswered_commands) = page_with_unanswered_cdp();
         page.inner
             .browser
             .client
@@ -6636,11 +6626,18 @@ multiline-compatible = """4.5.6"""
             .unwrap()
             .documents
             .register("test-session", "main-frame");
+        (page, write_rx)
+    }
+
+    fn assert_selection_uses_caller_timeout(
+        helper: &str,
+        operation: impl FnOnce(&RustwrightPage, &CancelToken) -> RwResult<Vec<String>>,
+    ) {
+        let (page, mut unanswered_commands) = page_with_unanswered_cdp();
         let cancel = CancelToken::new();
         let result = operation(&page, &cancel);
 
-        // Timeout(N) is produced from the exact budget passed to the unanswered
-        // CDP command. Unlike wall time, it is unaffected by scheduler stalls.
+        // The transport gets the remaining budget. The caller sees the original limit.
         assert!(
             matches!(result, Err(RwError::Timeout(25))),
             "{helper} should surface the 25 ms caller timeout, got {result:?}"
@@ -8276,7 +8273,7 @@ multiline-compatible = """4.5.6"""
                 peer.pointer_replies.extend([ready, json!({"done":true})]);
             }
             let target = actions::ActionTarget {
-                compiled: compile_selector("button", &[]).unwrap(),
+                compiled: compile_selector("button", None).unwrap(),
                 strict: true,
                 handle: None,
             };
@@ -8298,7 +8295,7 @@ multiline-compatible = """4.5.6"""
                 let count = polls.clone();
                 let owner = Arc::downgrade(&page.inner);
                 page.inner.handlers.add(
-                    compile_selector("body", &[]).unwrap(),
+                    compile_selector("body", None).unwrap(),
                     true,
                     late.then_some(1),
                     Arc::new(move |mut call| {
@@ -8388,7 +8385,7 @@ multiline-compatible = """4.5.6"""
                 }));
             }
             owner.handlers.add(
-                compile_selector("body", &[]).unwrap(),
+                compile_selector("body", None).unwrap(),
                 true,
                 once.then_some(1),
                 Arc::new(move |mut call| {
@@ -8426,7 +8423,7 @@ multiline-compatible = """4.5.6"""
                 peer.pointer_replies.push_back(json!({"status":"done"}));
             }
             let work = async {
-                let target = compile_selector("button", &[]).unwrap();
+                let target = compile_selector("button", None).unwrap();
                 match case {
                     "cancel_queued" | "cancel_started" => {
                         let mut log = call_log::CallLog::default();
@@ -8459,7 +8456,9 @@ multiline-compatible = """4.5.6"""
                         )
                         .await;
                         if case == "detach" {
-                            assert!(matches!(result, Err(RwError::FrameDetached)));
+                            assert!(
+                                matches!(result, Err(RwError::WaitFailed(cause, _)) if matches!(*cause, RwError::FrameDetached))
+                            );
                         } else {
                             assert!(result.unwrap());
                         }
@@ -8873,23 +8872,38 @@ multiline-compatible = """4.5.6"""
         peer.allow_close = true;
         peer.pending_fill_confirmation = true;
         peer.lose_fill_guard_after_pending = true;
-        peer.delay_resolution_after_guard_loss = !dispatch_untracked;
+        peer.withhold_resolution_after_guard_loss = !dispatch_untracked;
         peer.drop_insert_text_after_guard_loss = dispatch_untracked;
-        let operation =
-            tokio::task::spawn_blocking(move || page.fill("#target", "Ada", Some(70.0)));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            if operation.is_finished() {
-                break;
+        let mut operation =
+            tokio::task::spawn_blocking(move || page.fill("#target", "Ada", Some(1000.0)));
+        let mut withheld = false;
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut operation => break result,
+                    command = peer.next_command() => {
+                        if command["method"] == "__closed__" { break operation.await; }
+                        if peer.fill_guard_lost {
+                            if dispatch_untracked {
+                                withheld |= command["method"] == "Input.insertText";
+                            } else {
+                                assert_ne!(command["method"], "Input.insertText");
+                                withheld |= input_command_expression(&command)
+                                    .is_some_and(|text| text.contains("type: 'insert-text'"));
+                            }
+                        }
+                    }
+                }
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "transitioned fill timeout did not finish"
-            );
-            let _ = tokio::time::timeout(Duration::from_millis(150), peer.next_command()).await;
-        }
-        let error = operation
-            .await
+        })
+        .await
+        .expect("transitioned fill timeout did not finish");
+        assert!(
+            withheld,
+            "fill must reach the selected phase after the guard was lost"
+        );
+        let error = error
             .expect("fill operation join")
             .expect_err("configured transitioned fill must time out");
         let RwError::ActionTimeout(timeout) = error else {
@@ -8920,13 +8934,8 @@ multiline-compatible = """4.5.6"""
         if delayed_response {
             peer.response_delay = Some(Duration::from_millis(100));
         }
-        peer.event_log
-            .lock()
-            .unwrap()
-            .documents
-            .register("test-session", "test-frame");
         let target = actions::ActionTarget {
-            compiled: compile_selector("#target", &[]).unwrap(),
+            compiled: compile_selector("#target", None).unwrap(),
             strict: true,
             handle: None,
         };
@@ -9558,12 +9567,13 @@ multiline-compatible = """4.5.6"""
         let wire = selector_to_locator_json(
             "iframe.outer >> nth=1 >> internal:control=enter-frame >> iframe.inner >> nth=2 >> internal:control=enter-frame >> button",
         ).unwrap();
-        let owners = frame_owner_specs_for_point_translation(&selector::lowered(&wire).unwrap());
-        assert_eq!(owners.len(), 2);
-        assert_eq!(owners[0]["inner"]["steps"][0]["selector"], "iframe.outer");
-        assert_eq!(owners[0]["inner"]["steps"][1]["index"], 1);
-        assert_eq!(owners[1]["kind"], "frame");
-        assert_eq!(owners[1]["inner"]["inner"]["steps"][1]["index"], 2);
+        let plan = selector::lowered(&wire).unwrap();
+        assert_eq!(
+            plan["frame_selector_spec"]["steps"][0]["selector"],
+            "iframe.outer"
+        );
+        assert_eq!(plan["frame_selector_spec"]["steps"][1]["index"], 1);
+        assert_eq!(plan["inner"]["frame_selector_spec"]["steps"][1]["index"], 2);
     }
 
     #[test]
@@ -9649,7 +9659,7 @@ multiline-compatible = """4.5.6"""
         assert!(probe["params"]["expression"]
             .as_str()
             .unwrap()
-            .contains("if (true && candidates.length > 1) return candidates.length;"));
+            .contains("if (true && matches.length > 1) return matches.length;"));
         harness.reply(&probe, json!({"result": {"type": "number", "value": 2}}));
         let error = resolution.await.err().expect("ambiguous frame owner");
         assert!(matches!(error, RwError::StrictViolation(_)));
@@ -9805,22 +9815,12 @@ multiline-compatible = """4.5.6"""
 
     #[test]
     fn native_frame_owner_resolution_combines_strict_count_and_selection() {
-        let strict = frame_owner_resolution_body(true);
-        let candidates = strict.find("const candidates =").unwrap();
-        let strict_check = strict
-            .find("if (true && candidates.length > 1) return candidates.length;")
-            .unwrap();
-        let selection = strict
-            .find("return candidates.find(frame => frame.isConnected && frame.contentWindow)")
-            .unwrap();
-        assert!(candidates < strict_check);
-        let type_check = strict.find("<iframe> was expected").unwrap();
-        assert!(strict_check < type_check && type_check < selection);
-        assert!(!strict.contains("matches.filter"));
-
-        let non_strict = frame_owner_resolution_body(false);
-        assert!(
-            non_strict.contains("if (false && candidates.length > 1) return candidates.length;")
+        let selector =
+            compile_selector("iframe >> internal:control=enter-frame >> div", None).unwrap();
+        assert_eq!(selector.spec()["frame_strict"], true);
+        assert_eq!(
+            selector::lowered(selector.wire(false)).unwrap()["frame_strict"],
+            false
         );
     }
 
@@ -10459,7 +10459,7 @@ multiline-compatible = """4.5.6"""
         let mut harness = navigation_test_harness(16);
         let page = Arc::clone(&harness.page);
         page.handlers.add(
-            compile_selector("body", &[]).unwrap(),
+            compile_selector("body", None).unwrap(),
             true,
             None,
             Arc::new(|_| panic!("page screenshots must skip handlers")),
@@ -10530,7 +10530,7 @@ multiline-compatible = """4.5.6"""
                 let count = calls.clone();
                 let owner = Arc::downgrade(&page);
                 page.handlers.add(
-                    compile_selector("body", &[]).unwrap(),
+                    compile_selector("body", None).unwrap(),
                     true,
                     None,
                     Arc::new(move |mut call| {
@@ -10544,7 +10544,7 @@ multiline-compatible = """4.5.6"""
             let options = ScreenshotOptions {
                 target: Some(ScreenshotLocator {
                     selector: "button".into(),
-                    frame: Vec::new(),
+                    frame: None,
                 }),
                 timeout: Some(5000.0),
                 ..Default::default()
@@ -13014,7 +13014,7 @@ multiline-compatible = """4.5.6"""
             self.reply(&command, result);
         }
 
-        async fn reply_frame_owner(&mut self, frame_id: &str, same_origin: bool) {
+        async fn reply_frame_owner(&mut self, frame_id: &str) {
             let owner = self.next_command("Runtime.evaluate").await;
             self.reply(
                 &owner,
@@ -13022,11 +13022,6 @@ multiline-compatible = """4.5.6"""
             );
             let describe = self.next_command("DOM.describeNode").await;
             self.reply(&describe, json!({"node": {"frameId": frame_id}}));
-            self.reply_next(
-                "Runtime.callFunctionOn",
-                json!({"result": {"type": "boolean", "value": same_origin}}),
-            )
-            .await;
             self.reply_next("Runtime.releaseObjectGroup", json!({}))
                 .await;
         }
@@ -13124,6 +13119,125 @@ multiline-compatible = """4.5.6"""
         fn listen_for_oopif_events(&self) {
             spawn_page_oopif_event_listener(Arc::downgrade(&self.page));
         }
+    }
+
+    #[tokio::test]
+    async fn webmcp_tracks_documents_and_matches_concurrent_invocations() {
+        let mut peer = navigation_test_harness(16);
+        let page = peer.page.clone();
+        let timeout = Duration::from_secs(2);
+        let list = || webmcp::run(&page, None, None, None, timeout);
+        let echo = || webmcp::run(&page, None, Some("echo"), None, timeout);
+        peer.attach_local_frame("child", "main");
+        assert!(peer.try_next_command_any().is_none());
+        let mut inventory = Box::pin(list());
+        assert!(futures_util::poll!(&mut inventory).is_pending());
+        let enable = peer.next_command("WebMCP.enable").await;
+        assert_eq!(enable["sessionId"], "page-session");
+        peer.emit(
+            json!({"sessionId":"page-session","method":"WebMCP.toolsAdded","params":{
+                "tools":[
+                    {"frameId":"main","name":"echo","description":"Echo","toolId":"e",
+                     "annotations":{"readOnly":true,"consequential":false,"debugging":true}},
+                    {"frameId":"main","name":"another","description":"Other"},
+                    {"frameId":"child","name":"echo","description":"Child"}
+                ]
+            }}),
+        );
+        let mut first = Box::pin(echo());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(peer.try_next_command_any().is_none());
+        peer.reply(&enable, json!({}));
+        let tools: Value = serde_json::from_str(&inventory.await.unwrap()).unwrap();
+        assert_eq!(
+            tools,
+            json!([
+                {"name":"echo","description":"Echo","annotations":{"readOnly":true}},
+                {"name":"another","description":"Other"}
+            ])
+        );
+        peer.emit(
+            json!({"sessionId":"page-session","method":"WebMCP.toolsRemoved",
+            "params":{"tools":[{"frameId":"main","name":"another"}]}}),
+        );
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let a = peer.next_command("WebMCP.invokeTool").await;
+        assert_eq!(
+            a["params"],
+            json!({"frameId":"main","toolName":"echo","input":{}})
+        );
+        let mut second = Box::pin(webmcp::run(
+            &page,
+            Some("child"),
+            Some("echo"),
+            Some(r#"{"x":42}"#),
+            timeout,
+        ));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let b = peer.next_command("WebMCP.invokeTool").await;
+        assert_eq!(
+            b["params"],
+            json!({"frameId":"child","toolName":"echo","input":{"x":42}})
+        );
+        peer.reply(&b, json!({"invocationId":"b"}));
+        peer.reply(&a, json!({"invocationId":"a"}));
+        let live: Value = serde_json::from_str(&list().await.unwrap()).unwrap();
+        assert_eq!(live, json!([tools[0]]));
+        let respond = |params: Value| {
+            json!({
+                "sessionId":"page-session", "method":"WebMCP.toolResponded", "params":params
+            })
+        };
+        peer.emit(respond(
+            json!({"invocationId":"b","status":"Error","errorText":"",
+            "exception":{"description":"Error: boom"}}),
+        ));
+        peer.emit(respond(
+            json!({"invocationId":"a","status":"Completed","output":{"isError":true}}),
+        ));
+        assert!(second.await.unwrap_err().to_string().contains("boom"));
+        assert_eq!(first.await.unwrap(), r#"{"isError":true}"#);
+
+        let mut interrupted = Box::pin(echo());
+        assert!(futures_util::poll!(&mut interrupted).is_pending());
+        peer.reply_next("WebMCP.invokeTool", json!({"invocationId":"old"}))
+            .await;
+        peer.emit(
+            json!({"sessionId":"page-session","method":"Page.frameNavigated",
+            "params":{"frame":{"id":"main","loaderId":"new","url":"https://example.test/"}}}),
+        );
+        assert!(matches!(
+            interrupted.await,
+            Err(RwError::ExecutionContextDestroyed)
+        ));
+        let cancel = peer.next_command("WebMCP.cancelInvocation").await;
+        assert_eq!(cancel["params"]["invocationId"], "old");
+        assert_eq!(list().await.unwrap(), "[]");
+        peer.emit(
+            json!({"sessionId":"page-session","method":"WebMCP.toolsAdded",
+            "params":{"tools":[{"frameId":"main","name":"echo","description":"New"}]}}),
+        );
+        let mut next = Box::pin(echo());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        peer.reply_next("WebMCP.invokeTool", json!({"invocationId":"new"}))
+            .await;
+        peer.emit(respond(
+            json!({"invocationId":"old","status":"Completed","output":1}),
+        ));
+        assert!(futures_util::poll!(&mut next).is_pending());
+        drop(next);
+        let cancel = peer.next_command("WebMCP.cancelInvocation").await;
+        assert_eq!(cancel["params"]["invocationId"], "new");
+
+        let mut abandoned = Box::pin(echo());
+        assert!(futures_util::poll!(&mut abandoned).is_pending());
+        let command = peer.next_command("WebMCP.invokeTool").await;
+        drop(abandoned);
+        assert!(peer.try_next_command_any().is_none());
+        peer.reply(&command, json!({"invocationId":"late"}));
+        let cancel = peer.next_command("WebMCP.cancelInvocation").await;
+        assert_eq!(cancel["params"]["invocationId"], "late");
+        assert!(peer.try_next_command_any().is_none());
     }
 
     #[tokio::test]
@@ -14125,6 +14239,13 @@ multiline-compatible = """4.5.6"""
     async fn main_frame_locator_observes_main_world_override_and_frame_hop_uses_isolated_world() {
         let mut harness = navigation_test_harness(16);
         warm_main_frame_cache(&harness.page);
+        assert!(harness.event_log.lock().unwrap().documents.attach(
+            "page-session",
+            "session-b",
+            "outer-frame",
+            false,
+            Some("main-frame")
+        ));
         {
             let mut state = harness.page.frame_state.lock().unwrap();
             state.record_session_for_frame("outer-frame", "session-b");
@@ -14226,7 +14347,7 @@ return this.dataset.mainWorldOverride === "observed";
                 json!({"result": {"type": "boolean", "value": true}}),
             );
 
-            harness.reply_frame_owner("outer-frame", false).await;
+            harness.reply_frame_owner("outer-frame").await;
             let create_world = harness.next_command("Page.createIsolatedWorld").await;
             assert_eq!(create_world["sessionId"], "session-b");
             assert_eq!(create_world["params"]["frameId"], "outer-frame");
@@ -14278,7 +14399,7 @@ return this.dataset.mainWorldOverride === "observed";
             }
         };
         let responder = async move {
-            for _ in 0..2 {
+            {
                 let command = harness.next_command("Page.getFrameTree").await;
                 harness.reply(
                     &command,
@@ -14308,7 +14429,7 @@ return this.dataset.mainWorldOverride === "observed";
         start_page_frame_cache_tracking(&harness.page, event_cursor, "page-session");
         let page = Arc::clone(&harness.page);
         let operations = async move {
-            let locator = compile_selector("role=button", &[]).unwrap();
+            let locator = compile_selector("role=button", None).unwrap();
             let spec = locator.wire(true);
             let deadline = OperationDeadline::new(Duration::from_millis(500));
             let route = resolve_locator_action_session(page.clone(), spec, deadline)
@@ -14318,7 +14439,7 @@ return this.dataset.mainWorldOverride === "observed";
                 EvaluationKind::EngineRead,
                 &page,
                 &route,
-                cached_locator_script(spec, 0, "return true;"),
+                route.script(0, "return true;"),
                 deadline,
                 Duration::ZERO,
             )
@@ -14479,19 +14600,6 @@ return this.dataset.mainWorldOverride === "observed";
         );
         let result_page = Arc::clone(&harness.page);
         let responder = async move {
-            let refresh = harness.next_command("Page.getFrameTree").await;
-            harness.reply(
-                &refresh,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "main-frame",
-                            "loaderId": "loader-next",
-                            "url": "https://example.test/next"
-                        }
-                    }
-                }),
-            );
             harness
                 .reply_serializer_install("page-session", None, "navigation-main-serializer")
                 .await;
@@ -14601,13 +14709,13 @@ return this.dataset.mainWorldOverride === "observed";
                     if stage == "result" {
                         detach();
                     }
-                    async move {
+                    Box::pin(async move {
                         match stage {
                             "result" => Ok(()),
                             "backoff" => Err(RwError::LocatorMissing),
                             _ => std::future::pending().await,
                         }
-                    }
+                    })
                 },
             );
             tokio::pin!(wait);
@@ -14619,7 +14727,11 @@ return this.dataset.mainWorldOverride === "observed";
                     () = std::future::ready(()) => detach(),
                 }
             }
-            assert!(matches!(wait.await, Err(RwError::FrameDetached)), "{stage}");
+            let RwError::WaitFailed(cause, log) = wait.await.unwrap_err() else {
+                panic!("missing wait log at {stage}");
+            };
+            assert!(matches!(*cause, RwError::FrameDetached), "{stage}");
+            assert!(log.contains(r#"waiting for locator(".box") to be hidden"#));
             assert_eq!(attempts.get(), usize::from(stage != "before"));
         }
     }
@@ -14643,7 +14755,7 @@ return this.dataset.mainWorldOverride === "observed";
                 &client,
                 &realm,
                 None,
-                cached_locator_script(r#"{"kind":"css","selector":"button"}"#, 0, body),
+                cached_locator_script(r#"{"kind":"css","selector":"button"}"#, 0, body, "document"),
                 OperationDeadline::new(Duration::from_secs(1)),
                 None,
             )
@@ -14696,24 +14808,14 @@ return this.dataset.mainWorldOverride === "observed";
         let mut harness = navigation_test_harness(16);
         let page = Arc::clone(&harness.page);
         start_page_frame_cache_tracking_without_listener(&page, 0, "page-session");
-        let path = json!({
-            "kind": "frame", "frame_selector": "#outer",
-            "inner": {"kind": "frame", "frame_selector": "#removed",
-                      "inner": {"kind": "css", "selector": ":root"}}
-        })
-        .to_string();
         let timeout = Duration::from_secs(2);
         let calls = async {
             assert_eq!(
-                page.document_content(None, None, false, timeout)
-                    .await
-                    .unwrap(),
+                page.document_content(None, false, timeout).await.unwrap(),
                 "main"
             );
-            for (id, selector) in [(Some("removed"), None), (None, Some(path.as_str()))] {
-                let result = page.document_content(id, selector, true, timeout).await;
-                assert!(matches!(result, Err(RwError::FrameDetached)));
-            }
+            let result = page.document_content(Some("removed"), true, timeout).await;
+            assert!(matches!(result, Err(RwError::FrameDetached)));
         };
         let replies = async {
             let tree = json!({"frameTree": {"frame": {"id": "main-frame"}, "childFrames": [
@@ -14730,29 +14832,14 @@ return this.dataset.mainWorldOverride === "observed";
                 "page-session".into(),
             );
             harness.reply(&first, json!({"executionContextId": 11}));
-            harness
-                .reply_next(
-                    "Page.createIsolatedWorld",
-                    json!({"executionContextId": 12}),
-                )
-                .await;
             let read = harness.next_command("Runtime.evaluate").await;
-            assert_eq!(read["params"]["contextId"], 12);
+            assert_eq!(read["params"]["contextId"], 11);
             harness.reply(
                 &read,
                 json!({"result": {"type": "string", "value": "main"}}),
             );
 
             harness.reply_next("Page.getFrameTree", tree).await;
-            harness.reply_frame_owner("outer", true).await;
-            let outer = harness.next_command("Page.createIsolatedWorld").await;
-            assert_eq!(outer["params"]["frameId"], "outer");
-            harness.reply(&outer, json!({"executionContextId": 13}));
-            harness
-                .reply_next_runtime_evaluation(
-                    json!({"result": {"type": "object", "subtype": "null", "value": null}}),
-                )
-                .await;
         };
         tokio::time::timeout(timeout, async { tokio::join!(calls, replies) })
             .await
@@ -14761,7 +14848,7 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
-    async fn document_calls_retry_a_missing_world_but_never_replay_an_interrupted_write() {
+    async fn document_calls_do_not_replay_content_or_an_interrupted_write() {
         let mut harness = navigation_test_harness(8);
         warm_main_frame_cache(&harness.page);
         let page = Arc::clone(&harness.page);
@@ -14771,13 +14858,12 @@ return this.dataset.mainWorldOverride === "observed";
             json!(11),
         ));
 
-        let html = "<!DOCTYPE html><html><head></head><body>new</body></html>";
         let calls = async {
-            let content = page
-                .document_content(None, None, false, Duration::from_secs(2))
+            let error = page
+                .document_content(None, false, Duration::from_secs(2))
                 .await
-                .unwrap();
-            assert_eq!(content, html);
+                .unwrap_err();
+            assert!(error.to_string().contains("Unable to retrieve content because the page is navigating and changing the content"));
             let write = page.web_storage(false, "set_item", "key", "value").await;
             assert!(matches!(write, Err(RwError::ExecutionContextDestroyed)));
             let clear = page.web_storage(false, "clear", "", "").await;
@@ -14792,39 +14878,22 @@ return this.dataset.mainWorldOverride === "observed";
             ));
         };
         let replies = async {
-            for (old, new) in [(11, 12), (12, 13)] {
-                let refused = harness.next_command("Runtime.evaluate").await;
-                assert_eq!(refused["params"]["contextId"], old);
-                harness.reply_error(&refused, "Cannot find context with specified id");
-                let world = harness.next_command("Page.createIsolatedWorld").await;
-                assert_eq!(world["params"]["frameId"], "main-frame");
-                assert_eq!(world["params"]["worldName"], FRAME_UTILITY_WORLD_NAME);
-                harness.reply(&world, json!({"executionContextId": new}));
-
-                let retried = harness.next_command("Runtime.evaluate").await;
-                assert_eq!(retried["params"]["contextId"], new);
-                assert_eq!(
-                    retried["params"]["expression"],
-                    refused["params"]["expression"]
-                );
-                if new == 12 {
-                    harness.reply(
-                        &retried,
-                        json!({"result": {"type": "string", "value": html}}),
-                    );
-                } else {
-                    assert!(retried["params"]["expression"]
-                        .as_str()
-                        .unwrap()
-                        .contains("setItem"));
-                    harness.reply_error(&retried, "Execution context was destroyed.");
-                }
-            }
+            let refused = harness.next_command("Runtime.evaluate").await;
+            assert_eq!(refused["params"]["contextId"], 11);
+            harness.reply_error(&refused, "Cannot find context with specified id");
+            let world = harness.next_command("Page.createIsolatedWorld").await;
+            assert_eq!(world["params"]["frameId"], "main-frame");
+            assert_eq!(world["params"]["worldName"], FRAME_UTILITY_WORLD_NAME);
+            harness.reply(&world, json!({"executionContextId": 12}));
+            let write = harness.next_command("Runtime.evaluate").await;
+            assert_eq!(write["params"]["contextId"], 12);
+            assert!(write["params"]["expression"]
+                .as_str()
+                .unwrap()
+                .contains("setItem"));
+            harness.reply_error(&write, "Execution context was destroyed.");
             harness
-                .reply_next(
-                    "Page.createIsolatedWorld",
-                    json!({"executionContextId": 14}),
-                )
+                .reply_next("Page.createIsolatedWorld", json!({"executionContextId":13}))
                 .await;
             let clear = harness.next_command("Runtime.evaluate").await;
             assert!(clear["params"]["expression"]
@@ -15446,11 +15515,14 @@ return this.dataset.mainWorldOverride === "observed";
                 "session-b".to_string(),
             );
             LocatorSessionResolution {
-                frame_scope: None,
+                chain: FrameChain::default(),
                 session_id: "session-b".to_string(),
-                frame_id: Some("child-frame".to_string()),
+                frame_id: "child-frame".to_string(),
                 locator_json: json!({"kind": "css", "selector": "input"}).to_string(),
-                ownership_generation: state.frame_ownership_generation,
+                attachment_generation: state
+                    .frame_attachment_generations
+                    .get("child-frame")
+                    .copied(),
             }
         };
 
@@ -15492,7 +15564,7 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
-    async fn real_dispatch_frame_events_each_refresh_the_affected_session_once() {
+    async fn frame_events_update_warm_locators_without_refreshes() {
         let mut harness = navigation_test_harness(8);
         let event_cursor = harness.page.browser.client.event_cursor();
         start_page_frame_cache_tracking(&harness.page, event_cursor, "page-session");
@@ -15561,7 +15633,7 @@ return this.dataset.mainWorldOverride === "observed";
         };
         let responder = async move {
             let mut sessions = Vec::new();
-            for _ in 0..3 {
+            {
                 let command = harness.next_command("Page.getFrameTree").await;
                 sessions.push(command["sessionId"].as_str().unwrap().to_string());
                 harness.reply(
@@ -15593,10 +15665,10 @@ return this.dataset.mainWorldOverride === "observed";
         .await
         .expect("real-dispatch invalidation capture must finish");
         eprintln!(
-            "round2 invalidation protocol: initial population + one refresh per dispatched event = {}",
+            "round2 invalidation protocol: only initial population = {}",
             sessions.join(" -> ")
         );
-        assert_eq!(sessions, ["page-session", "page-session", "page-session"]);
+        assert_eq!(sessions, ["page-session"]);
     }
 
     #[tokio::test]
@@ -15610,11 +15682,10 @@ return this.dataset.mainWorldOverride === "observed";
             "inner": {"kind": "css", "selector": "button"}
         })
         .to_string();
-        let resolution = resolve_locator_session_with_frame_mode(
+        let resolution = resolve_locator_action_session(
             page,
             &locator_json,
             OperationDeadline::new(Duration::from_millis(500)),
-            true,
         );
         let responder = async move {
             let mut methods = Vec::new();
@@ -15652,12 +15723,6 @@ return this.dataset.mainWorldOverride === "observed";
             let describe = harness.next_command_any().await;
             methods.push(describe["method"].as_str().unwrap().to_string());
             harness.reply(&describe, json!({"node": {"frameId": "child-frame"}}));
-            let same_origin = harness.next_command_any().await;
-            methods.push(same_origin["method"].as_str().unwrap().to_string());
-            harness.reply(
-                &same_origin,
-                json!({"result": {"type": "boolean", "value": true}}),
-            );
             let release = harness.next_command_any().await;
             methods.push(release["method"].as_str().unwrap().to_string());
             harness.reply(&release, json!({}));
@@ -15672,7 +15737,7 @@ return this.dataset.mainWorldOverride === "observed";
         eprintln!("round2 stale retry protocol: {}", methods.join(" -> "));
         let resolution = resolution.expect("single refresh should recover stale frame");
         assert_eq!(resolution.session_id, "page-session");
-        assert_eq!(resolution.frame_id.as_deref(), Some("child-frame"));
+        assert_eq!(resolution.frame_id, "child-frame");
         assert_eq!(
             methods
                 .iter()
@@ -15686,6 +15751,10 @@ return this.dataset.mainWorldOverride === "observed";
     async fn same_document_context_loss_allows_two_bounded_resolution_reresolves() {
         let mut harness = navigation_test_harness(32);
         warm_main_frame_cache(&harness.page);
+        harness.emit(
+            json!({"method":"Page.frameAttached","sessionId":"page-session",
+            "params":{"frameId":"outer-frame","parentFrameId":"main-frame"}}),
+        );
         let resolution_page = Arc::clone(&harness.page);
         let locator_json = json!({
             "kind": "frame",
@@ -15697,15 +15766,19 @@ return this.dataset.mainWorldOverride === "observed";
             }
         })
         .to_string();
-        let resolution = resolve_locator_session_with_frame_mode(
+        let resolution = resolve_locator_action_session(
             resolution_page,
             &locator_json,
             OperationDeadline::new(Duration::from_millis(750)),
-            true,
         );
         let responder = async {
             for context_id in [31, 32] {
-                harness.reply_frame_owner("outer-frame", true).await;
+                harness.reply_frame_owner("outer-frame").await;
+                if context_id == 31 {
+                    harness.reply_next("Page.getFrameTree", json!({"frameTree":{
+                        "frame":{"id":"main-frame"},"childFrames":[{"frame":{"id":"outer-frame"}}]
+                    }})).await;
+                }
                 let create_world = harness.next_command("Page.createIsolatedWorld").await;
                 assert_eq!(create_world["params"]["frameId"], "outer-frame");
                 harness.reply(&create_world, json!({"executionContextId": context_id}));
@@ -15742,7 +15815,7 @@ return this.dataset.mainWorldOverride === "observed";
                 );
             }
 
-            harness.reply_frame_owner("outer-frame", true).await;
+            harness.reply_frame_owner("outer-frame").await;
             let create_world = harness.next_command("Page.createIsolatedWorld").await;
             assert_eq!(create_world["params"]["frameId"], "outer-frame");
             harness.reply(&create_world, json!({"executionContextId": 33}));
@@ -15754,11 +15827,6 @@ return this.dataset.mainWorldOverride === "observed";
             );
             let describe = harness.next_command("DOM.describeNode").await;
             harness.reply(&describe, json!({"node": {"frameId": "inner-frame"}}));
-            let same_origin = harness.next_command("Runtime.callFunctionOn").await;
-            harness.reply(
-                &same_origin,
-                json!({"result": {"type": "boolean", "value": true}}),
-            );
             let release = harness.next_command("Runtime.releaseObjectGroup").await;
             harness.reply(&release, json!({}));
             assert!(harness.write_rx.try_recv().is_err());
@@ -15770,7 +15838,7 @@ return this.dataset.mainWorldOverride === "observed";
         .expect("bounded re-resolution protocol must finish");
         let resolution = resolution.expect("third resolution probe must succeed");
         assert_eq!(resolution.session_id, "page-session");
-        assert_eq!(resolution.frame_id.as_deref(), Some("inner-frame"));
+        assert_eq!(resolution.frame_id, "inner-frame");
         assert_eq!(
             harness
                 .page
@@ -15793,21 +15861,18 @@ return this.dataset.mainWorldOverride === "observed";
         };
         let refresh_guard = refresh_lock.lock().await;
         let started = Instant::now();
-        let result = resolve_locator_session(
-            Arc::clone(&harness.page),
-            &json!({
-                "kind": "frame",
-                "frame_selector": "iframe",
-                "inner": {"kind": "css", "selector": "button"}
-            })
-            .to_string(),
-            OperationDeadline::new(Duration::from_millis(30)),
-        )
-        .await;
+        let result = harness
+            .page
+            .resolve_frame(
+                Some("unknown"),
+                OperationDeadline::new(Duration::from_millis(30)),
+                false,
+            )
+            .await;
         let elapsed = started.elapsed();
         drop(refresh_guard);
 
-        assert!(matches!(result, Err(RwError::Timeout(30))));
+        assert!(matches!(result, Err(RwError::Timeout(_))));
         assert!(
             elapsed < Duration::from_millis(150),
             "lock wait exceeded locator budget: {elapsed:?}"
@@ -15819,6 +15884,13 @@ return this.dataset.mainWorldOverride === "observed";
     async fn transient_oopif_frame_tree_population_failure_is_retryable() {
         let mut harness = navigation_test_harness(8);
         warm_main_frame_cache(&harness.page);
+        assert!(harness.event_log.lock().unwrap().documents.attach(
+            "page-session",
+            "session-b",
+            "outer-frame",
+            false,
+            Some("main-frame")
+        ));
         {
             let mut state = harness.page.frame_state.lock().unwrap();
             state.record_session_for_frame("outer-frame", "session-b");
@@ -15873,21 +15945,7 @@ return this.dataset.mainWorldOverride === "observed";
             OperationDeadline::new(Duration::from_millis(500)),
         );
         let responder = async move {
-            harness.reply_frame_owner("outer-frame", false).await;
-            let refresh = harness.next_command("Page.getFrameTree").await;
-            assert_eq!(refresh["sessionId"], "session-b");
-            harness.reply(
-                &refresh,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "outer-frame",
-                            "parentId": "main-frame",
-                            "url": "https://child.test/"
-                        }
-                    }
-                }),
-            );
+            harness.reply_frame_owner("outer-frame").await;
             assert!(harness.write_rx.try_recv().is_err());
         };
         let (resolution, ()) = tokio::time::timeout(Duration::from_secs(1), async {
@@ -15895,7 +15953,8 @@ return this.dataset.mainWorldOverride === "observed";
         })
         .await
         .expect("recovered transport resolution must complete");
-        let resolution = resolution.expect("later locator must retry cold OOPIF cache");
+        let resolution =
+            resolution.expect("the registered session is routable without another tree read");
         assert_eq!(resolution.session_id, "session-b");
     }
 
@@ -16417,6 +16476,13 @@ return this.dataset.mainWorldOverride === "observed";
         let mut harness = navigation_test_harness(32);
         warm_main_frame_cache(&harness.page);
 
+        assert!(harness.event_log.lock().unwrap().documents.attach(
+            "page-session",
+            "session-b",
+            "outer-frame",
+            false,
+            Some("main-frame")
+        ));
         let registration_page = Arc::clone(&harness.page);
         let resolution_page = Arc::clone(&harness.page);
         let operations = async move {
@@ -16502,27 +16568,7 @@ return this.dataset.mainWorldOverride === "observed";
             assert!(script["params"].get("runImmediately").is_none());
             harness.reply(&script, json!({}));
 
-            let parent_refresh = harness.next_command("Page.getFrameTree").await;
-            assert_eq!(parent_refresh["sessionId"], "page-session");
-            harness.reply(
-                &parent_refresh,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "main-frame",
-                            "url": "https://example.test/"
-                        },
-                        "childFrames": [{
-                            "frame": {
-                                "id": "outer-frame",
-                                "parentId": "main-frame",
-                                "url": "https://b.test/"
-                            }
-                        }]
-                    }
-                }),
-            );
-            harness.reply_frame_owner("outer-frame", false).await;
+            harness.reply_frame_owner("outer-frame").await;
             assert!(harness.write_rx.try_recv().is_err());
         };
         let (resolution, ()) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -16684,27 +16730,7 @@ return this.dataset.mainWorldOverride === "observed";
             OperationDeadline::new(Duration::from_millis(500)),
         );
         let responder = async {
-            let refresh = harness.next_command("Page.getFrameTree").await;
-            assert_eq!(refresh["sessionId"], "page-session");
-            harness.reply(
-                &refresh,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "main-frame",
-                            "url": "https://example.test/"
-                        },
-                        "childFrames": [{
-                            "frame": {
-                                "id": "outer-frame",
-                                "parentId": "main-frame",
-                                "url": "https://b.test/"
-                            }
-                        }]
-                    }
-                }),
-            );
-            harness.reply_frame_owner("outer-frame", false).await;
+            harness.reply_frame_owner("outer-frame").await;
             assert!(harness.write_rx.try_recv().is_err());
         };
         let (locator_result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
@@ -19014,27 +19040,7 @@ return this.dataset.mainWorldOverride === "observed";
             assert!(script["params"].get("runImmediately").is_none());
             harness.reply(&script, json!({}));
 
-            let parent_refresh = harness.next_command("Page.getFrameTree").await;
-            assert_eq!(parent_refresh["sessionId"], "page-session");
-            harness.reply(
-                &parent_refresh,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "main-frame",
-                            "url": "https://example.test/"
-                        },
-                        "childFrames": [{
-                            "frame": {
-                                "id": "outer-frame",
-                                "parentId": "main-frame",
-                                "url": "https://b.test/"
-                            }
-                        }]
-                    }
-                }),
-            );
-            harness.reply_frame_owner("outer-frame", false).await;
+            harness.reply_frame_owner("outer-frame").await;
             assert!(
                 harness.write_rx.try_recv().is_err(),
                 "lag recovery must remain single-flight"
@@ -19304,6 +19310,13 @@ return this.dataset.mainWorldOverride === "observed";
     async fn detached_oopif_retry_remaps_to_replacement_without_refreshing_dead_session() {
         let mut harness = navigation_test_harness(8);
         warm_main_frame_cache(&harness.page);
+        assert!(harness.event_log.lock().unwrap().documents.attach(
+            "page-session",
+            "session-a",
+            "outer-frame",
+            false,
+            Some("main-frame")
+        ));
         {
             let mut state = harness.page.frame_state.lock().unwrap();
             state.record_session_for_frame("outer-frame", "session-a");
@@ -19347,78 +19360,70 @@ return this.dataset.mainWorldOverride === "observed";
             OperationDeadline::new(Duration::from_millis(750)),
         );
         let responder = async move {
-            harness.reply_frame_owner("outer-frame", false).await;
-            let stale = harness.next_command_any().await;
-            assert!(
-                stale["method"] == "Runtime.evaluate" || stale["method"] == "Page.getFrameTree"
-            );
+            harness.reply_frame_owner("outer-frame").await;
+            let stale = harness.next_command("Page.createIsolatedWorld").await;
             assert_eq!(stale["sessionId"], "session-a");
             harness.reply_error(&stale, "Session with given id not found");
+            assert!(harness.event_log.lock().unwrap().documents.attach(
+                "page-session",
+                "session-b",
+                "outer-frame",
+                false,
+                Some("main-frame")
+            ));
+            harness.emit(
+                json!({"method":"Page.frameNavigated","sessionId":"session-b",
+                    "params":{"frame":{"id":"outer-frame","parentId":"main-frame",
+                        "loaderId":"replacement","url":"https://child.test/"}}}),
+            );
             {
                 let mut state = responder_page.frame_state.lock().unwrap();
                 state.record_session_for_frame("outer-frame", "session-b");
                 state.mark_page_domain_enabled("session-b");
                 state.mark_iframe_session_ready_for_session("outer-frame", "session-b");
             }
-            let parent_refresh = harness.next_command("Page.getFrameTree").await;
-            assert_eq!(parent_refresh["sessionId"], "page-session");
-            harness.reply(
-                &parent_refresh,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "main-frame",
-                            "url": "https://example.test/"
-                        },
-                        "childFrames": [{
-                            "frame": {
-                                "id": "outer-frame",
-                                "parentId": "main-frame",
-                                "url": "https://child.test/"
-                            }
-                        }]
-                    }
-                }),
+            harness.reply_frame_owner("outer-frame").await;
+            let replacement = harness.next_command("Page.createIsolatedWorld").await;
+            assert_eq!(replacement["sessionId"], "session-b");
+            harness.reply(&replacement, json!({"executionContextId":52}));
+            harness.emit(
+                json!({"method":"Page.frameAttached","sessionId":"session-b",
+                "params":{"frameId":"inner-frame","parentFrameId":"outer-frame"}}),
             );
-
-            harness.reply_frame_owner("outer-frame", false).await;
-            let refresh = harness.next_command("Page.getFrameTree").await;
-            assert_eq!(refresh["sessionId"], "session-b");
+            harness.reply_frame_owner("inner-frame").await;
+            let tree = harness.next_command("Page.getFrameTree").await;
+            assert_eq!(tree["sessionId"], "session-b");
             harness.reply(
-                &refresh,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "outer-frame",
-                            "parentId": "main-frame",
-                            "url": "https://child.test/"
-                        },
-                        "childFrames": [{
-                            "frame": {
-                                "id": "inner-frame",
-                                "parentId": "outer-frame",
-                                "url": "about:blank"
-                            }
-                        }]
-                    }
-                }),
+                &tree,
+                json!({"frameTree":{
+                    "frame":{"id":"outer-frame","loaderId":"replacement"},
+                    "childFrames":[{"frame":{"id":"inner-frame","parentId":"outer-frame"}}]
+                }}),
             );
-            harness.reply_frame_owner("inner-frame", true).await;
-            assert!(harness.write_rx.try_recv().is_err());
+            harness
         };
-        let (resolution, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        let (resolution, mut harness) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(resolution, responder)
         })
         .await
         .expect("process-swap resolution must complete");
         let resolution = resolution.expect("replacement session must resolve locator");
         assert_eq!(resolution.session_id, "session-b");
+        assert_eq!(resolution.frame_id, "inner-frame");
+        assert!(harness.try_next_command_any().is_none());
     }
 
     #[tokio::test]
     async fn ownership_barrier_retries_after_lagged_protocol_handoff_context_loss() {
         let mut harness = navigation_test_harness(16);
         warm_main_frame_cache(&harness.page);
+        assert!(harness.event_log.lock().unwrap().documents.attach(
+            "page-session",
+            "session-a",
+            "outer-frame",
+            false,
+            Some("main-frame")
+        ));
         {
             let mut state = harness.page.frame_state.lock().unwrap();
             state.record_session_for_frame("outer-frame", "session-a");
@@ -19454,7 +19459,7 @@ return this.dataset.mainWorldOverride === "observed";
             Duration::from_millis(750),
         );
         let responder = async move {
-            harness.reply_frame_owner("outer-frame", false).await;
+            harness.reply_frame_owner("outer-frame").await;
             harness
                 .reply_serializer_install("session-a", Some(41), "outgoing-serializer")
                 .await;
@@ -19495,16 +19500,7 @@ return this.dataset.mainWorldOverride === "observed";
             }));
             reconcile_frame_cache_invalidations(&responder_page);
             // The outgoing world is gone. No codec may be installed there.
-            let first = harness.next_command_any().await;
-            let (prearm, refresh) = if first["method"] == "Page.getFrameTree" {
-                (
-                    harness.next_command("Target.setAutoAttach").await,
-                    Some(first),
-                )
-            } else {
-                (first, None)
-            };
-            assert_eq!(prearm["method"], "Target.setAutoAttach");
+            let prearm = harness.next_command("Target.setAutoAttach").await;
             assert_eq!(prearm["sessionId"], "session-b");
             {
                 let mut state = responder_page.frame_state.lock().unwrap();
@@ -19519,47 +19515,7 @@ return this.dataset.mainWorldOverride === "observed";
                 state.mark_iframe_session_ready_for_session("outer-frame", "session-b");
             }
 
-            let parent_refresh = match refresh {
-                Some(refresh) => refresh,
-                None => harness.next_command("Page.getFrameTree").await,
-            };
-            assert_eq!(parent_refresh["sessionId"], "page-session");
-            harness.reply(
-                &parent_refresh,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "main-frame",
-                            "loaderId": "loader-main",
-                            "url": "https://example.test/"
-                        },
-                        "childFrames": [{
-                            "frame": {
-                                "id": "outer-frame",
-                                "parentId": "main-frame",
-                                "loaderId": "loader-b",
-                                "url": "https://replacement.test/"
-                            }
-                        }]
-                    }
-                }),
-            );
-            harness.reply_frame_owner("outer-frame", false).await;
-            let child_refresh = harness.next_command("Page.getFrameTree").await;
-            assert_eq!(child_refresh["sessionId"], "session-b");
-            harness.reply(
-                &child_refresh,
-                json!({
-                    "frameTree": {
-                        "frame": {
-                            "id": "outer-frame",
-                            "parentId": "main-frame",
-                            "loaderId": "loader-b",
-                            "url": "https://replacement.test/"
-                        }
-                    }
-                }),
-            );
+            harness.reply_frame_owner("outer-frame").await;
             let create_world = harness.next_command("Page.createIsolatedWorld").await;
             assert_eq!(create_world["sessionId"], "session-b");
             assert_eq!(create_world["params"]["frameId"], "outer-frame");
@@ -19603,11 +19559,14 @@ return this.dataset.mainWorldOverride === "observed";
                 "session-a".to_string(),
             );
             LocatorSessionResolution {
-                frame_scope: None,
+                chain: FrameChain::default(),
                 session_id: "session-a".to_string(),
-                frame_id: Some("outer-frame".to_string()),
+                frame_id: "outer-frame".to_string(),
                 locator_json: json!({"kind": "css", "selector": "button"}).to_string(),
-                ownership_generation: state.frame_ownership_generation,
+                attachment_generation: state
+                    .frame_attachment_generations
+                    .get("outer-frame")
+                    .copied(),
             }
         };
         let page = Arc::clone(&harness.page);
@@ -20016,22 +19975,15 @@ return this.dataset.mainWorldOverride === "observed";
                 }
             }
 
-            let spec = json!({"kind":"frame","frame_selector":"iframe"});
             let timeout = if case == Deadline { 100 } else { 2000 };
-            let resolve = resolve_next_oopif_frame(
-                page.clone(),
-                "page-session",
+            let resolve = wait_for_frame_session(
+                &page,
+                "child",
+                Some("page-session"),
                 None,
-                &spec,
                 OperationDeadline::new(Duration::from_millis(timeout)),
-                true,
-                None,
             );
             tokio::pin!(resolve);
-            tokio::select! {
-                _ = h.reply_frame_owner("child", false) => (),
-                result = &mut resolve => panic!("{case:?} finished during owner lookup: {result:?}"),
-            }
             assert!(futures_util::poll!(&mut resolve).is_pending());
             match case {
                 LateAttachment => {
@@ -20090,29 +20042,25 @@ return this.dataset.mainWorldOverride === "observed";
                     assert!(state.frame_session_waiters.is_empty());
                 }
                 _ => {
-                    let (session, (frame, _)) = result.unwrap().unwrap();
+                    let session = result.unwrap().unwrap();
                     let expected = if case == LateAttachment {
                         "remote"
                     } else {
                         "page-session"
                     };
                     assert_eq!(session, expected, "{case:?}");
-                    assert_eq!(frame.as_deref(), Some("child"));
                 }
             }
             if case == LateAttachment {
-                // A second read needs only the owner lookup.
-                let warm = resolve_next_oopif_frame(
-                    page.clone(),
-                    "page-session",
+                let warm = wait_for_frame_session(
+                    &page,
+                    "child",
+                    Some("page-session"),
                     None,
-                    &spec,
                     OperationDeadline::new(Duration::from_secs(1)),
-                    true,
-                    None,
-                );
-                let (route, ()) = tokio::join!(warm, h.reply_frame_owner("child", false));
-                assert_eq!(route.unwrap().unwrap().0, "remote");
+                )
+                .await;
+                assert_eq!(warm.unwrap().as_deref(), Some("remote"));
             }
             assert!(h.try_next_command_any().is_none(), "{case:?}");
             let traffic = page.browser.client.traffic_log.lock().unwrap().snapshot();
@@ -20158,8 +20106,13 @@ return this.dataset.mainWorldOverride === "observed";
             .await
         });
 
-        harness.reply_next("Page.getFrameTree", json!({})).await;
-        harness.reply_frame_owner("auto-child-frame", false).await;
+        harness
+            .reply_next(
+                "Page.getFrameTree",
+                json!({"frameTree":{"frame":{"id":"root-frame"}}}),
+            )
+            .await;
+        harness.reply_frame_owner("auto-child-frame").await;
         let tree = harness.next_command("Page.getFrameTree").await;
 
         harness.emit(json!({
@@ -21150,7 +21103,10 @@ return this.dataset.mainWorldOverride === "observed";
             .await
         });
         for (method, result) in [
-            ("Page.getFrameTree", json!({})),
+            (
+                "Page.getFrameTree",
+                json!({"frameTree":{"frame":{"id":"root-frame"}}}),
+            ),
             (
                 "Runtime.evaluate",
                 json!({ "result": { "type": "object", "objectId": "frame-owner" } }),
@@ -21158,10 +21114,6 @@ return this.dataset.mainWorldOverride === "observed";
             (
                 "DOM.describeNode",
                 json!({ "node": { "frameId": "existing-child-frame" } }),
-            ),
-            (
-                "Runtime.callFunctionOn",
-                json!({ "result": { "type": "boolean", "value": false } }),
             ),
             ("Runtime.releaseObjectGroup", json!({})),
         ] {
@@ -21361,14 +21313,20 @@ return this.dataset.mainWorldOverride === "observed";
         let click_page = Arc::clone(&harness.page);
         let mut click = tokio::spawn(async move {
             for (selector, fixed) in [
-                ("#frame-button", None),
+                (
+                    "#child >> internal:control=enter-frame >> #frame-button",
+                    None,
+                ),
                 (
                     "#inner >> internal:control=enter-frame >> button",
                     Some("click-child-frame"),
                 ),
             ] {
                 let target = actions::ActionTarget {
-                    compiled: compile_selector(selector, &["#child".to_owned()])?,
+                    compiled: compile_selector(
+                        selector,
+                        fixed.map(|id: &str| (id.to_owned(), None)).as_ref(),
+                    )?,
                     strict: true,
                     handle: None,
                 };
@@ -21398,6 +21356,11 @@ return this.dataset.mainWorldOverride === "observed";
                         let session_id = command["sessionId"].as_str();
                         writes.push(command.clone());
                         match method {
+                            "Page.getFrameTree" if session_id == Some("click-child-session") => {
+                                assert_eq!(prepared, 1);
+                                harness.reply(&command, json!({"frameTree":{"frame":{"id":"click-child-frame"},
+                                    "childFrames":[{"frame":{"id":"inner-frame"}}]}}));
+                            }
                             "Page.getFrameTree" => {
                                 assert_eq!(
                                     session_id,
@@ -21426,10 +21389,7 @@ return this.dataset.mainWorldOverride === "observed";
                                 );
                             }
                             "Runtime.callFunctionOn" if session_id == Some("page-session") => {
-                                harness.reply(
-                                    &command,
-                                    json!({ "result": { "type": "boolean", "value": false } }),
-                                );
+                                harness.reply(&command, json!({"result":{"value":{"x":0,"y":0,"scrollX":0,"scrollY":0,"visible":true}}}));
                             }
                             "DOM.describeNode" => {
                                 let id = if session_id == Some("page-session") {
@@ -21437,8 +21397,12 @@ return this.dataset.mainWorldOverride === "observed";
                                 } else {
                                     "inner-frame"
                                 };
-                                harness.reply(&command, json!({"node":{"frameId":id}}));
+                                harness.reply(&command, json!({"node":{"frameId":id,"backendNodeId":2}}));
                             }
+                            "DOM.getFrameOwner" => harness.reply(&command, json!({"backendNodeId":2})),
+                            "DOM.resolveNode" => harness.reply(&command, json!({"object":{"objectId":"owner"}})),
+                            "Page.createIsolatedWorld" if session_id == Some("page-session") =>
+                                harness.reply(&command, json!({"executionContextId":7})),
                             "Page.createIsolatedWorld"
                                 if session_id == Some("click-child-session") =>
                             {
@@ -21464,10 +21428,10 @@ return this.dataset.mainWorldOverride === "observed";
                                     );
                                 } else if method == "Runtime.evaluate" {
                                     harness.reply(&command, json!({"result":{"type":"object","objectId":"inner-owner"}}));
-                                } else if command["params"]["objectId"] == "inner-owner" {
-                                    harness.reply(&command, json!({"result":{"type":"boolean","value":true}}));
+                                } else if command["params"]["objectId"] == "owner" {
+                                    harness.reply(&command, json!({"result":{"value":{"x":0,"y":0,"scrollX":0,"scrollY":0,"visible":true}}}));
                                 } else if expression.contains("this.pointer.prepare(") {
-                                    assert_eq!(command["params"]["arguments"][1]["value"]["depth"], prepared);
+                                    assert_eq!(command["params"]["arguments"][1]["value"]["localOwner"], prepared == 1);
                                     prepared += 1;
                                     harness.reply(&command, json!({"result":{"value":actionable}}));
                                 } else {
@@ -21477,6 +21441,7 @@ return this.dataset.mainWorldOverride === "observed";
                             }
                             "Runtime.releaseObject" | "Runtime.releaseObjectGroup" => harness.reply(&command, json!({})),
                             "Input.dispatchMouseEvent" => {
+                                assert_eq!(session_id, Some("click-child-session"));
                                 if chooser_pending {
                                     harness.reply(&file_chooser, json!({}));
                                     chooser_pending = false;
@@ -21639,7 +21604,7 @@ return this.dataset.mainWorldOverride === "observed";
         .await
         .expect("fill resolution must not wait for withheld post-routable setup");
         assert_eq!(resolved.session_id, "fill-child-session");
-        assert_eq!(resolved.frame_id.as_deref(), Some("fill-child-frame"));
+        assert_eq!(resolved.frame_id, "fill-child-frame");
 
         harness.reply_error(&focus, "focus reply deliberately withheld");
         harness.reply_error(&file_chooser, "setup reply deliberately withheld");
@@ -22147,6 +22112,13 @@ return this.dataset.mainWorldOverride === "observed";
     async fn sequence_gate_merge_fix_round1_swap_mid_init_aborts_loser_and_follows_successor() {
         let mut harness = navigation_harness_with_root(16, "root-frame");
         harness.listen_for_oopif_events();
+        assert!(harness.event_log.lock().unwrap().documents.attach(
+            "page-session",
+            "old-session",
+            "child-frame",
+            false,
+            Some("root-frame")
+        ));
         let old_page = Arc::clone(&harness.page);
         let old_registration = tokio::spawn(async move {
             register_attached_iframe_session(
@@ -22257,6 +22229,10 @@ return this.dataset.mainWorldOverride === "observed";
             "method": "Target.detachedFromTarget",
             "params": { "sessionId": "old-session" },
         }));
+        // The parent checks for removal independently of the successor's setup.
+        let barrier = harness.next_command("Page.enable").await;
+        assert_eq!(barrier["sessionId"], "page-session");
+        harness.reply(&barrier, json!({}));
         tokio::time::timeout(Duration::from_millis(100), async {
             loop {
                 let detached = {
@@ -22322,7 +22298,9 @@ return this.dataset.mainWorldOverride === "observed";
                 },
             },
         }));
-        harness.reply_next("Target.setAutoAttach", json!({})).await;
+        let prearm = harness.next_command("Target.setAutoAttach").await;
+        assert_eq!(prearm["sessionId"], "new-session");
+        harness.reply(&prearm, json!({}));
 
         let mut domain_methods = Vec::new();
         for _ in 0..SESSION_SETUP_COMMANDS.len() {
@@ -25338,12 +25316,6 @@ return this.dataset.mainWorldOverride === "observed";
                     "method": "Page.loadEventFired",
                     "params": {}
                 }));
-                harness
-                    .reply_next(
-                        "Page.getFrameTree",
-                        json!({ "frameTree": { "frame": { "id": "frame-main", "url": "https://example.test/dialog" } } }),
-                    )
-                    .await;
                 let utility_world = harness.next_command("Page.createIsolatedWorld").await;
                 assert_eq!(
                     utility_world.pointer("/params/frameId").and_then(Value::as_str),
@@ -25521,12 +25493,6 @@ return this.dataset.mainWorldOverride === "observed";
                 "method": "Page.loadEventFired",
                 "params": {}
             }));
-            harness
-                .reply_next(
-                    "Page.getFrameTree",
-                    json!({ "frameTree": { "frame": { "id": "frame-main", "url": "https://example.test/action" } } }),
-                )
-                .await;
 
             let utility_world = harness.next_command("Page.createIsolatedWorld").await;
             assert_eq!(
@@ -25668,7 +25634,7 @@ return this.dataset.mainWorldOverride === "observed";
                 let mut options = actions::Options::default();
                 options.no_wait_after = true;
                 let target = actions::ActionTarget {
-                    compiled: compile_selector("#target", &[]).unwrap(),
+                    compiled: compile_selector("#target", None).unwrap(),
                     strict: true,
                     handle: None,
                 };
@@ -25854,20 +25820,18 @@ return this.dataset.mainWorldOverride === "observed";
 
         let page = Arc::clone(&harness.page);
         let call_function_evaluate = tokio::spawn(async move {
-            evaluate_locator_for_element_handle(
-                page,
-                "1.3.2".to_string(),
-                Some("page-session".to_string()),
-                r##"{"kind":"css","selector":"#target"}"##.to_string(),
-                false,
-                0,
-                "return { answer: 42 };".to_string(),
-                Duration::from_secs(1),
-                true,
-                false,
-                Duration::ZERO,
+            let client = &page.browser.client;
+            let world = client.handle_world("page-session", "1.3.2");
+            let reply = call_function_with_serialized_result_before(
+                client,
+                &world,
+                "1.3.2",
+                "function(){return { answer: 42 };}",
+                None,
+                OperationDeadline::new(Duration::from_secs(1)),
             )
-            .await
+            .await?;
+            Ok::<_, RwError>(runtime_serialized_value_to_json(&reply["result"]))
         });
         let call_function_command = harness.next_command("Runtime.callFunctionOn").await;
         assert_eq!(call_function_command["params"]["objectId"], "1.3.2");
@@ -25906,13 +25870,14 @@ return this.dataset.mainWorldOverride === "observed";
 
         let page = Arc::clone(&harness.page);
         let handle_evaluate = tokio::spawn(async move {
-            let route = LocatorSessionResolution {
+            let mut route = LocatorSessionResolution {
                 session_id: page.session_id.clone(),
-                frame_id: None,
-                frame_scope: None,
-                ownership_generation: page.frame_state.lock().unwrap().frame_ownership_generation,
+                frame_id: "main".into(),
+                chain: FrameChain::default(),
+                attachment_generation: None,
                 locator_json: String::new(),
             };
+            route.chain.main_world = true;
             evaluate_handle_locator_resolution(
                 &page,
                 &route,
@@ -26353,6 +26318,10 @@ return this.dataset.mainWorldOverride === "observed";
         let page = harness.page.clone();
         let client = &page.browser.client;
         warm_main_frame_cache(&page);
+        harness.emit(
+            json!({"method":"Page.frameAttached","sessionId":"page-session",
+            "params":{"frameId":"child","parentFrameId":"main-frame"}}),
+        );
         page.frame_state.lock().unwrap().record_frame(
             "child".into(),
             Some("main-frame".into()),
@@ -26413,6 +26382,10 @@ return this.dataset.mainWorldOverride === "observed";
         };
         let (result, ()) = tokio::join!(call, replies);
         assert_eq!(result.unwrap(), "42");
+        harness.emit(
+            json!({"method":"Page.frameDetached","sessionId":"page-session",
+            "params":{"frameId":"child","reason":"remove"}}),
+        );
         page.frame_state.lock().unwrap().remove_frame("child");
         let result = evaluate_request(
             client,
@@ -26586,16 +26559,20 @@ return this.dataset.mainWorldOverride === "observed";
             assert!(i32::try_from(id).is_ok());
             assert!(ids.insert(id), "duplicate CDP command {id}");
         };
-        let mut query = Box::pin(query_selector_for_element_handle(
-            harness.page.clone(),
-            "1.7.1".into(),
-            None,
-            r#"{"kind":"css","selector":"div"}"#.into(),
-            false,
-            false,
-            false,
-            Duration::from_secs(2),
-        ));
+        let query_page = harness.page.clone();
+        let mut query = Box::pin(async move {
+            let client = &query_page.browser.client;
+            let reply = client
+                .send(
+                    "Runtime.callFunctionOn",
+                    json!({"objectId":"1.7.1",
+                "functionDeclaration":"function(){return this.querySelector('div')}"}),
+                    Some("page-session"),
+                    Duration::from_secs(2),
+                )
+                .await?;
+            check_evaluation_reply(client, "page-session", &reply, ExceptionStack::Raw).cloned()
+        });
         assert!(futures_util::poll!(&mut query).is_pending());
         let lookup = harness.next_command("Runtime.callFunctionOn").await;
         record(&lookup);
@@ -28354,11 +28331,11 @@ return this.dataset.mainWorldOverride === "observed";
         let page = Arc::clone(&harness.page);
         let resolved = ResolvedLocatorActionElement {
             resolution: LocatorSessionResolution {
-                frame_scope: None,
+                chain: FrameChain::default(),
                 session_id: "page-session".to_string(),
-                frame_id: None,
+                frame_id: "main-frame".into(),
                 locator_json: r#"{"kind":"css","selector":"button"}"#.to_string(),
-                ownership_generation: 0,
+                attachment_generation: None,
             },
             object_id: "resolved-object".to_string(),
         };
@@ -31026,6 +31003,29 @@ impl CdpRuntimeState {
     /// consumer can see the event. Returns false for an event that no consumer
     /// may see.
     fn ingest_event(&mut self, event: &mut Value) -> bool {
+        // Capture the caller before a navigation can recycle the execution context.
+        if event["method"] == "Runtime.bindingCalled" {
+            if let (Some(session), Some(id)) = (
+                event["sessionId"].as_str(),
+                event.pointer("/params/executionContextId"),
+            ) {
+                let key = (session.to_owned(), id.to_string());
+                let worlds = self.worlds.lock().unwrap();
+                if let Some(frame) = worlds.frames.get(&key) {
+                    let world = worlds
+                        .by_frame
+                        .get(&(key.0, frame.clone(), WorldKind::Main));
+                    let unique = world.and_then(|world| {
+                        let state = world.state.lock().unwrap();
+                        (state.context_id.as_ref() == Some(id))
+                            .then(|| state.unique_id.clone())
+                            .flatten()
+                    });
+                    event["__rustwright_frame_id"] = json!(frame);
+                    event["__rustwright_unique_context"] = json!(unique);
+                }
+            }
+        }
         #[cfg(feature = "python")]
         recording::performance::Performance::observe(&mut self.performance, event);
         // Live history and event handlers must see the same handle owner.
@@ -31043,7 +31043,6 @@ impl CdpRuntimeState {
                 let frame = worlds
                     .frames
                     .get(&(session.into(), id.to_string()))
-                    .or_else(|| worlds.roots.get(session))
                     .cloned()
                     .unwrap_or_default();
                 let key = [WorldKind::Main, WorldKind::Utility]
@@ -31392,6 +31391,31 @@ fn next_command_id(next_id: &AtomicU64) -> u64 {
 
 fn next_private_command_id(next_id: &AtomicU64) -> u64 {
     next_command_id(next_id) + u64::from(cfg!(any(feature = "python", test)))
+}
+
+// Like serializer releases, these commands have no caller waiting on a CDP
+// receiver. The dispatcher owns their ids even if the original call has ended.
+pub(crate) fn send_private(
+    client: &CdpClient,
+    session: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Option<u64> {
+    let id = next_private_command_id(&client.next_id);
+    let mut payload = json!({"id": id, "method": method, "params": params});
+    if let Some(session) = session {
+        payload["sessionId"] = json!(session);
+    }
+    let outgoing = CdpOutgoing::Text {
+        payload: payload.to_string(),
+        tracker: None,
+        diagnostic_id: None,
+    };
+    // The writer closes the connection. Re-entering shutdown here would
+    // take the transport gate and runtime lock that the caller already holds.
+    client.write_tx.send(outgoing).ok()?;
+    client.record_sent_command(method);
+    Some(id)
 }
 
 fn spawn_serializer_release_pump(
@@ -32038,6 +32062,7 @@ struct CdpEventLogEntry {
 }
 
 struct CdpEventLog {
+    webmcp_replies: HashMap<u64, webmcp::Reply>,
     network: NetworkStore,
     documents: Documents,
     next_seq: u64,
@@ -32065,6 +32090,7 @@ impl CdpEventLog {
     fn new() -> Self {
         Self {
             next_seq: 0,
+            webmcp_replies: HashMap::new(),
             documents: Documents::default(),
             network: NetworkStore::default(),
             events: VecDeque::with_capacity(CDP_EVENT_LOG_LIMIT),
@@ -32251,6 +32277,7 @@ impl CdpEventLog {
                             session,
                             seq + 1,
                             info["url"].as_str().unwrap_or_default(),
+                            info["name"].as_str(),
                         );
                     }
                 }
@@ -32373,6 +32400,24 @@ impl CdpEventLog {
         }
         let method = event["method"].as_str().unwrap_or_default();
         let accepted = self.update_documents(self.next_seq, method, &event);
+        if matches!(method, "Runtime.bindingCalled" | "Page.fileChooserOpened") {
+            let session = event["sessionId"].as_str().unwrap_or_default();
+            if let Some(owner) = self.documents.network_owner(session).cloned() {
+                #[cfg(feature = "python")]
+                if method == "Runtime.bindingCalled"
+                    && event["params"]["name"] != ACTION_DISPATCH_BINDING_NAME
+                    && event["params"]["payload"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("{\"token\":"))
+                {
+                    if let Ok(docs) = self.documents.page(&owner.page) {
+                        docs.binding_cursor = self.next_seq + 1;
+                    }
+                }
+                event["__rustwright_page_session"] = json!(&*owner.page);
+            }
+        }
+        let method = event["method"].as_str().unwrap_or_default();
         if method.starts_with("Page.") || method == "Target.attachedToTarget" {
             self.retire_requests(event["sessionId"].as_str().unwrap_or_default());
         }
@@ -32393,6 +32438,13 @@ impl CdpEventLog {
         let method = event.get("method").and_then(Value::as_str);
         let session = event["sessionId"].as_str().unwrap_or_default();
         let mut hop = None;
+        #[cfg(feature = "python")]
+        if matches!(
+            method,
+            Some("Page.domContentEventFired" | "Page.loadEventFired")
+        ) {
+            self.network.har.lifecycle(session, seq);
+        }
         if let Some(name) = method {
             if name.starts_with("Network.") || name == "Fetch.requestPaused" {
                 if let Some(owner) = self.documents.network_owner(session) {
@@ -32637,6 +32689,9 @@ fn dispatch_cdp_payload_with_diagnostics(
     if let Some(id) = payload.get("id").and_then(Value::as_u64) {
         let sender = pending.lock().unwrap().remove(&id);
         let command = outstanding.lock().unwrap().remove(&id);
+        if sender.is_none() && event_log.lock().unwrap().webmcp_reply(id, &payload) {
+            return;
+        }
         let engine = !matches!(&sender, Some((_, Some(_))));
         #[cfg(any(feature = "python", test))]
         if engine
@@ -32782,6 +32837,13 @@ fn dispatch_cdp_payload_with_diagnostics(
             return;
         }
         let mut event_log = event_log.lock().unwrap();
+        if payload["method"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("WebMCP."))
+        {
+            event_log.documents.webmcp_event(&payload);
+            return;
+        }
         if matches!(
             payload["method"].as_str(),
             Some("Target.attachedToTarget" | "Target.detachedFromTarget")
@@ -33343,6 +33405,7 @@ impl CdpClient {
         let wake = {
             let mut log = lock_unpoisoned(&self.event_log);
             let seq = log.cursor();
+            log.webmcp_replies.clear();
             log.network.finish_open(seq, None);
             std::mem::take(&mut log.network.wake)
         };
@@ -33908,6 +33971,7 @@ async fn settle_write_status(
 
 #[derive(Debug, Default)]
 struct BrowserIdentity {
+    webmcp_enabled: bool,
     version: String,
     user_agent_override: Value,
 }
@@ -37068,6 +37132,25 @@ impl PageFrameState {
         self.notify_session_update();
     }
 
+    fn local_attachment(&mut self, frame: &str, parent: &str, session: &str) {
+        if self
+            .frame_sessions
+            .get(parent)
+            .is_some_and(|s| s == session)
+            && (self.frame_sessions.get(frame).is_some_and(|s| s != session)
+                || self.frame_swaps.contains_key(frame))
+        {
+            self.invalidate_frame_attachment(frame);
+        }
+        self.record_frame(
+            frame.into(),
+            Some(parent.into()),
+            None,
+            None,
+            session.into(),
+        );
+    }
+
     fn record_frame(
         &mut self,
         frame_id: String,
@@ -37140,6 +37223,7 @@ impl PageFrameState {
 
         if inferred_new_owner {
             advance_lifetime_counter(&mut self.frame_ownership_generation);
+            self.notify_session_update();
         }
 
         if let Some(parent_id) = parent_id {
@@ -37403,6 +37487,7 @@ impl PageInner {
         resolve_cached_main_frame_url(main_id.as_deref(), &state)
     }
 
+    #[cfg(test)]
     fn frame_tree_payload(&self) -> Value {
         // Page cache readers never nest these locks. Clone main_frame_id first,
         // release it, then acquire frame_state.
@@ -37425,11 +37510,13 @@ impl PageInner {
     }
 }
 
+#[cfg(test)]
 fn build_frame_tree_node(state: &PageFrameState, frame_id: &str) -> Option<Value> {
     let mut visited = HashSet::new();
     build_frame_tree_node_guarded(state, frame_id, &mut visited, 0)
 }
 
+#[cfg(test)]
 fn build_frame_tree_node_guarded(
     state: &PageFrameState,
     frame_id: &str,
@@ -37556,6 +37643,10 @@ struct PyNetworkHandle(NetworkHandle);
 impl PyNetworkHandle {
     fn previous(&self) -> Option<Self> {
         self.0.previous_handle().map(Self)
+    }
+
+    fn recording_body(&self) -> bool {
+        self.0.capture().is_some()
     }
 
     #[pyo3(signature = (revision, kind))]
@@ -38117,6 +38208,23 @@ struct PyBackgroundPageEventWaiter {
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyBrowser {
+    #[pyo3(signature = (options, context, page, regex))]
+    fn start_har(
+        &self,
+        options: &str,
+        context: Option<PyRef<'_, PyBrowserContext>>,
+        page: Option<PyRef<'_, PyPage>>,
+        regex: Option<Py<PyAny>>,
+    ) -> PyResult<har::Recording> {
+        har::start(
+            &self.inner,
+            options,
+            context.and_then(|c| c.inner.context_id.clone()),
+            page.map(|p| p.inner.session_id.clone()),
+            regex,
+        )
+    }
+
     #[getter]
     fn default_context_id(&self) -> Option<String> {
         self.inner.state().default_context.clone()
@@ -39548,7 +39656,6 @@ fn committed_click_dispatch_result(
     }
 }
 
-#[derive(Debug)]
 struct ResolvedLocatorPoint {
     resolution: LocatorSessionResolution,
     index: usize,
@@ -39576,7 +39683,7 @@ async fn resolve_locator_point(
         run_evaluation(&page, EvaluationKind::EngineRead, deadline, || async {
             let resolution =
                 resolve_locator_action_session(Arc::clone(&page), locator_json, deadline).await?;
-            let expression = locator_script(&resolution.locator_json, index, body);
+            let expression = resolution.node_script(index, body);
             let remote =
                 evaluate_handle_locator_resolution(&page, &resolution, expression, None, deadline)
                     .await?;
@@ -39620,11 +39727,7 @@ async fn resolve_locator_point(
         }
     });
     let box_model = box_model?;
-    // DOM.getBoxModel coordinates are relative to the CDP target that owns the
-    // execution context. A same-process child frame shares the page target, so
-    // its quad already includes the frame-owner offset. An OOPIF has its own
-    // target-local viewport, so keep its local quad and dispatch input through
-    // that OOPIF session rather than incorrectly adding the owner offset twice.
+    // The quad already includes every local frame within this target.
     let quad = box_model
         .pointer("/model/border")
         .and_then(Value::as_array)
@@ -39653,11 +39756,12 @@ async fn resolve_locator_point(
         },
         |hit_tested| translate_hit_tested_point(min_x, min_y, hit_tested),
     );
+    let layout = resolution.owner_layout(&page, false, deadline).await?;
     Ok(ResolvedLocatorPoint {
         resolution,
         index,
-        x,
-        y,
+        x: x + layout.page_x,
+        y: y + layout.page_y,
     })
 }
 
@@ -39684,8 +39788,7 @@ async fn evaluate_resolved_locator_body(
     body: &str,
     deadline: OperationDeadline,
 ) -> RwResult<Value> {
-    let expression =
-        utility_locator_script(&resolved.resolution.locator_json, resolved.index, body);
+    let expression = resolved.resolution.utility_script(resolved.index, body);
     let json = evaluate_locator_resolution(
         kind,
         page,
@@ -39716,8 +39819,7 @@ async fn evaluate_actionability_probe(
 ) -> RwResult<ActionabilityState> {
     let resolution =
         resolve_locator_action_session(Arc::clone(page), locator_json, deadline).await?;
-    let expression = cached_locator_script(
-        &resolution.locator_json,
+    let expression = resolution.script(
         index,
         &actionability_probe_body(strict, position_x, position_y),
     );
@@ -39746,17 +39848,7 @@ fn is_transient_action_resolution_error(error: &RwError) -> bool {
     if EvaluationKind::EngineWrite.can_retry(error) {
         return true;
     }
-    let message = match error {
-        RwError::Message(message) | RwError::FrameNotReady(message) => message.to_ascii_lowercase(),
-        _ => return false,
-    };
-    [
-        "cross-origin iframe did not expose a cdp frame id",
-        "cross-origin iframe did not acquire an execution session",
-        "cdp did not return a main frame id",
-    ]
-    .iter()
-    .any(|fragment| message.contains(fragment))
+    matches!(error, RwError::Message(message) if message.to_ascii_lowercase().contains("cdp did not return a main frame id"))
 }
 
 /// A read-only probe changes nothing, so it may also run again when its
@@ -39798,6 +39890,7 @@ async fn wait_for_actionable_locator_point(
     source: bool,
 ) -> RwResult<ResolvedLocatorPoint> {
     let mut last_state = None;
+    let mut losses = 0;
     let requires_enabled = true;
 
     loop {
@@ -39833,13 +39926,11 @@ async fn wait_for_actionable_locator_point(
                     requires_enabled,
                 ));
             }
-            Err(error) if is_transient_probe_error(&error) => {
-                verify_locator_wait_target_liveness(&page, deadline).await?;
-                let _ = refresh_page_frame_tree(
-                    &page,
-                    deadline.remaining_capped(Duration::from_millis(250))?,
-                )
-                .await;
+            Err(error)
+                if losses < ACTION_RESOLUTION_RETRY_LIMIT && is_transient_probe_error(&error) =>
+            {
+                losses += 1;
+                rearm_locator_action_resolution(&page, deadline).await?;
                 continue;
             }
             Err(error) => return Err(error),
@@ -39874,6 +39965,9 @@ async fn wait_for_actionable_locator_point(
             && state.receives_events
             && hit_tested.is_some();
         last_state = Some(state);
+        if !actionable {
+            losses = 0;
+        }
         if actionable {
             match resolve_locator_point(
                 Arc::clone(&page),
@@ -39890,10 +39984,15 @@ async fn wait_for_actionable_locator_point(
             {
                 Ok(resolved) => return Ok(resolved),
                 Err(error) if is_transient_actionability_target_error(&error) => {
+                    if is_transient_probe_error(&error) {
+                        if losses >= ACTION_RESOLUTION_RETRY_LIMIT {
+                            return Err(error);
+                        }
+                        losses += 1;
+                    }
                     if let Some(state) = last_state.as_mut() {
                         state.attached = false;
                     }
-                    continue;
                 }
                 Err(error) => return Err(error),
             };
@@ -39920,8 +40019,8 @@ async fn page_drag_and_drop_actionable_async(
     timeout: Duration,
     cancel: Option<CancelToken>,
 ) -> RwResult<()> {
-    let start_locator_json = compile_selector(start_selector, &[])?;
-    let end_locator_json = compile_selector(end_selector, &[])?;
+    let start_locator_json = compile_selector(start_selector, None)?;
+    let end_locator_json = compile_selector(end_selector, None)?;
     let deadline = OperationDeadline::new(timeout);
     let (start, end) = cancelable(cancel.clone(), async {
         let start = wait_for_actionable_locator_point(
@@ -39966,10 +40065,12 @@ async fn page_drag_and_drop_actionable_async(
     // disables drag interception and releases the button on every exit.
     dispatch_committed_physical_action(cancel.as_ref(), async {
         let mut events = page.browser.client.subscribe();
+        start.resolution.check(&page)?;
+        end.resolution.check(&page)?;
         dispatch_physical_drag_sequence_in_session(
             &page.browser.client,
             &page.session_id,
-            &start.resolution.session_id,
+            &page.session_id,
             start.x,
             start.y,
             end.x,
@@ -39978,8 +40079,7 @@ async fn page_drag_and_drop_actionable_async(
             deadline,
         )
         .await?;
-        settle_after_pointer_action(&page, &start.resolution.session_id, &mut events, deadline)
-            .await
+        settle_after_pointer_action(&page, &page.session_id, &mut events, deadline).await
     })
     .await
 }
@@ -40695,24 +40795,26 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = RwResult<T>>,
 {
-    let mut retried = false;
+    let mut retries = 0;
     loop {
         deadline.remaining()?;
         match attempt().await {
             Err(error)
-                if kind.can_retry(&error) && (!retried || kind != EvaluationKind::EngineWrite) =>
+                if kind.can_retry(&error)
+                    && retries < ACTION_RESOLUTION_RETRY_LIMIT
+                    && (retries == 0 || kind != EvaluationKind::EngineWrite) =>
             {
                 if let Some(error) = locator_wait_terminal_error(page) {
                     return Err(error);
                 }
-                if retried {
+                if retries > 0 {
                     wait_before_rearming_locator_wait(page, deadline).await?;
                 } else {
                     tokio::task::yield_now().await;
-                    retried = true;
                 }
+                retries += 1;
             }
-            result => return result,
+            result => return result.map_err(|e| normalize_timeout(e, deadline)),
         }
     }
 }
@@ -40722,9 +40824,8 @@ where
 struct EvaluationRequest {
     kind: EvaluationKind,
     frame: Option<String>,
-    scope: Vec<String>,
+    root: Option<Value>,
     locator: Option<String>,
-    #[serde(skip)]
     wait_for_handle: Option<String>,
     index: usize,
     all: bool,
@@ -40826,8 +40927,24 @@ async fn evaluate_request(
     request: EvaluationRequest,
     deadline: OperationDeadline,
 ) -> RwResult<String> {
-    let operation = evaluate_in_world(client, page, session, source, input, request, deadline);
-    until_page_end(page, operation).await
+    let frame = request.frame.clone().or_else(|| {
+        request
+            .receiver
+            .as_ref()
+            .and_then(|r| r["__rustwright_frame_id"].as_str().map(String::from))
+    });
+    let watch_document = request.polling.is_some() && deadline.timeout == DISABLED_ACTION_TIMEOUT;
+    let operation = Box::pin(evaluate_in_world(
+        client, page, session, source, input, request, deadline,
+    ));
+    match page {
+        Some(page) if watch_document || frame.is_some() => {
+            page.until_scope_end(frame.as_deref(), watch_document, None, operation)
+                .await
+        }
+        _ => until_page_end(page, operation).await,
+    }
+    .map_err(|e| normalize_timeout(e, deadline))
 }
 
 async fn until_page_end<T>(
@@ -40885,33 +41002,35 @@ impl PageInner {
     }
 
     async fn until_closed<T>(&self, operation: impl Future<Output = RwResult<T>>) -> RwResult<T> {
-        self.until_frame_end(None, operation).await
+        self.until_frame_end(None, std::pin::pin!(operation)).await
     }
 
     fn check_frame_attached(&self, id: &str) -> RwResult<()> {
         let mut log = self.browser.client.event_log.lock().unwrap();
-        let detached = log.documents.page(&self.session_id)?.detached(id);
-        if detached
-            && !self
-                .frame_state
-                .lock()
-                .unwrap()
-                .frame_swaps
-                .contains_key(id)
-        {
+        if log.documents.page(&self.session_id)?.detached(id) {
             return Err(RwError::FrameDetached);
         }
         Ok(())
     }
 
-    async fn until_frame_end<T>(
+    fn until_frame_end<'a, T: 'a>(
+        &'a self,
+        frame: Option<&'a str>,
+        operation: impl Future<Output = RwResult<T>> + Unpin + 'a,
+    ) -> impl Future<Output = RwResult<T>> + 'a {
+        self.until_scope_end(frame, false, None, operation)
+    }
+
+    async fn until_scope_end<T>(
         &self,
         frame: Option<&str>,
-        operation: impl Future<Output = RwResult<T>>,
+        watch_document: bool,
+        chain: Option<&FrameChain>,
+        mut operation: impl Future<Output = RwResult<T>> + Unpin,
     ) -> RwResult<T> {
+        let mut document = None;
         let mut state = self.lifecycle.changed.subscribe();
         let mut alive = self.browser.client.alive_tx.subscribe();
-        tokio::pin!(operation);
         loop {
             if !self.browser.client.is_connected() {
                 return Err(RwError::Disconnected);
@@ -40923,6 +41042,21 @@ impl PageInner {
             let change = self.document_change()?;
             if let Some(id) = frame {
                 self.check_frame_attached(id)?;
+            }
+            if watch_document || chain.is_some() {
+                let mut log = self.browser.client.event_log.lock().unwrap();
+                let docs = log.documents.page(&self.session_id)?;
+                if chain.is_some_and(|pin| !pin.current(docs)) {
+                    return Err(RwError::FrameOwnershipChanged);
+                }
+                if watch_document {
+                    let number = docs
+                        .document_number(frame.unwrap_or(&docs.main_frame))
+                        .ok_or(RwError::FrameDetached)?;
+                    if *document.get_or_insert(number) != number {
+                        return Err(RwError::ExecutionContextDestroyed);
+                    }
+                }
             }
             tokio::select! {
                 biased;
@@ -40983,43 +41117,52 @@ async fn evaluate_in_world(
     let receiver = request.receiver.as_ref();
     let bound = receiver.and_then(|v| v["objectId"].as_str());
     let declaration = evaluation_declaration(source);
-    let compiled = if request.locator.is_some() || !request.scope.is_empty() {
-        Some(compile_selector(
-            request.locator.as_deref().unwrap_or("*"),
-            &request.scope,
-        )?)
-    } else {
-        None
-    };
+    let compiled = request
+        .locator
+        .as_deref()
+        .map(|selector| {
+            let compiled = compile_selector(selector, None)?;
+            Ok::<_, RwError>(match &request.frame {
+                Some(frame) => Arc::new(compiled.bind(frame, request.root.as_ref())),
+                None => compiled,
+            })
+        })
+        .transpose()?;
     let spec = compiled.as_ref().map(|c| c.wire(request.strict));
     let single = request.locator.is_some() && !request.all;
-    let user_lookup = single && request.kind == EvaluationKind::User;
+    let page_argument = request
+        .handles
+        .iter()
+        .any(|h| h["objectId"].is_string() && h["subtype"] != "node");
+    // A wait predicate is caller code, even though the polling operation is a read.
+    let user_code = request.kind == EvaluationKind::User || request.polling.is_some();
+    let user_lookup = single && (user_code || page_argument);
     let mut probe = user_lookup && request.probe;
-    let mut retried = false;
+    let mut losses = 0;
     loop {
+        if losses > ACTION_RESOLUTION_RETRY_LIMIT {
+            return Err(RwError::ExecutionContextDestroyed);
+        }
+        if losses > 1 {
+            if let Some(page) = page {
+                wait_before_rearming_locator_wait(page, deadline).await?;
+            }
+        }
+        losses += 1;
         deadline.remaining()?;
         if let Some(error) = page.and_then(|p| locator_wait_terminal_error(p)) {
             return Err(error);
         }
         let resolution = if let (Some(page), Some(spec)) = (page, spec) {
-            if compiled.as_ref().is_some_and(|c| c.fast == Fast::Css) {
-                let ownership_generation =
-                    page.frame_state.lock().unwrap().frame_ownership_generation;
-                Some(LocatorSessionResolution {
-                    frame_scope: None,
-                    session_id: session.into(),
-                    frame_id: None,
-                    locator_json: spec.to_owned(),
-                    ownership_generation,
-                })
-            } else {
-                Some(
-                    run_evaluation(page, EvaluationKind::EngineRead, deadline, || {
-                        resolve_locator_session_with_frame_mode(page.clone(), spec, deadline, true)
-                    })
-                    .await?,
+            Some(
+                resolve_selector(
+                    page.clone(),
+                    spec,
+                    deadline,
+                    request.wait_for_handle.as_deref() == Some("visible"),
                 )
-            }
+                .await?,
+            )
         } else {
             None
         };
@@ -41031,78 +41174,80 @@ async fn evaluate_in_world(
         };
         let paired = user_lookup && !isolated;
         probe &= paired;
-        // A remaining frame boundary means that the owner lookup missed.
-        let unresolved = resolution.as_ref().is_some_and(|r| {
-            r.frame_scope.is_some()
-                && selector::lowered(&r.locator_json)
-                    .is_ok_and(|s| s["kind"] == "frame" || s["kind"] == "return-empty")
-        });
+        let unresolved = resolution.as_ref().is_some_and(|r| r.chain.missing);
         if unresolved && single {
+            if request.kind == EvaluationKind::EngineRead
+                && request.wait_for_handle.is_none()
+                && request.handle
+            {
+                return Ok(json!({"type":"object","subtype":"null","value":null}).to_string());
+            }
             if request.report_miss {
                 return Err(RwError::LocatorMissing);
             }
             probe = paired;
+            losses = 0;
             tokio::time::sleep(deadline.remaining_capped(Duration::from_millis(20))?).await;
             continue;
         }
         // An empty collection still runs the callback in its starting document.
-        // A frame obtained from a locator may only have an owner path so far.
-        let origin =
-            if unresolved && request.all && request.frame.is_none() && !request.scope.is_empty() {
-                let page = page.ok_or(RwError::ExecutionContextDestroyed)?;
-                let start = compile_selector("*", &request.scope)?;
-                let start = resolve_locator_session_with_frame_mode(
-                    Arc::clone(page),
-                    start.wire(false),
-                    deadline,
-                    true,
-                )
-                .await?;
-                let start_spec = selector::lowered(&start.locator_json)?;
-                if matches!(start_spec["kind"].as_str(), Some("frame" | "return-empty"))
-                    || start.frame_id.is_none()
-                {
-                    return Err(RwError::Message("Frame was detached".into()));
-                }
-                start.frame_id
-            } else {
-                None
-            };
         let resolution = resolution.filter(|_| !unresolved);
         let frame = resolution
             .as_ref()
-            .and_then(|r| r.frame_id.as_deref())
+            .map(|r| r.frame_id.as_str())
             .or(request.frame.as_deref())
-            .or(origin.as_deref());
-        if request.locator.is_none() && !request.scope.is_empty() && frame.is_none() {
-            return Err(RwError::Message("Frame was detached".into()));
-        }
+            .or_else(|| receiver.and_then(|r| r["__rustwright_frame_id"].as_str()));
         let bound_session = receiver.and_then(|v| v["__rustwright_session_id"].as_str());
         let direct = match (page, frame) {
-            (Some(page), Some(id)) if bound_session.is_none() && resolution.is_none() => {
+            (Some(page), Some(id)) if resolution.is_none() => {
                 Some(page.resolve_frame(Some(id), deadline, false).await?)
             }
             _ => None,
         };
         let route = resolution.as_ref().or(direct.as_ref());
+        if let (Some(bound), Some(route)) = (bound_session, route) {
+            if bound != route.session_id {
+                return Err(RwError::ExecutionContextDestroyed);
+            }
+        }
         let session = bound_session
             .or_else(|| route.map(|r| r.session_id.as_str()))
             .unwrap_or(session)
             .to_owned();
         let local = frame.filter(|f| {
             page.is_some_and(|page| {
-                let state = page.frame_state.lock().unwrap();
-                state.page.root(&session).is_none_or(|root| root != *f)
+                if session == page.session_id {
+                    page.main_frame_id.lock().unwrap().as_deref() != Some(*f)
+                } else {
+                    page.frame_state
+                        .lock()
+                        .unwrap()
+                        .page
+                        .root(&session)
+                        .is_none_or(|root| root != *f)
+                }
             })
         });
-        // Like queryArrayInMainWorld, user evaluate_all runs the entire query in main.
-        let world = if let Some((page, r)) = page
-            .zip(resolution.as_ref())
-            .filter(|_| isolated && request.kind != EvaluationKind::User)
+        // Non-node arguments (for example DataTransfer) cannot cross worlds.
+        let node = receiver.is_some_and(|r| r["subtype"] == "node");
+        let bound = bound.filter(|_| !node || route.is_none());
+        let world = if let Some((page, r)) = page.zip(route).filter(|_| receiver.is_none() || node)
         {
-            locator_context(page, r, Some(WorldKind::Utility), deadline)
-                .await?
-                .0
+            let kind = if request.wait_for_handle.is_some() {
+                Some(WorldKind::Utility)
+            } else if user_code || page_argument || (node && !r.chain.framed()) {
+                Some(WorldKind::Main)
+            } else {
+                r.engine_world()?
+            };
+            match locator_context(page, r, kind, deadline).await {
+                Ok((world, _)) => world,
+                Err(e) if receiver.is_none() && EvaluationKind::EngineRead.can_retry(&e) => {
+                    wait_before_rearming_locator_wait(page, deadline).await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         } else if let Some(id) = bound {
             client.handle_world(&session, id)
         } else if let Some(remote) = receiver {
@@ -41249,6 +41394,7 @@ async fn evaluate_in_world(
                 if request.report_miss {
                     return Err(RwError::LocatorMissing);
                 }
+                losses = 0;
                 tokio::time::sleep(deadline.remaining_capped(Duration::from_millis(20))?).await;
                 continue;
             };
@@ -41277,8 +41423,20 @@ async fn evaluate_in_world(
             };
             let template = locator_template(&r.locator_json, body);
             runtime = Some(template.runtime());
-            let mut query =
-                template.script(&r.locator_json, request.index, body, "document", runtime);
+            let root_argument;
+            let root = if let Some(root) = &r.chain.root {
+                let slot = if paired && !aria::has_ref(&r.locator_json) {
+                    1
+                } else {
+                    args.len()
+                };
+                root_argument = format!("arguments[{slot}]");
+                args.push(adopt(&mut temp, &world, root, deadline).await?);
+                root_argument.as_str()
+            } else {
+                "document"
+            };
+            let mut query = template.script(&r.locator_json, request.index, body, root, runtime);
             if request.wait_for_handle.is_some() && r.engine_world()? == Some(WorldKind::Main) {
                 let page = page.ok_or(RwError::ExecutionContextDestroyed)?;
                 let offset = args.len();
@@ -41288,8 +41446,17 @@ async fn evaluate_in_world(
                     &format!("\n  const matches = Array.prototype.slice.call(arguments,{offset});"),
                     1,
                 );
-            } else if aria::has_ref(&r.locator_json) {
+            } else if aria::has_ref(&r.locator_json)
+                && (user_code || r.engine_world()? == Some(WorldKind::Main))
+            {
                 aria::bind(&mut temp, &world, r, &mut args, &mut query, deadline).await?;
+            }
+            if request.wait_for_handle.as_deref() == Some("visible") && r.chain.framed() {
+                if r.owners_hidden(page.ok_or(RwError::FrameDetached)?, deadline)
+                    .await?
+                {
+                    query = "null".into();
+                }
             }
             if request.wait_for_handle.is_some() {
                 selected = format!("function(){{return ({query});}}");
@@ -41307,6 +41474,7 @@ async fn evaluate_in_world(
                         codec: &codec,
                         key,
                         body,
+                        root: r.chain.root.as_ref().and_then(|_| args.last().cloned()),
                         armed: false,
                         writes: std::array::from_fn(|_| Arc::new(CdpWriteState::new())),
                     });
@@ -41335,14 +41503,7 @@ async fn evaluate_in_world(
             if page.frame_cache_is_behind_received_events() {
                 reconcile_frame_cache_invalidations(page);
             }
-            if let Some(error) = page
-                .frame_state
-                .lock()
-                .unwrap()
-                .session_error(&r.session_id)
-            {
-                return Err(error);
-            }
+            page.check_route(&r.session_id)?;
         }
         if world.state.lock().unwrap().gone
             || page
@@ -41378,7 +41539,7 @@ async fn evaluate_in_world(
                 if let Some(page) = page.filter(|p| {
                     receiver.is_none()
                         && session != p.session_id
-                        && (paired || request.kind == EvaluationKind::EngineRead)
+                        && (probe || request.kind == EvaluationKind::EngineRead)
                 }) {
                     reconcile_frame_cache_invalidations(page);
                     wait_before_rearming_locator_wait(page, deadline).await?;
@@ -41401,21 +41562,15 @@ async fn evaluate_in_world(
                         return Err(world.end_error());
                     }
                 } else if receiver.is_some() || (!paired && !request.handles.is_empty()) {
-                    if retried || world.codec().as_deref() == Some(codec.as_str()) {
+                    if losses > 1 || world.codec().as_deref() == Some(codec.as_str()) {
                         return Err(e);
                     }
                 } else {
                     world.forget(&codec);
-                    if retried && !paired && request.kind != EvaluationKind::EngineRead {
+                    if losses > 1 && !paired && request.kind != EvaluationKind::EngineRead {
                         return Err(e);
                     }
                 }
-                if retried {
-                    if let Some(page) = page {
-                        wait_before_rearming_locator_wait(page, deadline).await?;
-                    }
-                }
-                retried = true;
                 continue;
             }
             Err(e)
@@ -41424,22 +41579,27 @@ async fn evaluate_in_world(
             {
                 client.worlds().lock().unwrap().retire(&world);
                 if receiver.is_none()
-                    && (paired || request.kind.can_retry(&RwError::ExecutionContextDestroyed))
+                    && (probe || request.kind.can_retry(&RwError::ExecutionContextDestroyed))
                 {
-                    if retried {
-                        if let Some(page) = page {
-                            wait_before_rearming_locator_wait(page, deadline).await?;
-                        }
-                    }
-                    retried = true;
                     continue;
                 }
                 return Err(world.end_error());
             }
             result => result?,
         };
-        retried = false;
         check_evaluation_reply(client, &session, &result, ExceptionStack::Codec)?;
+        if request.kind == EvaluationKind::EngineRead
+            && receiver.is_none()
+            && page
+                .zip(route)
+                .is_some_and(|(p, r)| !locator_resolution_ownership_is_current(p, r))
+        {
+            if let Some(id) = result["result"]["objectId"].as_str() {
+                client.release_object(&session, id.into());
+            }
+            continue;
+        }
+        losses = 0;
         if request.wait_for_handle.is_some() {
             let remote = &mut result["result"];
             if remote["subtype"] == "null" {
@@ -41481,6 +41641,12 @@ async fn evaluate_in_world(
                 )));
             }
             if status == Some(if paired { "missing" } else { "!missing" }) {
+                if request.kind == EvaluationKind::EngineRead
+                    && request.handle
+                    && request.wait_for_handle.is_none()
+                {
+                    return Ok(json!({"type":"object","subtype":"null","value":null}).to_string());
+                }
                 if let Some(pair) = &mut callback {
                     pair.armed = false;
                 }
@@ -41488,6 +41654,7 @@ async fn evaluate_in_world(
                     return Err(RwError::LocatorMissing);
                 }
                 probe = paired;
+                losses = 0;
                 tokio::time::sleep(deadline.remaining_capped(Duration::from_millis(20))?).await;
                 continue;
             }
@@ -41563,10 +41730,15 @@ async fn evaluate_in_world(
             if page.is_some() {
                 remote["__rustwright_session_id"] = json!(session);
             }
-            if let Some(frame) =
-                frame.or_else(|| receiver.and_then(|r| r["__rustwright_frame_id"].as_str()))
+            if let Some(frame) = frame
+                .map(String::from)
+                .or_else(|| page.and_then(|p| p.main_frame_id.lock().unwrap().clone()))
             {
                 remote["__rustwright_frame_id"] = json!(frame);
+            }
+            #[cfg(feature = "python")]
+            if user_code && remote["subtype"] == "node" {
+                remote["__rustwright_resolve_owner"] = true.into();
             }
             return Ok(remote.to_string());
         }
@@ -41583,6 +41755,7 @@ struct LocatorPair<'a> {
     codec: &'a str,
     key: u64,
     body: String,
+    root: Option<Value>,
     armed: bool,
     writes: [Arc<CdpWriteState>; 2],
 }
@@ -41656,12 +41829,14 @@ async fn send_serialized_evaluate(
     // Cancellation can withdraw queued commands. A pair already written can still
     // run when a blocked renderer resumes.
     let (mut first, pending) = if let Some(pair) = callback {
+        let mut lookup_args = vec![json!({"objectId":serializer_object_id})];
+        lookup_args.extend(pair.root.take());
         let lookup = enqueue(
             declaration,
             if locator.is_some_and(|runtime| runtime.bit == 1 << ARIA_LOCATOR_KIND) {
                 arguments.clone()
             } else {
-                json!([{"objectId":serializer_object_id}])
+                Value::Array(lookup_args)
             },
             true,
             deadline.remaining()?,
@@ -41749,11 +41924,15 @@ async fn evaluate_serialized_expression_before(
     let mut args = vec![Value::Null];
     if let Some((page, route)) = owner.filter(|_| locator.is_some()) {
         let main = route.engine_world()? == Some(WorldKind::Main);
+        if let Some(root) = &route.chain.root {
+            args.push(adopt(&mut temp, realm, root, deadline).await?);
+        }
         if utility && main {
+            let offset = args.len();
             args.extend(adopt_matches(page, route, realm, &mut temp, None, deadline).await?);
             expression = expression.replacen(
                 "\n  const matches = all(spec);",
-                "\n  const matches = Array.prototype.slice.call(arguments,1);",
+                &format!("\n  const matches = Array.prototype.slice.call(arguments,{offset});"),
                 1,
             );
         } else if main && aria::has_ref(&route.locator_json) {
@@ -41780,11 +41959,13 @@ async fn evaluate_serialized_expression_before(
     let result = loop {
         let serializer = match world_codec(client, &current, None, None, deadline).await {
             Err(RwError::ExecutionContextDestroyed)
-                if owner.is_none()
+                if !reinstalled
+                    && owner.is_none()
                     && context_id.is_none()
                     && current.state.lock().unwrap().gone =>
             {
                 deadline.remaining()?;
+                reinstalled = true;
                 current = client.root_world(&realm.session_id, None);
                 continue;
             }
@@ -41794,10 +41975,8 @@ async fn evaluate_serialized_expression_before(
             }
             result => result?,
         };
-        if owner.is_some_and(|(page, resolution)| {
-            !locator_resolution_ownership_is_current(page, resolution)
-        }) {
-            return Err(RwError::FrameOwnershipChanged);
+        if let Some((page, resolution)) = owner {
+            resolution.check(page)?;
         }
         if current.state.lock().unwrap().gone {
             return Err(RwError::EvaluationNotDispatched);
@@ -41857,6 +42036,7 @@ fn arguments_with_serializer(arguments: Option<&Value>, serializer_object_id: &s
     Value::Array(arguments)
 }
 
+#[cfg(test)]
 async fn send_serialized_call_function(
     client: &CdpClient,
     session_id: &str,
@@ -41883,6 +42063,7 @@ async fn send_serialized_call_function(
         .await
 }
 
+#[cfg(test)]
 async fn call_function_with_serialized_result_before(
     client: &CdpClient,
     realm: &World,
@@ -41966,46 +42147,31 @@ async fn create_isolated_world_for_frame(
 #[derive(Clone, Debug)]
 struct LocatorSessionResolution {
     session_id: String,
-    // None preserves the current session's main world; Some pins an explicit frame hop.
-    frame_id: Option<String>,
+    frame_id: String,
     locator_json: String,
-    // Projection and missing-frame callbacks need the path before the frame hops.
-    frame_scope: Option<Arc<Value>>,
-    ownership_generation: u64,
+    chain: FrameChain,
+    attachment_generation: Option<u64>,
 }
 
 impl LocatorSessionResolution {
     fn engine_world(&self) -> RwResult<Option<WorldKind>> {
         if !self.locator_json.contains("\"kind\":\"custom\"") {
-            return Ok(None);
+            return Ok(aria::has_ref(&self.locator_json).then_some(WorldKind::Utility));
         }
         let spec = selector::lowered(&self.locator_json)?;
         Ok(selector::engine_world(&spec))
     }
 }
 
-struct FrameOwnerResolution {
-    frame_id: Option<String>,
-    same_origin_accessible: bool,
-}
-
 fn locator_resolution_ownership_is_current(
     page: &PageInner,
     resolution: &LocatorSessionResolution,
 ) -> bool {
-    let state = page.frame_state.lock().unwrap();
-    if state.frame_ownership_generation != resolution.ownership_generation {
+    let mut log = page.browser.client.event_log.lock().unwrap();
+    let Ok(docs) = log.documents.page(&page.session_id) else {
         return false;
-    }
-    resolution.session_id == state.main_session_id
-        || state
-            .page
-            .root(&resolution.session_id)
-            .is_some_and(|frame_id| {
-                state.page.routable(&resolution.session_id)
-                    && !state.frame_session_errors.contains_key(frame_id)
-                    && state.frame_sessions.get(frame_id) == Some(&resolution.session_id)
-            })
+    };
+    resolution.chain.current(docs) && resolution.owns_chain(&page.frame_state.lock().unwrap())
 }
 
 async fn execution_context_for_locator_resolution(
@@ -42023,21 +42189,11 @@ async fn locator_context(
     kind: Option<WorldKind>,
     deadline: OperationDeadline,
 ) -> RwResult<(World, Option<Value>)> {
-    if let Some(error) = page
-        .frame_state
-        .lock()
-        .unwrap()
-        .session_error(&resolution.session_id)
-    {
-        return Err(error);
-    }
-    if !locator_resolution_ownership_is_current(page, resolution) {
-        return Err(RwError::FrameOwnershipChanged);
-    }
+    resolution.check(page)?;
     let result = selector_world(
         page,
         &resolution.session_id,
-        resolution.frame_id.as_deref(),
+        (!resolution.chain.main_world).then_some(resolution.frame_id.as_str()),
         kind,
         deadline,
     )
@@ -42066,7 +42222,7 @@ async fn adopt_matches(
     } else {
         "return matches.length > 1 ? matches : el;"
     };
-    let query = locator_script(&route.locator_json, index.unwrap_or_default(), body);
+    let query = route.node_script(index.unwrap_or_default(), body);
     let group = Some(temp.group());
     let remote = evaluate_handle_locator_resolution(page, route, query, group, deadline).await?;
     adopt_result(temp, target, &remote, deadline).await
@@ -42121,10 +42277,9 @@ async fn evaluate_locator_resolution(
         _ => resolution.engine_world()?,
     };
     let (world, context) = locator_context(page, resolution, engine, setup_deadline).await?;
-    let deadline = if transport_slack.is_zero() {
-        setup_deadline
-    } else {
-        OperationDeadline::new(setup_deadline.remaining()?.saturating_add(transport_slack))
+    let deadline = OperationDeadline {
+        at: setup_deadline.at + transport_slack,
+        ..setup_deadline
     };
     let result = evaluate_serialized_expression_before(
         client,
@@ -42135,15 +42290,16 @@ async fn evaluate_locator_resolution(
         Some((page, resolution)),
     )
     .await;
-    if result
-        .as_ref()
-        .err()
-        .is_some_and(|error| kind.can_retry(error))
+    if (kind == EvaluationKind::EngineRead && result.is_ok()
+        || result
+            .as_ref()
+            .err()
+            .is_some_and(|error| kind.can_retry(error)))
         && !locator_resolution_ownership_is_current(page, resolution)
     {
         return Err(RwError::FrameOwnershipChanged);
     }
-    result
+    result.map_err(|e| normalize_timeout(e, setup_deadline))
 }
 
 async fn evaluate_handle_locator_resolution(
@@ -42158,9 +42314,13 @@ async fn evaluate_handle_locator_resolution(
     let engine = resolution.engine_world()?;
     let (world, context) = locator_context(page, resolution, engine, deadline).await?;
     let mut refs = TemporaryObjects::new(client, session);
-    let (method, mut params) = if aria::has_ref(&resolution.locator_json) {
+    let has_ref = aria::has_ref(&resolution.locator_json);
+    let (method, mut params) = if has_ref || resolution.chain.root.is_some() {
         let mut args = vec![Value::Null];
-        if engine == Some(WorldKind::Main) {
+        if let Some(node) = &resolution.chain.root {
+            args.push(adopt(&mut refs, &world, node, deadline).await?);
+        }
+        if has_ref && engine == Some(WorldKind::Main) {
             aria::bind(
                 &mut refs,
                 &world,
@@ -42171,8 +42331,14 @@ async fn evaluate_handle_locator_resolution(
             )
             .await?;
         }
-        let mut params = aria::call_params(client, &world, expression, deadline).await?;
-        args[0] = params["arguments"][0].take();
+        // A call on a temporary adopted root would release its result with that root.
+        let mut params = if has_ref {
+            aria::call_params(client, &world, expression, deadline).await?
+        } else {
+            let codec = world_codec(client, &world, None, None, deadline).await?;
+            json!({"objectId":codec,"functionDeclaration":format!("function(){{return ({expression})}}")})
+        };
+        args[0] = json!({"objectId":params["objectId"]});
         params["arguments"] = Value::Array(args);
         ("Runtime.callFunctionOn", params)
     } else {
@@ -42185,6 +42351,7 @@ async fn evaluate_handle_locator_resolution(
     if let Some(group) = group {
         params["objectGroup"] = json!(group);
     }
+    resolution.check(page)?;
     let result = world
         .until_retired(client.send(method, params, Some(session), deadline.remaining()?))
         .await;
@@ -42198,44 +42365,57 @@ async fn evaluate_handle_locator_resolution(
     check_evaluation_reply(client, session, &result?, ExceptionStack::Raw).cloned()
 }
 
-async fn evaluate_locator_for_page(
+fn evaluate_locator_for_page(
     kind: EvaluationKind,
     page: Arc<PageInner>,
     locator_json: String,
     index: usize,
     body: String,
     timeout: Duration,
-) -> RwResult<String> {
-    let deadline = OperationDeadline::new(timeout);
-    run_evaluation(&page, kind, deadline, || async {
-        // Snapshots need a frame identity even for the main document.
-        let resolution = if body_uses_aria_snapshot(&body) {
-            resolve_locator_action_session(Arc::clone(&page), &locator_json, deadline).await
-        } else {
-            resolve_locator_session(Arc::clone(&page), &locator_json, deadline).await
-        }
-        .map_err(evaluation_setup_error)?;
-        let expression = cached_locator_script(&resolution.locator_json, index, &body);
-        evaluate_locator_resolution(
-            kind,
-            &page,
-            &resolution,
-            expression,
-            deadline,
-            Duration::ZERO,
-        )
+) -> impl Future<Output = RwResult<String>> {
+    Box::pin(async move {
+        let deadline = OperationDeadline::new(timeout);
+        run_evaluation(&page, kind, deadline, || async {
+            // Snapshots need a frame identity even for the main document.
+            let resolution = if body_uses_aria_snapshot(&body) {
+                resolve_locator_action_session(Arc::clone(&page), &locator_json, deadline).await
+            } else {
+                resolve_selector(
+                    Arc::clone(&page),
+                    &locator_json,
+                    deadline,
+                    body.contains("visible(el)"),
+                )
+                .await
+            }
+            .map_err(evaluation_setup_error)?;
+            let hidden = resolution.chain.framed()
+                && body.contains("visible(el)")
+                && resolution.owners_hidden(&page, deadline).await?;
+            let adjusted;
+            let body = if hidden {
+                adjusted = format!("{{ const visible = () => false;\n{body}\n}}");
+                &adjusted
+            } else {
+                &body
+            };
+            let expression = resolution.script(index, body);
+            evaluate_locator_resolution(
+                kind,
+                &page,
+                &resolution,
+                expression,
+                deadline,
+                Duration::ZERO,
+            )
+            .await
+        })
         .await
     })
-    .await
 }
 
 const ACTION_RESOLUTION_RETRY_LIMIT: usize = 3;
 
-// Actions must execute in the target frame's realm. Keeping a same-origin frame in
-// the locator spec resolves its elements but leaves realm-specific DOM constructors
-// and events bound to the parent document. A navigation can replace that realm
-// between resolution and evaluation, so discard transient resolutions and retry
-// against a refreshed frame tree without extending the original action deadline.
 async fn evaluate_locator_action_with_deadline(
     kind: EvaluationKind,
     page: &Arc<PageInner>,
@@ -42249,7 +42429,7 @@ async fn evaluate_locator_action_with_deadline(
         let evaluation = async {
             let resolution =
                 resolve_locator_action_session(Arc::clone(page), locator_json, deadline).await?;
-            let expression = cached_locator_script(&resolution.locator_json, index, body);
+            let expression = resolution.script(index, body);
             let value = evaluate_locator_resolution(
                 kind,
                 page,
@@ -42265,18 +42445,13 @@ async fn evaluate_locator_action_with_deadline(
         match evaluation {
             Ok(result) => return Ok(result),
             Err(error)
-                if (kind == EvaluationKind::EngineRead && is_transient_probe_error(&error))
-                    || (retries < ACTION_RESOLUTION_RETRY_LIMIT
-                        && is_transient_action_resolution_error(&error)) =>
+                if retries < ACTION_RESOLUTION_RETRY_LIMIT
+                    && ((kind == EvaluationKind::EngineRead
+                        && is_transient_probe_error(&error))
+                        || is_transient_action_resolution_error(&error)) =>
             {
                 retries += 1;
-                verify_locator_wait_target_liveness(page, deadline).await?;
-                let _ = refresh_page_frame_tree(
-                    page,
-                    deadline.remaining_capped(Duration::from_millis(250))?,
-                )
-                .await;
-                wait_before_rearming_locator_wait(page, deadline).await?;
+                rearm_locator_action_resolution(page, deadline).await?;
             }
             Err(error) => return Err(error),
         }
@@ -42316,7 +42491,7 @@ async fn resolve_locator_action_element(
 ) -> RwResult<ResolvedLocatorActionElement> {
     let resolution =
         resolve_locator_action_session(Arc::clone(page), locator_json, deadline).await?;
-    let expression = locator_script(&resolution.locator_json, index, "return el;");
+    let expression = resolution.node_script(index, "return el;");
     let remote =
         evaluate_handle_locator_resolution(page, &resolution, expression, None, deadline).await?;
     let id = remote["objectId"].as_str().ok_or(RwError::LocatorMissing)?;
@@ -42379,6 +42554,7 @@ async fn call_locator_action_element(
     argument: Option<&Value>,
     deadline: OperationDeadline,
 ) -> RwResult<String> {
+    resolved.resolution.check(page)?;
     let result = page
         .browser
         .client
@@ -42389,31 +42565,8 @@ async fn call_locator_action_element(
             deadline.remaining()?,
         )
         .await?;
-    runtime_result_to_json(
-        &page.browser.client,
-        &resolved.resolution.session_id,
-        &result,
-    )
-}
-
-async fn call_locator_action_element_for_dispatch(
-    page: &PageInner,
-    resolved: &ResolvedLocatorActionElement,
-    body: &str,
-    argument: &Value,
-    deadline: OperationDeadline,
-) -> RwResult<String> {
-    let result = page
-        .browser
-        .client
-        .send(
-            "Runtime.callFunctionOn",
-            locator_action_call_params(resolved, body, Some(argument)),
-            Some(&resolved.resolution.session_id),
-            deadline.remaining()?,
-        )
-        .await?;
-    if result.get("exceptionDetails").is_none()
+    if argument.is_some()
+        && result.get("exceptionDetails").is_none()
         && result.pointer("/result/value/optionListChanged") == Some(&Value::Bool(true))
     {
         return Err(RwError::Message(
@@ -42484,6 +42637,9 @@ enum ActionDispatchReplyDisposition {
 
 fn action_dispatch_reply_disposition(error: &RwError) -> ActionDispatchReplyDisposition {
     let message = match error {
+        RwError::FrameOwnershipChanged | RwError::EvaluationNotDispatched => {
+            return ActionDispatchReplyDisposition::SafeRetry
+        }
         RwError::ExecutionContextDestroyed => {
             return ActionDispatchReplyDisposition::AmbiguousContextLoss;
         }
@@ -42548,19 +42704,19 @@ async fn evaluate_locator_dispatch_with_deadline(
 ) -> RwResult<String> {
     let mut retries = 0;
     loop {
-        let resolved =
-            match resolve_locator_action_element(page, locator_json, index, deadline).await {
-                Ok(resolved) => resolved,
-                Err(error)
-                    if retries < ACTION_RESOLUTION_RETRY_LIMIT
-                        && is_transient_action_resolution_error(&error) =>
-                {
-                    retries += 1;
-                    rearm_locator_action_resolution(page, deadline).await?;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+        let resolved = match resolve_locator_action_element(page, locator_json, index, deadline)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(error)
+                if retries < ACTION_RESOLUTION_RETRY_LIMIT && is_transient_probe_error(&error) =>
+            {
+                retries += 1;
+                rearm_locator_action_resolution(page, deadline).await?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if let Err(error) = enable_action_dispatch_binding_for_session(
             &page.browser.client,
             &resolved.resolution.session_id,
@@ -42582,8 +42738,7 @@ async fn evaluate_locator_dispatch_with_deadline(
         {
             Ok(prepared) => prepared,
             Err(error)
-                if retries < ACTION_RESOLUTION_RETRY_LIMIT
-                    && is_transient_action_resolution_error(&error) =>
+                if retries < ACTION_RESOLUTION_RETRY_LIMIT && is_transient_probe_error(&error) =>
             {
                 release_locator_action_element(page, &resolved, deadline).await;
                 retries += 1;
@@ -42655,14 +42810,9 @@ async fn evaluate_locator_dispatch_with_deadline(
                 return Err(error);
             }
         };
-        let dispatched = call_locator_action_element_for_dispatch(
-            page,
-            &resolved,
-            dispatch_body,
-            &payload,
-            deadline,
-        )
-        .await;
+        let dispatched =
+            call_locator_action_element(page, &resolved, dispatch_body, Some(&payload), deadline)
+                .await;
         let receipt = dispatch_guard.single_evaluation_receipt();
         match dispatched {
             Ok(value) => {
@@ -42680,6 +42830,7 @@ async fn evaluate_locator_dispatch_with_deadline(
                 }
                 match disposition {
                     ActionDispatchReplyDisposition::SafeRetry
+                    | ActionDispatchReplyDisposition::AmbiguousContextLoss
                         if retries < ACTION_RESOLUTION_RETRY_LIMIT =>
                     {
                         retries += 1;
@@ -42689,12 +42840,6 @@ async fn evaluate_locator_dispatch_with_deadline(
                         if action_dispatch_option_list_changed(&error) =>
                     {
                         return Ok(json!({ "ok": false, "missing": [] }).to_string());
-                    }
-                    ActionDispatchReplyDisposition::AmbiguousContextLoss
-                        if retries < ACTION_RESOLUTION_RETRY_LIMIT =>
-                    {
-                        retries += 1;
-                        rearm_locator_action_resolution(page, deadline).await?;
                     }
                     _ => return Err(error),
                 }
@@ -42720,171 +42865,6 @@ async fn evaluate_locator_dispatch_for_page(
         OperationDeadline::new(timeout),
     )
     .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn evaluate_locator_for_element_handle(
-    page: Arc<PageInner>,
-    object_id: String,
-    session_id: Option<String>,
-    locator_json: String,
-    main_world: bool,
-    index: usize,
-    body: String,
-    timeout: Duration,
-    return_by_value: bool,
-    require_attached: bool,
-    transport_slack: Duration,
-) -> RwResult<String> {
-    let deadline = OperationDeadline::new(timeout);
-    let session_id = session_id.unwrap_or_else(|| page.session_id.clone());
-    let client = &page.browser.client;
-    let session = &session_id;
-    let mut temp = TemporaryObjects::new(client, session);
-    let isolated = !main_world
-        && if locator_json.contains("\"kind\":\"custom\"") {
-            selector::engine_world(selector::lowered(&locator_json)?.as_ref())
-                == Some(WorldKind::Utility)
-        } else {
-            // Only the selector wait can install a long-lived observer.
-            require_attached
-        };
-    let original = object_id;
-    let object_id = if isolated {
-        let owner = client.handle_world(&session_id, &original);
-        let frame = client
-            .worlds()
-            .lock()
-            .unwrap()
-            .by_frame
-            .iter()
-            .find(|(_, world)| Arc::ptr_eq(world, &owner))
-            .map(|((_, id, _), _)| id.clone())
-            .filter(|id| !id.is_empty());
-        let kind = Some(WorldKind::Utility);
-        let (_, context) = selector_world(&page, session, frame.as_deref(), kind, deadline).await?;
-        let group = Some(temp.group());
-        resolve_node(client, session, &original, context, deadline, group).await?
-    } else {
-        original.clone()
-    };
-    let expression = locator_script_for_root(&locator_json, index, &body, "this");
-    let expression = expression.trim();
-    let attached_guard = if require_attached {
-        "if (!this.isConnected) throw new Error('Element is not attached to the DOM');"
-    } else {
-        ""
-    };
-    let function_declaration = format!(
-        r#"function() {{
-  if (!this || this.nodeType !== 1 || typeof this.tagName !== 'string') {{
-    throw new Error('JSHandle is not an Element');
-  }}
-  {attached_guard}
-  return ({expression});
-}}"#
-    );
-    let transport_timeout = deadline.remaining()?.saturating_add(transport_slack);
-    let result = if return_by_value {
-        let realm = page.browser.client.handle_world(&session_id, &object_id);
-        call_function_with_serialized_result_before(
-            &page.browser.client,
-            &realm,
-            &object_id,
-            &function_declaration,
-            None,
-            OperationDeadline::new(transport_timeout),
-        )
-        .await?
-    } else {
-        page.browser
-            .client
-            .send(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object_id,
-                    "functionDeclaration": function_declaration,
-                    "awaitPromise": !require_attached,
-                    "returnByValue": false,
-                    "userGesture": true,
-                }),
-                Some(&session_id),
-                transport_timeout,
-            )
-            .await?
-    };
-    let remote = check_evaluation_reply(client, session, &result, ExceptionStack::Raw)?;
-    if return_by_value {
-        return Ok(runtime_serialized_value_to_json(remote));
-    }
-    let mut remote = remote.clone();
-    if isolated && remote["objectId"].is_string() {
-        let owner = client.handle_world(&session_id, &original);
-        let args = adopt_result(&mut temp, &owner, &remote, deadline).await?;
-        let function = if remote["subtype"] == "array" {
-            "function(...nodes){return nodes}"
-        } else {
-            "function(node){return node}"
-        };
-        let result = client
-            .send(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId":original, "functionDeclaration":function, "arguments":args
-                }),
-                Some(&session_id),
-                deadline.remaining()?,
-            )
-            .await?;
-        remote = check_evaluation_reply(client, &session_id, &result, ExceptionStack::Raw)?.clone();
-    }
-    if let Some(object) = remote.as_object_mut() {
-        object.insert("__rustwright_session_id".into(), json!(session_id));
-    }
-    Ok(remote.to_string())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn query_selector_for_element_handle(
-    page: Arc<PageInner>,
-    object_id: String,
-    session_id: Option<String>,
-    locator_json: String,
-    all_matches: bool,
-    main_world: bool,
-    strict: bool,
-    timeout: Duration,
-) -> RwResult<String> {
-    let body = if all_matches {
-        "return matches;"
-    } else if strict {
-        "return matches.length > 1 ? matches.length : el;"
-    } else {
-        "return el;"
-    };
-    let remote = evaluate_locator_for_element_handle(
-        page,
-        object_id,
-        session_id,
-        locator_json,
-        main_world,
-        0,
-        body.to_string(),
-        timeout,
-        false,
-        false,
-        Duration::ZERO,
-    )
-    .await?;
-    if strict && !all_matches {
-        if let Some(count) = serde_json::from_str::<Value>(&remote)?["value"].as_u64() {
-            return Err(RwError::AmbiguousLocator {
-                count,
-                action: "query_selector".into(),
-            });
-        }
-    }
-    Ok(remote)
 }
 
 fn fill_guard_cleanup_expression(own_key: &str) -> RwResult<String> {
@@ -43228,9 +43208,7 @@ async fn evaluate_locator_fill_for_page(
                 // The registration below reaches the worlds that exist when the browser runs
                 // it. So the world of the frame must exist first. A world that this page
                 // already knows costs no command here.
-                if resolution.frame_id.is_some() {
-                    execution_context_for_locator_resolution(&page, &resolution, deadline).await?;
-                }
+                execution_context_for_locator_resolution(&page, &resolution, deadline).await?;
                 let dispatch_id = NEXT_ACTION_DISPATCH_ID
                     .fetch_add(1, Ordering::Relaxed)
                     .to_string();
@@ -43250,8 +43228,12 @@ async fn evaluate_locator_fill_for_page(
                         &serde_json::to_string(dispatch_guard.token())?,
                     );
                 action_dispatch_guard = Some(dispatch_guard);
-                let expression =
-                    utility_locator_script(&resolution.locator_json, index, &dispatch_body);
+                let dispatch_body = if resolution.owners_hidden(&page, deadline).await? {
+                    format!("{{ const visible = () => false;\n{dispatch_body}\n}}")
+                } else {
+                    dispatch_body
+                };
+                let expression = resolution.utility_script(index, &dispatch_body);
                 // The registration goes out first, and the evaluation starts without a wait
                 // for its answer. The browser runs the commands of one session in order. So the
                 // script finds the binding, and the registration adds no round trip.
@@ -43406,6 +43388,7 @@ return null;
                     "native fill commencing receipt was not received".to_string(),
                 ));
             }
+            resolution.check(&page)?;
             let insert_text_dispatch = !committed_value.is_empty();
             if insert_text_dispatch {
                 *current_attempt_evidence = FillAttemptEvidence::DispatchUntracked;
@@ -43659,446 +43642,11 @@ return {{ actual, dispatch, info }};
 
 const LOCATOR_RESOLUTION_RERESOLVE_LIMIT: usize = 2;
 
-async fn resolve_locator_session(
-    page: Arc<PageInner>,
-    locator_json: &str,
-    deadline: OperationDeadline,
-) -> RwResult<LocatorSessionResolution> {
-    resolve_locator_session_with_frame_mode(page, locator_json, deadline, false).await
-}
-
-// Ordinary reads may keep same-origin paths intact. Actions and registered
-// engines enter each document so that the query sees the right global.
-async fn resolve_locator_action_session(
-    page: Arc<PageInner>,
-    locator_json: &str,
-    deadline: OperationDeadline,
-) -> RwResult<LocatorSessionResolution> {
-    let mut resolution =
-        resolve_locator_session_with_frame_mode(Arc::clone(&page), locator_json, deadline, true)
-            .await?;
-    if resolution.frame_id.is_none() {
-        resolution.frame_id = Some(
-            page.main_frame_id(
-                &page.browser.client,
-                &resolution.session_id,
-                deadline.remaining()?,
-            )
-            .await?,
-        );
-    }
-    Ok(resolution)
-}
-
-async fn resolve_locator_session_with_frame_mode(
-    page: Arc<PageInner>,
-    locator_json: &str,
-    deadline: OperationDeadline,
-    include_same_origin_frames: bool,
-) -> RwResult<LocatorSessionResolution> {
-    let original_spec = selector::lowered(locator_json)?;
-    if aria::has_ref(locator_json) {
-        return aria::resolve_from(&page, original_spec, None, deadline, None).await;
-    }
-    let framed = original_spec["kind"] == "frame";
-    let registered = framed && selector::engine_world(&original_spec).is_some();
-    let include_same_origin_frames = include_same_origin_frames || registered;
-    for attempt in 0..=LOCATOR_RESOLUTION_RERESOLVE_LIMIT {
-        reconcile_frame_cache_invalidations(&page);
-        let mut session_id = page.session_id.clone();
-        let mut frame_id = None;
-        let mut execution_frame_id = None;
-        let mut spec = Arc::clone(&original_spec);
-        let mut consumed_any_oopif = false;
-        let mut stale_session = None;
-
-        loop {
-            let session_ready_for_refresh = {
-                let state = page.frame_state.lock().unwrap();
-                session_id == state.main_session_id || state.page.ready(&session_id)
-            };
-            if session_ready_for_refresh {
-                if let Err(error) = ensure_frame_tree_session_after_reconcile(
-                    &page,
-                    &session_id,
-                    deadline,
-                    Duration::from_millis(250),
-                )
-                .await
-                {
-                    if !leading_frame_chain(&spec).is_empty() {
-                        if attempt < LOCATOR_RESOLUTION_RERESOLVE_LIMIT
-                            && EvaluationKind::EngineRead.can_retry(&error)
-                        {
-                            stale_session = Some((session_id.clone(), is_cdp_session_loss(&error)));
-                            break;
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            if registered && frame_id.is_none() {
-                frame_id = Some(
-                    page.main_frame_id(&page.browser.client, &session_id, deadline.remaining()?)
-                        .await?,
-                );
-            }
-            let next_frame = resolve_next_oopif_frame(
-                Arc::clone(&page),
-                &session_id,
-                frame_id.as_deref(),
-                &spec,
-                deadline,
-                include_same_origin_frames,
-                None,
-            )
-            .await;
-            let next_frame = match next_frame {
-                Ok(next_frame) => next_frame,
-                Err(error)
-                    if attempt < LOCATOR_RESOLUTION_RERESOLVE_LIMIT
-                        && EvaluationKind::EngineRead.can_retry(&error) =>
-                {
-                    stale_session = Some((session_id.clone(), is_cdp_session_loss(&error)));
-                    break;
-                }
-                Err(error) => return Err(error),
-            };
-            let Some((next_session_id, (next_frame_id, remaining_spec))) = next_frame else {
-                break;
-            };
-            let switched_sessions = next_session_id != session_id;
-            execution_frame_id = next_frame_id.clone();
-            session_id = next_session_id;
-            frame_id = if switched_sessions {
-                None
-            } else {
-                next_frame_id
-            };
-            spec = Arc::new(remaining_spec);
-            consumed_any_oopif = true;
-        }
-
-        if let Some((stale_session_id, session_was_lost)) = stale_session {
-            // Resolution only reads frame-owner identity and origin access. It
-            // never dispatches the caller's locator body, so a structural
-            // context rejection cannot have executed user code. Re-resolving
-            // under the same operation deadline is therefore safe and bounded.
-            #[cfg(test)]
-            page.frame_state
-                .lock()
-                .unwrap()
-                .record_locator_resolution_reresolve();
-            if session_was_lost {
-                page.frame_state
-                    .lock()
-                    .unwrap()
-                    .detach_session(&stale_session_id);
-            } else {
-                page.frame_state
-                    .lock()
-                    .unwrap()
-                    .mark_frame_cache_dirty(&stale_session_id);
-                ensure_frame_tree_session_after_reconcile(
-                    &page,
-                    &stale_session_id,
-                    deadline,
-                    Duration::from_millis(250),
-                )
-                .await?;
-            }
-            continue;
-        }
-
-        let main_frame_id = consumed_any_oopif
-            .then(|| page.main_frame_id.lock().unwrap().clone())
-            .flatten();
-        let (frame_id, ownership_generation) = {
-            let state = page.frame_state.lock().unwrap();
-            if let Some(error) = state.session_error(&session_id) {
-                return Err(error);
-            }
-            let frame_id = if consumed_any_oopif {
-                execution_frame_id.or(frame_id).or_else(|| {
-                    if session_id == state.main_session_id {
-                        main_frame_id
-                    } else {
-                        state.page.root(&session_id).cloned()
-                    }
-                })
-            } else {
-                None
-            };
-            (frame_id, state.frame_ownership_generation)
-        };
-        if consumed_any_oopif && frame_id.is_none() {
-            return Err(RwError::Message(
-                "locator frame execution context is unavailable".to_string(),
-            ));
-        }
-        return Ok(LocatorSessionResolution {
-            session_id,
-            frame_id,
-            locator_json: if registered && spec["kind"] == "frame" {
-                json!({"kind":"return-empty"}).to_string()
-            } else if framed {
-                spec.to_string()
-            } else {
-                locator_json.to_string()
-            },
-            frame_scope: framed.then_some(original_spec),
-            ownership_generation,
-        });
-    }
-    unreachable!("locator resolution exhausts its bounded stale-context re-resolve budget")
-}
-
-async fn resolve_next_oopif_frame(
-    page: Arc<PageInner>,
-    current_session_id: &str,
-    current_frame_id: Option<&str>,
-    spec: &Value,
-    deadline: OperationDeadline,
-    include_same_origin_frames: bool,
-    mut visibility: Option<&mut bool>,
-) -> RwResult<Option<(String, (Option<String>, Value))>> {
-    let frame_chain = leading_frame_chain(spec);
-    if frame_chain.is_empty() {
-        return Ok(None);
-    }
-
-    for index in 0..frame_chain.len() {
-        let owner_spec = frame_owner_spec_for_chain(&frame_chain[..=index]);
-        let frame_strict = frame_chain[index]
-            .get("frame_strict")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let selector_label = frame_chain[index]
-            .get("frame_selector")
-            .and_then(Value::as_str)
-            .unwrap_or("iframe,frame");
-        let Some(owner) = describe_frame_owner(
-            &page,
-            current_session_id,
-            current_frame_id,
-            &owner_spec,
-            frame_strict,
-            selector_label,
-            deadline,
-            visibility.as_deref_mut(),
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        // Cached ownership is only a routing hint. The final locator action is
-        // bound to the cached frame/session execution context, whose destruction
-        // provides the same structural stale-owner failure used by Playwright.
-        reconcile_frame_cache_invalidations(&page);
-        let Some(frame_id) = owner.frame_id else {
-            if owner.same_origin_accessible {
-                continue;
-            }
-            return Err(RwError::FrameNotReady(
-                "cross-origin iframe did not expose a CDP frame id".to_string(),
-            ));
-        };
-        let remaining = frame_chain[index]
-            .get("inner")
-            .cloned()
-            .unwrap_or_else(|| json!({ "kind": "css", "selector": "*" }));
-        if let Some(session) = frame_session_for_frame(&page, &frame_id, Some(current_session_id))?
-        {
-            return Ok(Some((session, (Some(frame_id), remaining))));
-        }
-        if owner.same_origin_accessible {
-            if include_same_origin_frames {
-                return Ok(Some((
-                    current_session_id.to_string(),
-                    (Some(frame_id), remaining),
-                )));
-            }
-            continue;
-        }
-
-        if let Some(session) =
-            wait_for_frame_session(&page, &frame_id, Some(current_session_id), None, deadline)
-                .await?
-        {
-            return Ok(Some((session, (Some(frame_id), remaining))));
-        }
-        return Err(RwError::FrameNotReady(
-            "cross-origin iframe did not acquire an execution session".to_string(),
-        ));
-    }
-
-    Ok(None)
-}
-
-fn leading_frame_chain(spec: &Value) -> Vec<Value> {
-    let mut chain = Vec::new();
-    let mut current = spec;
-    loop {
-        if current.get("kind").and_then(Value::as_str) != Some("frame") {
-            break;
-        }
-        chain.push(current.clone());
-        let Some(inner) = current.get("inner") else {
-            break;
-        };
-        current = inner;
-    }
-    chain
-}
-
-fn frame_owner_spec_for_chain(chain: &[Value]) -> Value {
-    if chain.is_empty() {
-        return json!({ "kind": "css", "selector": "iframe,frame" });
-    }
-    if chain.len() == 1 {
-        return frame_owner_selector_spec(&chain[0]);
-    }
-    let mut outer = chain[0].clone();
-    if let Some(object) = outer.as_object_mut() {
-        object.insert("inner".to_string(), frame_owner_spec_for_chain(&chain[1..]));
-    }
-    outer
-}
-
-fn frame_owner_selector_spec(frame_spec: &Value) -> Value {
-    if let Some(selector_spec) = frame_spec.get("frame_selector_spec") {
-        // Frame owners use an unchecked query, even when resolved in a separate context.
-        if selector_spec.get("light").is_some() || selector_spec.get("steps").is_some() {
-            return json!({"kind":"scoped","inner":selector_spec});
-        }
-        return selector_spec.clone();
-    }
-    let selector = frame_spec
-        .get("frame_selector")
-        .and_then(Value::as_str)
-        .unwrap_or("iframe,frame");
-    json!({ "kind": "css", "selector": selector })
-}
-
-fn frame_owner_resolution_body(frame_strict: bool) -> String {
-    format!(
-        r#"
-const isFrameElement = el => el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME');
-const candidates = matches;
-if ({frame_strict} && candidates.length > 1) return candidates.length;
-const invalid = candidates.find(el => !isFrameElement(el));
-if (invalid) throw new Error(`Selector "${{spec.selector || 'frame'}}" resolved to ${{String(invalid.outerHTML).slice(0, 160)}}, <iframe> was expected`);
-return candidates.find(frame => frame.isConnected && frame.contentWindow) || null;
-"#,
-    )
-}
-
-async fn describe_frame_owner(
-    page: &Arc<PageInner>,
-    session_id: &str,
-    current_frame_id: Option<&str>,
-    owner_spec: &Value,
-    frame_strict: bool,
-    selector_label: &str,
-    deadline: OperationDeadline,
-    visibility: Option<&mut bool>,
-) -> RwResult<Option<FrameOwnerResolution>> {
-    let client = &page.browser.client;
-    let body = frame_owner_resolution_body(frame_strict);
-    let owner_json = owner_spec.to_string();
-    let expression = locator_script(&owner_json, 0, &body);
-    let mut temp = TemporaryObjects::new(client, session_id);
-    let route = LocatorSessionResolution {
-        session_id: session_id.into(),
-        frame_id: current_frame_id.map(str::to_owned),
-        locator_json: owner_json,
-        frame_scope: None,
-        ownership_generation: page.frame_state.lock().unwrap().frame_ownership_generation,
-    };
-    let group = Some(temp.group());
-    let reply = evaluate_handle_locator_resolution(page, &route, expression, group, deadline).await;
-    if matches!(&reply, Err(RwError::Cdp { .. }))
-        || reply.as_ref().is_ok_and(|r| r.get("objectId").is_none())
-    {
-        temp.group = None;
-    }
-    let remote = reply?;
-    if frame_strict {
-        if let Some(count) = remote.get("value").and_then(Value::as_u64) {
-            if count > 1 {
-                return Err(frame_strict_violation_error(selector_label, count));
-            }
-        }
-    }
-    let Some(object_id) = remote.get("objectId").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    let (described, accessible) = tokio::join!(
-        biased;
-        client.send(
-            "DOM.describeNode",
-            json!({ "objectId": object_id, "depth": 0 }),
-            Some(session_id),
-            deadline.remaining()?,
-        ),
-        frame_owner_same_origin(client, session_id, object_id, deadline, visibility)
-    );
-    let frame_id = described?
-        .pointer("/node/frameId")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let same_origin_accessible = accessible?;
-    Ok(Some(FrameOwnerResolution {
-        frame_id,
-        same_origin_accessible,
-    }))
-}
-
-async fn frame_owner_same_origin(
-    client: &CdpClient,
-    session_id: &str,
-    object_id: &str,
-    deadline: OperationDeadline,
-    visibility: Option<&mut bool>,
-) -> RwResult<bool> {
-    let origin = "function() { try { return !!(this.contentDocument || (this.contentWindow && this.contentWindow.document)); } catch (_) { return false; } }";
-    let combined;
-    let function = if visibility.is_some() {
-        combined = format!("function(){{{LOCATOR_ANCESTORS}{LOCATOR_NODE_ACCESS}{LOCATOR_CACHE}{CSS_VISIBLE}return [({origin}).call(this),visible(this)]}}");
-        &combined
-    } else {
-        origin
-    };
-    let result = client
-        .send(
-            "Runtime.callFunctionOn",
-            json!({
-                "objectId": object_id,
-                "functionDeclaration": function,
-                "awaitPromise": true,
-                "returnByValue": true,
-                "userGesture": true,
-            }),
-            Some(session_id),
-            deadline.remaining()?,
-        )
-        .await?;
-    // The result inherits the frame owner's temporary object group.
-    if let Some(error) = result.get("exceptionDetails") {
-        return Err(javascript_exception(error, ExceptionStack::Raw));
-    }
-    let value = &result["result"]["value"];
-    if let Some(visible) = visibility {
-        *visible &= value[1] == true;
-        return Ok(value[0] == true);
-    }
-    Ok(value == true)
-}
-
 async fn session_owns_frame(
     page: &PageInner,
     session_id: &str,
     frame_id: &str,
+    revision: u64,
     deadline: OperationDeadline,
 ) -> RwResult<bool> {
     let reply = page
@@ -44119,8 +43667,7 @@ async fn session_owns_frame(
             return Ok(log
                 .documents
                 .page(&page.session_id)?
-                .local_frame_revision(frame_id, session_id)
-                .is_some());
+                .confirm_local(frame_id, session_id, revision));
         }
         if let Some(children) = node["childFrames"].as_array() {
             pending.extend(children);
@@ -44224,15 +43771,14 @@ async fn wait_for_frame_session_update(
             }
             let parent = match parent_session_id {
                 Some(parent) => expected_session.is_none().then_some(parent),
-                None if state.frame_swaps.contains_key(frame_id) => state
-                    .frames
-                    .get(frame_id)
-                    .and_then(|f| f.parent_id.as_ref())
-                    .and_then(|id| state.frame_sessions.get(id))
-                    .or(Some(&page.session_id))
-                    .map(String::as_str),
+                None if state.frame_swaps.contains_key(frame_id) => {
+                    docs.parent(frame_id).and_then(|id| docs.session(id))
+                }
                 None => None,
             };
+            if let Some(session) = parent.filter(|s| docs.confirmed_local(frame_id, s)) {
+                return Ok(Some(session.to_owned()));
+            }
             let local = parent.and_then(|parent| {
                 docs.local_frame_revision(frame_id, parent)
                     .map(|revision| (parent.to_owned(), revision))
@@ -44242,9 +43788,10 @@ async fn wait_for_frame_session_update(
         // Keep the same probe across sibling updates, including a negative reply.
         if local != checked_local {
             checked_local = local.clone();
-            probe = local.map(|(parent, _)| {
+            probe = local.map(|(parent, revision)| {
                 Box::pin(async move {
-                    let owns = session_owns_frame(page, &parent, frame_id, deadline).await?;
+                    let owns =
+                        session_owns_frame(page, &parent, frame_id, revision, deadline).await?;
                     Ok::<_, RwError>(owns.then_some(parent))
                 })
             });
@@ -45430,21 +44977,47 @@ fn single_selector_probe(wire: &str, checkpoint: bool) -> bool {
 async fn evaluate_wait_for_selector_attempt(
     page: &Arc<PageInner>,
     locator_json: &str,
-    index: usize,
     state: &str,
     strict: bool,
     deadline: OperationDeadline,
     poll_once: bool,
+    observation: Option<checkpoint::Observation>,
 ) -> RwResult<bool> {
-    let resolution = resolve_locator_session(Arc::clone(page), locator_json, deadline).await?;
-    let once = single_selector_probe(locator_json, poll_once || resolution.frame_scope.is_some());
-    let body = wait_for_selector_body(state, strict, deadline.remaining()?, false, once);
-    let expression = utility_locator_script(&resolution.locator_json, index, &body);
+    if let Some(observation) = observation {
+        if strict && observation.count > 1 {
+            return Err(RwError::AmbiguousLocator {
+                count: observation.count as u64,
+                action: "wait_for_selector".into(),
+            });
+        }
+        let attached = observation.count > 0;
+        let matched = match state {
+            "attached" => attached,
+            "detached" => !attached,
+            "hidden" => !observation.visible,
+            _ => observation.visible,
+        };
+        return matched.then_some(attached).ok_or(RwError::LocatorMissing);
+    }
+    let measure = matches!(state, "visible" | "hidden");
+    let route = resolve_selector(page.clone(), locator_json, deadline, measure).await?;
+    if route.chain.missing {
+        return if matches!(state, "hidden" | "detached") {
+            Ok(false)
+        } else {
+            Err(RwError::LocatorMissing)
+        };
+    }
+    let once = single_selector_probe(&route.locator_json, poll_once || route.chain.framed());
+    let mut body = wait_for_selector_body(state, strict, deadline.remaining()?, false, once);
+    if measure && route.owners_hidden(page, deadline).await? {
+        body = body.replace("visible(current)", "false");
+    }
     let json = evaluate_locator_resolution(
         EvaluationKind::EngineRead,
         page,
-        &resolution,
-        expression,
+        &route,
+        route.utility_script(0, &body),
         deadline,
         Duration::ZERO,
     )
@@ -45503,6 +45076,7 @@ where
     Attempt: FnMut(OperationDeadline) -> AttemptFuture,
     AttemptFuture: Future<Output = RwResult<T>>,
 {
+    let mut losses = 0;
     let mut delay = Duration::ZERO;
     loop {
         if let Some(error) = locator_wait_terminal_error(&page) {
@@ -45519,17 +45093,19 @@ where
             deadline.remaining()?;
             attempt(deadline).await
         };
-        tokio::pin!(attempt);
-        let result = loop {
-            tokio::select! {
-                result = &mut attempt => break result,
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                    if let Some(error) = locator_wait_terminal_error(&page) {
-                        return Err(error);
-                    }
+        let result = page.until_closed(attempt).await;
+        match &result {
+            Err(e)
+                if EvaluationKind::EngineRead.can_retry(e)
+                    || matches!(e, RwError::AttachmentLost { .. }) =>
+            {
+                losses += 1;
+                if losses > ACTION_RESOLUTION_RETRY_LIMIT {
+                    return result;
                 }
             }
-        };
+            _ => losses = 0,
+        }
         if let Some(wait) = result.as_ref().err().and_then(&mut retry) {
             delay = wait;
             continue;
@@ -45563,37 +45139,17 @@ async fn page_wait_for_selector_async(
         &selector,
         &state,
         timeout,
-        Some(&locator_json),
+        frame_id.is_none().then_some(locator_json.as_str()),
         |deadline, once, observation| {
-            let state = state.as_str();
-            let read = evaluate_wait_for_selector_attempt(
+            Box::pin(evaluate_wait_for_selector_attempt(
                 &page,
                 &locator_json,
-                0,
-                state,
+                &state,
                 strict,
                 deadline,
                 once,
-            );
-            async move {
-                if let Some(observation) = observation {
-                    if strict && observation.count > 1 {
-                        return Err(RwError::AmbiguousLocator {
-                            count: observation.count as u64,
-                            action: "wait_for_selector".into(),
-                        });
-                    }
-                    let attached = observation.count > 0;
-                    let matched = match state {
-                        "attached" => attached,
-                        "detached" => !attached,
-                        "hidden" => !observation.visible,
-                        _ => observation.visible,
-                    };
-                    return matched.then_some(attached).ok_or(RwError::LocatorMissing);
-                }
-                read.await
-            }
+                observation,
+            ))
         },
     )
     .await
@@ -45603,12 +45159,16 @@ async fn page_wait_for_selector_async(
 async fn wait_for_selector_handle(
     page: &Arc<PageInner>,
     selector: &str,
-    scope: &[String],
-    frame_id: Option<&str>,
+    scope: Option<&FrameScope>,
     state: &str,
     strict: bool,
     timeout: Duration,
 ) -> RwResult<String> {
+    let frame_id = scope.map(|(id, _)| id.as_str());
+    let root = scope
+        .and_then(|(_, root)| root.as_deref())
+        .map(serde_json::from_str::<Value>)
+        .transpose()?;
     checkpoint::wait(
         page,
         frame_id,
@@ -45620,14 +45180,15 @@ async fn wait_for_selector_handle(
             let request = EvaluationRequest {
                 kind: EvaluationKind::EngineRead,
                 locator: Some(selector.to_owned()),
-                scope: scope.to_vec(),
+                frame: frame_id.map(str::to_owned),
+                root: root.clone(),
                 wait_for_handle: Some(state.to_owned()),
                 report_miss: true,
                 handle: true,
                 strict,
                 ..Default::default()
             };
-            evaluate_request(
+            Box::pin(evaluate_request(
                 &page.browser.client,
                 Some(page),
                 &page.session_id,
@@ -45635,7 +45196,7 @@ async fn wait_for_selector_handle(
                 "null",
                 request,
                 deadline,
-            )
+            ))
         },
     )
     .await
@@ -45665,65 +45226,6 @@ fn wait_for_selector_result(json: &str, timeout: Duration) -> RwResult<bool> {
         });
     }
     Ok(value.as_bool().unwrap_or(false))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn element_handle_wait_for_selector_async(
-    page: Arc<PageInner>,
-    selector: String,
-    object_id: String,
-    session_id: Option<String>,
-    locator_json: String,
-    index: usize,
-    state: String,
-    timeout: Duration,
-    strict: bool,
-) -> RwResult<Option<String>> {
-    checkpoint::wait(
-        &page,
-        None,
-        &selector,
-        &state,
-        timeout,
-        None,
-        |deadline, once, _| {
-            let page = page.clone();
-            let object_id = object_id.clone();
-            let session_id = session_id.clone();
-            let locator_json = locator_json.clone();
-            let state = &state;
-            async move {
-                let remaining = deadline.remaining()?;
-                let handle = matches!(state.as_str(), "visible" | "attached");
-                let once = single_selector_probe(&locator_json, once);
-                let body = wait_for_selector_body(state, strict, remaining, handle, once);
-                let json = evaluate_locator_for_element_handle(
-                    page,
-                    object_id,
-                    session_id,
-                    locator_json,
-                    false,
-                    index,
-                    body,
-                    remaining,
-                    !handle,
-                    true,
-                    Duration::ZERO,
-                )
-                .await?;
-                if handle {
-                    let remote: Value = serde_json::from_str(&json)?;
-                    if remote["subtype"] == "node" {
-                        return Ok(Some(json));
-                    }
-                    wait_for_selector_result(&remote["value"].to_string(), timeout)?;
-                    return Err(RwError::LocatorMissing);
-                }
-                wait_for_selector_result(&json, timeout).map(|_| None)
-            }
-        },
-    )
-    .await
 }
 
 fn native_fill_body(value: &str, strict: bool, forced: bool) -> RwResult<LocatorFillScript> {
@@ -45869,13 +45371,6 @@ fn strict_violation_error(info: &Value, strict: bool, action: &str) -> Option<Rw
     })
 }
 
-fn frame_owner_specs_for_point_translation(spec: &Value) -> Vec<Value> {
-    let chain = leading_frame_chain(spec);
-    (1..=chain.len())
-        .map(|end| frame_owner_spec_for_chain(&chain[..end]))
-        .collect()
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum FillAttempt {
     Success,
@@ -45933,7 +45428,7 @@ async fn page_fill_actionable_async(
     action: String,
 ) -> RwResult<()> {
     let fill_script = native_fill_body(&value, strict, forced)?;
-    page_fill_actionable_with_script_async(
+    Box::pin(page_fill_actionable_with_script_async(
         page,
         locator_json,
         index,
@@ -45943,7 +45438,7 @@ async fn page_fill_actionable_async(
         action,
         fill_script,
         forced,
-    )
+    ))
     .await
 }
 
@@ -46495,7 +45990,7 @@ impl PyPage {
         strict: bool,
         method: &str,
         options: &str,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
         handle: Option<&str>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<bool> {
@@ -46516,7 +46011,7 @@ impl PyPage {
         strict: bool,
         method: &str,
         options: &str,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
         handle: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
         let plan = actions::ActionPlan::python(selector, strict, method, options, frame, handle)
@@ -46543,7 +46038,7 @@ impl PyPage {
         value: &str,
         timeout_ms: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
-        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
+        let compiled = compile_selector(selector, None).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let runtime = page.browser.runtime.handle().clone();
@@ -46580,7 +46075,7 @@ impl PyPage {
         strict: bool,
         timeout_ms: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
-        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
+        let compiled = compile_selector(selector, None).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let runtime = page.browser.runtime.handle().clone();
@@ -46597,15 +46092,15 @@ impl PyPage {
                     page.clone(),
                     Some(deadline),
                     |d| {
-                        evaluate_wait_for_selector_attempt(
+                        Box::pin(evaluate_wait_for_selector_attempt(
                             &page,
                             &locator_json,
-                            0,
                             "attached",
                             strict,
                             d,
                             false,
-                        )
+                            None,
+                        ))
                     },
                     |err| {
                         matches!(err, RwError::LocatorMissing).then_some(Duration::from_millis(20))
@@ -46647,7 +46142,7 @@ impl PyPage {
             let selector = selector.to_owned();
             let task = async move {
                 let value =
-                    wait_for_selector_handle(&page, &selector, &[], None, &state, strict, timeout)
+                    wait_for_selector_handle(&page, &selector, None, &state, strict, timeout)
                         .await?;
                 let pending = PendingWaitHandle {
                     client: Arc::clone(&page.browser.client),
@@ -46670,7 +46165,7 @@ impl PyPage {
             )?;
             return Ok(future);
         }
-        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
+        let compiled = compile_selector(selector, None).map_err(py_err)?;
         let task = page_wait_for_selector_async(
             page,
             selector.to_owned(),
@@ -46684,7 +46179,7 @@ impl PyPage {
             py,
             delivery::async_client(&self.inner.browser.client)?,
             runtime,
-            delivery::scoped(py, &self.inner, selector_result(task, selector.to_owned())),
+            delivery::scoped(py, &self.inner, task),
             |py, value| Ok(value.into_pyobject(py)?.to_owned().unbind().into_any()),
         )
     }
@@ -46858,7 +46353,7 @@ impl PyPage {
         no_wait_after: bool,
         times: Option<i64>,
     ) -> PyResult<u64> {
-        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
+        let compiled = compile_selector(selector, None).map_err(py_err)?;
         let port = &self.inner.browser.client.delivery;
         Ok(self.inner.handlers.add(
             compiled,
@@ -47048,34 +46543,19 @@ impl PyPage {
         })
     }
 
-    #[pyo3(signature = (timeout_ms=None))]
-    fn frame_tree(&self, timeout_ms: Option<f64>) -> PyResult<String> {
-        let page = Arc::clone(&self.inner);
-        let browser = Arc::clone(&page.browser);
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        browser
-            .block_on(async move {
-                let _ = refresh_page_frame_tree(&page, timeout).await;
-                let cached = page.frame_tree_payload();
-                if !cached["frameTree"].is_null() {
-                    return Ok(cached.to_string());
-                }
-                let mut tree = page
-                    .browser
-                    .client
-                    .send(
-                        "Page.getFrameTree",
-                        json!({}),
-                        Some(&page.session_id),
-                        timeout,
-                    )
-                    .await?;
-                if let Some(root) = tree.get_mut("frameTree") {
-                    project_frame_urls(root);
-                }
-                Ok(tree.to_string())
-            })
-            .map_err(py_err)
+    fn frame_tree(&self) -> PyResult<String> {
+        let frames = self
+            .inner
+            .browser
+            .client
+            .event_log
+            .lock()
+            .unwrap()
+            .documents
+            .page(&self.inner.session_id)
+            .map_err(py_err)?
+            .snapshot();
+        Ok(Value::Array(frames).to_string())
     }
 
     #[pyo3(signature = (frame_id=None))]
@@ -47136,9 +46616,9 @@ impl PyPage {
         action_json: &str,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<()> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let action = serde_json::from_str::<Value>(action_json)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -47178,8 +46658,8 @@ impl PyPage {
                         .get("targetLocator")
                         .and_then(Value::as_str)
                         .ok_or_else(|| RwError::Message("drag action is missing target locator".to_string()))?;
-                    let path: Vec<String> = serde_json::from_value(action["targetFrame"].clone())?;
-                    let target_compiled = compile_selector(target_selector, &path)?;
+                    let target_frame: Option<FrameScope> = serde_json::from_value(action["targetFrame"].clone())?;
+                    let target_compiled = compile_selector(target_selector, target_frame.as_ref())?;
                     let target_position = action.get("targetPosition").and_then(Value::as_object);
                     let target = cancelable(cancel.clone(), resolve_locator_point(
                         Arc::clone(&page),
@@ -47193,20 +46673,22 @@ impl PyPage {
                         deadline,
                     ))
                     .await.map_err(|e| named_strict_error(e, target_selector))?;
-                    let session = &resolved.resolution.session_id;
+                    let session = &page.session_id;
                     if target.resolution.session_id != resolved.resolution.session_id {
                         return Err(RwError::Message(
                             "drag source and target must belong to the same CDP target".to_string(),
                         ));
                     }
                     let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
+                    resolved.resolution.check(&page)?;
+                    target.resolution.check(&page)?;
                     input
                         .begin_drag(&client, session, [resolved.x, resolved.y], deadline)
                         .await?;
                     let result = run_drag_with_cleanup(
                         &client,
                         &page.session_id,
-                        session,
+                        &page.session_id,
                         target.x,
                         target.y,
                         input.buttons & !1,
@@ -47275,7 +46757,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                             if started {
                                 wait_for_drag_intercepted(
                                     &mut drag_events,
-                                    session,
+                                    &page.session_id,
                                     deadline,
                                 )
                                 .await
@@ -47300,7 +46782,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                                                 "data": drag_data,
                                                 "modifiers": modifiers,
                                             }),
-                                            Some(session),
+                                            Some(&page.session_id),
                                             deadline.remaining()?,
                                         )
                                         .await?;
@@ -47315,7 +46797,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                                             "data": drag_data,
                                             "modifiers": modifiers,
                                         }),
-                                        Some(session),
+                                        Some(&page.session_id),
                                         deadline.remaining()?,
                                     )
                                     .await?;
@@ -47332,7 +46814,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
 
                 settle_after_pointer_action(
                     &page,
-                    &resolved.resolution.session_id,
+                    &page.session_id,
                     &mut detach_events,
                     deadline,
                 )
@@ -47720,37 +47202,19 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
 
     #[pyo3(signature = (name, timeout_ms=None, defer=false))]
     fn add_binding(&self, name: &str, timeout_ms: Option<f64>, defer: bool) -> PyResult<()> {
-        let page = Arc::clone(&self.inner);
-        let name = name.to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        let browser = Arc::clone(&page.browser);
-        let client = Arc::clone(&browser.client);
-        let session_id = page.session_id.clone();
-        let runtime = client
-            .enqueue("Runtime.enable", json!({}), Some(&session_id), timeout)
-            .map_err(py_err)?;
-        let binding = client
-            .enqueue(
-                "Runtime.addBinding",
-                json!({"name":name}),
-                Some(&session_id),
-                timeout,
-            )
-            .map_err(py_err)?;
-        let wait = async move {
-            runtime.wait().await?;
-            match binding.wait().await {
-                Ok(_) => Ok(()),
-                Err(RwError::Cdp { message, .. }) if message.contains("already exists") => Ok(()),
-                Err(error) => Err(error),
+        let deadline = OperationDeadline::new(BrowserInner::command_timeout(timeout_ms));
+        for command in [
+            PageCommand::binding_runtime(),
+            PageCommand::user_binding(name),
+        ] {
+            let change = self.inner.queue_change(command, deadline, None);
+            if defer {
+                self.inner.browser.runtime.spawn(change);
+            } else {
+                self.inner.browser.block_on(change).map_err(py_err)?;
             }
-        };
-        if defer {
-            browser.runtime.spawn(wait);
-            Ok(())
-        } else {
-            browser.block_on(wait).map_err(py_err)
         }
+        Ok(())
     }
 
     /// Stops the calling thread until the pause ends: a page resumed it, the
@@ -47898,37 +47362,6 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .wait_for_evaluation(py, cancelable(cancel.map(|c| c.token.clone()), call))
     }
 
-    #[pyo3(signature = (object_id, selector, strict, all_matches=false, timeout_ms=None, session_id=None, cancel=None, *, main_world=false))]
-    #[allow(clippy::too_many_arguments)]
-    fn element_handle_query_selector(
-        &self,
-        object_id: &str,
-        selector: &str,
-        strict: bool,
-        all_matches: bool,
-        timeout_ms: Option<f64>,
-        session_id: Option<&str>,
-        cancel: Option<PyRef<'_, PyRustCancelToken>>,
-        main_world: bool,
-    ) -> PyResult<String> {
-        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
-        let locator_json = compiled.wire(strict);
-        let query = query_selector_for_element_handle(
-            self.inner.clone(),
-            object_id.into(),
-            session_id.map(String::from),
-            locator_json.into(),
-            all_matches,
-            main_world,
-            strict,
-            BrowserInner::command_timeout(timeout_ms),
-        );
-        self.inner
-            .browser
-            .block_on(cancelable(cancel.map(|c| c.token.clone()), query))
-            .map_err(|e| py_err(named_strict_error(e, selector)))
-    }
-
     #[pyo3(signature = (handle, visible, timeout_ms, cancel=None))]
     fn element_handle_wait_for_visibility(
         &self,
@@ -47951,48 +47384,6 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 cancel.map(|c| c.token.clone()),
             ))
             .map_err(py_err)
-    }
-
-    #[pyo3(signature = (object_id, selector, strict, state=None, timeout_ms=None, session_id=None, cancel=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn element_handle_wait_for_selector(
-        &self,
-        py: Python<'_>,
-        object_id: &str,
-        selector: &str,
-        strict: bool,
-        state: Option<&str>,
-        timeout_ms: Option<f64>,
-        session_id: Option<&str>,
-        cancel: Option<PyRef<'_, PyRustCancelToken>>,
-    ) -> PyResult<Option<String>> {
-        let token = cancel.map(|c| c.token.clone());
-        let compiled = compile_selector(selector, &[]).map_err(py_err)?;
-        let locator_json = compiled.wire(strict);
-        let page = Arc::clone(&self.inner);
-        let object_id = object_id.to_string();
-        let session_id = session_id.map(ToString::to_string);
-        let locator_json = locator_json.to_string();
-        let state = state.unwrap_or("visible").to_string();
-        let timeout = BrowserInner::command_timeout(timeout_ms);
-        py.detach(move || {
-            let browser = Arc::clone(&page.browser);
-            browser.block_on(cancelable(
-                token,
-                element_handle_wait_for_selector_async(
-                    page,
-                    selector.to_owned(),
-                    object_id,
-                    session_id,
-                    locator_json,
-                    0,
-                    state,
-                    timeout,
-                    strict,
-                ),
-            ))
-        })
-        .map_err(|e| py_err(named_strict_error(e, selector)))
     }
 
     #[pyo3(signature = (object_id, timeout_ms=None, session_id=None, cancel=None))]
@@ -48068,27 +47459,61 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (include_shadow=false, frame_id=None, frame_path=None))]
-    fn content(
-        &self,
-        include_shadow: bool,
-        frame_id: Option<&str>,
-        frame_path: Option<Vec<String>>,
-    ) -> PyResult<String> {
-        let scope = frame_path
-            .as_deref()
-            .map(|path| compile_selector(":root", path))
-            .transpose()
-            .map_err(py_err)?;
+    #[pyo3(signature = (include_shadow=false, frame_id=None))]
+    fn content(&self, include_shadow: bool, frame_id: Option<&str>) -> PyResult<String> {
         self.inner
             .browser
             .block_on(self.inner.document_content(
                 frame_id,
-                scope.as_ref().map(|c| c.wire(false)),
                 include_shadow,
                 DISABLED_ACTION_TIMEOUT,
             ))
             .map_err(py_err)
+    }
+
+    #[pyo3(signature = (timeout_ms, frame_id=None, name=None, input_json=None))]
+    fn webmcp(
+        &self,
+        py: Python<'_>,
+        timeout_ms: f64,
+        frame_id: Option<&str>,
+        name: Option<&str>,
+        input_json: Option<&str>,
+    ) -> PyResult<Option<String>> {
+        let timeout = BrowserInner::command_timeout(Some(timeout_ms));
+        self.inner.browser.wait_for_evaluation(
+            py,
+            webmcp::run(&self.inner, frame_id, name, input_json, timeout),
+        )
+    }
+
+    #[pyo3(signature = (timeout_ms, frame_id=None, name=None, input_json=None))]
+    fn webmcp_async(
+        &self,
+        py: Python<'_>,
+        timeout_ms: f64,
+        frame_id: Option<String>,
+        name: Option<String>,
+        input_json: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let page = self.inner.clone();
+        let timeout = BrowserInner::command_timeout(Some(timeout_ms));
+        python_future_on(
+            py,
+            delivery::async_client(&page.browser.client)?,
+            page.browser.runtime.handle().clone(),
+            async move {
+                webmcp::run(
+                    &page,
+                    frame_id.as_deref(),
+                    name.as_deref(),
+                    input_json.as_deref(),
+                    timeout,
+                )
+                .await
+            },
+            |py, value| value.into_py_any(py),
+        )
     }
 
     fn web_storage(
@@ -48213,7 +47638,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         ai: bool,
         timeout_ms: f64,
         json: bool,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
         asynchronous: bool,
     ) -> PyResult<Py<PyAny>> {
@@ -48231,7 +47656,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let operation = cancelable(token.clone(), async move {
             page.capture_aria(
                 selector.as_deref(),
-                &frame.unwrap_or_default(),
+                frame.as_ref(),
                 options,
                 json,
                 token.as_ref(),
@@ -48263,9 +47688,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         body: &str,
         timeout_ms: Option<f64>,
         write: bool,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<String> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let kind = if write {
             EvaluationKind::EngineWrite
@@ -48279,7 +47704,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (selector, matcher, negated, timeout_ms, *, frame=None, frame_id=None, cancel=None))]
+    #[pyo3(signature = (selector, matcher, negated, timeout_ms, *, frame=None, cancel=None))]
     fn expect_locator(
         &self,
         py: Python<'_>,
@@ -48287,14 +47712,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         matcher: &Bound<'_, PyDict>,
         negated: bool,
         timeout_ms: f64,
-        frame: Option<Vec<String>>,
-        frame_id: Option<String>,
+        frame: Option<FrameScope>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<Py<PyAny>> {
         expect::execute(
             py,
             &self.inner,
-            Some((selector, frame.unwrap_or_default(), frame_id)),
+            Some((selector, frame)),
             matcher,
             negated,
             timeout_ms,
@@ -48324,7 +47748,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         )
     }
 
-    #[pyo3(signature = (selector, matcher, negated, timeout_ms, *, frame=None, frame_id=None, cancel=None))]
+    #[pyo3(signature = (selector, matcher, negated, timeout_ms, *, frame=None, cancel=None))]
     fn expect_locator_async(
         &self,
         py: Python<'_>,
@@ -48332,14 +47756,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         matcher: &Bound<'_, PyDict>,
         negated: bool,
         timeout_ms: f64,
-        frame: Option<Vec<String>>,
-        frame_id: Option<String>,
+        frame: Option<FrameScope>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<Py<PyAny>> {
         expect::execute(
             py,
             &self.inner,
-            Some((selector, frame.unwrap_or_default(), frame_id)),
+            Some((selector, frame)),
             matcher,
             negated,
             timeout_ms,
@@ -48378,9 +47801,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         options_json: &str,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<String> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let script = locator_probe_state_body(options_json).map_err(py_err)?;
         let page = Arc::clone(&self.inner);
@@ -48413,7 +47836,8 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         script.scroll,
                         OperationDeadline::new(timeout),
                     )
-                    .await;
+                    .await
+                    .map(|(state, _)| state.to_string());
                 }
                 evaluate_locator_read_for_page(page, locator_json, 0, &script.body, timeout).await
             }))
@@ -48431,9 +47855,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         value: &str,
         forced: bool,
         timeout_ms: Option<f64>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<String> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let fill_script = locator_fill_apply_body(value, strict, forced).map_err(py_err)?;
         let page = Arc::clone(&self.inner);
@@ -48474,9 +47898,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         labels_json: &str,
         indexes_json: &str,
         timeout_ms: Option<f64>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<String> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let script =
             locator_select_apply_script(values_json, labels_json, indexes_json).map_err(py_err)?;
@@ -48499,32 +47923,43 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         selector: &str,
         strict: bool,
         timeout_ms: Option<f64>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<String> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let body = locator_check_state_body();
         py.detach(|| self.evaluate_locator_read(locator_json, 0, &body, timeout_ms))
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (selector, strict, timeout_ms=None, *, frame=None))]
-    fn locator_frame_index(
+    fn frame_element(&self, frame_id: &str, timeout_ms: f64) -> PyResult<String> {
+        let deadline = OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms)));
+        self.inner
+            .browser
+            .block_on(self.inner.until_frame_end(
+                Some(frame_id),
+                std::pin::pin!(frames::frame_element(&self.inner, frame_id, deadline)),
+            ))
+            .map_err(py_err)
+    }
+
+    #[pyo3(signature = (object_id, content, timeout_ms, session_id=None, *, owner_id=None))]
+    fn node_frame(
         &self,
-        py: Python<'_>,
-        selector: &str,
-        strict: bool,
-        timeout_ms: Option<f64>,
-        frame: Option<Vec<String>>,
-    ) -> PyResult<i64> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
-        let locator_json = compiled.wire(strict);
-        let body =
-            "return el ? [...el.ownerDocument.querySelectorAll('iframe,frame')].indexOf(el) : -1;";
-        let result = py
-            .detach(|| self.evaluate_locator_read(locator_json, 0, body, timeout_ms))
-            .map_err(py_err)?;
-        serde_json::from_str(&result).map_err(|error| PyValueError::new_err(error.to_string()))
+        object_id: &str,
+        content: bool,
+        timeout_ms: f64,
+        session_id: Option<&str>,
+        owner_id: Option<&str>,
+    ) -> PyResult<Option<String>> {
+        let deadline = OperationDeadline::new(BrowserInner::command_timeout(Some(timeout_ms)));
+        let session = session_id.unwrap_or(&self.inner.session_id);
+        let lookup =
+            frames::node_frame(&self.inner, session, object_id, content, owner_id, deadline);
+        self.inner
+            .browser
+            .block_on(self.inner.until_frame_end(owner_id, std::pin::pin!(lookup)))
+            .map_err(py_err)
     }
 
     #[pyo3(signature = (selector, strict, operation, args_json="{}", timeout_ms=None, *, frame=None))]
@@ -48536,9 +47971,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         operation: &str,
         args_json: &str,
         timeout_ms: Option<f64>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<String> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let Some(script) =
             locator_fast_path_body(&compiled, strict, operation, args_json).map_err(py_err)?
@@ -48579,9 +48014,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         action: &str,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<()> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
@@ -48613,7 +48048,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         strict: bool,
         text: &str,
         timeout_ms: Option<f64>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<()> {
         self.type_text_native(selector, strict, text, None, timeout_ms, None, frame)
     }
@@ -48747,9 +48182,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         delay_ms: Option<f64>,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<()> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
@@ -48780,9 +48215,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         delay_ms: Option<f64>,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<()> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
@@ -48810,9 +48245,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         selector: &str,
         strict: bool,
         timeout_ms: Option<f64>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<Option<String>> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let body = "return el ? el.textContent : null;";
         let json = self
@@ -48835,9 +48270,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         selector: &str,
         strict: bool,
         timeout_ms: Option<f64>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<Option<String>> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let body = LOCATOR_INNER_TEXT;
         let json = self
@@ -48860,9 +48295,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         selector: &str,
         strict: bool,
         timeout_ms: Option<f64>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<usize> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let json = self
             .evaluate_locator(
@@ -48885,9 +48320,9 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         selector: &str,
         strict: bool,
         timeout_ms: Option<f64>,
-        frame: Option<Vec<String>>,
+        frame: Option<FrameScope>,
     ) -> PyResult<bool> {
-        let compiled = compile_selector(selector, &frame.unwrap_or_default()).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let body = "return !!el && visible(el);";
         let json = self
@@ -48905,7 +48340,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .unwrap_or(false))
     }
 
-    #[pyo3(signature = (selector, strict, state=None, timeout_ms=None, *, frame=None, frame_id=None, cancel=None, return_handle=false))]
+    #[pyo3(signature = (selector, strict, state=None, timeout_ms=None, *, frame=None, cancel=None, return_handle=false))]
     #[allow(clippy::too_many_arguments)]
     fn wait_for_selector(
         &self,
@@ -48914,12 +48349,11 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         strict: bool,
         state: Option<&str>,
         timeout_ms: Option<f64>,
-        frame: Option<Vec<String>>,
-        frame_id: Option<&str>,
+        frame: Option<FrameScope>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
         return_handle: bool,
     ) -> PyResult<Py<PyAny>> {
-        let scope = frame.unwrap_or_default();
+        let frame_id = frame.as_ref().map(|(id, _)| id.as_str());
         let state = state.unwrap_or("visible");
         let timeout = BrowserInner::command_timeout(timeout_ms);
         let token = cancel.map(|c| c.token.clone());
@@ -48927,8 +48361,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             let wait = wait_for_selector_handle(
                 &self.inner,
                 selector,
-                &scope,
-                frame_id,
+                frame.as_ref(),
                 state,
                 strict,
                 timeout,
@@ -48937,10 +48370,10 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 .inner
                 .browser
                 .block_on(cancelable(token, wait))
-                .map_err(|e| py_err(named_strict_error(e, selector)))?
+                .map_err(py_err)?
                 .into_py_any(py);
         }
-        let compiled = compile_selector(selector, &scope).map_err(py_err)?;
+        let compiled = compile_selector(selector, frame.as_ref()).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
@@ -48958,7 +48391,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                     strict,
                 ),
             ))
-            .map_err(|e| py_err(named_strict_error(e, selector)))?
+            .map_err(py_err)?
             .into_py_any(py)
     }
 
@@ -49033,14 +48466,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         Ok(base64_data)
     }
 
-    #[pyo3(signature = (request_id, timeout_ms=None, cancel=None, *, one_attempt=false))]
+    #[pyo3(signature = (request_id, timeout_ms=None, cancel=None))]
     fn response_body(
         &self,
         py: Python<'_>,
         request_id: &str,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
-        one_attempt: bool,
     ) -> PyResult<String> {
         let page = Arc::clone(&self.inner);
         let request_id = request_id.to_string();
@@ -49071,7 +48503,6 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         .await
                     {
                         Ok(result) => return Ok(result.to_string()),
-                        Err(error) if one_attempt => return Err(error),
                         Err(error) => {
                             last_error = Some(error);
                             tokio::time::sleep(Duration::from_millis(20).min(remaining)).await;
@@ -49555,7 +48986,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map(|_| ())
     }
 
-    #[pyo3(signature = (request_id, url=None, method=None, headers_json=None, post_data_base64=None, timeout_ms=None, original_headers=None))]
+    #[pyo3(signature = (request_id, url=None, method=None, headers_json=None, post_data_base64=None, timeout_ms=None, original_headers=None, har=None))]
     #[allow(clippy::too_many_arguments)]
     fn fetch_continue(
         &self,
@@ -49566,6 +48997,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         post_data_base64: Option<&str>,
         timeout_ms: Option<f64>,
         original_headers: Option<Vec<(String, String)>>,
+        har: Option<(u64, String)>,
     ) -> PyResult<()> {
         let overrides: Option<Vec<Value>> = headers_json
             .map(|value| {
@@ -49601,6 +49033,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 if let Some(post_data_base64) = post_data_base64 {
                     params["postData"] = Value::String(post_data_base64);
                 }
+                client.record_decision(har, &params);
                 client
                     .send("Fetch.continueRequest", params, Some(&session_id), timeout)
                     .await?;
@@ -49681,12 +49114,13 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (request_id, error_reason=None, timeout_ms=None))]
+    #[pyo3(signature = (request_id, error_reason=None, timeout_ms=None, har=None))]
     fn fetch_fail(
         &self,
         request_id: &str,
         error_reason: Option<&str>,
         timeout_ms: Option<f64>,
+        har: Option<(u64, String)>,
     ) -> PyResult<()> {
         let page = Arc::clone(&self.inner);
         let request_id = request_id.to_string();
@@ -49697,6 +49131,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let session_id = page.session_id.clone();
         browser
             .block_on(async move {
+                client.record_decision(har, &Value::Null);
                 client
                     .send(
                         "Fetch.failRequest",
@@ -49748,7 +49183,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (request_id, status, headers_json, body_base64, phrase=None, timeout_ms=None, request_url=None, request_origin=None))]
+    #[pyo3(signature = (request_id, status, headers_json, body_base64, phrase=None, timeout_ms=None, request_url=None, request_origin=None, har=None))]
     #[allow(clippy::too_many_arguments)]
     fn fetch_fulfill(
         &self,
@@ -49760,6 +49195,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         timeout_ms: Option<f64>,
         request_url: Option<&str>,
         request_origin: Option<&str>,
+        har: Option<(u64, String)>,
     ) -> PyResult<()> {
         let mut headers: Vec<Value> = serde_json::from_str(headers_json)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -49785,6 +49221,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 if let Some(phrase) = phrase {
                     params["responsePhrase"] = Value::String(phrase);
                 }
+                client.record_decision(har, &Value::Null);
                 client
                     .send("Fetch.fulfillRequest", params, Some(&session_id), timeout)
                     .await?;
@@ -50475,6 +49912,18 @@ impl PyWebSocketEventWaiter {
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyBindingEventWaiter {
+    fn cursor(&self) -> u64 {
+        self.page
+            .browser
+            .client
+            .event_log
+            .lock()
+            .unwrap()
+            .documents
+            .page(&self.page.session_id)
+            .map_or(0, |docs| docs.binding_cursor)
+    }
+
     #[pyo3(signature = (timeout_ms=None))]
     fn wait(&self, py: Python<'_>, timeout_ms: Option<f64>) -> PyResult<String> {
         let mut receiver = self
@@ -50966,6 +50415,8 @@ fn launch_chromium_with_options_cancellation(
             return Err(error);
         }
     };
+    let mut identity = identity;
+    identity.webmcp_enabled = webmcp::enabled(&options.args);
     let browser_probe = startup_probe.clone();
     startup_timing::measure_phase(
         startup_probe.as_deref(),
@@ -53129,7 +52580,6 @@ impl RustwrightPage {
     pub fn content(&self, include_shadow: bool) -> RwResult<String> {
         self.inner.browser.block_on(self.inner.document_content(
             None,
-            None,
             include_shadow,
             DISABLED_ACTION_TIMEOUT,
         ))
@@ -53205,7 +52655,7 @@ impl RustwrightPage {
         cancel: Option<&CancelToken>,
     ) -> RwResult<()> {
         let target = actions::ActionTarget {
-            compiled: compile_selector(selector, &[])?,
+            compiled: compile_selector(selector, None)?,
             strict,
             handle: None,
         };
@@ -53283,7 +52733,7 @@ impl RustwrightPage {
         let guard_key = fill_script.guard_key.clone();
         let result = browser.block_on_raw(cancelable(
             cancel.cloned(),
-            page_fill_actionable_with_script_async(
+            Box::pin(page_fill_actionable_with_script_async(
                 Arc::clone(&page),
                 locator_json.clone(),
                 0,
@@ -53293,7 +52743,7 @@ impl RustwrightPage {
                 "fill".to_string(),
                 fill_script,
                 false,
-            ),
+            )),
         ));
         if matches!(result, Err(RwError::Cancelled)) {
             // CancelToken cancellation is observable here, so finish a bounded,
@@ -53357,6 +52807,7 @@ impl RustwrightPage {
                 ensure_not_cancelled(cancel)?;
                 for character in text.chars() {
                     ensure_not_cancelled(cancel)?;
+                    resolution.check(&page)?;
                     if fallback_focused {
                         dispatch_typed_character_without_text(
                             &page.browser.client,
@@ -53453,7 +52904,12 @@ impl RustwrightPage {
                     (page.session_id.clone(), None)
                 }
             };
-            let result = if focus.as_ref().is_some_and(|(_, fallback)| *fallback) {
+            let result = if let Err(error) = focus
+                .as_ref()
+                .map_or(Ok(()), |(route, _)| route.check(&page))
+            {
+                Err(error)
+            } else if focus.as_ref().is_some_and(|(_, fallback)| *fallback) {
                 dispatch_key_press_without_text(
                     &page.browser.client,
                     &session_id,
@@ -54230,9 +53686,7 @@ async fn cleanup_keyboard_fallback_focus_before(
     index: usize,
     deadline: OperationDeadline,
 ) -> RwResult<()> {
-    let expression = cached_locator_script(
-        &resolution.locator_json,
-        index,
+    let expression = resolution.script(index,
         r#"const doc = (el && el.ownerDocument) || document;
 for (const fallback of Array.from(doc.querySelectorAll('[data-rustwright-keyboard-fallback="true"]'))) {
   fallback.remove();
@@ -54709,6 +54163,7 @@ async fn type_locator_for_native_input(
         ensure_not_cancelled(cancel)?;
         for character in text.chars() {
             ensure_not_cancelled(cancel)?;
+            resolution.check(page)?;
             if fallback_focused {
                 dispatch_typed_character_without_text(
                     &page.browser.client,
@@ -54801,7 +54256,12 @@ async fn press_locator_for_native_input(
         || page.session_id.as_str(),
         |(resolution, _)| resolution.session_id.as_str(),
     );
-    let result = if focus.as_ref().is_some_and(|(_, fallback)| *fallback) {
+    let result = if let Err(error) = focus
+        .as_ref()
+        .map_or(Ok(()), |(route, _)| route.check(page))
+    {
+        Err(error)
+    } else if focus.as_ref().is_some_and(|(_, fallback)| *fallback) {
         dispatch_key_press_without_text(
             &page.browser.client,
             session_id,
@@ -55338,13 +54798,23 @@ fn validate_navigation_wait_state(state: &str) -> RwResult<()> {
     }
 }
 
-fn compile_selector(selector: &str, frame: &[String]) -> RwResult<Arc<Compiled>> {
-    selector::compile_at(selector, frame)
-        .map_err(|error| RwError::InvalidSelector(error.to_string()))
+type FrameScope = (String, Option<String>);
+
+fn compile_selector(selector: &str, frame: Option<&FrameScope>) -> RwResult<Arc<Compiled>> {
+    let compiled =
+        selector::compile(selector).map_err(|error| RwError::InvalidSelector(error.to_string()))?;
+    let Some((id, node)) = frame else {
+        return Ok(compiled);
+    };
+    let root = node
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+        .transpose()?;
+    Ok(Arc::new(compiled.bind(id, root.as_ref())))
 }
 
 fn selector_to_locator_json(selector: &str) -> RwResult<String> {
-    Ok(compile_selector(selector, &[])?.wire(true).to_owned())
+    Ok(compile_selector(selector, None)?.wire(true).to_owned())
 }
 
 #[cfg(feature = "python")]
@@ -55363,19 +54833,7 @@ fn _selector_register(name: String, script: String, content_script: bool) -> PyR
 #[cfg(feature = "python")]
 #[pyfunction]
 fn _selector_validate(selector: &str) -> PyResult<()> {
-    compile_selector(selector, &[]).map(|_| ()).map_err(py_err)
-}
-
-#[cfg(feature = "python")]
-#[pyfunction]
-fn _selector_frames(selector: &str) -> PyResult<Vec<String>> {
-    if !selector.contains("internal:control") {
-        return Ok(Vec::new());
-    }
-    Ok(compile_selector(selector, &[])
-        .map_err(py_err)?
-        .owners
-        .clone())
+    compile_selector(selector, None).map(|_| ()).map_err(py_err)
 }
 
 #[cfg(feature = "python")]
@@ -55713,8 +55171,13 @@ async fn attach_existing_page_unregistered(
         log.network
             .live
             .attach(&browser.client.delivery, &session_id, context_key);
+        #[cfg(feature = "python")]
+        {
+            log.documents.page(&session_id)?.har_context = context_id.clone();
+            log.network.har.page(&context_id, &session_id, &target_id);
+        }
         let cursor = log.cursor();
-        log.documents.attached(&session_id, cursor, address);
+        log.documents.attached(&session_id, cursor, address, None);
         let docs = log.documents.page(&session_id)?;
         docs.root_id = Some(main_frame_id.clone());
         docs.popup = kind == SessionKind::Popup;
@@ -55951,7 +55414,6 @@ async fn set_file_input_files_for_session(
 }
 
 #[cfg(test)]
-
 fn record_attached_iframe_session(
     page: &Arc<PageInner>,
     frame_id: &str,
@@ -56902,6 +56364,18 @@ async fn decide_frame_detach(page: Arc<PageInner>, frame: String, session: Strin
         let Ok(docs) = log.documents.page(&page.session_id) else {
             return;
         };
+        {
+            // A barrier in the parent cannot rule out a successor in another session.
+            let state = page.frame_state.lock().unwrap();
+            if state.frame_swaps.contains_key(&frame)
+                || state
+                    .frames
+                    .get(&frame)
+                    .is_some_and(|record| record.session_id.is_none())
+            {
+                return;
+            }
+        }
         if !docs.confirm_detach(&frame, &session, cursor) {
             return;
         }
@@ -57588,19 +57062,10 @@ async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
             let Some(frame_id) = params.get("frameId").and_then(Value::as_str) else {
                 return None;
             };
-            let parent_id = params
-                .get("parentFrameId")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
+            let parent = params["parentFrameId"].as_str()?;
             let mut state = page.frame_state.lock().unwrap();
             if state.mark_frame_cache_dirty_at_sequence(event_session_id, event_sequence) {
-                state.record_frame(
-                    frame_id.to_string(),
-                    parent_id,
-                    None,
-                    None,
-                    event_session_id.to_string(),
-                );
+                state.local_attachment(frame_id, parent, event_session_id);
             }
             None
         }
@@ -58695,16 +58160,9 @@ fn reconcile_frame_cache_invalidations_locked(
                     if state.owns_session(session_id)
                         && state.mark_frame_cache_dirty_at_sequence(session_id, event_sequence)
                     {
-                        state.record_frame(
-                            frame_id.to_string(),
-                            event
-                                .pointer("/params/parentFrameId")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string),
-                            None,
-                            None,
-                            session_id.to_string(),
-                        );
+                        if let Some(parent) = event["params"]["parentFrameId"].as_str() {
+                            state.local_attachment(frame_id, parent, session_id);
+                        }
                     }
                 }
             }
@@ -59393,6 +58851,7 @@ fn start_browser_auto_attach_cancelable(
         keyboard.set_once_from_version(&reply);
         let product = reply["product"].as_str().unwrap_or_default();
         let identity = BrowserIdentity {
+            webmcp_enabled: false,
             version: product
                 .split_once('/')
                 .map_or(product, |(_, version)| version)
@@ -61253,7 +60712,7 @@ fn process_page_delivery(
             .get("params")
             .cloned()
             .map(|payload| ("frameattached", payload)),
-        "Page.frameDetached" => event
+        "Page.frameDetached" if event["params"]["reason"] != "swap" => event
             .get("params")
             .cloned()
             .map(|payload| ("framedetached", payload)),
@@ -62089,20 +61548,52 @@ async fn wait_for_binding_event_for_page(
         let remaining = deadline - now;
         match tokio::time::timeout(remaining, events.recv()).await {
             Ok(Ok(event)) => {
-                let matches_session = event
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(|value| page.frame_state.lock().unwrap().owns_session(value))
-                    .unwrap_or(false);
-                if !matches_session {
+                if event["method"] != "Runtime.bindingCalled"
+                    || event["__rustwright_page_session"] != page.session_id
+                {
                     continue;
                 }
-                if event.get("method").and_then(Value::as_str) != Some("Runtime.bindingCalled") {
+                let params = &event["params"];
+                let Some(mut binding) = params["payload"]
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                else {
+                    continue;
+                };
+                if binding["token"] != name || binding["name"] != params["name"] {
                     continue;
                 }
-                if let Some(binding) = binding_from_event(&event, name) {
-                    return Ok(binding.to_string());
-                }
+                let Some(session) = event["sessionId"].as_str() else {
+                    continue;
+                };
+                let Some(context) = params["executionContextId"].as_i64() else {
+                    continue;
+                };
+                let id = if let Some(id) = event["__rustwright_frame_id"].as_str() {
+                    Some(id.to_owned())
+                } else {
+                    let limit = OperationDeadline::new(
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    );
+                    page.until_closed(frames::binding_frame(page, session, context, limit))
+                        .await
+                        .ok()
+                        .flatten()
+                };
+                // Even an early call without a published frame needs a reply in its own world.
+                binding["frameId"] = json!(id);
+                binding["sessionId"] = session.into();
+                binding["context"] = match event["__rustwright_unique_context"].as_str() {
+                    Some(key) => json!({"uniqueContextId":key}),
+                    None => json!({"executionContextId":context}),
+                };
+                binding["cursor"] = json!(
+                    event["__rustwright_cdp_event_seq"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        + 1
+                );
+                return Ok(binding.to_string());
             }
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Err(_)) => return Err(RwError::Message("CDP event stream closed".to_string())),
@@ -62609,14 +62100,9 @@ async fn wait_for_file_chooser_event(
         let remaining = deadline - now;
         match tokio::time::timeout(remaining, events.recv()).await {
             Ok(Ok(event)) => {
-                let matches_session = event
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|session_id| page.check_route(session_id).is_ok());
-                if !matches_session {
-                    continue;
-                }
-                if event.get("method").and_then(Value::as_str) != Some("Page.fileChooserOpened") {
+                if event["method"] != "Page.fileChooserOpened"
+                    || event["__rustwright_page_session"] != page.session_id
+                {
                     continue;
                 }
                 if let Some(file_chooser) = file_chooser_from_event(&event) {
@@ -63396,21 +62882,6 @@ fn console_from_event(event: &Value, mode: ConsoleArgs) -> Option<Value> {
     }))
 }
 
-fn binding_from_event(event: &Value, expected_name: &str) -> Option<Value> {
-    let params = event.get("params")?;
-    let name = params.get("name").and_then(Value::as_str)?;
-    if name != expected_name {
-        return None;
-    }
-    let payload = params.get("payload").and_then(Value::as_str).unwrap_or("");
-    serde_json::from_str::<Value>(payload).ok().or_else(|| {
-        Some(json!({
-            "name": name,
-            "payload": payload,
-        }))
-    })
-}
-
 fn console_arg_value(arg: &Value) -> Value {
     if arg
         .get("type")
@@ -63547,6 +63018,13 @@ const NAVIGATION_RECONCILIATION_MAX_BUDGET: Duration = Duration::from_millis(250
 
 fn navigation_timeout(deadline: OperationDeadline) -> RwError {
     RwError::Timeout(duration_millis_u64(deadline.timeout))
+}
+
+fn normalize_timeout(error: RwError, deadline: OperationDeadline) -> RwError {
+    match error {
+        RwError::Timeout(_) => navigation_timeout(deadline),
+        error => error,
+    }
 }
 
 fn navigation_ready_state_satisfies(state: &str, ready_state: &str) -> bool {
@@ -64129,10 +63607,9 @@ mod navigation_and_action_retry_tests {
             method: "Runtime.evaluate".to_string(),
             message: "Execution context was destroyed.".to_string(),
         }));
-        let frame =
-            RwError::FrameNotReady("cross-origin iframe did not expose a CDP frame id".to_string());
-        assert!(is_transient_action_resolution_error(&frame));
-        assert!(!is_locator_wait_context_loss(&frame));
+        assert!(!is_transient_action_resolution_error(
+            &RwError::FrameDetached
+        ));
         let detached = RwError::AttachmentLost {
             frame_id: "child".into(),
             generation: 1,
@@ -65634,6 +65111,7 @@ fn serialize_evaluate_result_function(expression: &str) -> String {
     format!("function(){{return arguments[0].finish(arguments[0].apply(function(){{return (\n{expression}\n);}},globalThis,arguments),false);}}")
 }
 
+#[cfg(test)]
 fn serialize_call_function_result(function_declaration: &str) -> String {
     format!("function(){{const codec=arguments[arguments.length-1];--arguments.length;return codec.finish(codec.apply(({function_declaration}),this,arguments),false);}}")
 }
@@ -67341,7 +66819,7 @@ const FULL_LOCATOR_END: &str = r#"
   const prepare = current => {
     if (!current || prepared.has(current)) return;
     if (current.steps) for (const step of current.steps) prepare(step);
-    for (const part of [current.frame_selector_spec, current.inner, current.base, current.has,
+    for (const part of [current.inner, current.base, current.has,
                         current.has_not, current.right, current.condition?.selector]) {
       if (part) prepare(part);
     }
@@ -67370,8 +66848,8 @@ const FULL_LOCATOR_END: &str = r#"
   const checkedQuery = (current, root) => {
     prepare(current);
     const matches = allIn(current, root);
-    const deprecated = current?.steps?.find(step => step.light && step.light !== 'css:light')?.light ?? current?.light;
-    if (matches.length && deprecated && deprecated !== 'css:light')
+    const deprecated = current?.light;
+    if (matches.length && !current.in_chain && deprecated && deprecated !== 'css:light')
       throw new Error(`"${deprecated}" selector is not supported: resolved to ${matches.length} element(s). Use css:light instead.`);
     return matches;
   };
@@ -67422,19 +66900,6 @@ const FULL_LOCATOR_END: &str = r#"
     }
     if (current.kind === 'custom') {
       return customAll(current, root);
-    }
-    if (current.kind === 'frame') {
-      const frames = frameElementsFor(current, root);
-      const frame = frames[0] || null;
-      if (!frame) return [];
-      let frameDocument = null;
-      try {
-        frameDocument = frame.contentDocument || (frame.contentWindow && frame.contentWindow.document);
-      } catch (error) {
-        frameDocument = null;
-      }
-      if (!frameDocument) return [];
-      return checkedQuery(current.inner || { kind: 'css', selector: '*' }, frameDocument);
     }
     if (current.kind === 'text_selector') {
       const matches = textFilter(current, true);
@@ -67502,18 +66967,6 @@ const FULL_LOCATOR_END: &str = r#"
       return inDOMOrder([...(prefix || [root]), ...allIn(current.right, root)]);
     }
     throw new Error(`Unsupported locator kind: ${current.kind}`);
-  };
-  const frameElementsFor = (current, root) => {
-    const selector = current.frame_selector || 'iframe,frame';
-    const frames = current.frame_selector_spec ? allIn(current.frame_selector_spec, root) : queryAllDeep(root, selector);
-    if (current.frame_strict && frames.length > 1) {
-      const error = new Error(`strict mode violation: ${current.frame_display || `locator(${JSON.stringify(selector)})`} resolved to ${frames.length} elements`);
-      error.name = 'StrictModeViolationError';
-      throw error;
-    }
-    const invalid = frames.find(el => el.tagName !== 'IFRAME' && el.tagName !== 'FRAME');
-    if (invalid) throw new Error(`Selector "${selector}" resolved to ${String(invalid.outerHTML).slice(0, 160)}, <iframe> was expected`);
-    return frames;
   };
 "#;
 
@@ -67656,6 +67109,9 @@ impl LocatorTemplate {
         let mut script = format!(
             "\n(() => {{\n  const spec = {locator_json};\n  const index = {index};\n  const locatorRoot = {locator_root};\n"
         );
+        if locator_root != "document" {
+            script.push_str("  if (locatorRoot !== document && locatorRoot.ownerDocument !== document) throw new Error('Element is not attached to the DOM');\n");
+        }
         if self.kind < FULL_LOCATOR_KIND {
             script.push_str("\n\n\n\n\n");
         }
@@ -67671,19 +67127,46 @@ impl LocatorTemplate {
     }
 }
 
-fn utility_locator_script(locator_json: &str, index: usize, body: &str) -> EvaluationExpression {
-    let template = locator_template(locator_json, body);
-    let runtime = template.runtime();
-    EvaluationExpression::Utility(
-        template.script(locator_json, index, body, "document", Some(runtime)),
-        runtime,
-    )
+impl LocatorSessionResolution {
+    fn root_argument(&self) -> &'static str {
+        if self.chain.root.is_some() {
+            "arguments[1]"
+        } else {
+            "document"
+        }
+    }
+
+    fn node_script(&self, index: usize, body: &str) -> String {
+        locator_script_for_root(&self.locator_json, index, body, self.root_argument())
+    }
+
+    fn script(&self, index: usize, body: &str) -> EvaluationExpression {
+        cached_locator_script(&self.locator_json, index, body, self.root_argument())
+    }
+
+    fn utility_script(&self, index: usize, body: &str) -> EvaluationExpression {
+        let template = locator_template(&self.locator_json, body);
+        let runtime = template.runtime();
+        let source = template.script(
+            &self.locator_json,
+            index,
+            body,
+            self.root_argument(),
+            Some(runtime),
+        );
+        EvaluationExpression::Utility(source, runtime)
+    }
 }
 
-fn cached_locator_script(locator_json: &str, index: usize, body: &str) -> EvaluationExpression {
+fn cached_locator_script(
+    locator_json: &str,
+    index: usize,
+    body: &str,
+    root: &str,
+) -> EvaluationExpression {
     let template = locator_template(locator_json, body);
     let runtime = template.runtime();
-    let source = template.script(locator_json, index, body, "document", Some(runtime));
+    let source = template.script(locator_json, index, body, root, Some(runtime));
     EvaluationExpression::Locator(source, runtime)
 }
 
@@ -67696,6 +67179,7 @@ fn locator_script_for_root(
     locator_template(locator_json, body).script(locator_json, index, body, locator_root, None)
 }
 
+#[cfg(test)]
 fn locator_script(locator_json: &str, index: usize, body: &str) -> String {
     locator_script_for_root(locator_json, index, body, "document")
 }
@@ -67894,6 +67378,7 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyBrowser>()?;
     module.add_class::<PyCookieJar>()?;
     module.add_function(wrap_pyfunction!(delivery::_internal_calls, module)?)?;
+    module.add_class::<har::replay::Replay>()?;
     module.add_function(wrap_pyfunction!(_proxy_parts, module)?)?;
     module.add_function(wrap_pyfunction!(_api_redirect_url, module)?)?;
     module.add_function(wrap_pyfunction!(_api_same_origin, module)?)?;
@@ -67925,7 +67410,6 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_selector_build, module)?)?;
     module.add_function(wrap_pyfunction!(_selector_register, module)?)?;
     module.add_function(wrap_pyfunction!(_selector_validate, module)?)?;
-    module.add_function(wrap_pyfunction!(_selector_frames, module)?)?;
     module.add_function(wrap_pyfunction!(_selector_render, module)?)?;
     module.add_function(wrap_pyfunction!(_selector_description, module)?)?;
     module.add_function(wrap_pyfunction!(_selector_simple_css, module)?)?;

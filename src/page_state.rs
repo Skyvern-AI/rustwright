@@ -403,6 +403,18 @@ impl PageCommand {
         Self::new("Inspector.enable", json!({}), Rule::Optional)
     }
 
+    #[cfg(feature = "python")]
+    pub(super) fn binding_runtime() -> Self {
+        // Only pages that expose a binding need V8 to install it in future contexts.
+        Self::new("Runtime.enable", json!({}), Rule::Required)
+    }
+
+    #[cfg(feature = "python")]
+    pub(super) fn user_binding(name: &str) -> Self {
+        // Register and replay in the same order as the wrapper scripts.
+        Self::new("Runtime.addBinding", json!({"name":name}), Rule::Script)
+    }
+
     pub(super) fn binding() -> Self {
         Self::new(
             "Runtime.addBinding",
@@ -965,7 +977,7 @@ fn submit(
             pending.push((phase, vec![]));
         }
         for mut command in commands {
-            if matches!(command.rule, Rule::Script | Rule::Register) {
+            if command.method == "Page.addScriptToEvaluateOnNewDocument" {
                 command.identifiers = Some(session.identifiers.clone());
                 if hold.is_some() {
                     command.params["runImmediately"] = json!(true);

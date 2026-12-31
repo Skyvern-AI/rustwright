@@ -55,6 +55,8 @@ export declare class Page {
   watchNavigations(timeout?: number | undefined | null, state?: string | undefined | null, pattern?: string | undefined | null): NavigationWatcher
   click(selector: string, timeout?: number | undefined | null): Promise<void>
   fill(selector: string, value: string, timeout?: number | undefined | null): Promise<void>
+  cachedFrameTree(): string
+  webmcp(frameId?: string | undefined | null, name?: string | undefined | null, inputJson?: string | undefined | null, timeout?: number | undefined | null): Promise<string>
   content(includeShadow?: boolean | undefined | null): Promise<string>
   title(timeout?: number | undefined | null): Promise<string>
   textContent(selector: string, timeout?: number | undefined | null): Promise<string | null>

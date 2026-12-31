@@ -543,6 +543,30 @@ impl Page {
         .await
     }
 
+    #[napi(js_name = "cachedFrameTree")]
+    pub fn cached_frame_tree(&self) -> String {
+        self.inner.cached_frame_tree()
+    }
+
+    #[napi]
+    pub async fn webmcp(
+        &self,
+        frame_id: Option<String>,
+        name: Option<String>,
+        input_json: Option<String>,
+        timeout: Option<f64>,
+    ) -> Result<String> {
+        with_action_limit(&self.inner, timeout, move |page, timeout| {
+            page.webmcp(
+                frame_id.as_deref(),
+                name.as_deref(),
+                input_json.as_deref(),
+                timeout,
+            )
+        })
+        .await
+    }
+
     #[napi]
     pub async fn content(&self, include_shadow: Option<bool>) -> Result<String> {
         let page = self.inner.clone();

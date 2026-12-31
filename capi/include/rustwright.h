@@ -292,6 +292,18 @@ int32_t rw_page_text_content(RwPage *p,
                              char **out_text);
 
 /**
+ * List WebMCP tools when name is NULL, or call the named tool.
+ * A NULL frame_id selects the main frame. Pass a JSON object or NULL for input.
+ * Free the returned JSON with rw_string_free.
+ */
+int32_t rw_page_webmcp(RwPage *p,
+                       const char *frame_id,
+                       const char *name,
+                       const char *input_json,
+                       double timeout_ms_or_nan,
+                       char **out_json);
+
+/**
  * Evaluate JavaScript and return the core's serialized JSON wire value.
  *
  * `arg_json` may be NULL or must contain one JSON value. It is passed as the

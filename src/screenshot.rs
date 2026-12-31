@@ -1,7 +1,8 @@
 use super::call_log::{CallLog, Event};
 use super::{
     capture_screenshot_when_ready, checkpoint, duration_millis_u64, screenshot_capture_params_json,
-    write_output_file, BrowserInner, OperationDeadline, PageInner, RwError, RwResult,
+    write_output_file, BrowserInner, LocatorSessionResolution, OperationDeadline, PageInner,
+    RwError, RwResult,
 };
 use base64::Engine;
 use futures_util::future::join_all;
@@ -12,12 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// A selector and its outermost-to-innermost frame selectors.
+/// A selector and its optional starting frame id and root node.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ScreenshotLocator {
     pub selector: String,
     #[serde(default)]
-    pub frame: Vec<String>,
+    pub frame: Option<super::FrameScope>,
 }
 
 /// Options shared by the native screenshot bindings.
@@ -232,6 +233,7 @@ impl Request {
         if !self.needs_metrics(context) || (document_clip && sizes.is_some() && !need_scale) {
             return self.resolve(context, &Value::Null, &sizes.unwrap_or_default());
         }
+        let mut losses = 0;
         let metrics = loop {
             let reply = page
                 .browser
@@ -244,7 +246,11 @@ impl Request {
                 )
                 .await;
             match reply {
-                Err(error) if super::is_locator_wait_context_loss(&error) => {
+                Err(error)
+                    if losses < super::ACTION_RESOLUTION_RETRY_LIMIT
+                        && super::is_locator_wait_context_loss(&error) =>
+                {
+                    losses += 1;
                     if let Some(end) = super::locator_wait_terminal_error(page) {
                         return Err(end);
                     }
@@ -341,26 +347,10 @@ impl Request {
     }
 }
 
-// Read the accessible frame offsets and the main scroll in the same layout as the box.
-// At a cross-origin boundary, continue in the owner's utility world.
-pub(super) const PROJECT_RECT: &str = r#"((rect, view, frame) => {
-  let { x, y, width, height } = rect;
-  let traversed = 0;
-  while (frame || view !== view.top) {
-    if (!frame) {
-      frame = view.frameElement;
-      if (!frame) return { x, y, width, height, traversed };
-      traversed++;
-    }
-    view = frame.ownerDocument.defaultView;
-    const box = frame.getBoundingClientRect();
-    const style = view.getComputedStyle(frame);
-    x += box.x + frame.clientLeft + parseFloat(style.paddingLeft);
-    y += box.y + frame.clientTop + parseFloat(style.paddingTop);
-    frame = null;
-  }
-  return { x, y, width, height, scrollX: view.scrollX, scrollY: view.scrollY };
-})"#;
+pub(super) const PROJECT_RECT: &str = r#"((rect, view) => ({
+  x:rect.x, y:rect.y, width:rect.width, height:rect.height,
+  scrollX:view.scrollX, scrollY:view.scrollY
+}))"#;
 
 pub(super) async fn probe(
     page: &Arc<PageInner>,
@@ -369,7 +359,7 @@ pub(super) async fn probe(
     body: &str,
     scroll: bool,
     deadline: OperationDeadline,
-) -> RwResult<String> {
+) -> RwResult<(Value, LocatorSessionResolution)> {
     use super::{
         decode_runtime_serialized_value, evaluate_locator_action_with_deadline, EvaluationKind,
     };
@@ -385,42 +375,20 @@ pub(super) async fn probe(
     .await?;
     let mut state = decode_runtime_serialized_value(serde_json::from_str(&wire)?);
     let rect = &mut state["rect"];
-    if rect.is_null() || rect["scrollX"].is_number() {
-        return Ok(wire);
+    if rect.is_null() || !resolution.chain.framed() {
+        return Ok((state, resolution));
     }
-
-    let scope = resolution.frame_scope.as_deref().unwrap_or(&Value::Null);
-    let owners = super::frame_owner_specs_for_point_translation(scope);
-    let mut owners = owners.into_iter().rev();
-    while let Some(traversed) = rect["traversed"].as_u64() {
-        let owner = owners.nth(traversed as usize).ok_or_else(|| {
-            RwError::Message("Could not locate the main viewport for the element".into())
-        })?;
-        let body = format!(
-            r#"
-const frame = matches.find(node => node.tagName === 'IFRAME' || node.tagName === 'FRAME');
-if (!frame) return null;
-if ({scroll}) frame.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
-return {PROJECT_RECT}({rect}, null, frame);
-"#
-        );
-        let (wire, _) = evaluate_locator_action_with_deadline(
-            EvaluationKind::EngineRead,
-            page,
-            &owner.to_string(),
-            0,
-            &body,
-            deadline,
-        )
-        .await?;
-        *rect = decode_runtime_serialized_value(serde_json::from_str(&wire)?);
-        if rect.is_null() {
-            return Err(RwError::Message(
-                "Element is not attached to the DOM".into(),
-            ));
-        }
+    let layout = resolution.owner_layout(page, scroll, deadline).await?;
+    if layout.hidden {
+        state["visible"] = false.into();
+        state["rect"] = Value::Null;
+    } else {
+        rect["x"] = json!(rect["x"].as_f64().ok_or(RwError::LocatorMissing)? + layout.x);
+        rect["y"] = json!(rect["y"].as_f64().ok_or(RwError::LocatorMissing)? + layout.y);
+        rect["scrollX"] = json!(layout.scroll_x);
+        rect["scrollY"] = json!(layout.scroll_y);
     }
-    Ok(state.to_string())
+    Ok((state, resolution))
 }
 
 // The receiver is the utility world's private serializer object. We know its
@@ -593,6 +561,7 @@ impl Frame {
             .holder
             .as_ref()
             .ok_or(RwError::ExecutionContextDestroyed)?;
+        page.check_route(&self.session)?;
         let reply = world
             .until_retired(client.send(
                 "Runtime.callFunctionOn",
@@ -621,9 +590,18 @@ impl Frame {
         Ok(result["value"].clone())
     }
 
-    async fn connect(&mut self, page: &PageInner, deadline: OperationDeadline) -> RwResult<()> {
+    async fn connect(
+        &mut self,
+        page: &Arc<PageInner>,
+        deadline: OperationDeadline,
+    ) -> RwResult<()> {
         let client = &page.browser.client;
-        let (world, _) = super::utility_context(client, &self.session, &self.id, deadline).await?;
+        let route = page.resolve_frame(Some(&self.id), deadline, false).await?;
+        if route.session_id != self.session {
+            return Err(RwError::FrameOwnershipChanged);
+        }
+        let (world, _) =
+            super::execution_context_for_locator_resolution(page, &route, deadline).await?;
         let id = super::world_codec(client, &world, None, None, deadline)
             .await
             .map_err(|error| {
@@ -632,13 +610,14 @@ impl Frame {
                 }
                 error
             })?;
+        route.check(page)?;
         self.holder = Some((world, id));
         Ok(())
     }
 
     async fn prepare(
         &mut self,
-        page: &PageInner,
+        page: &Arc<PageInner>,
         options: &ScreenshotOptions,
         fonts: bool,
         measure: bool,
@@ -663,7 +642,7 @@ impl Frame {
 
     async fn wait_for_fonts(
         &mut self,
-        page: &PageInner,
+        page: &Arc<PageInner>,
         measure: bool,
         deadline: OperationDeadline,
     ) -> RwResult<()> {
@@ -676,8 +655,8 @@ impl Frame {
 
     async fn mask(
         &mut self,
-        page: &PageInner,
-        queries: &[String],
+        page: &Arc<PageInner>,
+        queries: &[LocatorSessionResolution],
         color: &str,
         deadline: OperationDeadline,
     ) -> RwResult<()> {
@@ -691,20 +670,36 @@ impl Frame {
         // Use the same query factory as locator reads. It owns the frame's ARIA references.
         let Some(template) = queries
             .iter()
-            .map(|query| super::locator_template(query, ""))
+            .map(|query| super::locator_template(&query.locator_json, ""))
             .max_by_key(|template| template.kind)
         else {
             return Ok(());
         };
+        let client = &page.browser.client;
+        let mut temp = super::TemporaryObjects::new(client, &self.session);
+        let mut args = vec![json!({"value":color})];
+        let mut specs = Vec::new();
+        for route in queries {
+            route.check(page)?;
+            if route.chain.root.is_some() || route.engine_world()? == Some(super::WorldKind::Main) {
+                args.extend(
+                    super::adopt_matches(page, route, world, &mut temp, None, deadline).await?,
+                );
+            } else {
+                specs.push(route.locator_json.as_str());
+            }
+        }
         let script = format!(
-            "function(color) {{ const api = this.locators[{}](document); \
-             const elements = [{}].flatMap(spec => api.all(spec)); \
+            "function(color, ...nodes) {{ const api = this.locators[{}](document); \
+             const elements = [{}].flatMap(spec => api.all(spec)).concat(nodes); \
              return ({MASK}).call(this, elements, color); }}",
             template.kind,
-            queries.join(",")
+            specs.join(",")
         );
+        for route in queries {
+            route.check(page)?;
+        }
         self.changed = true;
-        let client = &page.browser.client;
         let (reply, _) = super::send_serialized_evaluate(
             client,
             world,
@@ -712,7 +707,7 @@ impl Frame {
             &script,
             Some(template.runtime()),
             deadline,
-            json!([{"value":color}]),
+            Value::Array(args),
             true,
             false,
             None,
@@ -825,6 +820,7 @@ async fn mask_elements(
     page: &Arc<PageInner>,
     frames: &mut Vec<Frame>,
     options: &ScreenshotOptions,
+    pins: &mut Vec<LocatorSessionResolution>,
     deadline: OperationDeadline,
 ) -> RwResult<()> {
     if options.mask.is_empty() {
@@ -835,30 +831,21 @@ async fn mask_elements(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("#FF00FF");
-    let mut groups = std::collections::HashMap::<(String, String), Vec<String>>::new();
+    let mut groups =
+        std::collections::HashMap::<(String, String), Vec<LocatorSessionResolution>>::new();
     for mask in &options.mask {
-        let compiled = super::compile_selector(&mask.selector, &mask.frame)?;
-        let route = match super::resolve_locator_action_session(
-            page.clone(),
-            compiled.wire(false),
-            deadline,
-        )
-        .await
-        {
-            Ok(route) => route,
-            Err(error)
-                if super::is_transient_probe_error(&error)
-                    || matches!(error, RwError::FrameDetached) =>
-            {
-                continue
-            }
-            Err(error) => return Err(error),
-        };
-        let Some(id) = route.frame_id else { continue };
+        let compiled = super::compile_selector(&mask.selector, mask.frame.as_ref())?;
+        let route =
+            super::resolve_locator_action_session(page.clone(), compiled.wire(false), deadline)
+                .await?;
+        if route.chain.missing {
+            continue;
+        }
+        let id = route.frame_id.clone();
         groups
-            .entry((id, route.session_id))
+            .entry((id, route.session_id.clone()))
             .or_default()
-            .push(route.locator_json);
+            .push(route);
     }
     let cursor = page.browser.client.event_cursor();
     for ((id, session), queries) in groups {
@@ -880,19 +867,22 @@ async fn mask_elements(
         let frame = &mut frames[index];
         tokio::select! {
             biased;
-            _ = stalled(page, &id, &session, cursor) => (),
-            result = frame.mask(page, &queries, color, deadline) => match result {
-                Err(error) if super::is_locator_wait_context_loss(&error)
-                    || super::stale_evaluation_object(&error) => (),
-                result => result?,
-            },
+            result = stalled(page, &id, &session, cursor) => {
+                result?;
+                page.check_frame_attached(&id)?;
+                return Err(RwError::Message("Cannot apply a screenshot mask while the frame is unavailable".into()));
+            }
+            result = frame.mask(page, &queries, color, deadline) => {
+                result?;
+                pins.push(queries[0].clone());
+            }
         }
     }
     Ok(())
 }
 
 enum ElementClip {
-    Ready(Rect, (f64, f64)),
+    Ready(Rect, (f64, f64), LocatorSessionResolution),
     Retry(&'static str, tokio::time::Instant),
 }
 
@@ -915,11 +905,10 @@ async fn element_clip(
     )?;
     let mut reason = "no element matched";
     loop {
-        let wire = match probe(page, locator, 0, &script.body, true, deadline).await {
+        let (state, route) = match probe(page, locator, 0, &script.body, true, deadline).await {
             Err(RwError::Timeout(_)) => return Err(element_timeout(deadline, reason, log)),
             result => result?,
         };
-        let state = super::decode_runtime_serialized_value(serde_json::from_str(&wire)?);
         if let Some(error) = super::strict_violation_error(&state, true, "screenshot") {
             return Err(error);
         }
@@ -938,6 +927,7 @@ async fn element_clip(
             return Ok(ElementClip::Ready(
                 Rect::deserialize(rect)?,
                 (number(rect, "scrollX")?, number(rect, "scrollY")?),
+                route,
             ));
         };
         let delay = deadline
@@ -1079,8 +1069,9 @@ pub(super) async fn page_screenshot_async(
         let target = options
             .target
             .as_ref()
-            .map(|target| super::compile_selector(&target.selector, &target.frame))
+            .map(|target| super::compile_selector(&target.selector, target.frame.as_ref()))
             .transpose()?;
+        let mut pins = Vec::new();
         let (mut restore, document_cursor) = loop {
             if target.is_some() {
                 checkpoint::check(&page, Some(deadline), None, &mut log).await?;
@@ -1097,11 +1088,18 @@ pub(super) async fn page_screenshot_async(
             let font_frame = match &target {
                 Some(target)
                     if target.spec()["kind"] == "frame"
+                        || target.spec().get("start").is_some()
                         || super::aria::has_ref(target.wire(true)) =>
                 {
-                    super::resolve_locator_action_session(page.clone(), target.wire(true), deadline)
+                    Some(
+                        super::resolve_locator_action_session(
+                            page.clone(),
+                            target.wire(true),
+                            deadline,
+                        )
                         .await?
-                        .frame_id
+                        .frame_id,
+                    )
                 }
                 _ => None,
             };
@@ -1119,7 +1117,8 @@ pub(super) async fn page_screenshot_async(
                     .await
                     .map_err(|error| super::named_strict_error(error, target.source()))?
                 {
-                    ElementClip::Ready(clip, scroll) => {
+                    ElementClip::Ready(clip, scroll, route) => {
+                        pins.push(route);
                         request.clip = Some(clip);
                         context.element_scroll = Some(scroll);
                     }
@@ -1156,7 +1155,7 @@ pub(super) async fn page_screenshot_async(
                 )
                 .await?;
         }
-        mask_elements(&page, &mut restore.frames, &options, deadline).await?;
+        mask_elements(&page, &mut restore.frames, &options, &mut pins, deadline).await?;
         let params = screenshot_capture_params_json(
             image_type,
             capture.beyond_viewport,
@@ -1169,6 +1168,16 @@ pub(super) async fn page_screenshot_async(
                 json!({"enabled":true}),
             ));
         }
+        let check_pins = || {
+            for pin in &pins {
+                if let Err(error) = pin.check(&page) {
+                    page.check_frame_attached(&pin.frame_id)?;
+                    return Err(error);
+                }
+            }
+            Ok(())
+        };
+        check_pins()?;
         let result =
             capture_screenshot_when_ready(&client, &session_id, &params, deadline, document_cursor)
                 .await
@@ -1181,6 +1190,7 @@ pub(super) async fn page_screenshot_async(
                         error
                     }
                 })?;
+        check_pins()?;
         Ok((result, restore))
     }
     .await;

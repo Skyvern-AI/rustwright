@@ -51,15 +51,6 @@ pub(crate) fn has_ref(s: &str) -> bool {
     s.contains("\"kind\":\"aria-ref\"")
 }
 
-#[cfg(any(feature = "python", test))]
-pub(crate) fn contains_ref(spec: &Value) -> bool {
-    match spec {
-        Value::Object(map) => spec["kind"] == "aria-ref" || map.values().any(contains_ref),
-        Value::Array(a) => a.iter().any(contains_ref),
-        _ => false,
-    }
-}
-
 fn first_ref(mut spec: &Value) -> Option<&str> {
     loop {
         match spec["kind"].as_str()? {
@@ -72,66 +63,31 @@ fn first_ref(mut spec: &Value) -> Option<&str> {
     }
 }
 
-// Jump at the start of each frame chunk, then let the ordinary owner
-// resolver handle local and out-of-process children.
-pub(crate) async fn resolve_from(
-    page: &Arc<PageInner>,
-    mut spec: Arc<Value>,
-    start: Option<&str>,
-    deadline: OperationDeadline,
-    mut visible: Option<&mut bool>,
-) -> RwResult<LocatorSessionResolution> {
-    let full = Arc::clone(&spec);
-    let mut route = page.resolve_frame(start, deadline, false).await?;
-    loop {
-        if let Some(key) = first_ref(&spec) {
-            if let Some((seq, _)) = key
-                .strip_prefix('f')
-                .and_then(|k| k.split_once('e'))
-                .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|(s, n)| s.parse::<u64>().ok().map(|id| (id, n)))
-            {
-                let id = page
-                    .frame_state
-                    .lock()
-                    .unwrap()
-                    .aria_sequences
-                    .ids
-                    .iter()
-                    .find(|(_, v)| **v == seq)
-                    .map(|(k, _)| k.clone())
-                    .ok_or_else(|| {
-                        RwError::InvalidSelector(format!(
-                            "Invalid frame in aria-ref selector \"aria-ref={key}\""
-                        ))
-                    })?;
-                route = page.resolve_frame(Some(&id), deadline, false).await?;
-            }
-        }
-        if spec["kind"] != "frame" {
-            break;
-        }
-        let Some((session, (frame, inner))) = resolve_next_oopif_frame(
-            page.clone(),
-            &route.session_id,
-            route.frame_id.as_deref(),
-            &spec,
-            deadline,
-            true,
-            visible.as_deref_mut(),
-        )
-        .await?
-        else {
-            spec = Arc::new(json!({"kind":"return-empty"}));
-            break;
-        };
-        route.session_id = session;
-        route.frame_id = frame;
-        spec = Arc::new(inner);
-    }
-    route.locator_json = spec.to_string();
-    route.frame_scope = Some(full);
-    Ok(route)
+pub(crate) fn reference_frame(page: &PageInner, spec: &Value) -> RwResult<Option<String>> {
+    let Some(key) = first_ref(spec) else {
+        return Ok(None);
+    };
+    let Some(seq) = key
+        .strip_prefix('f')
+        .and_then(|k| k.split_once('e'))
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|(s, _)| s.parse::<u64>().ok())
+    else {
+        return Ok(None);
+    };
+    page.frame_state
+        .lock()
+        .unwrap()
+        .aria_sequences
+        .ids
+        .iter()
+        .find(|(_, v)| **v == seq)
+        .map(|(k, _)| Some(k.clone()))
+        .ok_or_else(|| {
+            RwError::InvalidSelector(format!(
+                "Invalid frame in aria-ref selector \"aria-ref={key}\""
+            ))
+        })
 }
 
 // A handle query needs the existing closure. A fresh inline runtime would
@@ -166,9 +122,7 @@ pub(crate) async fn bind(
     script: &mut String,
     deadline: OperationDeadline,
 ) -> RwResult<()> {
-    let Some(frame) = route.frame_id.as_deref() else {
-        return Ok(());
-    };
+    let frame = &route.frame_id;
     let (utility, _) = utility_context(temp.client, temp.session, frame, deadline).await?;
     let codec = world_codec(temp.client, &utility, None, None, deadline).await?;
     let spec = selector::lowered(&route.locator_json)?;
@@ -240,12 +194,10 @@ async fn child(
         "aria-ref={} >> internal:control=enter-frame >> body,frameset,:root:not(html)",
         read.key
     );
-    let compiled = compile_selector(&source, &[])?;
-    let spec = selector::lowered(compiled.wire(false))?;
-    let route = resolve_from(page, spec, Some(&read.parent), deadline, None).await?;
-    if route.frame_id.as_deref() == Some(read.parent.as_str())
-        || route.locator_json.contains("\"return-empty\"")
-    {
+    let compiled = compile_selector(&source, Some(&(read.parent.clone(), None)))?;
+    let route =
+        resolve_locator_action_session(page.clone(), compiled.wire(false), deadline).await?;
+    if route.chain.missing || route.frame_id == read.parent {
         return Err(RwError::FrameDetached);
     }
     options.depth = read.depth;
@@ -258,12 +210,7 @@ async fn child(
     }
     let mut tree = Tree::decode(&wire, false, limits)?;
     tree.distill(read.depth, limits)?;
-    Ok((
-        read.owner,
-        route.frame_id.ok_or(RwError::FrameDetached)?,
-        tree,
-        read.depth,
-    ))
+    Ok((read.owner, route.frame_id, tree, read.depth))
 }
 
 impl Tree {

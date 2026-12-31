@@ -59,11 +59,13 @@ async fn execute(
     committed: &mut bool,
 ) -> RwResult<bool> {
     let deadline = OperationDeadline::new(plan.timeout);
+    let frame = plan.options.frame_id.as_deref();
     let handle = plan.target.handle.is_some();
     let hover = matches!(plan.operation, Operation::Hover);
     let scroll = matches!(plan.operation, Operation::ScrollIntoView);
     let mut pin = None;
     let mut attempt = 0;
+    let mut losses = 0;
     let mut misses = 0;
     let mut delay = 0;
     loop {
@@ -72,27 +74,22 @@ async fn execute(
         }
         if delay > 0 {
             log.push(Event::Delay(delay));
-            cancelable(
-                cancel.clone(),
-                page.until_frame_end(plan.options.frame_id.as_deref(), async {
-                    tokio::time::sleep(Duration::from_millis(delay).min(deadline.remaining()?))
-                        .await;
-                    deadline.remaining().map(|_| ())
-                }),
-            )
-            .await?;
+            let sleep = std::pin::pin!(async {
+                tokio::time::sleep(Duration::from_millis(delay).min(deadline.remaining()?)).await;
+                deadline.remaining().map(|_| ())
+            });
+            cancelable(cancel.clone(), page.until_frame_end(frame, sleep)).await?;
         }
         deadline.remaining()?;
-        let prepared = cancelable(
-            cancel.clone(),
-            page.until_frame_end(plan.options.frame_id.as_deref(), async {
+        let prepared = {
+            let work = std::pin::pin!(async {
                 if !plan.options.force {
                     checkpoint::check(&page, Some(deadline), cancel.as_ref(), log).await?;
                 }
                 Ok(preflight(&page, &mut pin, &plan, attempt, deadline).await)
-            }),
-        )
-        .await?;
+            });
+            cancelable(cancel.clone(), page.until_frame_end(frame, work)).await?
+        };
         let (mut reply, state) = match prepared {
             Ok(value) => value,
             Err(e)
@@ -106,6 +103,14 @@ async fn execute(
                         "Element is not attached to the DOM".into(),
                     ));
                 }
+                if is_transient_probe_error(&e) || page_state::ended(&e) {
+                    if losses >= ACTION_RESOLUTION_RETRY_LIMIT {
+                        return Err(e);
+                    }
+                    losses += 1;
+                } else {
+                    losses = 0;
+                }
                 pin = None;
                 attempt = 0;
                 delay = selector_delay(plan.timeout, misses);
@@ -114,6 +119,7 @@ async fn execute(
             }
             Err(e) => return Err(e),
         };
+        losses = 0;
         if let Some(Value::String(preview)) = reply.get_mut("preview").map(Value::take) {
             log.push(Event::Resolved(preview));
         }
@@ -296,44 +302,50 @@ pub(crate) async fn run(
         log.push(Event::Waiting(plan.target.compiled.source()));
     }
     let mut committed = false;
-    execute(page.clone(), plan.clone(), cancel, &mut log, &mut committed)
-        .await
-        .map_err(|e| {
-            // The owner can end on the same tick as a transport timeout.
-            if let Some(end) = locator_wait_terminal_error(&page) {
-                return end;
+    Box::pin(execute(
+        page.clone(),
+        plan.clone(),
+        cancel,
+        &mut log,
+        &mut committed,
+    ))
+    .await
+    .map_err(|e| {
+        // The owner can end on the same tick as a transport timeout.
+        if let Some(end) = locator_wait_terminal_error(&page) {
+            return end;
+        }
+        if let Some(end) = page.document_change().err() {
+            return end;
+        }
+        if !page.browser.client.is_connected() {
+            return RwError::Disconnected;
+        }
+        match e {
+            RwError::Timeout(_) => {
+                let ms = plan
+                    .options
+                    .timeout
+                    .unwrap_or(duration_millis_u64(plan.timeout) as f64);
+                let message = format!("Timeout {ms}ms exceeded.{}", log.render());
+                let evidence = if committed {
+                    FillAttemptEvidence::SettleWritten
+                } else {
+                    FillAttemptEvidence::Resolve
+                };
+                ActionTimeoutError::from_attempt_raw_json(
+                    "pointer",
+                    plan.name,
+                    json!({"message":message}).to_string(),
+                    &Value::Null,
+                    None,
+                    evidence,
+                )
+                .into()
             }
-            if let Some(end) = page.document_change().err() {
-                return end;
-            }
-            if !page.browser.client.is_connected() {
-                return RwError::Disconnected;
-            }
-            match e {
-                RwError::Timeout(_) => {
-                    let ms = plan
-                        .options
-                        .timeout
-                        .unwrap_or(duration_millis_u64(plan.timeout) as f64);
-                    let message = format!("Timeout {ms}ms exceeded.{}", log.render());
-                    let evidence = if committed {
-                        FillAttemptEvidence::SettleWritten
-                    } else {
-                        FillAttemptEvidence::Resolve
-                    };
-                    ActionTimeoutError::from_attempt_raw_json(
-                        "pointer",
-                        plan.name,
-                        json!({"message":message}).to_string(),
-                        &Value::Null,
-                        None,
-                        evidence,
-                    )
-                    .into()
-                }
-                RwError::Message(m) => RwError::Message(m + &log.render()),
-                RwError::StrictViolation(m) => RwError::StrictViolation(m + &log.render()),
-                other => other,
-            }
-        })
+            RwError::Message(m) => RwError::Message(m + &log.render()),
+            RwError::StrictViolation(m) => RwError::StrictViolation(m + &log.render()),
+            other => other,
+        }
+    })
 }

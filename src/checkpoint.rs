@@ -226,12 +226,12 @@ async fn run(
     if !pending && !page.handlers.enabled() {
         return Ok(None);
     }
-    let work = async {
+    let work = Box::pin(async {
         if pending {
             navigation(page, 0, log).await?;
         }
         let observed = if page.handlers.can_run() {
-            Box::pin(handlers(page, deadline, log, target)).await?
+            handlers(page, deadline, log, target).await?
         } else {
             None
         };
@@ -239,7 +239,7 @@ async fn run(
             return Ok(None);
         }
         Ok(observed)
-    };
+    });
     let work = cancelable(cancel.cloned(), page.until_closed(work));
     if let Some(d) = deadline {
         d.remaining()?;
@@ -283,9 +283,14 @@ async fn handlers(
     // A capture already in progress must restore the page before the visibility read.
     registry.checking.store(true, Ordering::Release);
     drop(page.screenshot_lock.lock().await);
+    let mut losses = 0;
     let (observations, observed) = loop {
         match probe(page, &entries, target, deadline).await {
-            Err(e) if EvaluationKind::EngineRead.can_retry(&e) => {
+            Err(e)
+                if losses < ACTION_RESOLUTION_RETRY_LIMIT
+                    && EvaluationKind::EngineRead.can_retry(&e) =>
+            {
+                losses += 1;
                 navigation(page, 0, log).await?;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -383,23 +388,20 @@ async fn probe(
     type Group = (LocatorSessionResolution, Vec<(usize, String)>);
     let mut groups: Vec<Group> = Vec::new();
     for (index, (_, selector, _)) in entries.iter().enumerate() {
-        let mut visible = true;
-        let route = aria::resolve_from(
-            page,
-            selector::lowered(selector.wire(true))?,
-            None,
-            transport(deadline),
-            Some(&mut visible),
-        )
-        .await?;
-        if !visible {
+        let d = transport(deadline);
+        let route = resolve_selector(page.clone(), selector.wire(true), d, true).await?;
+        if route.chain.missing || route.owners_hidden(page, d).await? {
             continue;
         }
         // A custom engine can require adoption from the main world.
-        if route.engine_world()?.is_none() && !aria::has_ref(&route.locator_json) {
+        if route.chain.root.is_none()
+            && route.engine_world()?.is_none()
+            && !aria::has_ref(&route.locator_json)
+        {
             if let Some((_, indices)) = groups.iter_mut().find(|(r, _)| {
                 r.session_id == route.session_id
                     && r.frame_id == route.frame_id
+                    && r.chain.root.is_none()
                     && !aria::has_ref(&r.locator_json)
                     && matches!(r.engine_world(), Ok(None))
             }) {
@@ -414,6 +416,7 @@ async fn probe(
     let joint = groups.len() == 1
         && entries.iter().all(|(_, h, _)| {
             h.spec()["kind"] != "frame"
+                && h.spec().get("start").is_none()
                 && h.engine_world().is_none()
                 && !aria::has_ref(h.wire(true))
         });
@@ -429,6 +432,7 @@ async fn probe(
         if let Some(wire) = target.filter(|_| joint) {
             let spec = selector::lowered(wire)?;
             if spec["kind"] != "frame"
+                && spec.get("start").is_none()
                 && selector::engine_world(&spec).is_none()
                 && !aria::has_ref(wire)
             {
@@ -438,7 +442,13 @@ async fn probe(
         body.push_str("return checks;");
         let template = full_locator_template(aria::has_ref(&route.locator_json));
         let runtime = template.runtime();
-        let script = template.script(&route.locator_json, 0, &body, "document", Some(runtime));
+        let script = template.script(
+            &route.locator_json,
+            0,
+            &body,
+            route.root_argument(),
+            Some(runtime),
+        );
         let json = evaluate_locator_resolution(
             EvaluationKind::EngineRead,
             page,
@@ -478,27 +488,20 @@ async fn wait_hidden(
         "{}return el && visible(el) ? preview(el) : null;",
         actions::PREVIEW
     );
+    let mut losses = 0;
     let mut delays = [20, 50, 100, 100].into_iter().chain(std::iter::repeat(500));
     loop {
         let read = async {
             let d = transport(deadline);
-            let mut visible = true;
-            let route = aria::resolve_from(
-                page,
-                selector::lowered(selector.wire(false))?,
-                None,
-                d,
-                Some(&mut visible),
-            )
-            .await?;
-            if !visible {
+            let route = resolve_selector(page.clone(), selector.wire(false), d, true).await?;
+            if route.chain.missing || route.owners_hidden(page, d).await? {
                 return Ok("null".to_owned());
             }
             evaluate_locator_resolution(
                 EvaluationKind::EngineRead,
                 page,
                 &route,
-                utility_locator_script(&route.locator_json, 0, &body),
+                route.utility_script(0, &body),
                 d,
                 Duration::ZERO,
             )
@@ -507,9 +510,17 @@ async fn wait_hidden(
         match read.await {
             Ok(json) => match serde_json::from_str::<Option<String>>(&json)? {
                 None => return Ok(()),
-                Some(node) => log.push(Event::Resolved(format!("visible {node}"))),
+                Some(node) => {
+                    losses = 0;
+                    log.push(Event::Resolved(format!("visible {node}")));
+                }
             },
-            Err(e) if EvaluationKind::EngineRead.can_retry(&e) => (),
+            Err(e)
+                if losses < ACTION_RESOLUTION_RETRY_LIMIT
+                    && EvaluationKind::EngineRead.can_retry(&e) =>
+            {
+                losses += 1
+            }
             Err(e) => return Err(e),
         }
         tokio::time::sleep(Duration::from_millis(delays.next().unwrap())).await;
@@ -543,9 +554,8 @@ pub(super) async fn before_action(
         None => {
             let d = deadline;
             let read = async {
-                let route = resolve_locator_session(page.clone(), wire, d).await?;
-                let expression =
-                    utility_locator_script(&route.locator_json, 0, "return matches.length;");
+                let route = resolve_locator_action_session(page.clone(), wire, d).await?;
+                let expression = route.utility_script(0, "return matches.length;");
                 let json = evaluate_locator_resolution(
                     EvaluationKind::EngineRead,
                     page,
@@ -586,32 +596,34 @@ pub(super) async fn wait<T, F, Fut>(
 ) -> RwResult<T>
 where
     F: FnMut(OperationDeadline, bool, Option<Observation>) -> Fut,
-    Fut: Future<Output = RwResult<T>>,
+    Fut: Future<Output = RwResult<T>> + Unpin,
 {
     let deadline = OperationDeadline::new(timeout);
     let mut log = CallLog::default();
-    let work = async {
+    let work = Box::pin(async {
+        let mut losses = 0;
         loop {
             deadline.remaining()?;
             let observation = run(page, Some(deadline), None, &mut log, target).await?;
             let enabled = page.handlers.enabled();
             let polling = enabled && !delivery::nested(page.handlers.running());
-            let read = attempt(deadline, polling, observation);
-            let result = if enabled {
-                read.await
-            } else {
-                // Keep the single observer read until a registration changes the rules.
-                tokio::select! {
-                    biased;
-                    _ = page.handlers.registered() => continue,
-                    result = read => result,
-                }
+            let mut read = attempt(deadline, polling, observation);
+            // A new registration can change an observer read into a polling wait.
+            let result = tokio::select! {
+                biased;
+                _ = page.handlers.registered(), if !enabled => continue,
+                result = &mut read => result,
             };
             match result {
                 Err(RwError::LocatorMissing) => {
+                    losses = 0;
                     tokio::time::sleep(deadline.remaining_capped(Duration::from_millis(20))?).await;
                 }
-                Err(e) if EvaluationKind::EngineRead.can_retry(&e) => {
+                Err(e)
+                    if losses < ACTION_RESOLUTION_RETRY_LIMIT
+                        && EvaluationKind::EngineRead.can_retry(&e) =>
+                {
+                    losses += 1;
                     verify_locator_wait_target_liveness(page, deadline).await?;
                     wait_before_rearming_locator_wait(page, deadline).await?;
                 }
@@ -622,15 +634,15 @@ where
                 page.check_frame_attached(id)?;
             }
         }
-    };
-    let result = tokio::time::timeout_at(deadline.at, page.until_frame_end(frame_id, work))
+    });
+    let mut result = tokio::time::timeout_at(deadline.at, page.until_frame_end(frame_id, work))
         .await
         .unwrap_or_else(|_| Err(locator_wait_timeout(timeout)));
     // Removal can race a final observation (especially a successful absence) or timeout.
     if let Some(id) = frame_id.filter(|_| matches!(result, Ok(_) | Err(RwError::Timeout(_)))) {
-        page.check_frame_attached(id)?;
+        result = page.check_frame_attached(id).and(result);
     }
-    if matches!(result, Err(RwError::Timeout(_))) {
+    result.map_err(|error| {
         let mut message = format!("waiting for {}", selector::render(selector));
         if state != "attached" {
             message.push_str(&format!(" to be {state}"));
@@ -638,12 +650,13 @@ where
         let mut full = CallLog::default();
         full.push(Event::WaitState(message));
         full.append(log);
-        return Err(RwError::WaitTimeout(
-            duration_millis_u64(timeout),
-            full.render(),
-        ));
-    }
-    result
+        match error {
+            RwError::Timeout(_) => with_log(locator_wait_timeout(timeout), &full),
+            error => {
+                RwError::WaitFailed(Box::new(named_strict_error(error, selector)), full.render())
+            }
+        }
+    })
 }
 
 // ElementHandle waits follow the original node, even if a new element occupies its path.
@@ -664,21 +677,26 @@ pub(super) async fn wait_for_visibility(
 ) -> RwResult<()> {
     let deadline = OperationDeadline::new(timeout);
     let mut log = CallLog::default();
-    let work = async {
+    let work = Box::pin(async {
         check(page, Some(deadline), None, &mut log).await?;
         let client = &page.browser.client;
         let session = handle["__rustwright_session_id"]
             .as_str()
             .unwrap_or(&page.session_id);
-        let frame = handle["__rustwright_frame_id"].as_str();
-        let (world, _) =
-            selector_world(page, session, frame, Some(WorldKind::Utility), deadline).await?;
+        let route = page
+            .resolve_frame(handle["__rustwright_frame_id"].as_str(), deadline, false)
+            .await?;
+        if route.session_id != session {
+            return Err(RwError::ExecutionContextDestroyed);
+        }
+        let (world, _) = execution_context_for_locator_resolution(page, &route, deadline).await?;
         let codec = world_codec(client, &world, None, None, deadline).await?;
         let mut temp = TemporaryObjects::new(client, session);
         let node = adopt(&mut temp, &world, handle, deadline).await?;
         let template = locator_template(r#"{"kind":"css","selector":"*"}"#, HANDLE_VISIBILITY);
         let args = json!([node, {"value": template.kind}]);
         loop {
+            route.check(page)?;
             let (reply, _) = send_serialized_evaluate(
                 client,
                 &world,
@@ -695,20 +713,26 @@ pub(super) async fn wait_for_visibility(
             .await?;
             let remote = check_evaluation_reply(client, session, &reply, ExceptionStack::Raw)?;
             match remote["value"].as_bool() {
-                Some(shown) if shown == visible => return Ok(()),
+                Some(shown) => {
+                    if (shown && !route.owners_hidden(page, deadline).await?) == visible {
+                        return Ok(());
+                    }
+                }
                 None if !visible => return Ok(()),
                 None => {
                     return Err(RwError::Message(
                         "Element is not attached to the DOM".into(),
                     ))
                 }
-                _ => (),
             }
             tokio::time::sleep(deadline.remaining_capped(Duration::from_millis(20))?).await;
             check(page, Some(deadline), None, &mut log).await?;
         }
-    };
-    let wait = cancelable(cancel, page.until_closed(work));
+    });
+    let wait = cancelable(
+        cancel,
+        page.until_frame_end(handle["__rustwright_frame_id"].as_str(), work),
+    );
     let result = tokio::time::timeout_at(deadline.at, wait)
         .await
         .unwrap_or_else(|_| Err(locator_wait_timeout(timeout)));

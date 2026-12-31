@@ -6,6 +6,14 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Added
 
+- Launch Chromium with `--enable-features=WebMCP` to list and call the tools
+  that Chrome reports for a page or frame. Use `page.webmcp` for the main frame
+  and `frame.webmcp` for a child frame. Call `tools()` to list tools and
+  `call_tool()` in Python or `callTool()` in Node.js to run one.
+- HAR recordings now include redirects, failed requests and traffic from pages
+  that have closed. Use `context.tracing.start_har()` and `stop_har()` to record
+  part of a session. HAR replay now matches POST bodies and request headers
+  and preserves repeated cookies.
 - `chromium.connect_over_cdp()` can attach to a running browser by channel
   name, including `chrome`, `msedge`, `chromium` and the Beta, Dev and Canary
   channels of Chrome and Edge. You can also specify a user data directory with
@@ -158,6 +166,9 @@ All notable user-facing changes to Rustwright are documented in this file.
   arrive as request interception starts.
 - In async Python, a failed `page.evaluate()` no longer keeps the caller's
   local variables alive until the next garbage collection.
+- A frame keeps its identity when the page inserts or reorders iframes. Reads,
+  actions and screenshot masks stay with the original frame. After removal,
+  calls on that frame or its elements report that the frame was detached.
 - Async Python requests in the same context can now run in parallel.
   The timeout includes the wait for a worker, DNS lookup, connection and
   response. Closing a context or losing the browser connection stops pending

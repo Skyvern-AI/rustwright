@@ -28,6 +28,9 @@ from .sync_api import (
     Screencast as SyncScreencast,
     Selectors as SyncSelectors,
     Touchscreen as SyncTouchscreen,
+    WebMCP as SyncWebMCP,
+    WebMCPTool,
+    WebMCPToolAnnotations,
     WebStorage as SyncWebStorage,
     _WebSocketServerRoute,
     _ACTION_CANCELLATION,
@@ -142,7 +145,6 @@ from .sync_api import (
     _network_payload,
     _response_from_payload,
     _translate_error,
-    _write_har,
     _PAUSE_CALL_LOCATION,
 )
 from .sync_api import sync_playwright as _sync_playwright
@@ -644,7 +646,6 @@ def _update_async_cleanup_complete(context: SyncBrowserContext) -> None:
     context._rustwright_async_close_cleanup_complete = all(
         bool(getattr(context, name, False))
         for name in (
-            "_rustwright_async_close_har_written",
             "_rustwright_async_close_default_context_cleaned",
             "_rustwright_async_close_pages_closed",
             "_rustwright_async_close_request_disposed",
@@ -782,8 +783,6 @@ def _unwrap_async_arg(value: Any) -> Any:
 
 
 async def _start_document_wait(owner, *args):
-    if isinstance(owner, SyncFrame) and not owner._is_main and owner._frame_id is None:
-        return await _run_sync_call(_DocumentWait, owner, *args)
     return _DocumentWait(owner, *args)
 
 
@@ -1295,34 +1294,7 @@ def _wrap_async(value: Any, fallback: Any = None) -> Any:
         existing = getattr(value, "_rustwright_async_wrapper", None)
         if existing is not None:
             return existing
-        page = value._page if isinstance(value, SyncFrame) else None
-        if page is not None:
-            cache = vars(page).setdefault("_rustwright_async_frame_cache", {})
-            if value._is_main:
-                key = ("main",)
-            elif value._frame_id:
-                key = ("id", str(value._frame_id))
-            elif value._path:
-                key = ("path", value._path)
-            else:
-                key = ("named", value._name, value._url)
-            existing = cache.get(key)
-            # A key by frame id names one frame. A key by position can name a new
-            # frame after its frame is detached, so two sync frames at one position
-            # share a wrapper only while neither of them is detached.
-            if existing is not None and (
-                existing._sync is value
-                or key[0] in ("main", "id")
-                or not (value._detached or existing._sync._detached)
-            ):
-                value._rustwright_async_wrapper = existing
-                return existing
-            wrapper = wrapper_type(value)
-            # The cache keeps the wrapper of the frame that the page has now.
-            if existing is None or not value._detached:
-                cache[key] = wrapper
-        else:
-            wrapper = wrapper_type(value)
+        wrapper = wrapper_type(value)
         value._rustwright_async_wrapper = wrapper
         return wrapper
 
@@ -1837,6 +1809,22 @@ class AsyncConsoleMessage(_AsyncWrapper):
     @property
     def timestamp(self) -> float:
         return self._sync.timestamp
+
+
+class AsyncWebMCP(_AsyncWrapper):
+    async def tools(self, *, timeout: Optional[_Milliseconds] = None) -> list[WebMCPTool]:
+        method = "WebMCP.tools"
+        args = self._sync._args(method, timeout)
+        raw = await _await_native_method(method, self._sync._frame._page._core.webmcp_async(*args))
+        return json.loads(raw)
+
+    async def call_tool(
+        self, name: str, input: Any = None, *, timeout: Optional[_Milliseconds] = None,
+    ) -> Any:
+        method = "WebMCP.call_tool"
+        args = self._sync._args(method, timeout, name, input)
+        raw = await _await_native_method(method, self._sync._frame._page._core.webmcp_async(*args))
+        return json.loads(raw)
 
 
 class AsyncWebStorage(_AsyncWebStorageGeneratedMixin, _AsyncWrapper):
@@ -2422,8 +2410,8 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
                     raise Error(f"{method}: {error}") from None
                 raise
             page = SyncPage(core, context=context, _start_event_pump=False)
-            if (context._routes or context._har_routes or context._bindings or context._websocket_routes
-                    or context._record_video_dir or context._record_har_path or context._tracing._started
+            if (context._routes or context._bindings or context._websocket_routes
+                    or context._record_video_dir or context._tracing._started
                     or context._default_context or context._service_workers_policy == "block"
                     or context._options.get("client_certificates")
                     or any(handlers and event not in {"page", "close", "_popup_error"}
@@ -2464,12 +2452,15 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
                     method="BrowserContext.close",
                     name="reason",
                 )
+            error = None
             if browser._connected_over_cdp and (
-                not self._sync._rustwright_sync_close_har_written or any(page._har_recordings for page in self._sync.pages)
+                self._sync._har_recordings or any(page._har_recordings for page in self._sync.pages)
             ):
                 normalized_reason = _abort_owned_requests(self._sync, normalized_reason)
-                await _run_sync_call(self._sync._export_cdp_hars)
+                error = await _run_sync_call(self._sync._export_cdp_hars)
             await _wrap_async(browser).close(reason=normalized_reason)
+            if error:
+                raise error
             return
         await self._close_native(reason=reason, for_browser_close=False)
 
@@ -2483,7 +2474,8 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
         )
 
     async def _close_native_impl(self, *, reason: Optional[str], for_browser_close: bool) -> None:
-        if not isinstance(self._sync, SyncBrowserContext) or self._sync._record_har_path:
+        if (not isinstance(self._sync, SyncBrowserContext) or self._sync._har_recordings
+                or any(getattr(page, "_har_recordings", None) for page in self._sync.pages)):
             if isinstance(self._sync, SyncBrowserContext) and (reason is None or isinstance(reason, str)):
                 self._sync.request._abort_requests(reason)
             close = self._sync._close_for_browser_close if for_browser_close else self._sync.close
@@ -2511,20 +2503,6 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
                 self._sync._set_page_close_reason(normalized_reason)
             self._sync.request._abort_requests(normalized_reason)
             await _wait_for_page_creations(self._sync)
-            if not self._sync._rustwright_async_close_har_written:
-                if self._sync._record_har_path:
-                    await _run_sync_call(
-                        _write_har,
-                        self._sync._record_har_path,
-                        list(self._sync._pages),
-                        self._sync._record_har_url_filter,
-                        content_mode=self._sync._record_har_content,
-                        har_mode=self._sync._record_har_mode,
-                    )
-                self._sync._rustwright_async_close_har_written = True
-                self._sync._rustwright_sync_close_har_written = True
-                _update_async_cleanup_complete(self._sync)
-                _update_sync_cleanup_complete(self._sync)
             if not self._sync._rustwright_async_close_default_context_cleaned:
                 if not for_browser_close or self._sync._owns_browser:
                     await _run_sync_call(self._sync._cleanup_default_context_state)
@@ -2781,6 +2759,10 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         return _wrap_async(self._sync.session_storage, AsyncWebStorage)
 
     @property
+    def webmcp(self) -> AsyncWebMCP:
+        return self.main_frame.webmcp
+
+    @property
     def main_frame(self) -> "AsyncFrame":
         return _wrap_async(self._sync.main_frame)
 
@@ -3005,7 +2987,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         )
         if not want_handle:
             return None
-        remote = SyncJSHandle(self._sync, json.loads(result), owner_frame=locator._owner_frame())
+        remote = SyncJSHandle(self._sync, json.loads(result), owner_frame=locator._frame)
         handle = SyncElementHandle(locator, handle=remote)
         return _wrap_async(handle)
 
@@ -3299,7 +3281,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
             or self._sync._fetch_enabled
             or self._sync._fetch_auth_enabled
             or self._sync._fetch_cache_disabled
-            or self._sync._binding_server is not None
+            or self._sync._binding_dispatch_waiter is not None
             or self._sync._crash_session is not None
         ):
             await _single_flight_close(
@@ -3375,6 +3357,10 @@ class AsyncJSHandle(_AsyncJSHandleGeneratedMixin, _AsyncWrapper, _AsyncEvaluateH
 
 
 class AsyncFrame(_AsyncLocatorGetters, _AsyncFrameGeneratedMixin, _AsyncWrapper):
+    @property
+    def webmcp(self) -> AsyncWebMCP:
+        return _wrap_async(self._sync.webmcp)
+
     @property
     def name(self) -> str:
         return self._sync.name
@@ -4021,6 +4007,7 @@ _ASYNC_WRAPPERS = {
     SyncWebSocket: AsyncWebSocket,
     SyncWebSocketRoute: AsyncWebSocketRoute,
     _WebSocketServerRoute: AsyncWebSocketRoute,
+    SyncWebMCP: AsyncWebMCP,
     SyncWebStorage: AsyncWebStorage,
     SyncWorker: AsyncWorker,
 }
@@ -4062,6 +4049,7 @@ Touchscreen = AsyncTouchscreen
 WebError = AsyncWebError
 WebSocket = AsyncWebSocket
 WebSocketRoute = AsyncWebSocketRoute
+WebMCP = AsyncWebMCP
 WebStorage = AsyncWebStorage
 Worker = AsyncWorker
 Video = AsyncVideo
@@ -4128,6 +4116,9 @@ __all__ = [
     "WebErrorLocation",
     "WebSocket",
     "WebSocketRoute",
+    "WebMCP",
+    "WebMCPTool",
+    "WebMCPToolAnnotations",
     "WebStorage",
     "WebStorageItem",
     "Worker",

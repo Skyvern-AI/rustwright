@@ -361,7 +361,7 @@ impl Request<'_> {
                 }
             }
         }
-        let operation = self.poll(page, deadline, &mut result);
+        let operation = Box::pin(self.poll(page, deadline, &mut result));
         let end = page.until_frame_end(self.frame, operation).await;
         if let Err(error) = end {
             let error = locator_wait_terminal_error(page).unwrap_or(error);
@@ -400,7 +400,7 @@ impl Request<'_> {
 
     async fn snapshot(&self, page: &Arc<PageInner>, timeout: Duration) -> Option<String> {
         let limit = OperationDeadline::new(timeout.min(Duration::from_millis(500)));
-        let read = self.attempt(page, limit, Read::SnapshotOnly);
+        let read = Box::pin(self.attempt(page, limit, Read::SnapshotOnly));
         let observed = tokio::time::timeout_at(limit.at, page.until_frame_end(self.frame, read))
             .await
             .ok()?
@@ -417,45 +417,53 @@ impl Request<'_> {
         // A value compared in Python resumes at the next delay, without a second free read.
         let attempt = self.property_attempt.unwrap_or_default();
         let mut first = attempt == 0;
+        let mut losses = 0;
         let mut schedule = delays(deadline.map(|d| d.timeout))
             .skip(attempt.saturating_sub(1).min(5))
             .peekable();
         loop {
             // The first read and unlimited waits retain only CDP's transport limit.
             let budget = if first { None } else { deadline };
-            let attempt = async {
-                if !first {
-                    let delay = schedule.next().unwrap();
-                    if delay.is_zero() {
-                        tokio::task::yield_now().await;
-                    } else {
-                        tokio::time::sleep(delay).await;
+            let outcome = {
+                let attempt = std::pin::pin!(async {
+                    if !first {
+                        let delay = schedule.next().unwrap();
+                        if delay.is_zero() {
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::time::sleep(delay).await;
+                        }
                     }
-                }
-                checkpoint::check(page, deadline, self.cancel.as_ref(), &mut result.log).await?;
-                let next = *schedule.peek().unwrap();
-                let final_poll = self.diagnostic()
-                    && self.property_attempt.is_none()
-                    && deadline.is_some_and(|d| {
-                        d.at.saturating_duration_since(tokio::time::Instant::now()) <= next
+                    checkpoint::check(page, deadline, self.cancel.as_ref(), &mut result.log)
+                        .await?;
+                    let next = *schedule.peek().unwrap();
+                    let final_poll = self.diagnostic()
+                        && self.property_attempt.is_none()
+                        && deadline.is_some_and(|d| {
+                            d.at.saturating_duration_since(tokio::time::Instant::now()) <= next
+                        });
+                    let read = if final_poll {
+                        Read::WithSnapshot
+                    } else {
+                        Read::Compare
+                    };
+                    let transport = budget.unwrap_or_else(|| {
+                        OperationDeadline::new(BrowserInner::command_timeout(None))
                     });
-                let read = if final_poll {
-                    Read::WithSnapshot
-                } else {
-                    Read::Compare
-                };
-                let transport = budget
-                    .unwrap_or_else(|| OperationDeadline::new(BrowserInner::command_timeout(None)));
-                transport.remaining()?;
-                self.attempt(page, transport, read).await
-            };
-            let outcome = match budget {
-                Some(d) => tokio::time::timeout_at(d.at, attempt)
-                    .await
-                    .map_err(|_| locator_wait_timeout(d.timeout))?,
-                None => attempt.await,
+                    transport.remaining()?;
+                    self.attempt(page, transport, read).await
+                });
+                match budget {
+                    Some(d) => tokio::time::timeout_at(d.at, attempt)
+                        .await
+                        .map_err(|_| locator_wait_timeout(d.timeout))?,
+                    None => attempt.await,
+                }
             };
             first = false;
+            if outcome.is_ok() {
+                losses = 0;
+            }
             match outcome {
                 Ok(None) => {
                     result.matches = !self.negated;
@@ -473,12 +481,18 @@ impl Request<'_> {
                         return Ok(());
                     }
                 }
-                Err(RwError::FrameNotReady(_) | RwError::AttachmentLost { .. }) => (),
+                Err(e) if losses >= ACTION_RESOLUTION_RETRY_LIMIT => return Err(e),
+                Err(RwError::AttachmentLost { .. }) => losses += 1,
                 Err(RwError::Timeout(_)) if self.property_attempt.is_none() => (),
-                Err(error) if EvaluationKind::EngineRead.can_retry(&error) => (),
-                Err(error) if rejected_call(&error).is_some() => (),
-                Err(error) if stale_evaluation_object(&error) => (),
+                Err(error)
+                    if EvaluationKind::EngineRead.can_retry(&error)
+                        || rejected_call(&error).is_some()
+                        || stale_evaluation_object(&error) =>
+                {
+                    losses += 1
+                }
                 Err(error @ RwError::Cdp { .. }) if page_state::ended(&error) => {
+                    losses += 1;
                     if self.frame.is_none()
                         && self
                             .selector
@@ -503,58 +517,22 @@ impl Request<'_> {
         read: Read,
     ) -> RwResult<Option<Observation>> {
         let client = &page.browser.client;
-        let mut route = page.resolve_frame(self.frame, deadline, false).await?;
-        let mut spec = self.selector.clone();
-        let mut visible = true;
-        if let Some(query) = spec.as_ref().filter(|q| aria::contains_ref(q)) {
-            route = aria::resolve_from(
-                page,
-                Arc::clone(query),
-                self.frame,
-                deadline,
-                (self.visibility || read != Read::Compare).then_some(&mut visible),
-            )
-            .await?;
-            spec = Some(selector::lowered(&route.locator_json)?);
-        }
-        while let Some(owner) = spec.as_ref().filter(|s| s["kind"] == "frame") {
-            let next = resolve_next_oopif_frame(
-                page.clone(),
-                &route.session_id,
-                route.frame_id.as_deref(),
-                owner,
-                deadline,
-                true,
-                (self.visibility || read != Read::Compare).then_some(&mut visible),
-            )
-            .await
-            .map_err(|error| match error {
-                // The detached owner belongs to a selector path. Resolve its replacement.
-                RwError::FrameDetached => RwError::FrameOwnershipChanged,
-                other => other,
-            })?;
-            let Some((session, (frame, inner))) = next else {
-                // A completed owner lookup missed. Compare collections against an empty list.
-                spec = Some(Arc::new(Value::Null));
-                break;
+        let measure = self.visibility || read != Read::Compare;
+        let (route, spec) = if let Some(selector) = &self.selector {
+            let mut route =
+                resolve_selector(page.clone(), &selector.to_string(), deadline, measure).await?;
+            route.chain.main_world = false;
+            let spec = if route.chain.missing {
+                Arc::new(Value::Null)
+            } else {
+                selector::lowered(&route.locator_json)?
             };
-            route.session_id = session;
-            route.frame_id = frame;
-            spec = Some(Arc::new(inner));
-        }
-        let frame = route
-            .frame_id
-            .as_deref()
-            .ok_or(RwError::FrameOwnershipChanged)?;
+            (route, Some(spec))
+        } else {
+            (page.resolve_frame(self.frame, deadline, false).await?, None)
+        };
+        let visible = !measure || !route.owners_hidden(page, deadline).await?;
         let session = &route.session_id;
-        page.check_route(session)?;
-        let unchanged = client
-            .event_log
-            .lock()
-            .unwrap()
-            .documents
-            .page(&page.session_id)?
-            .pin_documents(frame, session)?;
         let property = self.property && read != Read::SnapshotOnly;
         let kind = if property {
             Some(WorldKind::Main)
@@ -562,7 +540,7 @@ impl Request<'_> {
             spec.as_deref().and_then(selector::engine_world)
         };
         let engine = kind == Some(WorldKind::Main) && !property;
-        let (world, _) = selector_world(page, session, Some(frame), kind, deadline).await?;
+        let (world, _) = locator_context(page, &route, kind, deadline).await?;
         let reply = async {
             let codec = world_codec(client, &world, None, None, deadline).await?;
             let check = || {
@@ -573,11 +551,7 @@ impl Request<'_> {
                 if world.state.lock().unwrap().gone {
                     return Err(world.end_error());
                 }
-                let mut log = client.event_log.lock().unwrap();
-                if !unchanged(log.documents.page(&page.session_id)?) {
-                    return Err(RwError::FrameOwnershipChanged);
-                }
-                Ok(())
+                route.check(page)
             };
             check()?;
             let page_read = spec.is_none();
@@ -1025,7 +999,7 @@ fn data(item: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
 pub(super) fn execute(
     py: Python<'_>,
     page: &Arc<PageInner>,
-    locator: Option<(String, Vec<String>, Option<String>)>,
+    locator: Option<(String, Option<FrameScope>)>,
     matcher: &Bound<'_, PyDict>,
     negated: bool,
     ms: f64,
@@ -1050,13 +1024,19 @@ pub(super) fn execute(
     let interrupt = cpu.clone();
     let scope = page.clone();
     let operation = cancelable(token, async move {
-        let mut result = if let Some((selector, scope, frame)) = &locator {
-            match compile_selector(selector, scope) {
+        let mut result = if let Some((selector, frame)) = &locator {
+            match compile_selector(selector, frame.as_ref()) {
                 Ok(compiled) => {
                     let matcher = serde_json::from_value(input)?;
-                    locator_request(&compiled, frame.as_deref(), matcher, negated, cpu)?
-                        .run(&page, timeout(ms)?, prior)
-                        .await?
+                    locator_request(
+                        &compiled,
+                        frame.as_ref().map(|scope| scope.0.as_str()),
+                        matcher,
+                        negated,
+                        cpu,
+                    )?
+                    .run(&page, timeout(ms)?, prior)
+                    .await?
                 }
                 Err(error) => ExpectResult {
                     matches: negated,
@@ -1087,7 +1067,7 @@ pub(super) fn execute(
             let mut log = CallLog::for_assertion(true);
             let prefix = if negated { "not_" } else { "" };
             let mut title = format!("Expect \"{prefix}{method}\"");
-            if let Some((selector, _, _)) = &locator {
+            if let Some((selector, _)) = &locator {
                 title.push(' ');
                 title.push_str(&selector::render(selector));
             }
@@ -1095,7 +1075,7 @@ pub(super) fn execute(
                 title.push_str(&format!(" with timeout {ms}ms"));
             }
             log.detail(Detail::Message(title));
-            if let Some((selector, _, _)) = &locator {
+            if let Some((selector, _)) = &locator {
                 log.push(Event::Waiting(selector));
             }
             let attempts = std::mem::take(&mut result.log);
