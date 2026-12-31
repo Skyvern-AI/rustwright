@@ -1063,6 +1063,34 @@ pub unsafe extern "C" fn rw_page_text_content(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn rw_page_webmcp(
+    page: *mut RwPage,
+    frame_id: *const c_char,
+    name: *const c_char,
+    input_json: *const c_char,
+    timeout_ms_or_nan: c_double,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    ffi_status(|| {
+        if out_json.is_null() {
+            return Err("out_json must not be NULL".to_string());
+        }
+        // SAFETY: Initialize the caller's output before any fallible work.
+        unsafe { *out_json = ptr::null_mut() };
+        let page = unsafe { page_ref(page)? };
+        let frame = unsafe { optional_str(frame_id, "frame_id")? };
+        let name = unsafe { optional_str(name, "name")? };
+        let input = unsafe { optional_str(input_json, "input_json")? };
+        let json = page
+            .inner
+            .webmcp(frame, name, input, timeout(timeout_ms_or_nan))
+            .map_err(|error| error.to_string())?;
+        unsafe { *out_json = owned_string(json)? };
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rw_page_evaluate(
     page: *mut RwPage,
     expression: *const c_char,
