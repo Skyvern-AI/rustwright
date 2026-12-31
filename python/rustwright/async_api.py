@@ -18,6 +18,7 @@ from typing import Any, Callable, Literal, Optional, Type, Union
 from . import _bind_exports, _rustwright
 from .sync_api import (
     _ACTION_CANCELLATION,
+    _PointerCall,
     _DocumentWait,
     _NavigationContextManager,
     _TARGET_CLOSED_MESSAGE,
@@ -360,6 +361,42 @@ async def _await_native_method(method: str, awaitable: Any) -> Any:
         error_type = TargetClosedError if isinstance(exc, TargetClosedError) else type(exc)
         error = error_type(f"{method}: {message}")
         raise _copy_wire_error_metadata(exc, error) from None
+
+
+async def _pointer_action(owner: Any, method: str, args: dict[str, Any]) -> None:
+    call = _PointerCall(owner, method, args)
+    context = getattr(call.page, "_context", None)
+    tracing = method == "Page.click" and context is not None and context.tracing._recording
+    if tracing:
+        opening = asyncio.create_task(_run_sync_call(call.begin))
+        try:
+            await asyncio.shield(opening)
+        except asyncio.CancelledError as cancelled:
+            # The worker may still acquire the dialog operation after cancellation.
+            def release_when_open(done, error=cancelled):
+                if not done.cancelled() and done.exception() is None:
+                    asyncio.create_task(_run_sync_call(call.finish, error))
+
+            opening.add_done_callback(release_when_open)
+            raise
+    else:
+        call.begin()
+    error = None
+    try:
+        future = _call_with_method_prefix(
+            method, call.page._core.action_async, *call.arguments(), **call.extra,
+        )
+        result = await _await_native_method(method, future)
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        if tracing:
+            await asyncio.shield(_run_sync_call(call.finish, error))
+        else:
+            call.finish(error)
+    if result and call.page._slow_mo_ms:
+        await _run_sync_call(call.page._slow_mo)
 
 
 async def _await_native_action(method: str, awaitable: Any) -> Any:
@@ -1254,12 +1291,12 @@ def _async_handler_accepts_locator(handler: Any) -> bool:
     return False
 
 
-def _wrap_async_locator_handler(handler: Any, owner: Any = None) -> Any:
+def _wrap_async_locator_handler(handler: Any, owner: Any, registered: Any) -> Any:
     owner_loop = getattr(owner, "_loop", None)
 
     def wrapper(locator: Any) -> None:
         def call_handler() -> Any:
-            async_locator = AsyncLocator(locator)
+            async_locator = registered if isinstance(registered, AsyncLocator) else AsyncLocator(locator)
             return handler(async_locator) if _async_handler_accepts_locator(handler) else handler()
 
         _run_callback_on_owner_loop(owner_loop, call_handler)
@@ -3457,82 +3494,6 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         handle = SyncElementHandle(locator, handle=remote)
         return _wrap_async_element_handle(handle)
 
-    async def click(
-        self,
-        selector: str,
-        *,
-        modifiers: Any = None,
-        position: Any = None,
-        delay: Optional[float] = None,
-        button: Optional[str] = None,
-        click_count: Optional[int] = None,
-        timeout: Optional[float] = None,
-        force: Optional[bool] = None,
-        no_wait_after: Optional[bool] = None,
-        trial: Optional[bool] = None,
-        strict: Optional[bool] = None,
-    ) -> None:
-        if (
-            not _native_page_hot_path_supported(self._sync)
-            or getattr(self._sync, "_active_page_cdp_event_contexts", 0) > 0
-            or any(
-                value is not None
-                for value in (modifiers, position, delay, button, click_count, force, no_wait_after, trial)
-            )
-        ):
-            await _run_sync_action(
-                self._sync,
-                self._sync.click,
-                selector,
-                modifiers=modifiers,
-                position=position,
-                delay=delay,
-                button=button,
-                click_count=click_count,
-                timeout=timeout,
-                force=force,
-                no_wait_after=no_wait_after,
-                trial=trial,
-                strict=strict,
-            )
-            return
-        normalized_selector = _native_normalize_selector(selector, method="Page.click")
-        timeout_ms = _default_timeout_for_method(self._sync, timeout, method="Page.click")
-        locator, lookup = _native_selector_locator(self._sync, normalized_selector, strict, method="Page.click")
-        point_info = await _await_native_action(
-            "Page.click",
-            self._sync._core.click_actionable_wait_async(
-                locator._selector, lookup.strict,
-                timeout_ms,
-            ),
-        )
-        mouse = self._sync.mouse
-        initial_buttons = mouse._buttons
-        start_x = mouse._x
-        start_y = mouse._y
-        modifiers = self._sync.keyboard._modifiers_mask()
-        target_x = float(point_info[0])
-        target_y = float(point_info[1])
-        mouse._x = target_x
-        mouse._y = target_y
-        mouse._buttons &= ~1
-        dialog_operation_release = self._sync._begin_dialog_operation()
-        try:
-            await _await_native_action(
-                "Page.click",
-                self._sync._core.dispatch_mouse_click_async(
-                    target_x,
-                    target_y,
-                    start_x,
-                    start_y,
-                    initial_buttons,
-                    modifiers,
-                    float(point_info[2]),
-                ),
-            )
-        finally:
-            dialog_operation_release()
-
     async def fill(
         self,
         selector: str,
@@ -3558,15 +3519,11 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         )
         timeout_ms = _default_timeout_for_method(self._sync, timeout, method="Page.fill")
         locator, lookup = _native_selector_locator(self._sync, normalized_selector, strict, method="Page.fill")
+        on_poll = getattr(self._sync, "_run_locator_handlers_for_remaining", None)
         if sync_fallback:
             # Cancelling an executor Future does not stop its running sync call. Carry
             # cancellation into Rust so the fill future—and its guard owner—is dropped.
             cancellation = _rustwright._RustCancelToken()
-            on_poll = (
-                self._sync._run_locator_handlers_for_remaining
-                if getattr(self._sync, "_locator_handlers", None)
-                else None
-            )
             try:
                 await _await_native_action(
                     "Page.fill",
@@ -3592,6 +3549,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
                 locator._selector, lookup.strict,
                 normalized_value,
                 timeout_ms,
+                on_poll,
             ),
         )
 
@@ -3826,7 +3784,7 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         await _run_sync_call(
             self._sync.add_locator_handler,
             sync_locator,
-            _wrap_async_locator_handler(handler, self),
+            _wrap_async_locator_handler(handler, self, locator),
             no_wait_after=no_wait_after,
             times=times,
         )
