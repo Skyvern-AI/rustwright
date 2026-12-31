@@ -6,6 +6,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Added
 
+- In Python, use `locator.drop()` to drop files, text, or both at a specific
+  position on an element.
 - In Python and Node.js, all pages, popups and frames in a browser context
   now share one clock. New documents inherit the time and pause state.
   Use `page.clock` or `context.clock` to control time, including `Temporal.Now`.
@@ -62,6 +64,11 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Changed
 
+- In Python, returning from a route handler now leaves the request paused.
+  Previously, the request continued automatically. You can save the route and
+  call `continue_()`, `fulfill()`, `abort()` or `fallback()` later.
+- Typing or pressing a character such as `A` or `!` no longer sends an extra
+  Shift key press.
 - `clock.run_for()` accepts seconds such as `"08"` and runs all due timers
   before reporting the first callback error. Advancing timers preserves fixed
   dates, and zero-delay intervals repeat once per millisecond.
@@ -122,7 +129,7 @@ All notable user-facing changes to Rustwright are documented in this file.
   It previously returned a `str`.
 - Python: As in Playwright, a route handler now runs only for the first
   request in a redirect chain. Header overrides from `route.continue_()`
-  apply to later requests in the chain while the page still has a route.
+  apply to later requests in the chain, even when the handler used its last turn.
   If your handler used to match the redirect target, update it to match
   the first URL in the chain.
 - `connect_over_cdp()` saves one browser round trip when it connects to the
@@ -140,6 +147,12 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 - API requests now accept X.509 version 1 client certificates. Browser contexts
   report invalid client certificates and incorrect passphrases when you create them.
+- Typing into a newly focused input starts at the beginning, and a target
+  that cannot take focus leaves the previous element focused.
+- Mouse drags preserve custom data, follow the requested steps, and cancel
+  when you press Escape.
+- Local file uploads support folders and large files and preserve modification
+  times. Uploading files from memory now sends an input event across shadow roots.
 - Screenshots hide blinking carets by default and wait for web fonts to load.
   Screenshot styles and animation settings also apply inside frames and open
   shadow roots. Infinite animations resume after capture.
