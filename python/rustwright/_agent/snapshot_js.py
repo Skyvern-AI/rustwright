@@ -1,32 +1,16 @@
-"""Build the trusted in-page accessibility snapshot transformation."""
+"""Prepare the agent's opt-in reference markers for the utility world."""
 
 import json
-from typing import Optional
+from typing import List, Optional
 
 from rustwright import _rustwright
 
 
-REF_HOOK = """  if (aiMode) {
-    refCounter += 1;
-    parts.push(`[ref=e${refCounter}]`);
-  }"""
-
-_WRAPPER_HEAD = "(function(el, maxDepth, aiMode) {"
-_COUNTER = "let refCounter = 0;"
-_STATE_SUFFIX_HEAD = "const stateSuffix = (node, role) => {"
-_STATE_SUFFIX_CALL = "label += stateSuffix(node, role);"
-_RESULT_DECLARATION = "const result = [{ kind: 'node', label, children }];"
-_RENDER_LOOP = "  for (const node of nodes) {"
-_RENDER_NODE_BRANCH = """    } else {
-      if (node.children && node.children.length) {"""
-_TEXT_LINE = "lines.push(`${prefix}- ${specialText ? node.text : `text: ${yamlScalar(node.text)}`}`);"
-_PARENT_LINE = "lines.push(`${prefix}- ${yamlLabel(label)}:`);"
-_LEAF_LINE = "lines.push(`${prefix}- ${yamlLabel(node.label)}`);"
-_FINAL_RETURN = "return render(snapshotNodes(el, 0)).join('\\n');"
+REF_HOOK = "snapshotOptions.track(node, row)"
 
 
 def assert_hook_unique(helper: Optional[str] = None) -> None:
-    """Fail loudly when the canonical renderer's ref hook has drifted."""
+    """Fail loudly when the shared reader's ref hook has drifted."""
 
     source = _rustwright._ARIA_SNAPSHOT if helper is None else helper
     occurrences = source.count(REF_HOOK)
@@ -37,141 +21,13 @@ def assert_hook_unique(helper: Optional[str] = None) -> None:
         )
 
 
-def _replace_unique(source: str, needle: str, replacement: str, label: str) -> str:
-    occurrences = source.count(needle)
-    if occurrences != 1:
-        raise RuntimeError(
-            "Canonical accessibility snapshot %s drifted: expected exactly one occurrence, found %d"
-            % (label, occurrences)
-        )
-    return source.replace(needle, replacement, 1)
+def build_fingerprint_expression(mask_password_values: bool = True, *, restore: Optional[dict] = None) -> str:
+    """Read a masked fingerprint in the same isolated world as the snapshot."""
 
-
-def _transformed_helper() -> str:
-    helper = _rustwright._ARIA_SNAPSHOT
-    assert_hook_unique(helper)
-
-    helper = _replace_unique(
-        helper,
-        _WRAPPER_HEAD,
-        "(function(el, maxDepth, aiMode, refOptions) {",
-        "wrapper",
-    )
-    helper = _replace_unique(
-        helper,
-        _COUNTER,
-        "let refCounter = refOptions ? refOptions.startAt : 0;",
-        "counter",
-    )
-    helper = _replace_unique(
-        helper,
-        _STATE_SUFFIX_HEAD,
-        "const stateSuffix = (node, role, name) => {",
-        "state suffix signature",
-    )
-    helper = _replace_unique(
-        helper,
-        _STATE_SUFFIX_CALL,
-        "label += stateSuffix(node, role, name);",
-        "state suffix call",
-    )
-    helper = _replace_unique(
-        helper,
-        REF_HOOK,
-        """  if (aiMode) {
-    if (refOptions && refOptions.refs.length >= refOptions.maxRefs) {
-      refOptions.truncated = true;
-      refOptions.droppedNodes.add(node);
-    } else {
-      refCounter += 1;
-      const ref = `e${refCounter}`;
-      if (refOptions) {
-        const entry = { ref, role, name };
-        refOptions.tagged.push({ node, entry });
-        Element.prototype.setAttribute.call(node, refOptions.attr, refOptions.generation + ':' + ref);
-        refOptions.refs.push(entry);
-        refOptions.entryByNode.set(node, entry);
-      }
-      parts.push('[ref=' + ref + ']');
-    }
-  }""",
-        "ref hook",
-    )
-    helper = _replace_unique(
-        helper,
-        _RESULT_DECLARATION,
-        """const agentRef = refOptions ? refOptions.entryByNode.get(node) || null : null;
-  const agentDropped = refOptions ? refOptions.droppedNodes.has(node) : false;
-  const result = [{ kind: 'node', label, children, agentRef, agentDropped }];""",
-        "snapshot node result",
-    )
-    helper = _replace_unique(
-        helper,
-        _RENDER_NODE_BRANCH,
-        """    } else {
-      if (refOptions && node.agentDropped && refOptions.refLimitLine == null) {
-        refOptions.refLimitLine = refOptions.renderedLineCount;
-        refOptions.renderLimitReached = true;
-        break;
-      }
-      if (refOptions && node.agentRef) {
-        refOptions.lineByRef[node.agentRef.ref] = refOptions.renderedLineCount;
-      }
-      if (node.children && node.children.length) {""",
-        "render node branch",
-    )
-    helper = _replace_unique(
-        helper,
-        _RENDER_LOOP,
-        """  for (const node of nodes) {
-    if (refOptions && refOptions.renderLimitReached) break;""",
-        "render work loop",
-    )
-    helper = _replace_unique(
-        helper,
-        _TEXT_LINE,
-        """const renderedLine = `${prefix}- ${specialText ? node.text : `text: ${yamlScalar(node.text)}`}`;
-      if (refOptions) {
-        if (!refOptions.pushLine(lines, renderedLine)) break;
-      } else {
-        lines.push(renderedLine);
-      }""",
-        "text render line",
-    )
-    helper = _replace_unique(
-        helper,
-        _PARENT_LINE,
-        """const renderedLine = `${prefix}- ${yamlLabel(label)}:`;
-        if (refOptions) {
-          if (!refOptions.pushLine(lines, renderedLine)) break;
-        } else {
-          lines.push(renderedLine);
-        }""",
-        "parent render line",
-    )
-    helper = _replace_unique(
-        helper,
-        _LEAF_LINE,
-        """const renderedLine = `${prefix}- ${yamlLabel(node.label)}`;
-        if (refOptions) {
-          if (!refOptions.pushLine(lines, renderedLine)) break;
-        } else {
-          lines.push(renderedLine);
-        }""",
-        "leaf render line",
-    )
-    return helper
-
-
-def build_fingerprint_expression(mask_password_values: bool = True) -> str:
-    """Return a locator expression that reuses the renderer's role/name logic."""
-
-    helper = _rustwright._ARIA_SNAPSHOT
-    replacement = """const role = snapshotRole(el);
-return { role: role || '', name: role && role !== 'iframe' ? normalize(accessibleName(el)) : '' };"""
-    helper = _replace_unique(helper, _FINAL_RETURN, replacement, "final return")
-    mask = json.dumps(mask_password_values)
-    return f"(el) => ({helper})(el, null, false, {{maskPasswordValues: {mask}, remaining: 5000}})"
+    options = json.dumps({
+        "maskPasswordValues": mask_password_values, "remaining": 5000, "fingerprint": True, "restore": restore,
+    })
+    return f"if (matches.length !== 1) return null;\nreturn ariaSnapshot(el, false, false, read => read(el, {options}));"
 
 
 def _require_int(name: str, value: int, minimum: int) -> None:
@@ -188,6 +44,7 @@ def build_tagging_expression(
     max_chars: int,
     mask_password_values: bool,
     max_depth: int = 8,
+    keep: Optional[List[str]] = None,
 ) -> str:
     """Build an arrow-function expression that snapshots and tags one document."""
 
@@ -202,110 +59,15 @@ def build_tagging_expression(
     _require_int("max_chars", max_chars, 1)
     _require_int("max_depth", max_depth, 0)
 
-    helper = _transformed_helper()
-    attr_literal = json.dumps(attr)
-    generation_literal = json.dumps(generation)
-    start_literal = json.dumps(start_at)
-    max_refs_literal = json.dumps(max_refs)
-    max_chars_literal = json.dumps(max_chars)
-    mask_literal = json.dumps(mask_password_values)
-    depth_literal = json.dumps(max_depth)
-
-    return (
-        "(root) => {\n"
-        "  const attr = " + attr_literal + ";\n"
-        "  const generation = " + generation_literal + ";\n"
-        "  const startAt = " + start_literal + ";\n"
-        "  const maxRefs = " + max_refs_literal + ";\n"
-        "  const maxChars = " + max_chars_literal + ";\n"
-        "  const maskPasswordValues = " + mask_literal + ";\n"
-        "  const maxDepth = " + depth_literal + ";\n"
-        "  const generationMarker = ':g';\n"
-        "  const generationIndex = generation.lastIndexOf(generationMarker);\n"
-        "  const sessionPrefix = (generationIndex < 0 ? generation : generation.slice(0, generationIndex)) + ':';\n"
-        """  const shadowOf = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get;
-  const clearRefs = nodes => {
-    for (const node of nodes) {
-      if (Element.prototype.getAttribute.call(node, attr)?.startsWith(sessionPrefix))
-        Element.prototype.removeAttribute.call(node, attr);
+    assert_hook_unique()
+    args = {
+        "attr": attr,
+        "generation": generation,
+        "startAt": start_at,
+        "maxRefs": max_refs,
+        "maxChars": max_chars,
+        "maskPasswordValues": mask_password_values,
+        "maxDepth": max_depth,
+        "keep": keep,
     }
-  };
-  clearRefs(document.querySelectorAll('[' + attr + ']'));
-  const roots = [document];
-  while (roots.length) {
-    const tree = roots.pop();
-    if (tree !== document) clearRefs(tree.querySelectorAll('[' + attr + ']'));
-    const walker = document.createTreeWalker(tree, NodeFilter.SHOW_ELEMENT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const root = shadowOf.call(node);
-      if (root) roots.push(root);
-    }
-  }
-"""
-        "  const helper = " + helper + ";\n"
-        "  const refOptions = {\n"
-        "    attr, generation, startAt, maxRefs, maskPasswordValues, refs: [], tagged: [],\n"
-        "    entryByNode: new WeakMap(), droppedNodes: new WeakSet(), lineByRef: Object.create(null),\n"
-        "    remaining: 5000,\n"
-        "    renderedLineCount: 0, renderedChars: 0, renderLimitReached: false,\n"
-        "    refLimitLine: null, truncated: false,\n"
-        "    pushLine(lines, line) {\n"
-        "      const separator = this.renderedLineCount === 0 ? 0 : 1;\n"
-        "      if (this.renderedChars + separator + line.length > maxChars) {\n"
-        "        this.truncated = true;\n"
-        "        this.renderLimitReached = true;\n"
-        "        return false;\n"
-        "      }\n"
-        "      lines.push(line);\n"
-        "      this.renderedChars += separator + line.length;\n"
-        "      this.renderedLineCount += 1;\n"
-        "      return true;\n"
-        "    }\n"
-        "  };\n"
-        "  const capture = () => {\n"
-        "  const snapshotRoot = root || document.body || document.documentElement;\n"
-        "  const rendered = helper(snapshotRoot, maxDepth, true, refOptions);\n"
-        "  const lines = rendered ? rendered.split('\\n') : [];\n"
-        "  let keepLineCount = lines.length;\n"
-        "  if (refOptions.refLimitLine != null) {\n"
-        "    keepLineCount = Math.min(keepLineCount, refOptions.refLimitLine);\n"
-        "  }\n"
-        "  let truncated = refOptions.truncated || keepLineCount < lines.length;\n"
-        "  const candidate = lines.slice(0, keepLineCount).join('\\n');\n"
-        "  const suffix = '\\n... [snapshot truncated]';\n"
-        "  if (truncated || candidate.length > maxChars) {\n"
-        "    truncated = true;\n"
-        "    let used = 0;\n"
-        "    let fittingLines = 0;\n"
-        "    for (let index = 0; index < keepLineCount; index += 1) {\n"
-        "      const nextUsed = used + (index === 0 ? 0 : 1) + lines[index].length;\n"
-        "      if (nextUsed + suffix.length > maxChars) break;\n"
-        "      used = nextUsed;\n"
-        "      fittingLines = index + 1;\n"
-        "    }\n"
-        "    keepLineCount = fittingLines;\n"
-        "  }\n"
-        "  const refs = [];\n"
-        "  for (const tagged of refOptions.tagged) {\n"
-        "    const line = refOptions.lineByRef[tagged.entry.ref];\n"
-        "    if (line != null && line < keepLineCount) {\n"
-        "      refs.push({ ref: tagged.entry.ref, role: tagged.entry.role, name: tagged.entry.name });\n"
-        "    } else if (Element.prototype.getAttribute.call(tagged.node, attr) === generation + ':' + tagged.entry.ref) {\n"
-        "      Element.prototype.removeAttribute.call(tagged.node, attr);\n"
-        "    }\n"
-        "  }\n"
-        "  let text = lines.slice(0, keepLineCount).join('\\n');\n"
-        "  if (truncated) text = text ? text + suffix : suffix.slice(1, maxChars + 1);\n"
-        """  return { text, refs, truncated };
-  };
-  try {
-    return capture();
-  } catch (error) {
-    for (const { node, entry } of refOptions.tagged) {
-      if (Element.prototype.getAttribute.call(node, attr) === generation + ':' + entry.ref)
-        Element.prototype.removeAttribute.call(node, attr);
-    }
-    throw error;
-  }
-}"""
-    )
+    return f"({_rustwright._ARIA_AGENT})({json.dumps(args)})"

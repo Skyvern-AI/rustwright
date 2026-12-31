@@ -1,10 +1,12 @@
 """Snapshot generations, element references, and best-effort resolution."""
 
+import json
 import re
 import secrets
 from collections import deque
 from typing import Any, Deque, Dict, Optional, Tuple
 
+from rustwright import _rustwright
 from rustwright.sync_api import Locator
 
 from .errors import AgentError
@@ -156,7 +158,7 @@ class RefRegistry:
             {},
         )
 
-        try:
+        def run(keep=None):
             expression = build_tagging_expression(
                 attr=self.attr,
                 generation=generation,
@@ -165,11 +167,20 @@ class RefRegistry:
                 max_chars=max_chars,
                 mask_password_values=mask_password_values,
                 max_depth=depth,
+                keep=keep,
             )
-        except ValueError as exc:
-            raise AgentError("invalid_argument", str(exc)) from None
+            return page.locator(":scope")._eval_write(f"return ariaSnapshot(el, false, false, {expression});")
 
-        result = page.evaluate(expression)
+        capture = run()
+        try:
+            result = json.loads(_rustwright._render_agent_snapshot(
+                capture["wire"], capture["partial"], first_ref, max_refs, max_chars,
+            ))
+        except Exception:
+            run([])
+            raise
+        if result["truncated"]:
+            run([item["ref"] for item in result["refs"]])
         if not isinstance(result, dict):
             raise AgentError("snapshot_failed", "Snapshot renderer returned an invalid result")
         text = result.get("text")
@@ -266,12 +277,12 @@ def resolve(page: Any, registry: RefRegistry, ref: str) -> Locator:
     # fingerprint comparison only catches ordinary replacement and drift.
     current = None
     try:
-        value = locator.evaluate(build_fingerprint_expression(registry.state.mask_password_values))
+        value = locator._eval(build_fingerprint_expression(registry.state.mask_password_values))
         if isinstance(value, dict) and isinstance(value.get("role"), str) and isinstance(value.get("name"), str):
             current = {"role": value["role"], "name": value["name"]}
     except Exception:
         current = None
-    if current is not None and current != fingerprint:
+    if current != fingerprint:
         raise _stale_ref()
 
     return locator

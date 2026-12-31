@@ -1910,7 +1910,6 @@ def _normalize_select_index_options(value: Any, *, method: str) -> list[int]:
 
 
 _LOCATOR_ACTION_METHODS = {
-    "aria snapshot": "Locator.aria_snapshot",
     "blur": "Locator.blur",
     "check": "Locator.check",
     "click": "Locator.click",
@@ -3899,19 +3898,34 @@ def _normalize_integer_option(value: Any, *, method: str, name: str) -> int:
     return int(value)
 
 
-def _normalize_aria_snapshot_depth(value: Any, *, method: str) -> Optional[int]:
-    if value is None:
-        return None
-    depth = _normalize_integer_option(value, method=method, name="depth")
-    if depth == 0:
-        return None
-    return depth
-
-
-def _normalize_aria_snapshot_mode(value: Any, *, method: str) -> Optional[str]:
-    if value not in {None, "ai", "default"}:
+def _capture_aria(page, locator, method, boxes, depth, mode, timeout, as_json):
+    if mode not in (None, "ai", "default"):
         raise Error(f"{method}: mode: expected one of (ai|default)")
-    return value
+    if depth is not None:
+        depth = _normalize_integer_option(depth, method=method, name="depth")
+    if boxes is not None:
+        boxes = _normalize_boolean_option(boxes, method=method, name="boxes")
+    if isinstance(timeout, timedelta):
+        timeout = timeout / timedelta(milliseconds=1)
+    timeout_ms = _default_timeout_for_method(page, timeout, method=method)
+    if locator is not None:
+        locator._check_selector_input(method)
+    cancellation = _ACTION_CANCELLATION.get()
+
+    def on_poll(remaining_ms):
+        page._run_locator_handlers(time.monotonic() + remaining_ms / 1000, cancellation=cancellation)
+
+    try:
+        result = _call_with_method_prefix(
+            method, page._core.aria_snapshot, locator._selector if locator is not None else None,
+            boxes or False, depth, mode == "ai", timeout_ms, as_json,
+            on_poll if page._locator_handlers else None,
+            **(locator._frame_args() if locator is not None else {}), **_action_cancel_kwargs(),
+        )
+    except TimeoutError as exc:
+        log = locator._waiting_log() if locator is not None else ""
+        raise _copy_wire_error_metadata(exc, TimeoutError(f"{_method_timeout_error(method, timeout_ms)}{log}")) from None
+    return json.loads(result) if as_json else result
 
 
 _ACTION_MODIFIERS = {"Alt", "Control", "ControlOrMeta", "Meta", "Shift"}
@@ -18721,7 +18735,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 return parameter.default is inspect.Parameter.empty
         return False
 
-    def _run_locator_handlers(self, deadline: float) -> None:
+    def _run_locator_handlers(self, deadline: float, *, cancellation=None) -> None:
         if self._running_locator_handler or not self._locator_handlers:
             return
         self._running_locator_handler = True
@@ -18736,8 +18750,12 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 locator = entry.get("locator")
                 if not isinstance(locator, Locator):
                     continue
+                if cancellation is not None and cancellation.is_cancelled():
+                    return
                 if not locator.is_visible(timeout=100.0):
                     continue
+                if time.monotonic() >= deadline or (cancellation is not None and cancellation.is_cancelled()):
+                    return
                 if remaining is not None:
                     entry["remaining"] = remaining - 1
                 handler = entry["handler"]
@@ -18747,6 +18765,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     handler()
                 if entry.get("remaining") == 0 and entry in self._locator_handlers:
                     self._locator_handlers.remove(entry)
+                if time.monotonic() >= deadline or (cancellation is not None and cancellation.is_cancelled()):
+                    return
                 if not entry.get("no_wait_after"):
                     wait_ms = max((deadline - time.monotonic()) * 1000, 1.0)
                     locator._wait_for(state="hidden", timeout=wait_ms, lookup=_Lookup(strict=_selector_strict(self)))
@@ -18797,15 +18817,23 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     def aria_snapshot(
         self,
         *,
-        timeout: Optional[float] = None,
+        boxes: Optional[bool] = None,
         depth: Optional[int] = None,
-        mode: Optional[str] = None,
+        mode: Optional[Literal["ai", "default"]] = None,
+        timeout: Optional[Union[float, timedelta]] = None,
     ) -> str:
-        return self.locator("body")._aria_snapshot(
-            timeout=timeout,
-            depth=_normalize_aria_snapshot_depth(depth, method="Page.aria_snapshot"),
-            mode=_normalize_aria_snapshot_mode(mode, method="Page.aria_snapshot"),
-        )
+        return _capture_aria(self, None, "Page.aria_snapshot", boxes, depth, mode, timeout, False)
+
+    def aria_snapshot_json(
+        self,
+        *,
+        boxes: Optional[bool] = None,
+        depth: Optional[int] = None,
+        mode: Optional[Literal["ai", "default"]] = None,
+        timeout: Optional[Union[float, timedelta]] = None,
+    ) -> Any:
+        return _capture_aria(self, None, "Page.aria_snapshot_json", boxes, depth, mode, timeout, True)
+
     def _acquire_sync_close_follower(self) -> Optional[int]:
         current_thread = threading.get_ident()
         with self._rustwright_sync_close_condition:
@@ -20300,23 +20328,6 @@ class Locator(_LocatorGetters, _EventEmitter):
         )
         result = _call_with_method_prefix(method, *args, **self._frame_args())
         return _decode_json_result_json(result)
-
-    def _try_immediate_aria_snapshot(self, body: str, timeout: Optional[float]) -> Any:
-        if self._frame_args() or self._page._locator_handlers or not _rustwright._selector_simple_css(self._selector):
-            return _MISSING
-        guarded_body = f"""
-if (matches.length > 1) {{
-  return {{ strictCount: matches.length }};
-}}
-if (!el) return {{ "__rustwright_aria_snapshot_missing_target": true }};
-{body}
-"""
-        value = self._eval(guarded_body, timeout)
-        if isinstance(value, dict) and value.get("strictCount"):
-            raise Error(f"strict mode violation: {self._render()} resolved to {value['strictCount']} elements while trying to aria snapshot")
-        if isinstance(value, dict) and value.get("__rustwright_aria_snapshot_missing_target") is True:
-            return _MISSING
-        return "" if value is None else str(value)
 
     def _native_locator_fast_path(
         self,
@@ -22709,34 +22720,22 @@ return true;
     def aria_snapshot(
         self,
         *,
-        timeout: Optional[float] = None,
+        boxes: Optional[bool] = None,
         depth: Optional[int] = None,
-        mode: Optional[str] = None,
+        mode: Optional[Literal["ai", "default"]] = None,
+        timeout: Optional[Union[float, timedelta]] = None,
     ) -> str:
-        return self._aria_snapshot(
-            timeout=timeout,
-            depth=_normalize_aria_snapshot_depth(depth, method="Locator.aria_snapshot"),
-            mode=_normalize_aria_snapshot_mode(mode, method="Locator.aria_snapshot"),
-        )
+        return _capture_aria(self._page, self, "Locator.aria_snapshot", boxes, depth, mode, timeout, False)
 
-    def _aria_snapshot(
+    def aria_snapshot_json(
         self,
         *,
-        timeout: Optional[float] = None,
+        boxes: Optional[bool] = None,
         depth: Optional[int] = None,
-        mode: Optional[str] = None,
-    ) -> str:
-        if depth is not None and depth < 0:
-            return ""
-        depth_literal = "null" if depth is None else str(max(int(depth), 0))
-        ai_mode_literal = "true" if mode == "ai" else "false"
-        body = f"return ariaSnapshot(el, {depth_literal}, {ai_mode_literal});"
-        immediate_value = self._try_immediate_aria_snapshot(body, timeout)
-        if immediate_value is not _MISSING:
-            return immediate_value
-        self._wait_for_single("aria snapshot", state="attached", timeout=timeout)
-        value = self._eval(body, timeout)
-        return "" if value is None else str(value)
+        mode: Optional[Literal["ai", "default"]] = None,
+        timeout: Optional[Union[float, timedelta]] = None,
+    ) -> Any:
+        return _capture_aria(self._page, self, "Locator.aria_snapshot_json", boxes, depth, mode, timeout, True)
 
     def wait_for(
         self,
@@ -25289,64 +25288,20 @@ class _Expectation:
     def _timeout_ms(self, timeout: Optional[float], api_method: str) -> float:
         value = timeout if timeout is not None else self._timeout or 5_000.0
         if isinstance(value, timedelta):
-            value = value.total_seconds() * 1000
+            value = value / timedelta(milliseconds=1)
         ms = _normalize_float_option(value, method=api_method, name="timeout")
         if not math.isfinite(ms):
             raise Error("Out of range float values are not JSON compliant")
         return ms
-
-    # _poll remains only for ARIA snapshots.
-    def _poll(
-        self,
-        check: Callable[[float], tuple[bool, str]],
-        message: str,
-        timeout: Optional[float] = None,
-        *,
-        api_method: str,
-    ) -> None:
-        timeout_ms = self._timeout_ms(timeout, api_method)
-        deadline = time.monotonic() + timeout_ms / 1000 if timeout_ms else math.inf
-        page = self.actual._page
-        context = page.context
-        owners = (page, context, context.browser) if context is not None else (page,)
-        remaining_ms = timeout_ms
-        while True:
-            _check_action_cancelled()
-            if any(_owner_is_closed(owner) for owner in owners):
-                last_detail = _TARGET_CLOSED_MESSAGE
-                break
-            last_detail = _PAGE_CRASHED_MESSAGE if page._crashed else page._core._assertion_terminal_error()
-            if last_detail:
-                break
-            try:
-                condition, last_detail = check(remaining_ms)
-            except Exception as exc:
-                last_detail = str(exc)
-            else:
-                if condition != self._negate:
-                    return
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            _sleep(min(0.05, remaining))
-            if timeout_ms:
-                remaining_ms = (deadline - time.monotonic()) * 1000
-                if remaining_ms <= 0:
-                    break
-
-        prefix = "expected not: " if self._negate else "expected: "
-        suffix = f"; {last_detail}" if last_detail else ""
-        detail = prefix + message + suffix
-        if self._custom_message:
-            raise AssertionError(f"{self._custom_message}\n{detail}")
-        raise AssertionError(detail)
 
     def _expect(self, method: str, timeout: Optional[float], kind: str, want: Any = _MISSING, **matcher: Any) -> Any:
         locator = self.actual if isinstance(self.actual, Locator) else None
         api = ("LocatorAssertions." if locator is not None else "PageAssertions.") + method
         ms = self._timeout_ms(timeout, api)
         matcher["kind"] = kind
-        if kind == "property":
+        if kind == "aria":
+            matcher.update(expected=want, custom=self._custom_message)
+        elif kind == "property":
             matcher["path"] = matcher.pop("name").split(".")
             if self._supports_property(want):
                 simple = want is None or isinstance(want, (bool, str, int))
@@ -25417,6 +25372,8 @@ class _Expectation:
                 raise
             if result is None:
                 return
+            if result.get("aria_error"):
+                raise AssertionError(result["aria_error"])
             if not fallback:
                 break
             # The driver handles missing targets and lost contexts. All other errors are terminal.
@@ -25433,9 +25390,9 @@ class _Expectation:
                     break
             matcher["attempt"] += 1
 
-        self._fail(api.split(".")[-1], matcher, want, result, page, locator)
+        self._fail(api.split(".")[-1], matcher, want, result, page, locator, ms)
 
-    def _fail(self, method, matcher, want, result, page, locator):
+    def _fail(self, method, matcher, want, result, page, locator, ms):
         kind = matcher["kind"]
         if result.get("selector_error"):
             raise AssertionError(
@@ -25443,6 +25400,13 @@ class _Expectation:
                 f'Call log:\n  - Expect "{method}" {locator._render()}'
             ) from None
         actual = _decode_evaluation(result["value"]) if result.get("value") is not None else None
+        if result.get("aria_snapshot"):
+            headline = self._custom_message or "Locator expected to be visible"
+            raise AssertionError(
+                f"{headline}\nActual value: {actual} \nCall log:\n"
+                f'  - Expect "{method}" with timeout {_format_timeout_value(ms)}ms\n'
+                f"  - waiting for {locator._render()}\n\nAria snapshot:\n{result['aria_snapshot']}"
+            )
         message, detail, action = self._describe(method, matcher, want, actual)
         reason = result.get("reason")
         if result.get("closed"):
@@ -25678,15 +25642,13 @@ class _Expectation:
         return self._expect("to_have_accessible_error_message", timeout, "accessible", value,
                             field="error", ignore_case=ignore_case)
 
-    def to_match_aria_snapshot(self, expected: str, *, timeout: Optional[float] = None) -> None:
+    def to_match_aria_snapshot(
+        self, expected: str, *, timeout: Optional[Union[float, timedelta]] = None,
+    ) -> None:
         if not isinstance(expected, str) and expected not in (None, False, 0):
-            raise Error("LocatorAssertions.to_match_aria_snapshot: source is not a string")
-
-        def check(remaining_ms: float) -> tuple[bool, str]:
-            actual = self.actual.aria_snapshot(timeout=remaining_ms)
-            return str(actual).strip() == str(expected).strip(), f"ARIA snapshot {expected!r}, got {actual!r}"
-
-        self._poll(check, "ARIA snapshot to match", timeout, api_method="LocatorAssertions.to_match_aria_snapshot")
+            subject = "Locator" if isinstance(self.actual, Locator) else "Page"
+            raise Error(f"{subject}Assertions.to_match_aria_snapshot: source is not a string")
+        return self._expect("to_match_aria_snapshot", timeout, "aria", expected or "")
 
     def to_have_css(self, name: str, value: Any, *, timeout: Optional[float] = None) -> None:
         return self._expect("to_have_css", timeout, "css", value, name=name)
@@ -25940,6 +25902,8 @@ _LOCATOR_ASSERTION_IMPL_METHODS = sorted(
     if (name.startswith("to_") or name.startswith("not_to_"))
     and name not in set(_API_RESPONSE_ASSERTION_IMPL_METHODS + _PAGE_ASSERTION_IMPL_METHODS)
 )
+
+_PAGE_ASSERTION_IMPL_METHODS += ["to_match_aria_snapshot", "not_to_match_aria_snapshot"]
 
 for _impl_cls, _method_names in (
     (_APIResponseAssertionsImpl, _API_RESPONSE_ASSERTION_IMPL_METHODS),

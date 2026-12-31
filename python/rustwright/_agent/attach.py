@@ -151,12 +151,12 @@ class AttachedSession(BrowserSession):
                 return
             generation = "%s:g%d" % (nonce, highest_epoch)
             active = {}  # type: Dict[str, Dict[str, str]]
-            fingerprint_expression = build_fingerprint_expression()
-            for candidate, _value, epoch, ref in tagged:
-                if epoch != highest_epoch:
-                    continue
-                fingerprint = candidate.evaluate(fingerprint_expression)
-                if not isinstance(fingerprint, dict):
+            for candidate, marker, epoch, ref in tagged:
+                fingerprint = candidate._eval(build_fingerprint_expression(restore={
+                    "attr": registry.attr, "marker": marker, "session": nonce,
+                    "generation": "%s:g%d" % (nonce, epoch), "ref": ref,
+                }))
+                if epoch != highest_epoch or not isinstance(fingerprint, dict):
                     continue
                 role = fingerprint.get("role")
                 name = fingerprint.get("name")
