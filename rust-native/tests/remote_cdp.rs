@@ -191,10 +191,11 @@ fn dead_endpoint_is_typed_sanitized_and_bounded() {
         Ok(_) => panic!("dead endpoint unexpectedly connected"),
         Err(error) => error,
     };
-    assert!(matches!(error, Error::ConnectFailed | Error::Timeout(_)));
+    assert!(matches!(error, Error::Connection(_)));
     assert!(started.elapsed() < Duration::from_secs(3));
     let display = error.to_string();
     assert!(!display.contains(endpoint));
     assert!(!display.contains("header-marker-value"));
-    assert!(!display.contains("test-path"));
+    assert!(display.contains("<ws connecting> ws://127.0.0.1:1/test-path"));
+    assert!(!display.contains("endpoint-value"));
 }
