@@ -6,6 +6,13 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Added
 
+- In Python and Node.js, all pages, popups and frames in a browser context
+  now share one clock. New documents inherit the time and pause state.
+  Use `page.clock` or `context.clock` to control time, including `Temporal.Now`.
+- In Python, use `page.frame_locator().get_by_text("Save")` to find text in
+  the main frame or any nested frame. Use `frame.frame_locator()` to start
+  from a specific frame. If more than one frame matches, the locator raises
+  an error.
 - Launch Chromium with `--enable-features=WebMCP` to list and call the tools
   that Chrome reports for a page or frame. Use `page.webmcp` for the main frame
   and `frame.webmcp` for a child frame. Call `tools()` to list tools and
@@ -14,6 +21,9 @@ All notable user-facing changes to Rustwright are documented in this file.
   that have closed. Use `context.tracing.start_har()` and `stop_har()` to record
   part of a session. HAR replay now matches POST bodies and request headers
   and preserves repeated cookies.
+- API requests now support SOCKS5 proxies and Brotli responses. Use
+  `APIResponse.timing`, `server_addr()` and `security_details()` to inspect
+  request timing, the server address and the TLS certificate.
 - `chromium.connect_over_cdp()` can attach to a running browser by channel
   name, including `chrome`, `msedge`, `chromium` and the Beta, Dev and Canary
   channels of Chrome and Edge. You can also specify a user data directory with
@@ -52,6 +62,9 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Changed
 
+- `clock.run_for()` accepts seconds such as `"08"` and runs all due timers
+  before reporting the first callback error. Advancing timers preserves fixed
+  dates, and zero-delay intervals repeat once per millisecond.
 - Navigation and load wait errors now show a call log.
 - CDP connections use the proxy settings from the environment when Playwright
   starts. Connection errors now show the HTTP status, network failure or
@@ -125,6 +138,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- API requests now accept X.509 version 1 client certificates. Browser contexts
+  report invalid client certificates and incorrect passphrases when you create them.
 - Screenshots hide blinking carets by default and wait for web fonts to load.
   Screenshot styles and animation settings also apply inside frames and open
   shadow roots. Infinite animations resume after capture.
