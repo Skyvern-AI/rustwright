@@ -22,6 +22,9 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Changed
 
+- Opening pages and popups takes fewer round trips over slow connections.
+  Cross-site frames now receive the page's user agent, extra headers, offline
+  mode and media settings.
 - Python: `page.console_messages()` returns up to the last 200 messages and
   `page.page_errors()` returns up to the last 200 errors. Without a listener,
   Chrome keeps at most 1,000 messages and errors combined per document.
