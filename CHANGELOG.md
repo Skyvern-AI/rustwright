@@ -76,6 +76,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- Frame locators no longer time out when a frame returns to the page's site
+  after visiting another site.
 - Async Python requests in the same context can now run in parallel.
   The timeout includes the wait for a worker, DNS lookup, connection and
   response. Closing a context or losing the browser connection stops pending
