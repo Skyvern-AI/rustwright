@@ -17409,6 +17409,39 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
+    async fn console_capture_setup_completes_when_another_target_detaches() {
+        let mut harness = navigation_test_harness(8);
+        harness.listen_for_oopif_events();
+        let page = Arc::clone(&harness.page);
+        let setup = tokio::spawn(async move {
+            enable_console_capture_for_session_at_sample(
+                &page,
+                "page-session",
+                Duration::from_secs(1),
+                None,
+            )
+            .await
+        });
+        let enable = harness.next_command("Runtime.enable").await;
+        harness.emit(json!({
+            "method": "Target.detachedFromTarget",
+            "params": {"sessionId": "another-page-session", "targetId": "another-page"}
+        }));
+        harness.reply(&enable, json!({}));
+        setup
+            .await
+            .unwrap()
+            .expect("setup must not wait for a listener that waits for its lock");
+        assert!(harness
+            .page
+            .console_capture
+            .enabled_sessions
+            .lock()
+            .await
+            .contains("page-session"));
+    }
+
+    #[tokio::test]
     async fn console_capture_multi_session_setup_samples_before_enable() {
         let mut harness = navigation_test_harness(8);
         {
@@ -57902,6 +57935,31 @@ fn enqueue_focus_emulation(
 
 async fn clear_console_capture_for_session(page: &PageInner, session_id: &str) {
     let mut enabled_sessions = page.console_capture.enabled_sessions.lock().await;
+    forget_console_capture_session(page, &mut enabled_sessions, session_id);
+}
+
+/// Clears the capture state without making the page's event listener wait for the lock.
+///
+/// Console setup holds `enabled_sessions` until the listener has passed the events that came
+/// before the reply to `Runtime.enable`. If the listener waited here, neither could go on until
+/// the setup timed out.
+fn clear_console_capture_from_listener(page: &Arc<PageInner>, session_id: &str) {
+    if let Ok(mut enabled_sessions) = page.console_capture.enabled_sessions.try_lock() {
+        forget_console_capture_session(page, &mut enabled_sessions, session_id);
+        return;
+    }
+    let page = Arc::clone(page);
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        clear_console_capture_for_session(&page, &session_id).await;
+    });
+}
+
+fn forget_console_capture_session(
+    page: &PageInner,
+    enabled_sessions: &mut HashSet<String>,
+    session_id: &str,
+) {
     let retention_gate = page.browser.client.retention_gate();
     let Some(_retention_guard) = retention_gate.lock_for_write() else {
         return;
@@ -59937,7 +59995,7 @@ async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
             .unwrap()
             .finalize_console_replay_cutoff_on_detach(detached_session_id, event_sequence);
         if worker_detached {
-            clear_console_capture_for_session(&page, detached_session_id).await;
+            clear_console_capture_from_listener(&page, detached_session_id);
         }
         page.iframe_setup_tasks.abort_generations(generations);
         return;
