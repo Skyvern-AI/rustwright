@@ -21169,7 +21169,7 @@ return this.dataset.mainWorldOverride === "observed";
         })
         .to_string();
         let mut resolution = tokio::spawn(async move {
-            resolve_locator_fill_session(
+            resolve_locator_action_session(
                 page,
                 &locator_json,
                 OperationDeadline::new(Duration::from_secs(1)),
@@ -25220,6 +25220,7 @@ return this.dataset.mainWorldOverride === "observed";
                 "1.3.2".to_string(),
                 Some("page-session".to_string()),
                 r##"{"kind":"css","selector":"#target"}"##.to_string(),
+                false,
                 0,
                 "return { answer: 42 };".to_string(),
                 Duration::from_secs(1),
@@ -25264,12 +25265,20 @@ return this.dataset.mainWorldOverride === "observed";
             .to_string()
         );
 
-        let client = Arc::clone(&harness.page.browser.client);
+        let page = Arc::clone(&harness.page);
         let handle_evaluate = tokio::spawn(async move {
-            evaluate_handle_expression_in_session(
-                &client,
-                "page-session",
+            let route = LocatorSessionResolution {
+                session_id: page.session_id.clone(),
+                frame_id: None,
+                frame_scope: None,
+                ownership_generation: page.frame_state.lock().unwrap().frame_ownership_generation,
+                locator_json: String::new(),
+            };
+            evaluate_handle_locator_resolution(
+                &page,
+                &route,
                 "globalThis".to_string(),
+                None,
                 OperationDeadline::new(Duration::from_secs(1)),
             )
             .await
@@ -25943,6 +25952,7 @@ return this.dataset.mainWorldOverride === "observed";
             "1.7.1".into(),
             None,
             r#"{"kind":"css","selector":"div"}"#.into(),
+            false,
             false,
             false,
             Duration::from_secs(2),
@@ -39082,9 +39092,7 @@ fn committed_click_dispatch_result(
 
 #[derive(Debug)]
 struct ResolvedLocatorPoint {
-    session_id: String,
-    frame_id: Option<String>,
-    locator_json: String,
+    resolution: LocatorSessionResolution,
     index: usize,
     x: f64,
     y: f64,
@@ -39112,7 +39120,7 @@ async fn resolve_locator_point(
                 resolve_locator_action_session(Arc::clone(&page), locator_json, deadline).await?;
             let expression = locator_script(&resolution.locator_json, index, body);
             let remote =
-                evaluate_handle_locator_resolution(&page, &resolution, expression, deadline)
+                evaluate_handle_locator_resolution(&page, &resolution, expression, None, deadline)
                     .await?;
             Ok((resolution, remote))
         })
@@ -39188,9 +39196,7 @@ async fn resolve_locator_point(
         |hit_tested| translate_hit_tested_point(min_x, min_y, hit_tested),
     );
     Ok(ResolvedLocatorPoint {
-        session_id: resolution.session_id,
-        frame_id: resolution.frame_id,
-        locator_json: resolution.locator_json,
+        resolution,
         index,
         x,
         y,
@@ -39220,26 +39226,17 @@ async fn evaluate_resolved_locator_body(
     body: &str,
     deadline: OperationDeadline,
 ) -> RwResult<Value> {
-    let expression = cached_locator_script(&resolved.locator_json, resolved.index, body);
-    let json = if let Some(frame_id) = resolved.frame_id.as_deref() {
-        evaluate_expression_in_frame_context(
-            &page.browser.client,
-            &resolved.session_id,
-            frame_id,
-            expression,
-            deadline,
-        )
-        .await
-    } else {
-        evaluate_expression_in_session_before(
-            &page.browser.client,
-            &resolved.session_id,
-            None,
-            expression,
-            deadline,
-        )
-        .await
-    }
+    let expression =
+        utility_locator_script(&resolved.resolution.locator_json, resolved.index, body);
+    let json = evaluate_locator_resolution(
+        kind,
+        page,
+        &resolved.resolution,
+        expression,
+        deadline,
+        Duration::ZERO,
+    )
+    .await
     .map_err(|error| {
         if kind == EvaluationKind::EngineRead && kind.can_retry(&error) {
             RwError::ExecutionContextDestroyed
@@ -39487,7 +39484,7 @@ async fn page_drag_and_drop_actionable_async(
         )
         .await
         .map_err(|e| named_strict_error(e, end_selector))?;
-        if start.session_id != end.session_id {
+        if start.resolution.session_id != end.resolution.session_id {
             return Err(RwError::Message(
                 "drag source and target must belong to the same CDP target".to_string(),
             ));
@@ -39506,7 +39503,7 @@ async fn page_drag_and_drop_actionable_async(
         dispatch_physical_drag_sequence_in_session(
             &page.browser.client,
             &page.session_id,
-            &start.session_id,
+            &start.resolution.session_id,
             start.x,
             start.y,
             end.x,
@@ -39515,7 +39512,8 @@ async fn page_drag_and_drop_actionable_async(
             deadline,
         )
         .await?;
-        settle_after_pointer_action(&page, &start.session_id, &mut events, deadline).await
+        settle_after_pointer_action(&page, &start.resolution.session_id, &mut events, deadline)
+            .await
     })
     .await
 }
@@ -39909,13 +39907,60 @@ async fn utility_context(
     Ok((owner, id))
 }
 
+// An unscoped read keeps its session default. All explicit frame lookups
+// default to the utility world unless an engine needs the page.
+async fn selector_world(
+    page: &PageInner,
+    session: &str,
+    frame: Option<&str>,
+    kind: Option<WorldKind>,
+    deadline: OperationDeadline,
+) -> RwResult<(World, Option<Value>)> {
+    let client = &page.browser.client;
+    let root;
+    let id = match frame {
+        Some(id) => id,
+        None if kind != Some(WorldKind::Utility) => {
+            return Ok((client.root_world(session, None), None))
+        }
+        None => {
+            root = page
+                .main_frame_id(client, session, deadline.remaining()?)
+                .await?;
+            &root
+        }
+    };
+    if kind != Some(WorldKind::Main) {
+        let (world, context) = utility_context(client, session, id, deadline).await?;
+        return Ok((world, Some(context)));
+    }
+    if page
+        .main_frame_id(client, session, deadline.remaining()?)
+        .await?
+        == id
+    {
+        return Ok((client.root_world(session, None), None));
+    }
+    let world = client
+        .worlds()
+        .lock()
+        .unwrap()
+        .frame(session, id, WorldKind::Main);
+    let codec = world_codec(client, &world, Some(id), None, deadline).await?;
+    let context = world
+        .context_id()
+        .or_else(|| execution_context_of(&codec).map(|token| json!(token.1)))
+        .ok_or(RwError::ExecutionContextDestroyed)?;
+    Ok((world, Some(context)))
+}
+
 async fn resolve_node(
     client: &CdpClient,
     session: &str,
     object: &str,
     context: Option<Value>,
     deadline: OperationDeadline,
-    temp: &mut TemporaryObjects<'_>,
+    group: Option<&str>,
 ) -> RwResult<String> {
     let node = client
         .send(
@@ -39925,8 +39970,10 @@ async fn resolve_node(
             deadline.remaining()?,
         )
         .await?;
-    let mut params =
-        json!({"backendNodeId": node["node"]["backendNodeId"],"objectGroup":temp.group()});
+    let mut params = json!({"backendNodeId": node["node"]["backendNodeId"]});
+    if let Some(group) = group {
+        params["objectGroup"] = json!(group);
+    }
     if let Some(id) = context {
         params["executionContextId"] = id;
     }
@@ -40033,7 +40080,7 @@ async fn install_world_codec(
                 .ok_or(RwError::ExecutionContextDestroyed)?
                 .to_owned();
             if local_frame.is_some() {
-                id = resolve_node(client, session, &id, None, deadline, &mut temp).await?;
+                id = resolve_node(client, session, &id, None, deadline, Some(temp.group())).await?;
             }
             if let Some(token) = execution_context_of(&id) {
                 let registry = client.worlds();
@@ -40280,7 +40327,7 @@ async fn adopt(
             id,
             target,
             deadline,
-            temp,
+            Some(temp.group()),
         ))
         .await
         .map_err(|e| {
@@ -40475,8 +40522,8 @@ async fn evaluate_in_world(
     };
     let spec = compiled.as_ref().map(|c| c.wire(request.strict));
     let single = request.locator.is_some() && !request.all;
-    let paired = single && request.kind == EvaluationKind::User;
-    let mut probe = paired && request.probe;
+    let user_lookup = single && request.kind == EvaluationKind::User;
+    let mut probe = user_lookup && request.probe;
     let mut retried = false;
     loop {
         deadline.remaining()?;
@@ -40505,10 +40552,17 @@ async fn evaluate_in_world(
         } else {
             None
         };
+        let isolated = match &resolution {
+            Some(r) => r.engine_world()? == Some(WorldKind::Utility),
+            None => false,
+        };
+        let paired = user_lookup && !isolated;
+        probe &= paired;
         // A remaining frame boundary means that the owner lookup missed.
         let unresolved = resolution.as_ref().is_some_and(|r| {
-            r.locator_json.contains("\"frame\"")
-                && selector::lowered(&r.locator_json).is_ok_and(|s| s["kind"] == "frame")
+            r.frame_scope.is_some()
+                && selector::lowered(&r.locator_json)
+                    .is_ok_and(|s| s["kind"] == "frame" || s["kind"] == "return-empty")
         });
         if unresolved && single {
             if request.report_miss {
@@ -40531,7 +40585,8 @@ async fn evaluate_in_world(
                     true,
                 )
                 .await?;
-                if selector::lowered(&start.locator_json)?["kind"] == "frame"
+                let start_spec = selector::lowered(&start.locator_json)?;
+                if matches!(start_spec["kind"].as_str(), Some("frame" | "return-empty"))
                     || start.frame_id.is_none()
                 {
                     return Err(RwError::Message("Frame was detached".into()));
@@ -40567,7 +40622,15 @@ async fn evaluate_in_world(
                 state.page.root(&session).is_none_or(|root| root != *f)
             })
         });
-        let world = if let Some(id) = bound {
+        // Like queryArrayInMainWorld, user evaluate_all runs the entire query in main.
+        let world = if let Some((page, r)) = page
+            .zip(resolution.as_ref())
+            .filter(|_| isolated && request.kind != EvaluationKind::User)
+        {
+            locator_context(page, r, Some(WorldKind::Utility), deadline)
+                .await?
+                .0
+        } else if let Some(id) = bound {
             client.handle_world(&session, id)
         } else if let Some(remote) = receiver {
             match (
@@ -40695,7 +40758,32 @@ async fn evaluate_in_world(
         let mut script = declaration.as_str();
         let mut selected;
         let mut runtime = None;
-        if let (Some(_), Some(r)) = (&request.locator, &resolution) {
+        if let Some((page, r)) = page
+            .zip(resolution.as_ref())
+            .filter(|_| user_lookup && isolated)
+        {
+            let index = (!request.strict).then_some(request.index);
+            let nodes = adopt_matches(page, r, &world, &mut temp, index, deadline).await?;
+            if request.strict && nodes.len() > 1 {
+                let selector = request.locator.as_deref().unwrap_or_default();
+                return Err(RwError::StrictViolation(format!(
+                    "strict mode violation: {} resolved to {} elements while trying to evaluate",
+                    selector::render(selector),
+                    nodes.len()
+                )));
+            }
+            let Some(node) = nodes.first() else {
+                if request.report_miss {
+                    return Err(RwError::LocatorMissing);
+                }
+                tokio::time::sleep(deadline.remaining_capped(Duration::from_millis(20))?).await;
+                continue;
+            };
+            selected = declaration.clone();
+            selected.insert_str(selected.len() - 2, &format!(",arguments[{}]", args.len()));
+            args.push(node.clone());
+            script = &selected;
+        } else if let (Some(_), Some(r)) = (&request.locator, &resolution) {
             let wait;
             let body = if let Some(state) = &request.wait_for_handle {
                 wait = wait_for_selector_body(
@@ -40924,9 +41012,18 @@ async fn evaluate_in_world(
                     }
                 }
             }
-            pending_node.one_off = None;
+            if isolated {
+                let id = pending_node
+                    .one_off
+                    .as_deref()
+                    .ok_or(RwError::LocatorMissing)?;
+                remote["objectId"] =
+                    json!(resolve_node(client, &session, id, None, deadline, None).await?);
+            } else {
+                pending_node.one_off = None;
+            }
         }
-        if single {
+        if single && !(user_lookup && isolated) {
             let status = result.pointer("/result/value").and_then(Value::as_str);
             if let Some(count) = status
                 .and_then(|s| s.strip_prefix("!strict:"))
@@ -41013,7 +41110,10 @@ async fn evaluate_in_world(
                     }
                 }
             }
-            remote["__rustwright_world"] = json!(codec);
+            // The wait's utility codec does not own the adopted page handle.
+            if !(isolated && request.wait_for_handle.is_some()) {
+                remote["__rustwright_world"] = json!(codec);
+            }
             if page.is_some() {
                 remote["__rustwright_session_id"] = json!(session);
             }
@@ -41154,7 +41254,14 @@ async fn send_serialized_evaluate(
 enum EvaluationExpression {
     Plain(String),
     Locator(String, &'static LocatorRuntime),
-    Snapshot(String, &'static LocatorRuntime),
+    Utility(String, &'static LocatorRuntime),
+    Snapshot(String, &'static LocatorRuntime, bool),
+}
+
+impl EvaluationExpression {
+    fn needs_utility(&self) -> bool {
+        matches!(self, Self::Utility(..) | Self::Snapshot(_, _, true))
+    }
 }
 
 impl From<String> for EvaluationExpression {
@@ -41172,17 +41279,19 @@ async fn evaluate_serialized_expression_before(
     owner: Option<(&PageInner, &LocatorSessionResolution)>,
 ) -> RwResult<String> {
     let snapshot = matches!(&expression, EvaluationExpression::Snapshot(..));
-    let (expression, locator) = match &expression {
-        EvaluationExpression::Plain(source) => (source.as_str(), None),
+    let utility = expression.needs_utility();
+    let (mut expression, locator) = match expression {
+        EvaluationExpression::Plain(source) => (source, None),
         EvaluationExpression::Locator(source, runtime)
-        | EvaluationExpression::Snapshot(source, runtime) => (source.as_str(), Some(*runtime)),
+        | EvaluationExpression::Utility(source, runtime)
+        | EvaluationExpression::Snapshot(source, runtime, _) => (source, Some(runtime)),
     };
-    if is_script_goal_evaluate_expression(expression) {
+    if is_script_goal_evaluate_expression(&expression) {
         let result = send_inline_serialized_evaluate(
             client,
             &realm.session_id,
             context_id,
-            expression,
+            &expression,
             deadline.remaining()?,
         )
         .await?;
@@ -41190,11 +41299,34 @@ async fn evaluate_serialized_expression_before(
             .map(runtime_serialized_value_to_json);
     }
 
+    let mut temp = TemporaryObjects::new(client, &realm.session_id);
+    let mut args = vec![Value::Null];
+    if let Some((page, route)) = owner.filter(|_| locator.is_some()) {
+        let main = route.engine_world()? == Some(WorldKind::Main);
+        if utility && main {
+            args.extend(adopt_matches(page, route, realm, &mut temp, None, deadline).await?);
+            expression = expression.replacen(
+                "\n  const matches = all(spec);",
+                "\n  const matches = Array.prototype.slice.call(arguments,1);",
+                1,
+            );
+        } else if main && aria::has_ref(&route.locator_json) {
+            aria::bind(
+                &mut temp,
+                realm,
+                route,
+                &mut args,
+                &mut expression,
+                deadline,
+            )
+            .await?;
+        }
+    }
     // Snapshot rows already form a flat JSON string. Skip the graph codec and its array wrappers.
     let function_declaration = if snapshot {
         format!("function(){{return ({expression});}}")
     } else {
-        serialize_evaluate_result_function(expression)
+        serialize_evaluate_result_function(&expression)
     };
     let expected_wrapper_line = function_declaration.lines().count();
     let mut current = realm.clone();
@@ -41224,6 +41356,7 @@ async fn evaluate_serialized_expression_before(
         if current.state.lock().unwrap().gone {
             return Err(RwError::EvaluationNotDispatched);
         }
+        args[0] = json!({"objectId":serializer});
         match send_serialized_evaluate(
             client,
             &current,
@@ -41231,7 +41364,7 @@ async fn evaluate_serialized_expression_before(
             &function_declaration,
             locator,
             deadline,
-            json!([{"objectId": serializer}]),
+            Value::Array(args.clone()),
             true,
             true,
             None,
@@ -41361,71 +41494,6 @@ async fn evaluate_expression_in_session_before(
         .await
 }
 
-async fn evaluate_handle_expression_in_session(
-    client: &CdpClient,
-    session_id: &str,
-    expression: String,
-    deadline: OperationDeadline,
-) -> RwResult<Value> {
-    let result = client
-        .send(
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "awaitPromise": true,
-                "returnByValue": false,
-                "userGesture": true,
-            }),
-            Some(session_id),
-            deadline.remaining()?,
-        )
-        .await?;
-    check_evaluation_reply(client, session_id, &result, ExceptionStack::Raw).cloned()
-}
-
-async fn evaluate_expression_in_frame_context(
-    client: &CdpClient,
-    session_id: &str,
-    frame_id: &str,
-    expression: EvaluationExpression,
-    deadline: OperationDeadline,
-) -> RwResult<String> {
-    let (world, context_id) = utility_context(client, session_id, frame_id, deadline).await?;
-    evaluate_serialized_expression_before(
-        client,
-        &world,
-        Some(&context_id),
-        expression,
-        deadline,
-        None,
-    )
-    .await
-}
-
-async fn call_expression_in_context_before(
-    client: &CdpClient,
-    session_id: &str,
-    context_id: Value,
-    expression: String,
-    deadline: OperationDeadline,
-) -> RwResult<Value> {
-    client
-        .send(
-            "Runtime.callFunctionOn",
-            json!({
-                "functionDeclaration": "function(__rustwrightExpression) { return (0, eval)(__rustwrightExpression); }",
-                "arguments": [{ "value": expression }],
-                "executionContextId": context_id,
-                "awaitPromise": true,
-                "returnByValue": false,
-                "userGesture": true,
-            }),
-            Some(session_id),
-            deadline.remaining()?,
-        )
-        .await
-}
-
 async fn create_isolated_world_for_frame(
     client: &CdpClient,
     session_id: &str,
@@ -41449,7 +41517,7 @@ async fn create_isolated_world_for_frame(
         .ok_or_else(|| RwError::Message("CDP did not return an executionContextId".to_string()))
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct LocatorSessionResolution {
     session_id: String,
     // None preserves the current session's main world; Some pins an explicit frame hop.
@@ -41458,6 +41526,16 @@ struct LocatorSessionResolution {
     // Projection and missing-frame callbacks need the path before the frame hops.
     frame_scope: Option<Arc<Value>>,
     ownership_generation: u64,
+}
+
+impl LocatorSessionResolution {
+    fn engine_world(&self) -> RwResult<Option<WorldKind>> {
+        if !self.locator_json.contains("\"kind\":\"custom\"") {
+            return Ok(None);
+        }
+        let spec = selector::lowered(&self.locator_json)?;
+        Ok(selector::engine_world(&spec))
+    }
 }
 
 struct FrameOwnerResolution {
@@ -41489,6 +41567,16 @@ async fn execution_context_for_locator_resolution(
     resolution: &LocatorSessionResolution,
     deadline: OperationDeadline,
 ) -> RwResult<(World, Value)> {
+    let (world, id) = locator_context(page, resolution, Some(WorldKind::Utility), deadline).await?;
+    Ok((world, id.ok_or(RwError::FrameOwnershipChanged)?))
+}
+
+async fn locator_context(
+    page: &PageInner,
+    resolution: &LocatorSessionResolution,
+    kind: Option<WorldKind>,
+    deadline: OperationDeadline,
+) -> RwResult<(World, Option<Value>)> {
     if let Some(error) = page
         .frame_state
         .lock()
@@ -41500,13 +41588,11 @@ async fn execution_context_for_locator_resolution(
     if !locator_resolution_ownership_is_current(page, resolution) {
         return Err(RwError::FrameOwnershipChanged);
     }
-    let frame_id = resolution.frame_id.as_deref().ok_or_else(|| {
-        RwError::Message("locator frame execution context is unavailable".to_string())
-    })?;
-    let result = utility_context(
-        &page.browser.client,
+    let result = selector_world(
+        page,
         &resolution.session_id,
-        frame_id,
+        resolution.frame_id.as_deref(),
+        kind,
         deadline,
     )
     .await;
@@ -41519,6 +41605,60 @@ async fn execution_context_for_locator_resolution(
     result.map_err(evaluation_setup_error)
 }
 
+// The query and all temporary node wrappers share one protocol object group.
+// Only the returned arguments cross the world boundary.
+async fn adopt_matches(
+    page: &PageInner,
+    route: &LocatorSessionResolution,
+    target: &World,
+    temp: &mut TemporaryObjects<'_>,
+    index: Option<usize>,
+    deadline: OperationDeadline,
+) -> RwResult<Vec<Value>> {
+    let body = if index.is_some() {
+        "return el;"
+    } else {
+        "return matches.length > 1 ? matches : el;"
+    };
+    let query = locator_script(&route.locator_json, index.unwrap_or_default(), body);
+    let group = Some(temp.group());
+    let remote = evaluate_handle_locator_resolution(page, route, query, group, deadline).await?;
+    adopt_result(temp, target, &remote, deadline).await
+}
+
+async fn adopt_result(
+    temp: &mut TemporaryObjects<'_>,
+    target: &World,
+    remote: &Value,
+    deadline: OperationDeadline,
+) -> RwResult<Vec<Value>> {
+    if remote["subtype"] == "null" {
+        return Ok(Vec::new());
+    }
+    if remote["subtype"] == "node" {
+        return Ok(vec![adopt(temp, target, remote, deadline).await?]);
+    }
+    let props = temp
+        .client
+        .send(
+            "Runtime.getProperties",
+            json!({"objectId":remote["objectId"],"ownProperties":true}),
+            Some(temp.session),
+            deadline.remaining()?,
+        )
+        .await?;
+    let mut nodes = Vec::new();
+    for entry in props["result"]
+        .as_array()
+        .ok_or(RwError::ExecutionContextDestroyed)?
+    {
+        if entry["value"]["subtype"] == "node" {
+            nodes.push(adopt(temp, target, &entry["value"], deadline).await?);
+        }
+    }
+    Ok(nodes)
+}
+
 async fn evaluate_locator_resolution(
     kind: EvaluationKind,
     page: &PageInner,
@@ -41528,16 +41668,13 @@ async fn evaluate_locator_resolution(
     transport_slack: Duration,
 ) -> RwResult<String> {
     let client = &page.browser.client;
-    let (world, context) = if resolution.frame_id.is_some() {
-        let (world, id) =
-            execution_context_for_locator_resolution(page, resolution, setup_deadline).await?;
-        (world, Some(id))
-    } else {
-        if !locator_resolution_ownership_is_current(page, resolution) {
-            return Err(RwError::FrameOwnershipChanged);
-        }
-        (client.root_world(&resolution.session_id, None), None)
+    let expression = expression.into();
+    let engine = match &expression {
+        EvaluationExpression::Plain(_) => None,
+        _ if expression.needs_utility() => Some(WorldKind::Utility),
+        _ => resolution.engine_world()?,
     };
+    let (world, context) = locator_context(page, resolution, engine, setup_deadline).await?;
     let deadline = if transport_slack.is_zero() {
         setup_deadline
     } else {
@@ -41547,7 +41684,7 @@ async fn evaluate_locator_resolution(
         client,
         &world,
         context.as_ref(),
-        expression.into(),
+        expression,
         deadline,
         Some((page, resolution)),
     )
@@ -41566,63 +41703,53 @@ async fn evaluate_locator_resolution(
 async fn evaluate_handle_locator_resolution(
     page: &PageInner,
     resolution: &LocatorSessionResolution,
-    expression: String,
+    mut expression: String,
+    group: Option<&str>,
     deadline: OperationDeadline,
 ) -> RwResult<Value> {
-    if resolution.frame_id.is_none() {
-        if !locator_resolution_ownership_is_current(page, resolution) {
-            return Err(RwError::FrameOwnershipChanged);
-        }
-        return evaluate_handle_expression_in_session(
-            &page.browser.client,
-            &resolution.session_id,
-            expression,
-            deadline,
-        )
-        .await;
-    }
-
-    let (world, context_id) =
-        execution_context_for_locator_resolution(page, resolution, deadline).await?;
-    if world.state.lock().unwrap().gone {
-        return Err(RwError::EvaluationNotDispatched);
-    }
-    if aria::has_ref(&resolution.locator_json) {
-        let client = &page.browser.client;
-        let params = aria::call_params(client, &world, expression, deadline).await?;
-        let reply = client
-            .send(
-                "Runtime.callFunctionOn",
-                params,
-                Some(&resolution.session_id),
-                deadline.remaining()?,
+    let client = &page.browser.client;
+    let session = &resolution.session_id;
+    let engine = resolution.engine_world()?;
+    let (world, context) = locator_context(page, resolution, engine, deadline).await?;
+    let mut refs = TemporaryObjects::new(client, session);
+    let (method, mut params) = if aria::has_ref(&resolution.locator_json) {
+        let mut args = vec![Value::Null];
+        if engine == Some(WorldKind::Main) {
+            aria::bind(
+                &mut refs,
+                &world,
+                resolution,
+                &mut args,
+                &mut expression,
+                deadline,
             )
             .await?;
-        return check_evaluation_reply(client, &resolution.session_id, &reply, ExceptionStack::Raw)
-            .cloned();
+        }
+        let mut params = aria::call_params(client, &world, expression, deadline).await?;
+        args[0] = params["arguments"][0].take();
+        params["arguments"] = Value::Array(args);
+        ("Runtime.callFunctionOn", params)
+    } else {
+        let mut params = json!({"expression":expression,"awaitPromise":engine.is_none(),"returnByValue":false,"userGesture":true});
+        if let Some(id) = context {
+            params["contextId"] = id;
+        }
+        ("Runtime.evaluate", params)
+    };
+    if let Some(group) = group {
+        params["objectGroup"] = json!(group);
     }
-    let result = call_expression_in_context_before(
-        &page.browser.client,
-        &resolution.session_id,
-        context_id,
-        expression,
-        deadline,
-    )
-    .await;
+    let result = world
+        .until_retired(client.send(method, params, Some(session), deadline.remaining()?))
+        .await;
     if result
         .as_ref()
         .err()
-        .is_some_and(|error| EvaluationKind::EngineRead.can_retry(error))
+        .is_some_and(|e| EvaluationKind::EngineRead.can_retry(e))
     {
-        page.browser.client.worlds().lock().unwrap().retire(&world);
+        client.worlds().lock().unwrap().retire(&world);
     }
-    check_evaluation_reply(
-        &page.browser.client,
-        &resolution.session_id,
-        &result?,
-        ExceptionStack::Raw,
-    )
-    .cloned()
+    check_evaluation_reply(client, session, &result?, ExceptionStack::Raw).cloned()
 }
 
 async fn evaluate_locator_for_page(
@@ -41635,7 +41762,7 @@ async fn evaluate_locator_for_page(
 ) -> RwResult<String> {
     let deadline = OperationDeadline::new(timeout);
     run_evaluation(&page, kind, deadline, || async {
-        // Snapshots need an explicit utility world even for the main document.
+        // Snapshots need a frame identity even for the main document.
         let resolution = if body_uses_aria_snapshot(&body) {
             resolve_locator_action_session(Arc::clone(&page), &locator_json, deadline).await
         } else {
@@ -41743,69 +41870,21 @@ async fn resolve_locator_action_element(
 ) -> RwResult<ResolvedLocatorActionElement> {
     let resolution =
         resolve_locator_action_session(Arc::clone(page), locator_json, deadline).await?;
-    if aria::has_ref(&resolution.locator_json) {
-        let expression = locator_script(&resolution.locator_json, index, "return el;");
-        let remote =
-            evaluate_handle_locator_resolution(page, &resolution, expression, deadline).await?;
-        let object_id = remote["objectId"]
-            .as_str()
-            .ok_or(RwError::LocatorMissing)?
-            .to_owned();
-        return Ok(ResolvedLocatorActionElement {
-            resolution,
-            object_id,
-        });
-    }
-    let context_id = if let Some(frame_id) = &resolution.frame_id {
-        Some(
-            create_isolated_world_for_frame(
-                &page.browser.client,
-                &resolution.session_id,
-                frame_id,
-                deadline.remaining()?,
-            )
-            .await?,
-        )
+    let expression = locator_script(&resolution.locator_json, index, "return el;");
+    let remote =
+        evaluate_handle_locator_resolution(page, &resolution, expression, None, deadline).await?;
+    let id = remote["objectId"].as_str().ok_or(RwError::LocatorMissing)?;
+    let object_id = if resolution.engine_world()? == Some(WorldKind::Main) {
+        let client = &page.browser.client;
+        let session = &resolution.session_id;
+        let mut temp = TemporaryObjects::new(client, session);
+        temp.one_off = Some(id.into());
+        let (_, context) =
+            execution_context_for_locator_resolution(page, &resolution, deadline).await?;
+        resolve_node(client, session, id, Some(context), deadline, None).await?
     } else {
-        None
+        id.to_owned()
     };
-    let expression = locator_script(
-        &resolution.locator_json,
-        index,
-        "if (!el) throw new Error('No element matches locator'); return el;",
-    );
-    let mut params = json!({
-        "expression": expression,
-        "awaitPromise": true,
-        "returnByValue": false,
-        "userGesture": true,
-    });
-    if let Some(context_id) = context_id {
-        params["contextId"] = context_id;
-    }
-    let result = page
-        .browser
-        .client
-        .send(
-            "Runtime.evaluate",
-            params,
-            Some(&resolution.session_id),
-            deadline.remaining()?,
-        )
-        .await?;
-    let remote = check_evaluation_reply(
-        &page.browser.client,
-        &resolution.session_id,
-        &result,
-        ExceptionStack::Raw,
-    )?;
-    let object_id = remote
-        .get("objectId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            RwError::Message("locator did not resolve to an element handle".to_string())
-        })?
-        .to_string();
     Ok(ResolvedLocatorActionElement {
         resolution,
         object_id,
@@ -42203,6 +42282,7 @@ async fn evaluate_locator_for_element_handle(
     object_id: String,
     session_id: Option<String>,
     locator_json: String,
+    main_world: bool,
     index: usize,
     body: String,
     timeout: Duration,
@@ -42212,6 +42292,32 @@ async fn evaluate_locator_for_element_handle(
 ) -> RwResult<String> {
     let deadline = OperationDeadline::new(timeout);
     let session_id = session_id.unwrap_or_else(|| page.session_id.clone());
+    let client = &page.browser.client;
+    let session = &session_id;
+    let mut temp = TemporaryObjects::new(client, session);
+    let isolated = !main_world
+        && locator_json.contains("\"kind\":\"custom\"")
+        && selector::engine_world(selector::lowered(&locator_json)?.as_ref())
+            == Some(WorldKind::Utility);
+    let original = object_id;
+    let object_id = if isolated {
+        let owner = client.handle_world(&session_id, &original);
+        let frame = client
+            .worlds()
+            .lock()
+            .unwrap()
+            .by_frame
+            .iter()
+            .find(|(_, world)| Arc::ptr_eq(world, &owner))
+            .map(|((_, id, _), _)| id.clone())
+            .filter(|id| !id.is_empty());
+        let kind = Some(WorldKind::Utility);
+        let (_, context) = selector_world(&page, session, frame.as_deref(), kind, deadline).await?;
+        let group = Some(temp.group());
+        resolve_node(client, session, &original, context, deadline, group).await?
+    } else {
+        original.clone()
+    };
     let expression = locator_script_for_root(&locator_json, index, &body, "this");
     let expression = expression.trim();
     let attached_guard = if require_attached {
@@ -42257,28 +42363,45 @@ async fn evaluate_locator_for_element_handle(
             )
             .await?
     };
-    let remote = check_evaluation_reply(
-        &page.browser.client,
-        &session_id,
-        &result,
-        ExceptionStack::Raw,
-    )?;
+    let remote = check_evaluation_reply(client, session, &result, ExceptionStack::Raw)?;
     if return_by_value {
         return Ok(runtime_serialized_value_to_json(remote));
     }
     let mut remote = remote.clone();
+    if isolated && remote["objectId"].is_string() {
+        let owner = client.handle_world(&session_id, &original);
+        let args = adopt_result(&mut temp, &owner, &remote, deadline).await?;
+        let function = if remote["subtype"] == "array" {
+            "function(...nodes){return nodes}"
+        } else {
+            "function(node){return node}"
+        };
+        let result = client
+            .send(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId":original, "functionDeclaration":function, "arguments":args
+                }),
+                Some(&session_id),
+                deadline.remaining()?,
+            )
+            .await?;
+        remote = check_evaluation_reply(client, &session_id, &result, ExceptionStack::Raw)?.clone();
+    }
     if let Some(object) = remote.as_object_mut() {
-        object.insert("__rustwright_session_id".into(), Value::String(session_id));
+        object.insert("__rustwright_session_id".into(), json!(session_id));
     }
     Ok(remote.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_selector_for_element_handle(
     page: Arc<PageInner>,
     object_id: String,
     session_id: Option<String>,
     locator_json: String,
     all_matches: bool,
+    main_world: bool,
     strict: bool,
     timeout: Duration,
 ) -> RwResult<String> {
@@ -42294,6 +42417,7 @@ async fn query_selector_for_element_handle(
         object_id,
         session_id,
         locator_json,
+        main_world,
         0,
         body.to_string(),
         timeout,
@@ -42431,27 +42555,6 @@ resolve(ready);
     ))
 }
 
-async fn resolve_locator_fill_session(
-    page: Arc<PageInner>,
-    locator_json: &str,
-    deadline: OperationDeadline,
-) -> RwResult<LocatorSessionResolution> {
-    let mut resolution =
-        resolve_locator_session_with_frame_mode(Arc::clone(&page), locator_json, deadline, true)
-            .await?;
-    if resolution.frame_id.is_none() {
-        resolution.frame_id = Some(
-            page.main_frame_id(
-                &page.browser.client,
-                &resolution.session_id,
-                deadline.remaining()?,
-            )
-            .await?,
-        );
-    }
-    Ok(resolution)
-}
-
 async fn cleanup_fill_guards_for_page(
     page: Arc<PageInner>,
     locator_json: &str,
@@ -42460,7 +42563,7 @@ async fn cleanup_fill_guards_for_page(
 ) -> RwResult<()> {
     let deadline = OperationDeadline::new(timeout);
     let resolution =
-        resolve_locator_fill_session(Arc::clone(&page), locator_json, deadline).await?;
+        resolve_locator_action_session(Arc::clone(&page), locator_json, deadline).await?;
     evaluate_locator_resolution(
         EvaluationKind::EngineWrite,
         &page,
@@ -42484,7 +42587,7 @@ async fn cleanup_retained_fill_guard(
     let resolution = if let Some(resolution) = pinned_resolution {
         resolution.clone()
     } else {
-        resolve_locator_fill_session(Arc::clone(&page), locator_json, deadline).await?
+        resolve_locator_action_session(Arc::clone(&page), locator_json, deadline).await?
     };
     evaluate_locator_resolution(
         EvaluationKind::EngineWrite,
@@ -42620,7 +42723,7 @@ async fn evaluate_locator_fill_for_page(
     let mut resolution = if let Some(pinned) = pinned_resolution.as_ref() {
         pinned.clone()
     } else {
-        resolve_locator_fill_session(Arc::clone(&page), &locator_json, deadline).await?
+        resolve_locator_action_session(Arc::clone(&page), &locator_json, deadline).await?
     };
     *pinned_resolution = Some(resolution.clone());
     let outcome = async {
@@ -42649,7 +42752,7 @@ async fn evaluate_locator_fill_for_page(
                     } else {
                         pinned_resolution.take();
                         *current_attempt_evidence = FillAttemptEvidence::Resolve;
-                        resolution = resolve_locator_fill_session(
+                        resolution = resolve_locator_action_session(
                             Arc::clone(&page),
                             &locator_json,
                             deadline,
@@ -42662,7 +42765,7 @@ async fn evaluate_locator_fill_for_page(
                     pinned_resolution.take();
                     *current_attempt_evidence = FillAttemptEvidence::Resolve;
                     resolution =
-                        resolve_locator_fill_session(Arc::clone(&page), &locator_json, deadline)
+                        resolve_locator_action_session(Arc::clone(&page), &locator_json, deadline)
                             .await?;
                     *pinned_resolution = Some(resolution.clone());
                 }
@@ -42698,7 +42801,7 @@ async fn evaluate_locator_fill_for_page(
                     );
                 action_dispatch_guard = Some(dispatch_guard);
                 let expression =
-                    cached_locator_script(&resolution.locator_json, index, &dispatch_body);
+                    utility_locator_script(&resolution.locator_json, index, &dispatch_body);
                 // The registration goes out first, and the evaluation starts without a wait
                 // for its answer. The browser runs the commands of one session in order. So the
                 // script finds the binding, and the registration adds no round trip.
@@ -43114,9 +43217,8 @@ async fn resolve_locator_session(
     resolve_locator_session_with_frame_mode(page, locator_json, deadline, false).await
 }
 
-// Read operations keep same-origin frame paths intact for locator count and strictness
-// semantics. Action operations enter nested frames so action code uses the target realm.
-// Top-frame actions use the main frame id so evaluation occurs in the isolated utility world.
+// Ordinary reads may keep same-origin paths intact. Actions and registered
+// engines enter each document so that the query sees the right global.
 async fn resolve_locator_action_session(
     page: Arc<PageInner>,
     locator_json: &str,
@@ -43149,6 +43251,8 @@ async fn resolve_locator_session_with_frame_mode(
         return aria::resolve_from(&page, original_spec, None, deadline, None).await;
     }
     let framed = original_spec["kind"] == "frame";
+    let registered = framed && selector::engine_world(&original_spec).is_some();
+    let include_same_origin_frames = include_same_origin_frames || registered;
     for attempt in 0..=LOCATOR_RESOLUTION_RERESOLVE_LIMIT {
         reconcile_frame_cache_invalidations(&page);
         let mut session_id = page.session_id.clone();
@@ -43182,6 +43286,12 @@ async fn resolve_locator_session_with_frame_mode(
                         return Err(error);
                     }
                 }
+            }
+            if registered && frame_id.is_none() {
+                frame_id = Some(
+                    page.main_frame_id(&page.browser.client, &session_id, deadline.remaining()?)
+                        .await?,
+                );
             }
             let next_frame = resolve_next_oopif_frame(
                 Arc::clone(&page),
@@ -43279,7 +43389,9 @@ async fn resolve_locator_session_with_frame_mode(
         return Ok(LocatorSessionResolution {
             session_id,
             frame_id,
-            locator_json: if framed {
+            locator_json: if registered && spec["kind"] == "frame" {
+                json!({"kind":"return-empty"}).to_string()
+            } else if framed {
                 spec.to_string()
             } else {
                 locator_json.to_string()
@@ -43446,40 +43558,21 @@ async fn describe_frame_owner(
     let owner_json = owner_spec.to_string();
     let expression = locator_script(&owner_json, 0, &body);
     let mut temp = TemporaryObjects::new(client, session_id);
-    let mut params = json!({"expression":expression,"awaitPromise":true,"returnByValue":false,"userGesture":true});
-    let world = if let Some(frame) = current_frame_id {
-        let (world, id) = utility_context(client, session_id, frame, deadline).await?;
-        params["contextId"] = id;
-        world
-    } else {
-        client.root_world(session_id, None)
+    let route = LocatorSessionResolution {
+        session_id: session_id.into(),
+        frame_id: current_frame_id.map(str::to_owned),
+        locator_json: owner_json,
+        frame_scope: None,
+        ownership_generation: page.frame_state.lock().unwrap().frame_ownership_generation,
     };
-    let command = if aria::has_ref(&owner_json) {
-        params = aria::call_params(client, &world, expression, deadline).await?;
-        "Runtime.callFunctionOn"
-    } else {
-        "Runtime.evaluate"
-    };
-    params["objectGroup"] = json!(temp.group());
-    let reply = world
-        .until_retired(client.send(command, params, Some(session_id), deadline.remaining()?))
-        .await;
-    if let Err(error) = &reply {
-        if matches!(error, RwError::Cdp { .. }) {
-            temp.group = None;
-        }
-        if EvaluationKind::EngineRead.can_retry(error) {
-            client.worlds().lock().unwrap().retire(&world);
-        }
-    }
-    let result = reply?;
-    if let Some(error) = result.get("exceptionDetails") {
-        return Err(javascript_exception(error, ExceptionStack::Raw));
-    }
-    if result.pointer("/result/objectId").is_none() {
+    let group = Some(temp.group());
+    let reply = evaluate_handle_locator_resolution(page, &route, expression, group, deadline).await;
+    if matches!(&reply, Err(RwError::Cdp { .. }))
+        || reply.as_ref().is_ok_and(|r| r.get("objectId").is_none())
+    {
         temp.group = None;
     }
-    let remote = &result["result"];
+    let remote = reply?;
     if frame_strict {
         if let Some(count) = remote.get("value").and_then(Value::as_u64) {
             if count > 1 {
@@ -44988,6 +45081,7 @@ async fn element_handle_wait_for_selector_async(
         object_id,
         session_id,
         locator_json,
+        false,
         index,
         body,
         timeout,
@@ -46477,24 +46571,20 @@ impl PyPage {
                         deadline,
                     ))
                     .await.map_err(|e| named_strict_error(e, target_selector))?;
-                    if target.session_id != resolved.session_id {
+                    let session = &resolved.resolution.session_id;
+                    if target.resolution.session_id != resolved.resolution.session_id {
                         return Err(RwError::Message(
                             "drag source and target must belong to the same CDP target".to_string(),
                         ));
                     }
                     let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
                     input
-                        .begin_drag(
-                            &client,
-                            &resolved.session_id,
-                            [resolved.x, resolved.y],
-                            deadline,
-                        )
+                        .begin_drag(&client, session, [resolved.x, resolved.y], deadline)
                         .await?;
                     let result = run_drag_with_cleanup(
                         &client,
                         &page.session_id,
-                        &resolved.session_id,
+                        session,
                         target.x,
                         target.y,
                         input.buttons & !1,
@@ -46544,14 +46634,7 @@ return true;
                             let first_y =
                                 resolved.y + (target.y - resolved.y) * first_fraction;
                             input
-                                .move_to(
-                                    &client,
-                                    &resolved.session_id,
-                                    [first_x, first_y],
-                                    1,
-                                    modifiers,
-                                    deadline,
-                                )
+                                .move_to(&client, session, [first_x, first_y], 1, modifiers, deadline)
                                 .await?;
                             let started = evaluate_resolved_locator_body(
                                 EvaluationKind::EngineWrite,
@@ -46570,7 +46653,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                             if started {
                                 wait_for_drag_intercepted(
                                     &mut drag_events,
-                                    &resolved.session_id,
+                                    session,
                                     deadline,
                                 )
                                 .await
@@ -46595,7 +46678,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                                                 "data": drag_data,
                                                 "modifiers": modifiers,
                                             }),
-                                            Some(&resolved.session_id),
+                                            Some(session),
                                             deadline.remaining()?,
                                         )
                                         .await?;
@@ -46610,7 +46693,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                                             "data": drag_data,
                                             "modifiers": modifiers,
                                         }),
-                                        Some(&resolved.session_id),
+                                        Some(session),
                                         deadline.remaining()?,
                                     )
                                     .await?;
@@ -46627,7 +46710,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
 
                 settle_after_pointer_action(
                     &page,
-                    &resolved.session_id,
+                    &resolved.resolution.session_id,
                     &mut detach_events,
                     deadline,
                 )
@@ -47251,7 +47334,8 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .wait_for_evaluation(py, cancelable(cancel.map(|c| c.token.clone()), call))
     }
 
-    #[pyo3(signature = (object_id, selector, strict, all_matches=false, timeout_ms=None, session_id=None, cancel=None))]
+    #[pyo3(signature = (object_id, selector, strict, all_matches=false, timeout_ms=None, session_id=None, cancel=None, *, main_world=false))]
+    #[allow(clippy::too_many_arguments)]
     fn element_handle_query_selector(
         &self,
         object_id: &str,
@@ -47261,6 +47345,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         timeout_ms: Option<f64>,
         session_id: Option<&str>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
+        main_world: bool,
     ) -> PyResult<String> {
         let compiled = compile_selector(selector, &[]).map_err(py_err)?;
         let locator_json = compiled.wire(strict);
@@ -47270,6 +47355,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             session_id.map(String::from),
             locator_json.into(),
             all_matches,
+            main_world,
             strict,
             BrowserInner::command_timeout(timeout_ms),
         );
@@ -47629,7 +47715,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                     let resolution =
                         resolve_locator_action_session(Arc::clone(page), locator_json, deadline)
                             .await?;
-                    let expression = cached_locator_script(&resolution.locator_json, 0, body);
+                    let expression = utility_locator_script(&resolution.locator_json, 0, body);
                     let (world, context) =
                         execution_context_for_locator_resolution(page, &resolution, deadline)
                             .await?;
@@ -54987,8 +55073,8 @@ fn _selector_build(operation: &str, base: &str, arguments: &str) -> PyResult<Str
 
 #[cfg(feature = "python")]
 #[pyfunction]
-fn _selector_register(name: String, script: String) -> PyResult<()> {
-    selector::register(name, script).map_err(PyValueError::new_err)
+fn _selector_register(name: String, script: String, content_script: bool) -> PyResult<()> {
+    selector::register(name, script, content_script).map_err(PyValueError::new_err)
 }
 
 #[cfg(feature = "python")]
@@ -67655,6 +67741,15 @@ impl LocatorTemplate {
         ));
         script
     }
+}
+
+fn utility_locator_script(locator_json: &str, index: usize, body: &str) -> EvaluationExpression {
+    let template = locator_template(locator_json, body);
+    let runtime = template.runtime();
+    EvaluationExpression::Utility(
+        template.script(locator_json, index, body, "document", Some(runtime)),
+        runtime,
+    )
 }
 
 fn cached_locator_script(locator_json: &str, index: usize, body: &str) -> EvaluationExpression {

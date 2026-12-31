@@ -515,9 +515,15 @@ impl Pin {
                 docs.pin_documents(frame, session)?,
             )
         };
-        let (world, _) = utility_context(client, session, frame, deadline)
-            .await
-            .map_err(evaluation_setup_error)?;
+        let (world, _) = selector_world(
+            &page,
+            session,
+            Some(frame),
+            Some(WorldKind::Utility),
+            deadline,
+        )
+        .await
+        .map_err(evaluation_setup_error)?;
         let codec = world_codec(client, &world, None, None, deadline)
             .await
             .map_err(|e| {
@@ -657,7 +663,42 @@ impl Pin {
             if let Some(node) = &plan.target.handle {
                 handle = Some(adopt(&mut temp, &self.world, node, deadline).await?);
             } else {
-                data["spec"] = spec.clone();
+                let engine = if frame_spec.is_some() {
+                    selector::engine_world(spec)
+                } else {
+                    plan.target.compiled.engine_world()
+                };
+                if engine == Some(WorldKind::Main) {
+                    let nodes = adopt_matches(
+                        &self.page,
+                        &self.resolution,
+                        &self.world,
+                        &mut temp,
+                        (!plan.target.strict).then_some(0),
+                        deadline,
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        RwError::Message(s) if s.starts_with("Unable to adopt") => {
+                            RwError::LocatorMissing
+                        }
+                        other => other,
+                    })?;
+                    if nodes.is_empty() {
+                        return Ok(json!({"status":"missing"}));
+                    }
+                    if plan.target.strict && nodes.len() > 1 {
+                        let count = nodes.len();
+                        let args = Value::Array(nodes.into_iter().take(10).collect());
+                        let source =
+                            format!("function(){{{PREVIEW}return Array.from(arguments,preview)}}");
+                        let previews = self.call(&source, None, args, true, deadline).await?;
+                        return Ok(json!({"status":"strict","count":count,"previews":previews}));
+                    }
+                    handle = nodes.into_iter().next();
+                } else {
+                    data["spec"] = spec.clone();
+                }
                 if !o.force && self.page.locator_handler_hook(&plan.on_poll).is_some() {
                     data["resolveOnly"] = Value::Bool(true);
                 }

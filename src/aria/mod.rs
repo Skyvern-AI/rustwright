@@ -257,7 +257,7 @@ async fn observe(
         EvaluationKind::EngineRead,
         page,
         resolution,
-        EvaluationExpression::Snapshot(script, runtime),
+        EvaluationExpression::Snapshot(script, runtime, options.ai),
         deadline,
         Duration::ZERO,
     )

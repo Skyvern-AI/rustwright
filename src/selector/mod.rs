@@ -3,7 +3,7 @@ pub mod build;
 mod compile;
 #[cfg(feature = "python")]
 pub(crate) use compile::register;
-pub(crate) use compile::{compile, compile_at, lowered, Compiled, Fast};
+pub(crate) use compile::{compile, compile_at, engine_world, lowered, Compiled, Fast};
 mod error;
 mod parse;
 

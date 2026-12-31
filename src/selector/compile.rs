@@ -1,5 +1,5 @@
 use super::{parse, Part, Selector, SelectorError};
-use crate::{simple_css_locator_spec, simple_role_fast_spec};
+use crate::{simple_css_locator_spec, simple_role_fast_spec, WorldKind};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -12,6 +12,32 @@ pub(crate) enum Fast {
     Text,
     Label,
     None,
+}
+
+#[derive(Clone)]
+pub(super) struct Engine {
+    pub source: String,
+    pub page_world: bool,
+}
+
+// A frame path is split before execution. Each owner and the final query
+// independently take the strongest requirement of all their nested parts.
+pub(crate) fn engine_world(spec: &Value) -> Option<WorldKind> {
+    fn needs_page(spec: &Value) -> Option<bool> {
+        match spec {
+            Value::Object(_) if spec["kind"] == "custom" => spec["page_world"].as_bool(),
+            Value::Object(fields) => fields.values().filter_map(needs_page).max(),
+            Value::Array(items) => items.iter().filter_map(needs_page).max(),
+            _ => None,
+        }
+    }
+    needs_page(spec).map(|main| {
+        if main {
+            WorldKind::Main
+        } else {
+            WorldKind::Utility
+        }
+    })
 }
 
 struct Query {
@@ -59,6 +85,10 @@ impl Compiled {
 
     pub fn spec(&self) -> &Value {
         &self.query.spec
+    }
+
+    pub fn engine_world(&self) -> Option<WorldKind> {
+        engine_world(self.spec())
     }
 
     pub fn wire(&self, strict: bool) -> &str {
@@ -148,7 +178,7 @@ fn lower(mut selector: Selector) -> Result<(Value, Fast), SelectorError> {
 fn compile_uncached(
     source: &str,
     frame: &[String],
-    engines: &HashMap<String, String>,
+    engines: &HashMap<String, Engine>,
 ) -> Result<Compiled, SelectorError> {
     let mut selector = parse::parse_with(source, engines).map_err(|error| match error {
         SelectorError::Composite { label, selector } => SelectorError::Composite {
@@ -206,7 +236,7 @@ struct Generation {
 
 #[derive(Default)]
 struct Cache {
-    engines: Arc<HashMap<String, String>>,
+    engines: Arc<HashMap<String, Engine>>,
     new: Generation,
     old: Generation,
 }
@@ -264,14 +294,36 @@ pub(crate) fn lowered(wire: &str) -> serde_json::Result<Arc<Value>> {
 }
 
 #[cfg(feature = "python")]
-pub(crate) fn register(name: String, script: String) -> Result<(), String> {
+const CHECKED_ENGINE: &str = r#"((engine) => typeof engine?.queryAll !== 'function' ? engine : {
+  queryAll(root, selector) {
+    const nodes = Array.from(engine.queryAll(root, selector) || []);
+    for (const node of nodes) {
+      if (!('nodeName' in Object(node)))
+        throw new Error('Expected a Node but got ' + Object.prototype.toString.call(node));
+    }
+    return nodes;
+  }
+})(
+__ENGINE__
+)"#;
+
+#[cfg(feature = "python")]
+pub(crate) fn register(name: String, source: String, content_script: bool) -> Result<(), String> {
     let mut cache = cache();
     if cache.engines.contains_key(&name) {
         return Err(format!(
             "Selectors.register: \"{name}\" selector engine has been already registered"
         ));
     }
-    Arc::make_mut(&mut cache.engines).insert(name, script);
+    // Keep validation out of the shared runtime sent for built-in selectors.
+    let source = CHECKED_ENGINE.replace("__ENGINE__", &source);
+    Arc::make_mut(&mut cache.engines).insert(
+        name,
+        Engine {
+            source,
+            page_world: !content_script,
+        },
+    );
     cache.new = Generation::default();
     cache.old = Generation::default();
     Ok(())

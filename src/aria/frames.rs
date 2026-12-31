@@ -206,12 +206,14 @@ pub(crate) async fn bind(
     }
     if let Some(i) = script.rfind("  const matches = all(spec);") {
         script.insert_str(i, &setup);
-    } else if let Some(i) = script.rfind("return this.compare(") {
+    } else if let Some(i) = script.rfind("return this.compare") {
         // The comparison takes its own arguments only, not the bound nodes.
         script.insert_str(
             i,
             &format!("const spec=arguments[0];{setup}arguments.length={given};"),
         );
+    } else if let Some(i) = script.rfind("const nodes=spec?api.all(spec)") {
+        script.insert_str(i, &setup);
     } else {
         return Err(RwError::EvaluationNotDispatched);
     }
