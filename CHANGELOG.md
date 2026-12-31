@@ -112,6 +112,9 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 - Frame locators no longer time out when a frame returns to the page's site
   after visiting another site.
+- Engines registered with `selectors.register()` can now read page variables
+  during assertions, accessibility snapshots and actions by default, while
+  engines registered with `content_script=True` run in isolation when used alone.
 - Async Python requests in the same context can now run in parallel.
   The timeout includes the wait for a worker, DNS lookup, connection and
   response. Closing a context or losing the browser connection stops pending

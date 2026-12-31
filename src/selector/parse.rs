@@ -336,16 +336,16 @@ pub(crate) fn parse(s: &str) -> Result<Selector, SelectorError> {
     parse_with(s, &HashMap::new())
 }
 
-pub(crate) fn parse_with(
+pub(super) fn parse_with(
     s: &str,
-    engines: &HashMap<String, String>,
+    engines: &HashMap<String, super::compile::Engine>,
 ) -> Result<Selector, SelectorError> {
     parse_inner(s, engines, None)
 }
 
 fn parse_inner(
     s: &str,
-    engines: &HashMap<String, String>,
+    engines: &HashMap<String, super::compile::Engine>,
     outer: Option<&str>,
 ) -> Result<Selector, SelectorError> {
     let mut result = Selector::default();
@@ -618,7 +618,7 @@ fn query(
     name: &str,
     body: &str,
     source: &str,
-    engines: &HashMap<String, String>,
+    engines: &HashMap<String, super::compile::Engine>,
 ) -> Result<Value, SelectorError> {
     let light = name.ends_with(":light");
     let mut spec = match name {
@@ -659,7 +659,8 @@ fn query(
         "aria-template" => return Err(Syntax("aria-template selectors are not supported".into())),
         "internal:describe" => json!({"kind":"describe"}),
         _ if engines.contains_key(name) => {
-            json!({"kind":"custom","source":engines[name],"engine":name,"selector":body})
+            let engine = &engines[name];
+            json!({"kind":"custom","source":engine.source,"engine":name,"selector":body,"page_world":engine.page_world})
         }
         _ => {
             return Err(Syntax(format!(

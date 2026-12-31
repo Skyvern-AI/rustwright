@@ -9955,7 +9955,7 @@ class Selectors(_EventEmitter):
             path=str(path) if path is not None else None,
             missing_message="Either source or path should be specified",
         )
-        _call(_rustwright._selector_register, engine_name, source)
+        _call(_rustwright._selector_register, engine_name, source, bool(content_script))
 
 
 _cdp_owners = threading.RLock()
@@ -22076,6 +22076,7 @@ class ElementHandle(_EventEmitter):
                 all_matches,
                 self._locator._page._default_timeout,
                 *self._handle._session_args(),
+                main_world=method == "eval_on_selector_all",
                 **_action_cancel_kwargs(),
             )
         )

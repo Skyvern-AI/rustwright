@@ -592,28 +592,15 @@ impl Request<'_> {
             .page(&page.session_id)?
             .pin_documents(frame, session)?;
         let property = self.property && read != Read::SnapshotOnly;
-        let local = property
-            && if session == &page.session_id {
-                page.main_frame_id.lock().unwrap().as_deref() != Some(frame)
-            } else {
-                let state = page.frame_state.lock().unwrap();
-                state.page.root(session).is_none_or(|root| root != frame)
-            };
-        let world = if property {
-            if local {
-                client
-                    .worlds()
-                    .lock()
-                    .unwrap()
-                    .frame(session, frame, WorldKind::Main)
-            } else {
-                client.root_world(session, Some(frame))
-            }
+        let kind = if property {
+            Some(WorldKind::Main)
         } else {
-            utility_context(client, session, frame, deadline).await?.0
+            spec.as_deref().and_then(selector::engine_world)
         };
+        let engine = kind == Some(WorldKind::Main) && !property;
+        let (world, _) = selector_world(page, session, Some(frame), kind, deadline).await?;
         let reply = async {
-            let codec = world_codec(client, &world, local.then_some(frame), None, deadline).await?;
+            let codec = world_codec(client, &world, None, None, deadline).await?;
             let check = || {
                 if page.frame_cache_is_behind_received_events() {
                     reconcile_frame_cache_invalidations(page);
@@ -642,7 +629,7 @@ impl Request<'_> {
                 installed: if read == Read::SnapshotOnly {
                     0
                 } else {
-                    1 << (ARIA_LOCATOR_KIND + if page_read { 2 } else { 1 })
+                    1 << (ARIA_LOCATOR_KIND + if page_read { 2 } else if engine { 4 } else { 1 })
                 },
                 succeeded: false,
             };
@@ -659,7 +646,7 @@ impl Request<'_> {
                 )
             } else {
                 let declaration =
-                    comparison_script(page_read, property, installed & guard.installed == 0);
+                    comparison_script(page_read, property, engine, installed & guard.installed == 0);
                 let probe = 1 << (ARIA_LOCATOR_KIND + 3);
                 let probes = self.matcher["sources"].as_array();
                 let declaration = if installed & probe == 0 && probes.is_some_and(|a| !a.is_empty())
@@ -695,7 +682,7 @@ impl Request<'_> {
             };
             let mut temp = TemporaryObjects::new(client, session);
             let mut bound;
-            let declaration = if property && aria::has_ref(&route.locator_json) {
+            let declaration = if kind == Some(WorldKind::Main) && aria::has_ref(&route.locator_json) {
                 bound = declaration.to_owned();
                 let values = args.as_array_mut().ok_or(RwError::EvaluationNotDispatched)?;
                 aria::bind(&mut temp, &world, &route, values, &mut bound, deadline).await?;
@@ -803,23 +790,26 @@ fn snapshot_script() -> &'static str {
     ))
 }
 
-fn comparison_script(page: bool, property: bool, install: bool) -> &'static str {
+fn comparison_script(page: bool, property: bool, engine: bool, install: bool) -> &'static str {
     static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static LOCATOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    // Main and utility worlds have separate holders. Only the main world reads JS properties.
+    // Page-world engines can use both comparisons on the same holder.
     static PROPERTY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static ENGINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     match (page, install) {
         (true, false) => "function(){return this.page(...arguments)}",
+        (false, false) if engine => "function(){return this.compareEngine(...arguments)}",
         (false, false) => "function(){return this.compare(...arguments)}",
         (true, true) => PAGE.get_or_init(|| format!(
             "function(){{this.page??=(()=>{{{}{}{}return {}}})();return this.page(...arguments)}}",
             compact(aria::rules::NORMALIZE), compact(REGEX_FOR), compact(EXPECTED_TEXT), compact(PAGE_COMPARE)
         )),
-        (false, true) => (if property { &PROPERTY } else { &LOCATOR }).get_or_init(|| format!(
-            "function(){{this.compare??=(()=>{{{}{}return {}}})();return this.compare(...arguments)}}",
+        (false, true) => (if property { &PROPERTY } else if engine { &ENGINE } else { &LOCATOR }).get_or_init(|| format!(
+            "function(){{this.{name}??=(()=>{{{}{}return {}}})();return this.{name}(...arguments)}}",
             if property { String::new() } else { compact(EXPECTED_TEXT) },
             compact(actions::PREVIEW),
-            compact(COMPARE) + &compact(if property { PROPERTY_COMPARE } else { LOCATOR_COMPARE })
+            compact(COMPARE) + &compact(if property { PROPERTY_COMPARE } else { LOCATOR_COMPARE }),
+            name = if engine { "compareEngine" } else { "compare" }
         )),
     }
 }

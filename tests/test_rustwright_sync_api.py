@@ -21341,6 +21341,68 @@ def test_selectors_register_custom_engine(playwright, page):
     assert page.locator("button").and_(duplicate).count() == 1
     assert duplicate.nth(1).count() == 0
 
+    engine = """({queryAll(root, name) {
+      if (name === 'private') return window.chosen ? [] : [root.querySelector('button')];
+      const node = window.chosen;
+      if (name === 'replace' && node && !node.dataset.replaced) {
+        node.dataset.replaced = 'yes';
+        node.replaceWith(window.chosen = node.cloneNode(true));
+      }
+      return node ? [node] : [];
+    }})"""
+    content = """<button onclick="this.textContent='Saved'">Save</button>
+        <script>window.chosen = document.querySelector('button')</script>"""
+    playwright.selectors.register("chosen", engine)
+    playwright.selectors.register("isolated", engine, content_script=True)
+    page.set_content(content)
+    chosen = page.locator("chosen=x")
+    assert chosen.count() == 1
+    expect(chosen).to_have_count(1)
+    expect(chosen).to_have_js_property("textContent", "Save")
+    assert chosen.aria_snapshot() == '- button "Save"'
+    assert page.query_selector("css=body >> isolated=x") is None
+    assert page.eval_on_selector("isolated=private", "el => el === window.chosen")
+    assert page.eval_on_selector_all("isolated=x", "els => els[0] === window.chosen")
+    body = page.query_selector("body")
+    assert body.eval_on_selector("isolated=private", "el => el === window.chosen")
+    assert body.query_selector_all("isolated=x") == []
+    ref = re.search(r"\[ref=(e\d+)\]", chosen.aria_snapshot(mode="ai"))
+    assert ref and page.get_by_ref(ref[1]).count() == 1
+    assert page.locator("isolated=x >> chosen=x").count() == 1
+    assert page.locator("chosen=x >> isolated=x").count() == 1
+    assert page.locator("body").filter(has=chosen).count() == 1
+    page.locator("chosen=replace").click(timeout=3000)
+    assert page.inner_text("button") == "Saved"
+
+    page.set_content("<iframe></iframe>")
+    page.evaluate("""() => {
+        const frame = window.chosen = document.querySelector('iframe');
+        frame.contentDocument.body.innerHTML = '<button>Child</button>';
+        frame.contentWindow.chosen = frame.contentDocument.querySelector('button');
+    }""")
+    child = page.frame_locator("chosen=x")
+    assert child.locator("chosen=x").inner_text() == "Child"
+    expect(child.locator("isolated=x")).to_have_count(0)
+
+    async def check_async():
+        from rustwright.async_api import async_playwright, expect as async_expect
+
+        async with async_playwright() as pw:
+            await pw.selectors.register("asyncChosen", engine)
+            await pw.selectors.register("asyncIsolated", engine, content_script=True)
+            async with await pw.chromium.launch(headless=True) as browser:
+                other = await browser.new_page()
+                await other.set_content(content)
+                target = other.locator("asyncChosen=x")
+                assert await target.count() == 1
+                await async_expect(target).to_have_count(1)
+                assert await target.aria_snapshot() == '- button "Save"'
+                assert await other.query_selector("asyncIsolated=x") is None
+                await target.click()
+                assert await other.inner_text("button") == "Saved"
+
+    asyncio.run(check_async())
+
 
 def test_selectors_register_accepts_hyphenated_engine_and_content_script(playwright, page):
     engine_name = f"custom-engine-{id(page)}"
