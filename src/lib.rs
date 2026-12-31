@@ -2580,10 +2580,7 @@ impl RustFutureCancellation {
 #[cfg(feature = "python")]
 #[pyclass(name = "_RustFutureSettler")]
 struct PyRustFutureSettler {
-    future: Py<PyAny>,
-    method: String,
-    value: Py<PyAny>,
-    on_delivered: Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>,
+    pending: Mutex<Option<(Py<PyAny>, &'static str, PythonFutureOutput)>>,
 }
 
 #[cfg(feature = "python")]
@@ -2681,12 +2678,16 @@ impl Drop for PyRustFutureAbort {
 #[pymethods]
 impl PyRustFutureSettler {
     fn __call__(&self, py: Python<'_>) -> PyResult<()> {
-        let future = self.future.bind(py);
+        // The loop can run this callback before call_soon_threadsafe returns.
+        let Some((future, method, output)) = self.pending.lock().unwrap().take() else {
+            return Ok(());
+        };
+        let future = future.bind(py);
         if future.call_method0("done")?.extract::<bool>()? {
             return Ok(());
         }
-        future.call_method1(self.method.as_str(), (self.value.bind(py),))?;
-        if let Some(on_delivered) = self.on_delivered.lock().unwrap().take() {
+        future.call_method1(method, (output.value.bind(py),))?;
+        if let Some(on_delivered) = output.on_delivered {
             on_delivered();
         }
         Ok(())
@@ -2740,10 +2741,7 @@ where
         let callback = match Py::new(
             py,
             PyRustFutureSettler {
-                future,
-                method: method.to_string(),
-                value: output.value,
-                on_delivered: Mutex::new(output.on_delivered),
+                pending: Mutex::new(Some((future, method, output))),
             },
         ) {
             Ok(callback) => callback,
@@ -2752,17 +2750,17 @@ where
                 return false;
             }
         };
-        let fallback = cancel_on_failure.then(|| callback.borrow(py).future.clone_ref(py));
         if event_loop
             .bind(py)
-            .call_method1("call_soon_threadsafe", (callback,))
+            .call_method1("call_soon_threadsafe", (callback.bind(py),))
             .is_ok()
         {
             return true;
         }
         // Ordinary native calls still terminate if their owner loop has closed.
         // The stream reader handles scheduling failure by stopping delivery.
-        if let Some(future) = fallback {
+        let pending = callback.borrow(py).pending.lock().unwrap().take();
+        if let Some((future, _, _)) = pending.filter(|_| cancel_on_failure) {
             let _ = future.call_method0(py, "cancel");
         }
         false
@@ -31700,6 +31698,12 @@ impl CdpEventLog {
                 Value::Number(seq.into()),
             );
         }
+        if event["method"] == "Fetch.requestPaused" {
+            let session = event["sessionId"].as_str().unwrap_or_default();
+            if let Some(owner) = self.documents.network_owner(session) {
+                self.network.link_pause(seq, owner, &mut event["params"]);
+            }
+        }
         let method = event.get("method").and_then(Value::as_str);
         let session = event["sessionId"].as_str().unwrap_or_default();
         let mut hop = None;
@@ -38286,19 +38290,19 @@ impl PyCdpSession {
             .call_method0("get_running_loop")?
             .unbind();
         let future = owner.call_method0(py, "create_future")?;
-        let mut op = delivery::Operation::new(&client.delivery);
-        op.future = Some(future.clone_ref(py));
-        let call = Self::invoke(self.public()?.clone(), client, Arc::new(op), request);
-        let returned = future.clone_ref(py);
+        let op = Arc::new(delivery::Operation::new(&client.delivery));
+        *op.future.lock().unwrap() = Some(future.clone_ref(py));
+        let call = Self::invoke(self.public()?.clone(), client, op.clone(), request);
         // Cancellation forgets the Python wait. The wire operation runs to completion.
         self.browser.runtime.handle().spawn(async move {
             if let Some(result) = call.await {
+                let future = op.future.lock().unwrap().take().unwrap();
                 settle_python_future(owner, future, result, |py, value| {
                     value.to_string().into_py_any(py)
                 });
             }
         });
-        Ok(returned)
+        Ok(future)
     }
 }
 
@@ -40791,7 +40795,7 @@ async fn evaluate_in_world(
                     request.strict,
                     deadline.remaining()?,
                     true,
-                    r.frame_scope.is_some(),
+                    r.frame_scope.is_some() || r.engine_world()? == Some(WorldKind::Main),
                 );
                 wait.as_str()
             } else if request.all {
@@ -43722,6 +43726,7 @@ async fn wait_for_frame_session_update(
     let mut updates = page.frame_state.lock().unwrap().subscribe_session_updates();
     let mut expected_session = expected_session;
     let mut registration = None;
+    let mut probe = None;
     let mut checked_local = None;
     loop {
         deadline.remaining()?;
@@ -43764,36 +43769,50 @@ async fn wait_for_frame_session_update(
             let mut log = page.browser.client.event_log.lock().unwrap();
             let docs = log.documents.page(&page.session_id)?;
             let change = docs.changed.clone().notified_owned();
-            let local = if expected_session.is_none() {
-                if docs.detached(frame_id)
-                    && !page
-                        .frame_state
-                        .lock()
-                        .unwrap()
-                        .frame_swaps
-                        .contains_key(frame_id)
-                {
-                    return Err(RwError::FrameDetached);
-                }
-                parent_session_id.and_then(|parent| {
-                    docs.local_frame_revision(frame_id, parent)
-                        .map(|revision| (parent, revision))
-                })
-            } else {
-                None
+            let state = page.frame_state.lock().unwrap();
+            if expected_session.is_none()
+                && docs.detached(frame_id)
+                && !state.frame_swaps.contains_key(frame_id)
+            {
+                return Err(RwError::FrameDetached);
+            }
+            let parent = match parent_session_id {
+                Some(parent) => expected_session.is_none().then_some(parent),
+                None if state.frame_swaps.contains_key(frame_id) => state
+                    .frames
+                    .get(frame_id)
+                    .and_then(|f| f.parent_id.as_ref())
+                    .and_then(|id| state.frame_sessions.get(id))
+                    .or(Some(&page.session_id))
+                    .map(String::as_str),
+                None => None,
             };
+            let local = parent.and_then(|parent| {
+                docs.local_frame_revision(frame_id, parent)
+                    .map(|revision| (parent.to_owned(), revision))
+            });
             (change, local)
         };
-        // Both notifications cover the whole page. A sibling must not repeat a failed probe.
-        if let Some((parent, revision)) = local.filter(|(_, rev)| Some(*rev) != checked_local) {
-            checked_local = Some(revision);
-            if session_owns_frame(page, parent, frame_id, deadline).await? {
-                return Ok(Some(parent.to_owned()));
-            }
+        // Keep the same probe across sibling updates, including a negative reply.
+        if local != checked_local {
+            checked_local = local.clone();
+            probe = local.map(|(parent, _)| {
+                Box::pin(async move {
+                    let owns = session_owns_frame(page, &parent, frame_id, deadline).await?;
+                    Ok::<_, RwError>(owns.then_some(parent))
+                })
+            });
         }
         tokio::select! {
-            _ = change, if expected_session.is_none() => (),
+            biased;
             changed = updates.changed() => if changed.is_err() { return Ok(None) },
+            _ = change => (),
+            result = async { probe.as_mut().unwrap().await }, if probe.is_some() => {
+                if let Some(parent) = result? {
+                    return Ok(Some(parent));
+                }
+                probe = None;
+            }
         }
     }
 }
@@ -44877,18 +44896,29 @@ async fn evaluate_wait_for_selector_attempt(
     strict: bool,
     deadline: OperationDeadline,
 ) -> RwResult<String> {
-    let resolution = resolve_locator_session(Arc::clone(page), locator_json, deadline).await?;
-    let body = wait_for_selector_body(state, strict, deadline.remaining()?, false, false);
-    let expression = cached_locator_script(&resolution.locator_json, index, &body);
-    evaluate_locator_resolution(
-        EvaluationKind::EngineRead,
-        page,
-        &resolution,
-        expression,
-        deadline,
-        Duration::from_secs(1),
-    )
-    .await
+    let poll = locator_json.contains("\"kind\":\"custom\"");
+    loop {
+        let resolution = resolve_locator_session(Arc::clone(page), locator_json, deadline).await?;
+        let body = wait_for_selector_body(state, strict, deadline.remaining()?, false, poll);
+        let expression = cached_locator_script(&resolution.locator_json, index, &body);
+        let result = evaluate_locator_resolution(
+            EvaluationKind::EngineRead,
+            page,
+            &resolution,
+            expression,
+            deadline,
+            if poll {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(1)
+            },
+        )
+        .await?;
+        if !poll || result != "null" {
+            return Ok(result);
+        }
+        wait_before_rearming_locator_wait(page, deadline).await?;
+    }
 }
 
 async fn verify_locator_wait_target_liveness(
@@ -45075,22 +45105,33 @@ async fn element_handle_wait_for_selector_async(
     timeout: Duration,
     strict: bool,
 ) -> RwResult<bool> {
-    let body = wait_for_selector_body(&state, strict, timeout, false, false);
-    let json = evaluate_locator_for_element_handle(
-        page,
-        object_id,
-        session_id,
-        locator_json,
-        false,
-        index,
-        body,
-        timeout,
-        true,
-        true,
-        Duration::from_secs(1),
-    )
-    .await?;
-    wait_for_selector_result(&json, timeout)
+    let poll = locator_json.contains("\"kind\":\"custom\"");
+    let deadline = OperationDeadline::new(timeout);
+    let body = wait_for_selector_body(&state, strict, timeout, false, poll);
+    loop {
+        let json = evaluate_locator_for_element_handle(
+            page.clone(),
+            object_id.clone(),
+            session_id.clone(),
+            locator_json.clone(),
+            false,
+            index,
+            body.clone(),
+            deadline.remaining()?,
+            true,
+            true,
+            if poll {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(1)
+            },
+        )
+        .await?;
+        if !poll || json != "null" {
+            return wait_for_selector_result(&json, timeout);
+        }
+        wait_before_rearming_locator_wait(&page, deadline).await?;
+    }
 }
 
 fn native_fill_body(value: &str, strict: bool, forced: bool) -> RwResult<LocatorFillScript> {
@@ -45317,7 +45358,8 @@ async fn run_action_poll_hook(hook: Option<&ActionPollHook>, remaining: Duration
         return Ok(());
     };
     let hook = Arc::clone(hook);
-    tokio::task::spawn_blocking(move || hook(remaining))
+    let deadline = OperationDeadline::new(remaining);
+    tokio::task::spawn_blocking(move || hook(deadline.remaining()?))
         .await
         .map_err(|error| RwError::Message(format!("locator handler checkpoint failed: {error}")))?
 }
@@ -45361,7 +45403,8 @@ async fn page_fill_actionable_with_script_async(
     on_poll: Option<ActionPollHook>,
 ) -> RwResult<()> {
     let timeout_ms = Some(sanitize_action_timeout_ms(timeout_ms, true));
-    let deadline = action_deadline(action_timeout_duration(timeout_ms, true));
+    let timeout = action_timeout_duration(timeout_ms, true);
+    let deadline = action_deadline(timeout);
     let mut last_info = json!({ "count": 0 });
     let mut last_info_json = last_info.to_string();
     let mut last_info_key = None;
@@ -45371,21 +45414,15 @@ async fn page_fill_actionable_with_script_async(
         FillGuardDropCleanup::new(Arc::clone(&page), fill_script.guard_key.clone());
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if let Err(error) =
-            run_action_poll_hook(page.locator_handler_hook(&on_poll), remaining).await
-        {
-            let _ = cleanup_retained_fill_guard(
-                Arc::clone(&page),
-                &locator_json,
-                &fill_script.guard_key,
-                pinned_resolution.as_ref(),
-                Duration::from_millis(100),
-            )
-            .await;
-            drop_cleanup.disarm();
-            return Err(error);
-        }
-        if let Err(error) = ensure_native_action_owner_available(&page, &action) {
+        let hook = page.locator_handler_hook(&on_poll);
+        let checkpoint = run_action_poll_hook(hook, remaining).await.and_then(|_| {
+            ensure_native_action_owner_available(&page, &action)?;
+            if hook.is_some() && Instant::now() >= deadline {
+                return Err(locator_wait_timeout(timeout));
+            }
+            Ok(())
+        });
+        if let Err(error) = checkpoint {
             let _ = cleanup_retained_fill_guard(
                 Arc::clone(&page),
                 &locator_json,
@@ -48511,13 +48548,14 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         Ok(base64_data)
     }
 
-    #[pyo3(signature = (request_id, timeout_ms=None, cancel=None))]
+    #[pyo3(signature = (request_id, timeout_ms=None, cancel=None, *, one_attempt=false))]
     fn response_body(
         &self,
         py: Python<'_>,
         request_id: &str,
         timeout_ms: Option<f64>,
         cancel: Option<PyRef<'_, PyRustCancelToken>>,
+        one_attempt: bool,
     ) -> PyResult<String> {
         let page = Arc::clone(&self.inner);
         let request_id = request_id.to_string();
@@ -48548,6 +48586,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                         .await
                     {
                         Ok(result) => return Ok(result.to_string()),
+                        Err(error) if one_attempt => return Err(error),
                         Err(error) => {
                             last_error = Some(error);
                             tokio::time::sleep(Duration::from_millis(20).min(remaining)).await;
@@ -49018,6 +49057,10 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         prompt_text: Option<&str>,
         timeout_ms: Option<f64>,
     ) -> PyResult<()> {
+        // A beforeunload dialog can keep the target alive after Page.close.
+        if self.is_closed() {
+            return Err(py_err(RwError::TargetClosed(TargetClosedKind::Page)));
+        }
         let page = Arc::clone(&self.inner);
         let prompt_text = prompt_text.map(ToString::to_string);
         let timeout = BrowserInner::command_timeout(timeout_ms);

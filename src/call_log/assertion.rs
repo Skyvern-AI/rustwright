@@ -2,16 +2,26 @@ use super::{CallLog, Event};
 use std::fmt::{self, Display};
 use std::sync::Arc;
 
-// Page checks do not install the selector runtime. Only a mismatch returns root metadata.
-pub(crate) type Root = (String, Vec<(String, String)>, bool);
-
 #[derive(PartialEq)]
 pub(crate) enum Detail {
     Message(String),
-    Document(Box<Root>),
     Count(usize),
     Unexpected(Arc<str>, bool),
     Navigation(Option<String>, bool),
+}
+
+impl Detail {
+    pub fn navigation(url: Option<&str>, waiting: bool) -> Self {
+        Self::Navigation(url.map(|s| truncate(s, 200)), waiting)
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        match self {
+            Self::Message(s) | Self::Navigation(Some(s), _) => s.len(),
+            Self::Unexpected(value, _) => value.len(),
+            Self::Count(_) | Self::Navigation(None, _) => 0,
+        }
+    }
 }
 
 impl CallLog<'_> {
@@ -54,20 +64,6 @@ impl Display for Detail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Message(message) => f.write_str(message.trim()),
-            Self::Document(root) => {
-                let (tag, attributes, children) = root.as_ref();
-                let mut attrs: Vec<_> = attributes
-                    .iter()
-                    .filter(|(name, _)| name != "style")
-                    .map(|(name, value)| format!(" {name}=\"{value}\""))
-                    .collect();
-                attrs.sort_by_key(|attr| attr.encode_utf16().count());
-                let attrs = truncate(&attrs.concat(), 500)
-                    .replace('\n', "↵")
-                    .replace('\t', "⇆");
-                let content = if *children { "…" } else { "" };
-                write!(f, "locator resolved to <{tag}{attrs}>{content}</{tag}>")
-            }
             Self::Count(n) => {
                 let plural = if *n == 1 { "" } else { "s" };
                 write!(f, "locator resolved to {n} element{plural}")
@@ -88,7 +84,7 @@ impl Display for Detail {
                     "navigated to"
                 })?;
                 if let Some(url) = url {
-                    write!(f, " \"{}\"", truncate(url, 200))?;
+                    write!(f, " \"{url}\"")?;
                 }
                 if *waiting {
                     f.write_str(" navigation to finish...")?;

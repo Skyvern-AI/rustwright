@@ -33,6 +33,7 @@ from .sync_api import (
     _capture_aria,
     _selector_strict,
     _PointerCall,
+    _owner_is_closed,
     _DocumentWait,
     _NavigationContextManager,
     _TARGET_CLOSED_MESSAGE,
@@ -117,6 +118,7 @@ from .sync_api import (
     _NETWORK_EVENTS,
     _PAGE_OBSERVATION_EVENTS,
     _NETWORK_DEADLINE,
+    _abort_owned_requests,
     _network_predicate,
     _is_ignorable_close_error,
     _validate_timeout_value,
@@ -353,6 +355,10 @@ async def _run_cancellable_call(func: Callable[..., Any], /, *args: Any, **kwarg
         return await _run_sync_call(func, *args, **kwargs)
     except asyncio.CancelledError:
         cancellation.cancel()
+        owner = getattr(func, "__self__", None)
+        page = getattr(owner, "_page", owner)
+        if isinstance(page, SyncPage):
+            page._finish_locator_handlers(cancellation)
         raise
     finally:
         _ACTION_CANCELLATION.reset(context)
@@ -365,6 +371,9 @@ async def _await_native(awaitable: Any) -> Any:
         raise
     except Exception as exc:
         raise _translate_error(exc) from None
+    finally:
+        # A failed future holds the traceback, including this frame.
+        del awaitable
 
 
 async def _await_native_method(method: str, awaitable: Any) -> Any:
@@ -376,11 +385,11 @@ async def _await_native_method(method: str, awaitable: Any) -> Any:
             raise
         if getattr(exc, "_rustwright_error_kind", None) == "timeout":
             ms = exc._rustwright_error_payload["ms"]
-            error = TimeoutError(f"{method}: Timeout {ms}ms exceeded.")
-            raise _copy_wire_error_metadata(exc, error) from None
+            raise _copy_wire_error_metadata(exc, TimeoutError(f"{method}: Timeout {ms}ms exceeded.")) from None
         error_type = TargetClosedError if isinstance(exc, TargetClosedError) else type(exc)
-        error = error_type(f"{method}: {message}")
-        raise _copy_wire_error_metadata(exc, error) from None
+        raise _copy_wire_error_metadata(exc, error_type(f"{method}: {message}")) from None
+    finally:
+        del awaitable
 
 
 async def _pointer_action(owner: Any, method: str, args: dict[str, Any]) -> None:
@@ -402,6 +411,7 @@ async def _pointer_action(owner: Any, method: str, args: dict[str, Any]) -> None
     else:
         call.begin()
     error = None
+    call.cancellation = _rustwright._RustCancelToken()
     try:
         future = _call_with_method_prefix(
             method, call.page._core.action_async, *call.arguments(), **call.extra,
@@ -411,6 +421,11 @@ async def _pointer_action(owner: Any, method: str, args: dict[str, Any]) -> None
         error = exc
         raise
     finally:
+        if error is not None:
+            if not isinstance(error, TimeoutError):
+                call.cancellation.cancel()
+            if isinstance(call.page, SyncPage):
+                call.page._finish_locator_handlers(call.cancellation)
         if tracing:
             await asyncio.shield(_run_sync_call(call.finish, error))
         else:
@@ -431,8 +446,9 @@ async def _await_native_action(method: str, awaitable: Any) -> Any:
         if message.startswith(f"{method}:"):
             raise
         error_type = TargetClosedError if isinstance(exc, TargetClosedError) else type(exc)
-        error = error_type(f"{method}: {message}")
-        raise _copy_wire_error_metadata(exc, error) from None
+        raise _copy_wire_error_metadata(exc, error_type(f"{method}: {message}")) from None
+    finally:
+        del awaitable
 
 async def _await_cleanup_completion(awaitable: Any) -> Any:
     """Finish lifecycle cleanup before propagating cancellation to the caller."""
@@ -1326,22 +1342,47 @@ def _async_handler_accepts_locator(handler: Any) -> bool:
     return False
 
 
+def _track_locator_handler(entry, pending):
+    def finished(done):
+        entry.pop("pending", None)
+        if not done.cancelled():
+            done.exception()  # The action may have stopped waiting.
+
+    entry["pending"] = pending
+    pending.add_done_callback(finished)
+    return pending
+
+
 def _wrap_async_locator_handler(handler: Any, owner: Any, registered: Any) -> Any:
-    owner_loop = getattr(owner, "_loop", None)
+    owner_loop = getattr(owner, "_loop", None) or asyncio.get_running_loop()
 
-    def wrapper(locator: Any) -> None:
-        def call_handler() -> Any:
-            async_locator = registered if isinstance(registered, AsyncLocator) else _wrap_async(locator)
-            return handler(async_locator) if _async_handler_accepts_locator(handler) else handler()
+    async def call_handler() -> None:
+        locator = registered if isinstance(registered, AsyncLocator) else _wrap_async(registered)
+        result = handler(locator) if _async_handler_accepts_locator(handler) else handler()
+        if _should_await_callback_result(result):
+            await result
 
-        _run_callback_on_owner_loop(owner_loop, call_handler)
+    def wrapper(entry: dict[str, Any], deadline: float, cancellation: Any) -> None:
+        pending = _track_locator_handler(entry, asyncio.run_coroutine_threadsafe(call_handler(), owner_loop))
+        while not pending.done():
+            if cancellation is not None and cancellation.is_cancelled():
+                return
+            if _owner_is_closed(owner._sync) or _owner_is_closed(owner._sync._core):
+                raise TargetClosedError(owner._sync._closed_reason or _TARGET_CLOSED_MESSAGE)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            concurrent.futures.wait([pending], timeout=min(remaining, 0.01))
+        pending.result()
 
-    wrapper._aria_handler = lambda: handler(registered) if _async_handler_accepts_locator(handler) else handler()
+    wrapper._aria_handler = call_handler
     return wrapper
 
 
 async def _async_snapshot(func, **kwargs):
-    owner = func.__self__
+    owner = getattr(func, "__self__", None)
+    if not isinstance(owner, (SyncPage, SyncLocator)):
+        return await _run_sync_call(func, **kwargs)
     locator = owner if isinstance(owner, SyncLocator) else None
     page = locator._page if locator is not None else owner
     method = ("Locator." if locator is not None else "Page.") + func.__name__
@@ -1355,7 +1396,7 @@ async def _async_snapshot(func, **kwargs):
         if page._running_locator_handler:
             resume()
             return
-        page._running_locator_handler = True
+        page._running_locator_handler = token
         try:
             page._sync_locator_handler_interest()
             for entry in list(page._locator_handlers):
@@ -1366,17 +1407,15 @@ async def _async_snapshot(func, **kwargs):
                     continue
                 if closed or time.monotonic() >= deadline:
                     break
-                if entry["remaining"] is not None:
-                    entry["remaining"] -= 1
+                if not page._consume_locator_handler(entry):
+                    continue
                 handler = entry["handler"]
-                if hasattr(handler, "_aria_handler"):
+                if "_aria_handler" in getattr(handler, "__dict__", {}):
                     result = handler._aria_handler()
                 else:
                     result = handler(target) if page._handler_accepts_locator(handler) else handler()
                 if inspect.isawaitable(result):
-                    await result
-                if entry["remaining"] == 0 and entry in page._locator_handlers:
-                    page._locator_handlers.remove(entry)
+                    await asyncio.shield(_track_locator_handler(entry, asyncio.ensure_future(result)))
                 if not entry["no_wait_after"] and not closed:
                     await _await_native_method(method, page._core.wait_for_selector_async(
                         target._selector, _selector_strict(page), "hidden", max(1, (deadline - time.monotonic()) * 1000),
@@ -1386,8 +1425,7 @@ async def _async_snapshot(func, **kwargs):
         else:
             resume()
         finally:
-            page._running_locator_handler = False
-            page._sync_locator_handler_interest()
+            page._finish_locator_handlers(token)
 
     def start(deadline, resume):
         nonlocal pending
@@ -1413,7 +1451,9 @@ async def _async_snapshot(func, **kwargs):
         token.cancel()
         if pending is not None and not pending.done():
             pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
+            page._finish_locator_handlers(token)
+            # Give the callback a cancellation turn without extending the snapshot deadline.
+            await asyncio.sleep(0)
 
 
 def _wrap_async(value: Any, fallback: Any = None) -> Any:
@@ -2245,9 +2285,8 @@ class AsyncCDPSession(_AsyncWrapper):
         params = params or {}
         ms = self._sync._timeout(timeout)
         args = str(method), json.dumps(params), ms
-        response = self._sync._core.send_async(*args)
         try:
-            raw = await _await_native_method("CDPSession.send", response)
+            raw = await _await_native_method("CDPSession.send", self._sync._core.send_async(*args))
         except TimeoutError:
             raise _method_timeout_error("CDPSession.send", ms) from None
         except TargetClosedError as exc:
@@ -2258,8 +2297,7 @@ class AsyncCDPSession(_AsyncWrapper):
 
     async def detach(self) -> None:
         self._sync._delivery.before_call()
-        response = self._sync._core.detach_async()
-        await _await_native_method("CDPSession.detach", response)
+        await _await_native_method("CDPSession.detach", self._sync._core.detach_async())
         self._sync._forget()
 
 
@@ -2271,19 +2309,42 @@ class AsyncTracing(_AsyncTracingGeneratedMixin, _AsyncWrapper):
     pass
 
 
-def _finish_cdp_disconnect(browser: SyncBrowser) -> asyncio.Future[None]:
-    # Register the loop callback before the worker can post events or finish.
-    result: concurrent.futures.Future[None] = concurrent.futures.Future()
-    finished = asyncio.wrap_future(result)
+def _run_on_thread(call: Callable[[], None], name: str) -> asyncio.Future[None]:
+    loop = asyncio.get_running_loop()
+    finished: asyncio.Future[None] = loop.create_future()
+    pending: Optional[asyncio.Future[None]] = finished
+    error: Optional[BaseException] = None
+
+    def settle() -> None:
+        nonlocal pending, error
+        # The worker may still be waking the loop when the caller resumes.
+        target, exc = pending, error
+        pending = error = None
+        if target is None or target.done():
+            return
+        if exc is None:
+            target.set_result(None)
+        else:
+            target.set_exception(exc)
 
     def run() -> None:
+        nonlocal pending, error
         try:
-            result.set_result(browser._finish_cdp_disconnect())
+            call()
         except BaseException as exc:
-            result.set_exception(exc)
+            error = exc
+        try:
+            loop.call_soon_threadsafe(settle)
+        except RuntimeError:
+            # The event loop is closed.
+            pending = error = None
 
-    threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
+    threading.Thread(target=contextvars.copy_context().run, args=(run,), name=name, daemon=True).start()
     return finished
+
+
+def _finish_cdp_disconnect(browser: SyncBrowser) -> asyncio.Future[None]:
+    return _run_on_thread(browser._finish_cdp_disconnect, "rustwright-disconnect")
 
 
 class AsyncBrowser(_AsyncBrowserGeneratedMixin, _AsyncWrapper):
@@ -2587,6 +2648,7 @@ class AsyncBrowserContext(_AsyncBrowserContextGeneratedMixin, _AsyncWrapper):
             if browser._connected_over_cdp and (
                 not self._sync._rustwright_sync_close_har_written or any(page._har_recordings for page in self._sync.pages)
             ):
+                normalized_reason = _abort_owned_requests(self._sync, normalized_reason)
                 await _run_sync_call(self._sync._export_cdp_hars)
             await _wrap_async(browser).close(reason=normalized_reason)
             return
@@ -2938,37 +3000,11 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         # The pause can wait for a long time, so it gets a thread of its own.
         # A thread of the shared executor would stay busy for the full pause,
         # and `context.debugger.resume()` needs a thread of that executor.
-        loop = asyncio.get_running_loop()
-        finished: asyncio.Future[Any] = loop.create_future()
-
-        def settle(error: Optional[BaseException]) -> None:
-            if finished.done():
-                return
-            if error is None:
-                finished.set_result(None)
-            else:
-                finished.set_exception(error)
-
-        def run(call: Callable[[], Any]) -> None:
-            error: Optional[BaseException] = None
-            try:
-                call()
-            except BaseException as exc:
-                error = exc
-            try:
-                loop.call_soon_threadsafe(settle, error)
-            except RuntimeError:
-                # The event loop is closed. No task waits for the result.
-                pass
-
         location_reset = _PAUSE_CALL_LOCATION.set(_pause_call_location())
         cancellation = _rustwright._RustCancelToken()
         cancellation_reset = _ACTION_CANCELLATION.set(cancellation)
         try:
-            # The copy of the context gives the thread the two variables.
-            call = functools.partial(contextvars.copy_context().run, self._sync.pause)
-            threading.Thread(target=run, args=(call,), name="rustwright-pause", daemon=True).start()
-            await finished
+            await _run_on_thread(self._sync.pause, "rustwright-pause")
         except asyncio.CancelledError:
             # The token ends the wait on the thread.
             cancellation.cancel()
@@ -3177,39 +3213,31 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
         )
         timeout_ms = _default_timeout_for_method(self._sync, timeout, method="Page.fill")
         locator, lookup = _native_selector_locator(self._sync, normalized_selector, strict, method="Page.fill")
+        cancellation = _rustwright._RustCancelToken()
         on_poll = getattr(self._sync, "_run_locator_handlers_for_remaining", None)
+        if on_poll is not None:
+            on_poll = functools.partial(on_poll, cancellation=cancellation)
         if sync_fallback:
-            # Cancelling an executor Future does not stop its running sync call. Carry
-            # cancellation into Rust so the fill future—and its guard owner—is dropped.
-            cancellation = _rustwright._RustCancelToken()
-            try:
-                await _await_native_action(
-                    "Page.fill",
-                    _run_sync_call(
-                        self._sync._core.locator_fill_actionable,
-                        locator._selector, lookup.strict,
-                        normalized_value,
-                        bool(force),
-                        "fill",
-                        timeout_ms,
-                        on_poll,
-                        cancellation,
-                    ),
-                )
-            except asyncio.CancelledError:
+            # The same token stops the worker's native fill and its wait for a handler.
+            future = _run_sync_call(
+                self._sync._core.locator_fill_actionable,
+                locator._selector, lookup.strict, normalized_value, bool(force),
+                "fill", timeout_ms, on_poll, cancellation,
+            )
+        else:
+            future = self._sync._core.fill_actionable_async(
+                locator._selector, lookup.strict, normalized_value, timeout_ms, on_poll,
+            )
+        try:
+            await _await_native_action("Page.fill", future)
+        except BaseException as exc:
+            if not isinstance(exc, TimeoutError):
                 cancellation.cancel()
-                raise
+            if isinstance(self._sync, SyncPage):
+                self._sync._finish_locator_handlers(cancellation)
+            raise
+        if sync_fallback:
             await _run_sync_call(self._sync._slow_mo)
-            return
-        await _await_native_action(
-            "Page.fill",
-            self._sync._core.fill_actionable_async(
-                locator._selector, lookup.strict,
-                normalized_value,
-                timeout_ms,
-                on_poll,
-            ),
-        )
 
     async def inner_text(
         self,
@@ -3464,6 +3492,11 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
                 ),
             )
             return
+        normalized_reason = None
+        if reason is not None:
+            normalized_reason = _normalize_string_option(reason, method="Page.close", name="reason")
+        if self._sync._owns_context:
+            normalized_reason = _abort_owned_requests(self._sync, normalized_reason)
         if (
             self._sync._video is not None
             or self._sync._har_recordings
@@ -3480,13 +3513,10 @@ class AsyncPage(_AsyncLocatorGetters, _AsyncPageGeneratedMixin, _AsyncWrapper):
                 lambda: _run_sync_call(
                     self._sync.close,
                     run_before_unload=run_before_unload,
-                    reason=reason,
+                    reason=normalized_reason,
                 ),
             )
             return
-        normalized_reason = None
-        if reason is not None:
-            normalized_reason = _normalize_string_option(reason, method="Page.close", name="reason")
         unload = bool(run_before_unload or False)
         await _single_flight_close(
             self._sync,

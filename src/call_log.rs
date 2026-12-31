@@ -44,7 +44,7 @@ impl<'a> CallLog<'a> {
         let size = |e: &Event<'_>| match e {
             Event::Resolved(s) | Event::Blocked(s) => s.len(),
             #[cfg(any(feature = "python", test))]
-            Event::Assertion(assertion::Detail::Unexpected(value, _)) => value.len(),
+            Event::Assertion(detail) => detail.bytes(),
             _ => 0,
         };
         let bytes = size(&event);

@@ -192,7 +192,8 @@ impl RustwrightPage {
         drop(wire);
         if options.ai {
             tree.distill(options.depth, limits)?;
-            tree.stitch(page, frame_id, options, limits).await?;
+            page.until_closed(tree.stitch(page, frame_id, options, limits))
+                .await?;
         }
         tree.write_tree(
             json,

@@ -330,13 +330,13 @@ async fn wait_for_evaluation_stall(pin: &Pin, cursor: u64) -> RwResult<()> {
 async fn finish_read(
     pin: &Pin,
     plan: &ActionPlan,
+    cursor: u64,
     read: impl Future<Output = RwResult<Value>>,
 ) -> RwResult<Value> {
     // A real checkbox read also verifies the new state. It needs a reply.
     if matches!(plan.operation, Operation::SetChecked(_)) && !plan.options.trial {
         return read.await;
     }
-    let cursor = pin.page.browser.client.event_cursor();
     tokio::pin!(read);
     tokio::select! {
         biased;
@@ -371,6 +371,7 @@ async fn gesture(
     let send = input(pin, state, plan, xy, deadline, queued);
     // A single-step batch enqueues every event before its first await. Poll it
     // first so the synchronous read follows the release on the same CDP session.
+    let cursor = || pin.page.browser.client.event_cursor();
     let observed = if separate {
         send.await?;
         if plan.options.force
@@ -378,8 +379,9 @@ async fn gesture(
         {
             return Ok(json!({"done":true}));
         }
-        finish_read(pin, plan, pin.observe(true, deadline)).await
+        finish_read(pin, plan, cursor(), pin.observe(true, deadline)).await
     } else {
+        let before_read = cursor();
         let read = async {
             if let Some(ready) = ready {
                 let _ = ready.await;
@@ -389,13 +391,13 @@ async fn gesture(
         tokio::pin!(send, read);
         let first = tokio::select! {
             biased;
-            sent = &mut send => { sent?; finish_read(pin, plan, read).await },
+            sent = &mut send => { sent?; finish_read(pin, plan, before_read, read).await },
             result = &mut read => { send.await?; result },
         };
         // The renderer can service the read while Chrome is still routing input.
         match first {
             Ok(value) if value["pending"] == true => {
-                finish_read(pin, plan, pin.observe(true, deadline)).await
+                finish_read(pin, plan, before_read, pin.observe(true, deadline)).await
             }
             result => result,
         }

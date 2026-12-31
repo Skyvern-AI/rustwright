@@ -115,7 +115,7 @@ pub(super) struct Operation {
     outcome: std::sync::OnceLock<Mutex<Option<RwResult<Value>>>>,
     released: Notify,
     #[cfg(feature = "python")]
-    pub(super) future: Option<Py<PyAny>>,
+    pub(super) future: Mutex<Option<Py<PyAny>>>,
 }
 
 impl Operation {
@@ -178,14 +178,15 @@ struct Done(Arc<Operation>);
 impl Done {
     fn release(&self, py: Python<'_>) -> PyResult<bool> {
         let op = &self.0;
-        let Some(future) = &op.future else {
+        if op.future.lock().unwrap().is_none() {
             op.release();
             return Ok(false);
-        };
-        // The loop and a shutdown racing it contend for the same stored value.
+        }
+        // Only the winner of the race with shutdown takes the future.
         let Some(outcome) = op.take() else {
             return Ok(false);
         };
+        let future = op.future.lock().unwrap().take().unwrap();
         op.release();
         if future.call_method0(py, "done")?.extract::<bool>(py)? {
             return Ok(false);
