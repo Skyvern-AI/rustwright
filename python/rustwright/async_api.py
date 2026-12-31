@@ -574,7 +574,6 @@ async def _finish_native_page(context: SyncBrowserContext, core: Any) -> SyncPag
     page = SyncPage(core, context=context, _start_event_pump=False)
     registered = False
     try:
-        await _await_native(core.set_device_metrics_async(1280, 720, 1.0, False, page._default_timeout))
         page._viewport_size = {"width": 1280, "height": 720}
         page.set_default_timeout(context._default_timeout)
         if context._default_navigation_timeout is not None:

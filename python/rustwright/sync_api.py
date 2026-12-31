@@ -5220,11 +5220,13 @@ def _normalize_page_emulation_options(options: Dict[str, Any], *, method: str) -
         )
 
 
+def _no_viewport(options: Dict[str, Any]) -> bool:
+    value = _option_value(options, "no_viewport", "noViewport")
+    return bool(options.get("noDefaultViewport") if value is None else value)
+
+
 def _validate_no_viewport_device_options(options: Dict[str, Any], *, method: str) -> None:
-    no_viewport = _option_value(options, "no_viewport", "noViewport")
-    if no_viewport is None:
-        no_viewport = options.get("noDefaultViewport")
-    if not no_viewport:
+    if not _no_viewport(options):
         return
     if _option_value(options, "device_scale_factor", "deviceScaleFactor") is not None:
         raise Error(f'{method}: "deviceScaleFactor" option is not supported with null "viewport"')
@@ -13057,7 +13059,7 @@ class BrowserContext:
     def _remember_persistent_context_id_from_core(self, core: Any) -> None:
         if self._core is not None or self._persistent_browser_context_id:
             return
-        context_id = str(getattr(core, "context_id", "") or "")
+        context_id = str(_call(getattr, core, "context_id", "") or "")
         if context_id:
             self._persistent_browser_context_id = context_id
             self._mark_request_cookie_sync_required()
@@ -13078,8 +13080,14 @@ class BrowserContext:
             target_id = str(getattr(core, "target_id", "") or "")
             if target_id and target_id in known_target_ids:
                 continue
-            self._remember_persistent_context_id_from_core(core)
-            self._adopt_popup(core)
+            try:
+                self._remember_persistent_context_id_from_core(core)
+                self._adopt_popup(core)
+            except Error:
+                _check_action_cancelled()
+                if not self._browser._connected_over_cdp or not self._browser.is_connected():
+                    raise
+                continue
             if target_id:
                 known_target_ids.add(target_id)
 
@@ -13247,6 +13255,18 @@ class BrowserContext:
         registered = False
         try:
             options = {"background": True} if _normalize_action_boolean(background, method=method, name="background") else {}
+            default_viewport = (
+                "viewport" not in self._options
+                and not _no_viewport(self._options)
+                and self._options.get("screen") is None
+                and _option_value(self._options, "device_scale_factor", "deviceScaleFactor") is None
+                and not _option_value(self._options, "is_mobile", "isMobile")
+            )
+            if not default_viewport:
+                options["default_viewport"] = False
+            headers = dict(_option_value(self._options, "extra_http_headers", "extraHTTPHeaders") or {})
+            if headers:
+                options["headers"] = headers
             if self._core is None:
                 if self._browser is None:
                     raise Error("persistent context is not attached to a browser")
@@ -13255,7 +13275,8 @@ class BrowserContext:
                 page = Page(core, context=self)
             else:
                 page = Page(_call(self._core.new_page, **options), context=self)
-            page._apply_options(self._options, method=method, fresh_page=True)
+            page._context_extra_http_headers = headers
+            page._apply_options(self._options, method=method, default_viewport=default_viewport, fresh_page=True)
             if self._core is None and self._browser is not None:
                 self._install_default_context_proxy_route(page)
             self._install_client_certificate_route(page)
@@ -15735,7 +15756,6 @@ class Page(_CDPSessionOwner):
         self._downloads_enabled = False
         self._download_thread: Optional[threading.Thread] = None
         self._download_waiter: Any = None
-        self._file_chooser_intercept_enabled = False
         self._file_chooser_thread: Optional[threading.Thread] = None
         self._file_chooser_waiter: Any = None
         self._file_chooser_last_dispatch_key: Optional[tuple[str, int, str]] = None
@@ -16171,6 +16191,7 @@ class Page(_CDPSessionOwner):
         *,
         method: str = "BrowserContext.new_page",
         fresh_page: bool = False,
+        default_viewport: bool = False,
     ) -> None:
         base_url = _option_value(options, "base_url", "baseURL")
         if base_url:
@@ -16190,9 +16211,10 @@ class Page(_CDPSessionOwner):
         screen = options.get("screen")
         if isinstance(screen, dict):
             self._screen_size = {"width": int(screen["width"]), "height": int(screen["height"])}
-        no_viewport = options.get("no_viewport")
         viewport = options.get("viewport")
-        if no_viewport:
+        if default_viewport:
+            self._viewport_size = {"width": 1280, "height": 720}
+        elif _no_viewport(options):
             self._viewport_size = None
         elif isinstance(viewport, dict):
             self._set_viewport_size(viewport, method=method)
@@ -16203,12 +16225,12 @@ class Page(_CDPSessionOwner):
         elif self._device_scale_factor != 1.0 or self._is_mobile:
             self._set_viewport_size(self._viewport_size or {"width": 1280, "height": 720}, method=method)
         user_agent = _option_value(options, "user_agent", "userAgent")
+        locale = options.get("locale")
         if user_agent:
-            self._set_user_agent(str(user_agent), mobile=self._is_mobile)
+            self._set_user_agent(str(user_agent), accept_language=str(locale) if locale else None, mobile=self._is_mobile)
         if has_touch is not None:
             self._set_touch_emulation(self._has_touch)
-        headers = options.get("extra_http_headers")
-        page_headers = {str(key): str(value) for key, value in headers.items()} if isinstance(headers, dict) else {}
+        page_headers = dict(_option_value(options, "extra_http_headers", "extraHTTPHeaders") or {})
         http_credentials = _option_value(options, "http_credentials", "httpCredentials")
         http_authorization_is_custom = any(key.lower() == "authorization" for key in page_headers)
         if isinstance(http_credentials, dict) and not http_authorization_is_custom:
@@ -16217,7 +16239,7 @@ class Page(_CDPSessionOwner):
             origin = http_credentials.get("origin")
             self._ensure_http_auth(username, password, origin=None if origin is None else _url_origin(str(origin)))
         # An adopted page may still have extra headers from another client.
-        if fresh_page and not page_headers:
+        if fresh_page and self._context_extra_http_headers == page_headers:
             _check_action_cancelled()
         else:
             self._set_context_extra_http_headers(page_headers)
@@ -16254,7 +16276,6 @@ class Page(_CDPSessionOwner):
         timezone_id = _option_value(options, "timezone_id", "timezoneId")
         if timezone_id:
             self._set_timezone_id(str(timezone_id))
-        locale = options.get("locale")
         if locale:
             self._set_locale(str(locale))
         color_scheme = _option_value(options, "color_scheme", "colorScheme")
@@ -17054,9 +17075,6 @@ class Page(_CDPSessionOwner):
         return _event_context_manager(self, "download", predicate, timeout)
 
     def _file_chooser_event_waiter(self) -> Any:
-        if not self._file_chooser_intercept_enabled:
-            _call(self._core.enable_file_chooser_intercept, self._default_timeout)
-            self._file_chooser_intercept_enabled = True
         return self._core.file_chooser_event_waiter()
 
     def _wait_for_file_chooser_event(
@@ -18265,7 +18283,8 @@ class Page(_CDPSessionOwner):
         )
 
     def _apply_effective_extra_http_headers(self) -> None:
-        headers = dict(self._context_extra_http_headers)
+        overridden = {key.lower() for key in self._page_extra_http_headers}
+        headers = {k: v for k, v in self._context_extra_http_headers.items() if k.lower() not in overridden}
         headers.update(self._page_extra_http_headers)
         _call(
             self._core.set_extra_http_headers,
@@ -18395,11 +18414,8 @@ class Page(_CDPSessionOwner):
     def _set_locale(self, locale: str) -> None:
         locale = str(locale)
         _call(self._core.set_locale, locale, self._default_timeout)
-        try:
-            user_agent = self._user_agent or str(self.evaluate("navigator.userAgent"))
-        except Error:
-            return
-        self._set_user_agent(user_agent, accept_language=locale, mobile=self._is_mobile)
+        if not self._user_agent:
+            _call(self._core.set_user_agent, None, locale, self._default_timeout, self._is_mobile)
 
     def _set_color_scheme(self, color_scheme: str) -> None:
         self._color_scheme = self._normalize_media_feature(
@@ -19464,7 +19480,7 @@ class Page(_CDPSessionOwner):
         scale = _normalize_screenshot_scale(method, scale)
         clip = self._normalize_screenshot_clip(clip, method=method)
         element_scroll = None
-        cleanup_frames: set[str] = set()
+        cleanup_worlds: set[tuple[str, int]] = set()
         marker = None
         data = None
 
@@ -19477,7 +19493,7 @@ class Page(_CDPSessionOwner):
                 {"marker": marker, **payload},
                 method=method,
                 timeout=remaining(),
-                remember_frame=cleanup_frames.add,
+                remember_frame=cleanup_worlds.add,
             )
 
         try:
@@ -19548,10 +19564,10 @@ class Page(_CDPSessionOwner):
                 raise
             raise _copy_wire_error_metadata(exc, exc.__class__(message)) from None
         finally:
-            if cleanup_frames:
+            if cleanup_worlds:
                 wait_ms = 0 if data is None else remaining(cleanup=True)
                 cleanup = f"({_SCREENSHOT_CLEANUP})({json.dumps(marker)})"
-                self._core.clear_screenshot(list(cleanup_frames), cleanup, wait_ms)
+                self._core.clear_screenshot(list(cleanup_worlds), cleanup, wait_ms)
         return data if isinstance(data, bytes) else base64.b64decode(data)
 
     def pdf(
@@ -22464,7 +22480,7 @@ return true;
 
     def _prepare_screenshot(
         self, expression: str, arg: Any, *, method: str, timeout: float,
-        remember_frame: Callable[[str], None],
+        remember_frame: Callable[[tuple[str, int]], None],
     ) -> None:
         self._validate_selector(method)
         body = f"return ({expression}\n)(matches, {json.dumps(arg)});"
