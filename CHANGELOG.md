@@ -19,6 +19,9 @@ All notable user-facing changes to Rustwright are documented in this file.
   WebSocket routes expose `protocols`, and web errors expose `location`.
   Node also supports `browser.version()`, background pages, `page.content()`,
   and WebP screenshots.
+- Rust: The crates have the Cargo features `telemetry` and `tls`, both on by
+  default. Without `telemetry`, the build has no code that sends the launch
+  event. Without `tls`, it connects only to `ws://` and `http://` endpoints.
 
 ### Changed
 
