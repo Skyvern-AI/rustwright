@@ -15,7 +15,6 @@ from tools.generate_async_api import (
     HAND_ASYNC_HELPERS,
     HAND_METHODS,
     SINGLE_DISPATCH_METHODS,
-    SLICED_WAIT_METHODS,
     generate_async_api,
 )
 
@@ -65,19 +64,18 @@ def test_every_class_async_method_has_one_owner() -> None:
 
 
 def test_only_restartable_waits_use_sliced_runner() -> None:
-    assert SLICED_WAIT_METHODS == {
-        "AsyncFrame": ("wait_for_selector",),
-        "AsyncLocator": ("wait_for",),
-        "AsyncElementHandle": ("wait_for_selector", "wait_for_element_state"),
-    }
+    for owner, waits in {
+        "AsyncFrame": {"wait_for_selector"},
+        "AsyncLocator": {"wait_for"},
+        "AsyncElementHandle": {"wait_for_selector", "wait_for_element_state"},
+    }.items():
+        assert waits <= set(SINGLE_DISPATCH_METHODS[owner])
     # A slice restarts the sync call. `wait_for_function` runs caller-supplied
     # code, so a restart can drop the result of a slow or stateful predicate.
     for class_name in ("AsyncPage", "AsyncFrame"):
         assert {"wait_for_function", "set_content"} <= set(SINGLE_DISPATCH_METHODS[class_name])
         assert {"wait_for_url", "wait_for_load_state"} <= set(HAND_METHODS[class_name])
-    wait_names = {name for names in SLICED_WAIT_METHODS.values() for name in names}
     for class_name, methods in SINGLE_DISPATCH_METHODS.items():
-        assert set(methods).isdisjoint(wait_names)
         assert set(methods) <= set(GENERATED_METHODS[class_name])
 
     # Include handwritten methods such as Locator.drag_to.
@@ -94,8 +92,7 @@ def test_only_restartable_waits_use_sliced_runner() -> None:
                     for node in ast.walk(method)
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                 }
-                if runners & {"_run_sync_wait_sliced", "_generated_run_sync_wait_sliced"}:
-                    assert method.name in wait_names, (class_node.name, method.name)
+                assert not runners & {"_run_sync_wait_sliced", "_generated_run_sync_wait_sliced"}
 
 
 @pytest.mark.parametrize("timeout", [2000, None, 0])
