@@ -165,7 +165,34 @@ export class BrowserContext {
   close(): Promise<void>;
 }
 
+export interface WebMCPTool {
+  name: string;
+  description: string;
+  inputSchema?: unknown;
+  annotations?: {
+    readOnly?: boolean;
+    untrustedContent?: boolean;
+    consequential?: boolean;
+  };
+}
+
+export class WebMCP {
+  tools(options?: ActionOptions): Promise<WebMCPTool[]>;
+  callTool(name: string, input?: any, options?: ActionOptions): Promise<any>;
+}
+
+export class Frame {
+  readonly webmcp: WebMCP;
+  page(): Page;
+  name(): string;
+  url(): string;
+}
+
 export class Page {
+  readonly webmcp: WebMCP;
+  mainFrame(): Frame;
+  frames(): Frame[];
+  frame(options: string | { name?: string; url?: URLMatch }): Frame | null;
   context(): BrowserContext;
   /** The URL of the main frame. */
   url(): string;
@@ -217,6 +244,8 @@ declare const rustwright: {
   Browser: typeof Browser;
   BrowserContext: typeof BrowserContext;
   Page: typeof Page;
+  Frame: typeof Frame;
+  WebMCP: typeof WebMCP;
 };
 
 export default rustwright;

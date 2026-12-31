@@ -525,6 +525,52 @@ class BrowserContext {
   }
 }
 
+class WebMCP {
+  constructor(page, frameId) {
+    this._page = page;
+    this._frameId = frameId;
+  }
+
+  async tools(options = {}) {
+    const raw = await addonCall(
+      'webmcp.tools',
+      this._page._inner.webmcp(this._frameId, undefined, undefined, timeoutOption(options))
+    );
+    return JSON.parse(raw);
+  }
+
+  async callTool(name, input, options = {}) {
+    if (typeof name !== 'string') throw new Error('webmcp.callTool: name must be a string');
+    const raw = await addonCall(
+      'webmcp.callTool',
+      this._page._inner.webmcp(this._frameId, name, JSON.stringify(input), timeoutOption(options))
+    );
+    return JSON.parse(raw);
+  }
+}
+
+class Frame {
+  constructor(page, id) {
+    this._page = page;
+    this._id = id;
+    this._name = '';
+    this._url = '';
+    this.webmcp = new WebMCP(page, id);
+  }
+
+  page() {
+    return this._page;
+  }
+
+  name() {
+    return this._name;
+  }
+
+  url() {
+    return this._id === undefined ? this._page.url() : this._url;
+  }
+}
+
 class Page {
   constructor(inner, context) {
     this._inner = inner;
@@ -532,6 +578,38 @@ class Page {
     this._closed = false;
     // One function for each `waitForTimeout()` in progress. The function ends that wait.
     this._timeoutWaits = new Set();
+  }
+
+  mainFrame() {
+    return (this._mainFrame ??= new Frame(this));
+  }
+
+  get webmcp() {
+    return this.mainFrame().webmcp;
+  }
+
+  frames() {
+    const main = this.mainFrame();
+    const current = new Map();
+    const frames = [];
+    for (const { id, parentId, name, url, detached } of JSON.parse(this._inner.cachedFrameTree())) {
+      if (detached) continue;
+      const frame = parentId === null ? main : this._frames?.get(id) ?? new Frame(this, id);
+      frame._name = name;
+      frame._url = url;
+      frames.push(frame);
+      if (frame !== main) current.set(id, frame);
+    }
+    this._frames = current;
+    return frames.length ? frames : [main];
+  }
+
+  frame(options) {
+    const { name, url } = typeof options === 'string' ? { name: options } : options;
+    const matches = url === undefined ? undefined : urlMatcher(url);
+    return this.frames().find((frame) =>
+      (name === undefined || frame.name() === name) && (!matches || matches(frame.url()))
+    ) ?? null;
   }
 
   // This package closed the page, its context, or its browser.
@@ -769,6 +847,8 @@ module.exports = {
   Browser,
   BrowserContext,
   Page,
+  Frame,
+  WebMCP,
   _decodeWireValue: decodeWireValue,
   _urlMatcher: urlMatcher,
   _native: native
