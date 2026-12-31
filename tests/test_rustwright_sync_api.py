@@ -3480,13 +3480,12 @@ def test_chromium_connect_over_cdp_wss_rejects_incomplete_upgrade_response(
 
 
 def test_chromium_connect_over_cdp_adopts_default_context_pages_and_disconnects_only(playwright):
-    launched = playwright.chromium.launch(headless=True)
+    source = playwright.chromium.launch_persistent_context("", headless=True)
+    launched = source.browser
     connected = None
     try:
-        launched_page = launched.new_page()
+        launched_page = source.new_page()
         launched_page.goto(data_url("<title>Origin CDP Page</title><h1>origin</h1>"))
-        # A launched browser has no startup page, so make the default-context page to adopt.
-        launched.new_browser_cdp_session().send("Target.createTarget", {"url": "about:blank"})
 
         connected = playwright.chromium.connect_over_cdp(launched._ws_endpoint)
         assert len(connected.contexts) == 1
@@ -3505,17 +3504,17 @@ def test_chromium_connect_over_cdp_adopts_default_context_pages_and_disconnects_
     finally:
         if connected is not None:
             connected.close()
-        launched.close()
+        source.close()
 
 
 def test_connect_over_cdp_context_request_syncs_remote_cookies_for_download(playwright, http_server):
-    launched = playwright.chromium.launch(headless=True)
+    source = playwright.chromium.launch_persistent_context("", headless=True)
     connected = None
     try:
-        page = launched.new_page()
+        page = source.pages[0]
         page.goto(f"{http_server}/set-cookies")
 
-        connected = playwright.chromium.connect_over_cdp(launched._ws_endpoint)
+        connected = playwright.chromium.connect_over_cdp(source.browser._ws_endpoint)
         context = connected.contexts[0]
         cookie_names = {cookie["name"] for cookie in context.cookies([http_server])}
         assert {"first", "second"} <= cookie_names
@@ -3526,7 +3525,7 @@ def test_connect_over_cdp_context_request_syncs_remote_cookies_for_download(play
     finally:
         if connected is not None:
             connected.close()
-        launched.close()
+        source.close()
 
 
 def test_chromium_connect_over_cdp_forwards_headers(playwright):
@@ -11573,6 +11572,8 @@ def test_route_fulfill_path_infers_content_type(page, http_server, tmp_path: Pat
 
     def handler(route, request):
         name = request.url.rsplit("/", 1)[-1]
+        if name == "favicon.ico":
+            return route.fulfill(status=204)
         route.fulfill(path=str(tmp_path / name))
 
     page.route("**/*", handler)
@@ -13890,20 +13891,12 @@ def test_expect_native_js_property_preserves_python_value_equivalence(page):
 def test_expect_native_locator_timeout_classification_requires_structured_marker():
     from rustwright.sync_api import Locator, Page
 
-    class FakeCore:
-        target_id = ""
-
-        def __init__(self, message):
-            self.message = message
-
-        def combined_event_stream(self):
-            return None
-
-        def assert_locator(self, *args):
-            raise RuntimeError(self.message)
-
     def locator_for(message):
-        fake_page = Page(FakeCore(message), _start_event_pump=False)
+        class FakeCore(_LifecycleCore):
+            def assert_locator(self, *args):
+                raise RuntimeError(message)
+
+        fake_page = Page(FakeCore(), _start_event_pump=False)
         return Locator(fake_page, {"kind": "css", "selector": "#status"})
 
     with pytest.raises(AssertionError, match="Locator expected to have count '1'"):
@@ -14572,6 +14565,8 @@ def test_native_actionability_templates_are_core_owned_and_structured_results_ke
         "is_select",
         "fillable_for_fill",
         "editable_for_fill",
+        "fill_guard_key",
+        "target_focused",
     }
 
     select_locator = page.locator("#choice")
@@ -35556,11 +35551,6 @@ def test_fake_cdp_frame_lookup_preserves_fresh_routable_metadata(slow_attach_cdp
             "frameNavigated metadata did not reach public frame lookup",
         )
 
-        prior_auto_attach_count = sum(
-            command.get("method") == "Target.setAutoAttach"
-            and command.get("sessionId") == "metadata-child-session"
-            for command in state["commands"]
-        )
         state["emit"](
             {
                 "sessionId": "session-target-1",
@@ -35577,14 +35567,29 @@ def test_fake_cdp_frame_lookup_preserves_fresh_routable_metadata(slow_attach_cdp
                 },
             }
         )
+        # A repeated attachment reuses the pending setup. The same listener processes
+        # this next attachment only after it has handled the stale TargetInfo.
+        state["emit"](
+            {
+                "sessionId": "session-target-1",
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": "next-child-session",
+                    "targetInfo": {
+                        "type": "iframe",
+                        "targetId": "next-child-frame",
+                        "parentFrameId": "frame-session-target-1",
+                    },
+                },
+            }
+        )
         wait_until(
-            lambda: sum(
+            lambda: any(
                 command.get("method") == "Target.setAutoAttach"
-                and command.get("sessionId") == "metadata-child-session"
+                and command.get("sessionId") == "next-child-session"
                 for command in state["commands"]
-            )
-            > prior_auto_attach_count,
-            "late TargetInfo was not processed",
+            ),
+            "the frame listener did not reach the next attachment",
         )
 
         assert page.frame(url=fresh_url) is adopted
@@ -38146,14 +38151,12 @@ def test_async_connect_over_cdp_adopts_default_context_pages_and_disconnects_onl
         from playwright.async_api import async_playwright
 
         async with async_playwright() as p:
-            launched = await p.chromium.launch(headless=True)
+            source = await p.chromium.launch_persistent_context("", headless=True)
+            launched = source.browser
             connected = None
             try:
-                launched_page = await launched.new_page()
+                launched_page = await source.new_page()
                 await launched_page.goto(data_url("<title>Async Origin CDP Page</title><h1>origin</h1>"))
-                # A launched browser has no startup page, so make the default-context page to adopt.
-                session = await launched.new_browser_cdp_session()
-                await session.send("Target.createTarget", {"url": "about:blank"})
 
                 connected = await p.chromium.connect_over_cdp(launched._ws_endpoint)
                 assert len(connected.contexts) == 1
@@ -38172,7 +38175,7 @@ def test_async_connect_over_cdp_adopts_default_context_pages_and_disconnects_onl
             finally:
                 if connected is not None:
                     await connected.close()
-                await launched.close()
+                await source.close()
 
     asyncio.run(run())
 
@@ -38182,13 +38185,13 @@ def test_async_connect_over_cdp_context_request_syncs_remote_cookies_for_downloa
         from playwright.async_api import async_playwright
 
         async with async_playwright() as p:
-            launched = await p.chromium.launch(headless=True)
+            source = await p.chromium.launch_persistent_context("", headless=True)
             connected = None
             try:
-                page = await launched.new_page()
+                page = source.pages[0]
                 await page.goto(f"{http_server}/set-cookies")
 
-                connected = await p.chromium.connect_over_cdp(launched._ws_endpoint)
+                connected = await p.chromium.connect_over_cdp(source.browser._ws_endpoint)
                 context = connected.contexts[0]
                 cookie_names = {cookie["name"] for cookie in await context.cookies([http_server])}
                 assert {"first", "second"} <= cookie_names
@@ -38199,7 +38202,7 @@ def test_async_connect_over_cdp_context_request_syncs_remote_cookies_for_downloa
             finally:
                 if connected is not None:
                     await connected.close()
-                await launched.close()
+                await source.close()
 
     asyncio.run(run())
 
@@ -43550,7 +43553,7 @@ def test_async_context_console_event_callback():
             context.on("console", lambda message: seen.append((message.page, message.text)))
             await page.evaluate("() => console.log('async-context-console')")
 
-            assert wait_until(lambda: seen) == [(page, "async-context-console")]
+            assert await wait_until_async(lambda: seen) == [(page, "async-context-console")]
             await browser.close()
 
     asyncio.run(run())
@@ -44682,51 +44685,31 @@ def test_async_page_fill_sync_fallback_cancellation_signals_rust_token(monkeypat
 def test_async_page_click_preserves_sync_mouse_state_on_dispatch_failure(monkeypatch):
     import rustwright.async_api as async_api
     from playwright.async_api import TimeoutError as AsyncTimeoutError
+    from rustwright.sync_api import Page
 
-    class FakeCore:
-        def __init__(self, page):
-            self.page = page
-            self.dispatch_args = None
+    class FakeCore(_LifecycleCore):
+        async def click_actionable_wait_async(self, *args):
+            sync_page.mouse._x = 5.0
+            sync_page.mouse._y = 6.0
+            sync_page.mouse._buttons = 3
+            sync_page.keyboard._modifiers = {"Meta"}
+            return (12.0, 34.0, 5.0)
 
-        def click_actionable_wait_async(self, *args):
-            async def run():
-                self.page.mouse._x = 5.0
-                self.page.mouse._y = 6.0
-                self.page.mouse._buttons = 3
-                self.page.keyboard._mask = 4
-                return (12.0, 34.0, 5.0)
-
-            return run()
-
-        def dispatch_mouse_click_async(self, *args):
-            async def run():
-                self.dispatch_args = args
-                assert (self.page.mouse._x, self.page.mouse._y, self.page.mouse._buttons) == (12.0, 34.0, 2)
-                raise AsyncTimeoutError("Page.click: timed out after 5 ms")
-
-            return run()
-
-    class FakeSyncPage:
-        def __init__(self):
-            self._active_page_cdp_event_contexts = 0
-            self._default_timeout = 1_000.0
-            self.mouse = type("FakeMouse", (), {"_x": 1.0, "_y": 2.0, "_buttons": 1})()
-            self.keyboard = type(
-                "FakeKeyboard",
-                (),
-                {"_mask": 8, "_modifiers_mask": lambda self: self._mask},
-            )()
-            self._core = FakeCore(self)
+        async def dispatch_mouse_click_async(self, *args):
+            self.dispatch_args = args
+            assert (sync_page.mouse._x, sync_page.mouse._y, sync_page.mouse._buttons) == (12.0, 34.0, 2)
+            raise AsyncTimeoutError("Page.click: timed out after 5 ms")
 
     class FakeLocator:
         _spec = {"kind": "css", "selector": "#target"}
         _index = 0
         _strict = False
 
-    sync_page = FakeSyncPage()
-    page = object.__new__(async_api.AsyncPage)
-    page._sync = sync_page
-    monkeypatch.setattr(async_api, "_native_page_hot_path_supported", lambda _page: True)
+    sync_page = Page(FakeCore(), _start_event_pump=False)
+    sync_page._default_timeout = 1_000.0
+    sync_page.mouse._x, sync_page.mouse._y, sync_page.mouse._buttons = 1.0, 2.0, 1
+    sync_page.keyboard._modifiers = {"Shift"}
+    page = async_api.AsyncPage(sync_page)
     monkeypatch.setattr(async_api, "_native_selector_locator", lambda *args, **kwargs: FakeLocator())
 
     async def run() -> None:
@@ -49748,7 +49731,6 @@ def test_async_browser_disconnected_handler_can_schedule_close_task():
 
                 browser.on("disconnected", on_disconnected)
                 process.terminate()
-                await asyncio.to_thread(process.wait, timeout=3)
                 await asyncio.wait_for(done.wait(), timeout=5)
 
                 assert errors == []
