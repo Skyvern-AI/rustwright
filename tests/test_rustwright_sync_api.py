@@ -4931,11 +4931,11 @@ def test_owned_page_close_does_not_reenter_closing_context():
     assert context._rustwright_sync_close_state == "closing"
 
 
-def test_context_close_wait_for_concurrent_close_is_bounded():
+def test_context_close_wait_for_concurrent_close_is_bounded(monkeypatch):
     from rustwright.sync_api import BrowserContext
 
+    monkeypatch.setattr("rustwright.sync_api._CLOSE_WAIT_FALLBACK_MS", 10.0)
     context = BrowserContext(object())
-    context._default_timeout = 10.0
     context._rustwright_sync_close_state = "closing"
     context._rustwright_sync_close_owner = -1
     errors = []
@@ -8920,7 +8920,7 @@ def test_launch_defaults_to_fast_cdp_screenshot_surface(playwright, tmp_path: Pa
         page = browser.new_page()
         page.screenshot()
 
-        assert "--enable-features=CDPScreenshotNewSurface" in args_file.read_text(encoding="utf-8").splitlines()
+        assert "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies" in args_file.read_text(encoding="utf-8").splitlines()
     finally:
         browser.close()
 
@@ -8934,7 +8934,7 @@ def test_launch_ignore_default_args_filters_selected_defaults(playwright, tmp_pa
         executable_path=str(wrapper),
         ignore_default_args=[
             "--mute-audio",
-            "--enable-features=CDPScreenshotNewSurface",
+            "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
             "--use-mock-keychain",
         ],
         args=["--disable-features=RustwrightIgnoreDefaultArgsProbe"],
@@ -8945,7 +8945,7 @@ def test_launch_ignore_default_args_filters_selected_defaults(playwright, tmp_pa
 
         launch_args = args_file.read_text(encoding="utf-8").splitlines()
         assert "--mute-audio" not in launch_args
-        assert "--enable-features=CDPScreenshotNewSurface" not in launch_args
+        assert "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies" not in launch_args
         assert "--use-mock-keychain" not in launch_args
         assert "--password-store=basic" in launch_args
         assert "--no-sandbox" in launch_args
@@ -11615,8 +11615,12 @@ def test_route_fulfill_header_defaults_match_playwright(page, http_server):
         "headers": {"content-length": "5"},
         "text": "hello",
     }
-    assert results["json_false"] == {"status": 200, "headers": {"content-length": "5"}, "text": "false"}
-    assert results["json_zero"] == {"status": 200, "headers": {"content-length": "1"}, "text": "0"}
+    for label, text in (("json_false", "false"), ("json_zero", "0")):
+        assert results[label] == {
+            "status": 200,
+            "headers": {"content-length": str(len(text)), "content-type": "application/json"},
+            "text": text,
+        }
     assert results["content_type_body"] == {
         "status": 200,
         "headers": {"content-length": "2", "content-type": "text/plain"},
@@ -11624,7 +11628,7 @@ def test_route_fulfill_header_defaults_match_playwright(page, http_server):
     }
     assert results["header_null"] == {
         "status": 200,
-        "headers": {"content-length": "2", "x-keep": "yes"},
+        "headers": {"content-length": "2", "x-keep": "yes", "x-drop": "null"},
         "text": "hi",
     }
 
@@ -11685,11 +11689,6 @@ def test_route_fulfill_option_validation_matches_playwright(page, http_server):
                 lambda: route.fulfill(status=200.5),
                 "Route.fulfill: status: expected integer, got float 200.5",
             ),
-            (
-                "content_type",
-                lambda: route.fulfill(content_type=123, body="x"),
-                "Route.fulfill: headers[0].value: expected string, got number",
-            ),
             ("body_int", lambda: route.fulfill(body=123), "Route.fulfill: body: expected string, got number"),
             ("body_bool", lambda: route.fulfill(body=True), "Route.fulfill: body: expected string, got boolean"),
             (
@@ -11718,19 +11717,22 @@ def test_route_fulfill_option_validation_matches_playwright(page, http_server):
             status=200.0,
             headers={"X-Number": 7, "X-Flag": True, "X-None": None},
             body=b"bytes-ok",
-            content_type="text/plain",
+            content_type=123,
         )
 
+    page.goto(f"{http_server}/page")
     page.route("**/route-fulfill-validation", handler)
-    response = page.goto(f"{http_server}/route-fulfill-validation")
+    with page.expect_response("**/route-fulfill-validation") as info:
+        page.evaluate("() => fetch('/route-fulfill-validation').then(r => r.text())")
+    response = info.value
 
     assert response.status == 200
     assert response.text() == "bytes-ok"
+    assert response.headers["content-type"] == "123"
     assert errors == [
         ["status_str", "Route.fulfill: status: expected integer, got string"],
         ["status_bool", "Route.fulfill: status: expected integer, got boolean"],
         ["status_float", "Route.fulfill: status: expected integer, got float 200.5"],
-        ["content_type", "Route.fulfill: headers[0].value: expected string, got number"],
         ["body_int", "Route.fulfill: body: expected string, got number"],
         ["body_bool", "Route.fulfill: body: expected string, got boolean"],
         ["body_json", "Can specify either body or json parameters"],
@@ -11740,8 +11742,8 @@ def test_route_fulfill_option_validation_matches_playwright(page, http_server):
         ["headers_bool_name", "'bool' object has no attribute 'lower'"],
     ]
     assert response.headers["x-number"] == "7"
-    assert response.headers["x-flag"] == "True"
-    assert "x-none" not in response.headers
+    assert response.headers["x-flag"] == "true"
+    assert response.headers["x-none"] == "null"
 
 
 def test_route_fulfill_path_infers_content_type(page, http_server, tmp_path: Path):
@@ -28374,8 +28376,8 @@ def test_set_extra_http_headers_validation_matches_playwright(browser):
     try:
         context_invalid_cases = [
             ({1: "x"}, "BrowserContext.set_extra_http_headers: headers[0].name: expected string, got number"),
-            ({"X": 1}, "BrowserContext.set_extra_http_headers: headers[0].value: expected string, got number"),
-            ({"X": True}, "BrowserContext.set_extra_http_headers: headers[0].value: expected string, got boolean"),
+            ({"X": 1}, 'BrowserContext.set_extra_http_headers: Expected value of header "X" to be String, but "number" is found.'),
+            ({"X": True}, 'BrowserContext.set_extra_http_headers: Expected value of header "X" to be String, but "boolean" is found.'),
         ]
         for value, message in context_invalid_cases:
             with pytest.raises(Error) as exc_info:
@@ -28393,8 +28395,8 @@ def test_set_extra_http_headers_validation_matches_playwright(browser):
 
         page_invalid_cases = [
             ({1: "x"}, "Page.set_extra_http_headers: headers[0].name: expected string, got number"),
-            ({"X": 1}, "Page.set_extra_http_headers: headers[0].value: expected string, got number"),
-            ({"X": True}, "Page.set_extra_http_headers: headers[0].value: expected string, got boolean"),
+            ({"X": 1}, 'Page.set_extra_http_headers: Expected value of header "X" to be String, but "number" is found.'),
+            ({"X": True}, 'Page.set_extra_http_headers: Expected value of header "X" to be String, but "boolean" is found.'),
         ]
         for value, message in page_invalid_cases:
             with pytest.raises(Error) as exc_info:
@@ -28410,8 +28412,9 @@ def test_set_extra_http_headers_validation_matches_playwright(browser):
                 page.set_extra_http_headers(value)
             assert str(exc_info.value).splitlines()[0] == message
 
-        context.set_extra_http_headers({"X-Optional": None})
-        page.set_extra_http_headers({"X-Optional": None})
+        for target in (context, page):
+            with pytest.raises(Error, match='Expected value of header "X-Optional" to be String, but "object" is found'):
+                target.set_extra_http_headers({"X-Optional": None})
     finally:
         context.close()
 
@@ -28575,8 +28578,8 @@ def test_context_string_header_and_http_credential_validation_matches_playwright
         ({"user_agent": 123}, "Browser.new_context: user_agent: expected string, got number"),
         ({"base_url": 123}, "Browser.new_context: base_url: expected string, got number"),
         ({"extra_http_headers": {1: "x"}}, "Browser.new_context: extraHTTPHeaders[0].name: expected string, got number"),
-        ({"extra_http_headers": {"X": 1}}, "Browser.new_context: extraHTTPHeaders[0].value: expected string, got number"),
-        ({"extra_http_headers": {"X": True}}, "Browser.new_context: extraHTTPHeaders[0].value: expected string, got boolean"),
+        ({"extra_http_headers": {"X": 1}}, 'Browser.new_context: Expected value of header "X" to be String, but "number" is found.'),
+        ({"extra_http_headers": {"X": True}}, 'Browser.new_context: Expected value of header "X" to be String, but "boolean" is found.'),
         ({"http_credentials": "bad"}, "Browser.new_context: http_credentials: expected object, got string"),
         ({"http_credentials": {"username": "u"}}, "Browser.new_context: httpCredentials.password: expected string, got undefined"),
         ({"http_credentials": {"password": "p"}}, "Browser.new_context: httpCredentials.username: expected string, got undefined"),
@@ -28617,7 +28620,7 @@ def test_context_string_header_and_http_credential_validation_matches_playwright
     with pytest.raises(Error) as page_header_error:
         browser.new_page(extra_http_headers={"X": 1})
     assert str(page_header_error.value).splitlines()[0] == (
-        "Browser.new_page: extraHTTPHeaders[0].value: expected string, got number"
+        'Browser.new_page: Expected value of header "X" to be String, but "number" is found.'
     )
     with pytest.raises(AttributeError) as page_headers_container_error:
         browser.new_page(extra_http_headers=[])
@@ -28637,8 +28640,9 @@ def test_context_string_header_and_http_credential_validation_matches_playwright
         "Browser.new_page: None of cert, key, passphrase or pfx is specified"
     )
 
+    with pytest.raises(Error, match='Expected value of header "X-Optional" to be String, but "object" is found'):
+        browser.new_context(extra_http_headers={"X-Optional": None})
     context = browser.new_context(
-        extra_http_headers={"X-Optional": None},
         http_credentials={"username": "u", "password": "p", "send": None},
         client_certificates=(),
     )
@@ -35452,14 +35456,14 @@ def test_page_close_terminal_batch_requires_python_consumption(async_mode):
 
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.parametrize("terminal", [False, True])
-def test_page_close_timeout_keeps_queued_unowned_dialog_retryable(async_mode, terminal):
+def test_page_close_timeout_keeps_queued_unowned_dialog_retryable(async_mode, terminal, monkeypatch):
     from rustwright.sync_api import Page
     from rustwright.async_api import AsyncPage
 
     async def run():
         core = _LifecycleCore()
         page = Page(core, _start_event_pump=not async_mode)
-        page._default_timeout = 100
+        monkeypatch.setattr("rustwright.sync_api._CLOSE_WAIT_FALLBACK_MS", 100.0)
         wrapper = AsyncPage(page) if async_mode else None
         entered = threading.Event()
         release = threading.Event()
@@ -35531,14 +35535,14 @@ def test_page_close_timeout_keeps_queued_unowned_dialog_retryable(async_mode, te
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
-def test_close_barrier_timeout_preserves_dialog_listener_claim(async_mode):
+def test_close_barrier_timeout_preserves_dialog_listener_claim(async_mode, monkeypatch):
     from rustwright.sync_api import Page
     from rustwright.async_api import AsyncPage
 
     async def run():
         core = _LifecycleCore()
         page = Page(core, _start_event_pump=not async_mode)
-        page._default_timeout = 100
+        monkeypatch.setattr("rustwright.sync_api._CLOSE_WAIT_FALLBACK_MS", 100.0)
         wrapper = AsyncPage(page) if async_mode else None
         entered = threading.Event()
         released = threading.Event()
@@ -42701,10 +42705,6 @@ def test_async_page_route_fulfill_option_validation(http_server, tmp_path: Path)
                     await route.fulfill(status=True)
                 errors.append(str(invalid_status.value).splitlines()[0])
 
-                with pytest.raises(Error) as invalid_content_type:
-                    await route.fulfill(content_type=123, body="x")
-                errors.append(str(invalid_content_type.value).splitlines()[0])
-
                 with pytest.raises(Error) as invalid_body:
                     await route.fulfill(body=123)
                 errors.append(str(invalid_body.value).splitlines()[0])
@@ -42721,19 +42721,22 @@ def test_async_page_route_fulfill_option_validation(http_server, tmp_path: Path)
                     status=200.0,
                     headers={"X-Number": 7, "X-None": None},
                     body=b"async-bytes",
-                    content_type="text/plain",
+                    content_type=123,
                 )
 
+            await page.goto(f"{http_server}/page")
             await page.route("**/route-fulfill-async-validation", handler)
-            response = await page.goto(f"{http_server}/route-fulfill-async-validation")
+            async with page.expect_response("**/route-fulfill-async-validation") as info:
+                await page.evaluate("() => fetch('/route-fulfill-async-validation').then(r => r.text())")
+            response = await info.value
 
             assert response.status == 200
             assert await response.text() == "async-bytes"
+            assert response.headers["content-type"] == "123"
             assert response.headers["x-number"] == "7"
-            assert "x-none" not in response.headers
+            assert response.headers["x-none"] == "null"
             assert errors == [
                 "Route.fulfill: status: expected integer, got boolean",
-                "Route.fulfill: headers[0].value: expected string, got number",
                 "Route.fulfill: body: expected string, got number",
                 "Can specify either body or json parameters",
                 "'int' object has no attribute 'lower'",
