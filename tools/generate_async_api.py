@@ -70,7 +70,6 @@ GENERATED_METHODS = {
     "AsyncVideo": ("path", "delete"),
     "AsyncBrowserType": ("launch_persistent_context", "connect_over_cdp", "connect"),
     "AsyncSelectors": ("register",),
-    "AsyncPlaywright": ("stop",),
     "AsyncRequest": ("all_headers", "header_value", "header_values", "headers_array", "response", "sizes"),
     "AsyncResponse": ("all_headers", "body", "finished", "header_value", "header_values", "headers_array", "http_version", "json", "security_details", "server_addr", "text"),
     "AsyncDialog": ("accept", "dismiss"),
@@ -103,6 +102,7 @@ HAND_METHODS = {
     "AsyncScreencast": ("start",),
     "AsyncVideo": ("save_as",),
     "AsyncBrowserType": ("launch",),
+    "AsyncPlaywright": ("stop",),
     "_AsyncPlaywrightContextManager": ("__aenter__", "__aexit__", "start", "_stop"),
     "_AsyncAssertionAdapter": ("_dispatch",),
     "AsyncExpectation": ("to_have_text", "to_contain_text", "to_be_visible", "to_be_hidden", "to_be_enabled", "to_be_disabled", "to_be_editable", "to_be_checked", "to_be_attached", "to_be_empty", "to_be_focused", "to_have_count", "to_have_value", "to_have_values", "to_have_attribute", "to_have_id", "to_have_class", "to_contain_class", "to_have_role", "to_have_accessible_name", "to_have_accessible_description", "to_have_accessible_error_message", "to_match_aria_snapshot", "to_have_css", "to_have_js_property", "to_be_in_viewport", "to_be_ok", "to_have_title", "to_have_url"),
@@ -147,32 +147,6 @@ HAND_ASYNC_HELPERS = (
     "_wrap_async_event_predicate.wrapper.call_predicate.bounded",
     "_make_async_assertion_public_method.method",
 )
-
-
-# Return wrapping is intentionally explicit. The helper names refer to the
-# existing identity-preserving wrappers in async_api.py. Locator/APIResponse
-# match the current direct-constructor behavior.
-RETURN_WRAPPERS = {
-    "APIRequestContext": "_wrap_async_api_request_context",
-    "APIResponse": "AsyncAPIResponse",
-    "Browser": "_wrap_async_browser",
-    "BrowserContext": "_wrap_async_browser_context",
-    "ConsoleMessage": "_wrap_async_console_message",
-    "Debugger": "_wrap_async_debugger",
-    "Dialog": "_wrap_async_dialog",
-    "Download": "_wrap_async_download",
-    "ElementHandle": "_wrap_async_element_handle",
-    "FileChooser": "_wrap_async_file_chooser",
-    "Frame": "_wrap_async_frame",
-    "JSHandle": "_wrap_async_js_handle",
-    "Locator": "AsyncLocator",
-    "Page": "_wrap_async_page",
-    "Request": "_wrap_async_request",
-    "Response": "_wrap_async_response",
-    "WebError": "_wrap_async_web_error",
-    "WebSocket": "_wrap_async_websocket",
-    "Worker": "_wrap_async_worker",
-}
 
 
 # Parameters that cross from the async wrapper back into the sync API need to
@@ -255,6 +229,7 @@ SINGLE_DISPATCH_METHODS = {
 # Preserve the former hand-written behavior: tuples become lists and only the
 # direct sequence items are unwrapped.
 WRAPPER_SEQUENCE_ARGUMENTS = {
+    "AsyncPage.select_option": ("element",),
     "AsyncFrame.select_option": ("element",),
     "AsyncLocator.select_option": ("element",),
     "AsyncLocator.screenshot": ("mask",),
@@ -273,8 +248,8 @@ SIGNATURE_OVERRIDES = {
     "AsyncScreencast.show_overlay": "async def show_overlay(self, html: str, **kwargs: Any) -> None: ...",
     "AsyncScreencast.show_actions": "async def show_actions(self, **kwargs: Any) -> None: ...",
     "AsyncScreencast.show_chapter": "async def show_chapter(self, title: str, **kwargs: Any) -> None: ...",
-    "AsyncBrowserType.launch_persistent_context": "async def launch_persistent_context(self, user_data_dir: Any, *, channel: Optional[str] = None, executable_path: Optional[Any] = None, args: Optional[Any] = None, ignore_default_args: Optional[Any] = None, handle_sigint: Optional[bool] = None, handle_sigterm: Optional[bool] = None, handle_sighup: Optional[bool] = None, timeout: Optional[float] = None, env: Optional[dict[str, Any]] = None, headless: Optional[bool] = None, proxy: Optional[dict[str, Any]] = None, downloads_path: Optional[Any] = None, slow_mo: Optional[float] = None, viewport: Optional[dict[str, Any]] = None, screen: Optional[dict[str, Any]] = None, no_viewport: Optional[bool] = None, ignore_https_errors: Optional[bool] = None, java_script_enabled: Optional[bool] = None, bypass_csp: Optional[bool] = None, user_agent: Optional[str] = None, locale: Optional[str] = None, timezone_id: Optional[str] = None, geolocation: Optional[dict[str, Any]] = None, permissions: Optional[Any] = None, extra_http_headers: Optional[dict[str, str]] = None, offline: Optional[bool] = None, http_credentials: Optional[dict[str, Any]] = None, device_scale_factor: Optional[float] = None, is_mobile: Optional[bool] = None, has_touch: Optional[bool] = None, color_scheme: Optional[str] = None, reduced_motion: Optional[str] = None, forced_colors: Optional[str] = None, contrast: Optional[str] = None, accept_downloads: Optional[bool] = None, traces_dir: Optional[Any] = None, artifacts_dir: Optional[Any] = None, chromium_sandbox: Optional[bool] = None, firefox_user_prefs: Optional[dict[str, Any]] = None, record_har_path: Optional[Any] = None, record_har_omit_content: Optional[bool] = None, record_video_dir: Optional[Any] = None, record_video_size: Optional[dict[str, Any]] = None, base_url: Optional[str] = None, strict_selectors: Optional[bool] = None, service_workers: Optional[str] = None, record_har_url_filter: Optional[Any] = None, record_har_mode: Optional[str] = None, record_har_content: Optional[str] = None, client_certificates: Optional[list[Any]] = None) -> 'AsyncBrowserContext': ...",
-    "AsyncBrowserType.connect": "async def connect(self, endpoint: str, *, timeout: Optional[float] = None, slow_mo: Optional[float] = None, headers: Optional[dict[str, str]] = None, expose_network: Optional[str] = None) -> 'AsyncBrowser': ...",
+    "AsyncBrowserType.launch_persistent_context": "async def launch_persistent_context(self, user_data_dir: Any, *, channel: Optional[str] = None, executable_path: Optional[Any] = None, args: Optional[Any] = None, ignore_default_args: Optional[Any] = None, handle_sigint: Optional[bool] = None, handle_sigterm: Optional[bool] = None, handle_sighup: Optional[bool] = None, timeout: Optional[_Milliseconds] = None, env: Optional[dict[str, Any]] = None, headless: Optional[bool] = None, proxy: Optional[dict[str, Any]] = None, downloads_path: Optional[Any] = None, slow_mo: Optional[_Milliseconds] = None, viewport: Optional[dict[str, Any]] = None, screen: Optional[dict[str, Any]] = None, no_viewport: Optional[bool] = None, ignore_https_errors: Optional[bool] = None, java_script_enabled: Optional[bool] = None, bypass_csp: Optional[bool] = None, user_agent: Optional[str] = None, locale: Optional[str] = None, timezone_id: Optional[str] = None, geolocation: Optional[dict[str, Any]] = None, permissions: Optional[Any] = None, extra_http_headers: Optional[dict[str, str]] = None, offline: Optional[bool] = None, http_credentials: Optional[dict[str, Any]] = None, device_scale_factor: Optional[float] = None, is_mobile: Optional[bool] = None, has_touch: Optional[bool] = None, color_scheme: Optional[str] = None, reduced_motion: Optional[str] = None, forced_colors: Optional[str] = None, contrast: Optional[str] = None, accept_downloads: Optional[bool] = None, traces_dir: Optional[Any] = None, artifacts_dir: Optional[Any] = None, chromium_sandbox: Optional[bool] = None, firefox_user_prefs: Optional[dict[str, Any]] = None, record_har_path: Optional[Any] = None, record_har_omit_content: Optional[bool] = None, record_video_dir: Optional[Any] = None, record_video_size: Optional[dict[str, Any]] = None, record_video_fps: Optional[float] = None, base_url: Optional[str] = None, strict_selectors: Optional[bool] = None, service_workers: Optional[str] = None, record_har_url_filter: Optional[Any] = None, record_har_mode: Optional[str] = None, record_har_content: Optional[str] = None, client_certificates: Optional[list[Any]] = None) -> 'AsyncBrowserContext': ...",
+    "AsyncBrowserType.connect": "async def connect(self, endpoint: str, *, timeout: Optional[_Milliseconds] = None, slow_mo: Optional[_Milliseconds] = None, headers: Optional[dict[str, str]] = None, expose_network: Optional[str] = None) -> 'AsyncBrowser': ...",
     "AsyncSelectors.register": "async def register(self, name: str, script: Optional[str] = None, *, path: Any = None, content_script: Optional[bool] = None) -> None: ...",
     "AsyncDownload.save_as": "async def save_as(self, path: Any) -> None: ...",
     "AsyncAccessibility.snapshot": "async def snapshot(self, *, interesting_only: Optional[bool] = None, root: Any = None) -> Optional[dict[str, Any]]: ...",
@@ -288,9 +263,9 @@ SIGNATURE_OVERRIDES = {
     "AsyncBrowserContext.set_extra_http_headers": "async def set_extra_http_headers(self, headers: dict[str, str]) -> None: ...",
     "AsyncBrowserContext.set_geolocation": "async def set_geolocation(self, geolocation: Optional[dict[str, Any]] = None) -> None: ...",
     "AsyncBrowserContext.route_from_har": "async def route_from_har(self, har: Any, *, url: Any = None, not_found: Optional[str] = None, update: Optional[bool] = None, update_content: Optional[str] = None, update_mode: Optional[str] = None) -> None: ...",
-    "AsyncPage.reload": "async def reload(self, *, timeout: Optional[float] = None, wait_until: Optional[str] = None) -> Optional['AsyncResponse']: ...",
-    "AsyncPage.go_back": "async def go_back(self, *, timeout: Optional[float] = None, wait_until: Optional[str] = None) -> Optional['AsyncResponse']: ...",
-    "AsyncPage.go_forward": "async def go_forward(self, *, timeout: Optional[float] = None, wait_until: Optional[str] = None) -> Optional['AsyncResponse']: ...",
+    "AsyncPage.reload": "async def reload(self, *, timeout: Optional[_Milliseconds] = None, wait_until: Optional[str] = None) -> Optional['AsyncResponse']: ...",
+    "AsyncPage.go_back": "async def go_back(self, *, timeout: Optional[_Milliseconds] = None, wait_until: Optional[str] = None) -> Optional['AsyncResponse']: ...",
+    "AsyncPage.go_forward": "async def go_forward(self, *, timeout: Optional[_Milliseconds] = None, wait_until: Optional[str] = None) -> Optional['AsyncResponse']: ...",
     "AsyncPage.add_init_script": "async def add_init_script(self, script: Optional[str] = None, *, path: Any = None) -> None: ...",
     "AsyncPage.evaluate_handle": "async def evaluate_handle(self, expression: str, arg: Any = None) -> 'AsyncJSHandle': ...",
     "AsyncPage.set_extra_http_headers": "async def set_extra_http_headers(self, headers: dict[str, str]) -> None: ...",
@@ -300,23 +275,23 @@ SIGNATURE_OVERRIDES = {
     "AsyncPage.pdf": "async def pdf(self, *, scale: Any = None, display_header_footer: Optional[bool] = None, header_template: Optional[str] = None, footer_template: Optional[str] = None, print_background: Optional[bool] = None, landscape: Optional[bool] = None, page_ranges: Optional[str] = None, format: Optional[str] = None, width: Any = None, height: Any = None, prefer_css_page_size: Optional[bool] = None, margin: Optional[dict[str, Any]] = None, path: Optional[str] = None, outline: Optional[bool] = None, tagged: Optional[bool] = None) -> bytes: ...",
     "AsyncPage.requests": "async def requests(self) -> list['AsyncRequest']: ...",
     "AsyncPage.console_messages": "async def console_messages(self, *, filter: Optional[str] = None) -> list['AsyncConsoleMessage']: ...",
-    "AsyncFrame.goto": "async def goto(self, url: str, *, timeout: Optional[float] = None, wait_until: Optional[str] = None, referer: Optional[str] = None) -> Optional['AsyncResponse']: ...",
+    "AsyncFrame.goto": "async def goto(self, url: str, *, timeout: Optional[_Milliseconds] = None, wait_until: Optional[str] = None, referer: Optional[str] = None) -> Optional['AsyncResponse']: ...",
     "AsyncFrame.add_script_tag": "async def add_script_tag(self, *, url: Optional[str] = None, path: Any = None, content: Optional[str] = None, type: Optional[str] = None) -> 'AsyncElementHandle': ...",
     "AsyncFrame.add_style_tag": "async def add_style_tag(self, *, url: Optional[str] = None, path: Any = None, content: Optional[str] = None) -> 'AsyncElementHandle': ...",
     "AsyncFrame.frame_element": "async def frame_element(self) -> 'AsyncElementHandle': ...",
-    "AsyncRoute.fetch": "async def fetch(self, *, url: Optional[str] = None, method: Optional[str] = None, headers: Optional[dict[str, str]] = None, post_data: Any = None, max_redirects: Optional[int] = None, max_retries: Optional[int] = None, timeout: Optional[float] = None) -> 'AsyncAPIResponse': ...",
+    "AsyncRoute.fetch": "async def fetch(self, *, url: Optional[str] = None, method: Optional[str] = None, headers: Optional[dict[str, str]] = None, post_data: Any = None, max_redirects: Optional[int] = None, max_retries: Optional[int] = None, timeout: Optional[_Milliseconds] = None) -> 'AsyncAPIResponse': ...",
     "AsyncRoute.abort": "async def abort(self, error_code: Optional[str] = None) -> None: ...",
     "AsyncRoute.fulfill": "async def fulfill(self, *, status: Optional[int] = None, headers: Optional[dict[str, str]] = None, body: Any = None, json: Any = None, path: Any = None, content_type: Optional[str] = None, response: Optional[Any] = None) -> None: ...",
-    "AsyncAPIRequest.new_context": "async def new_context(self, *, base_url: Optional[str] = None, extra_http_headers: Optional[dict[str, str]] = None, http_credentials: Optional[dict[str, Any]] = None, ignore_https_errors: Optional[bool] = None, proxy: Optional[dict[str, Any]] = None, user_agent: Optional[str] = None, timeout: Optional[float] = None, storage_state: Any = None, client_certificates: Optional[list[Any]] = None, fail_on_status_code: Optional[bool] = None, max_redirects: Optional[int] = None) -> 'AsyncAPIRequestContext': ...",
+    "AsyncAPIRequest.new_context": "async def new_context(self, *, base_url: Optional[str] = None, extra_http_headers: Optional[dict[str, str]] = None, http_credentials: Optional[dict[str, Any]] = None, ignore_https_errors: Optional[bool] = None, proxy: Optional[dict[str, Any]] = None, user_agent: Optional[str] = None, timeout: Optional[_Milliseconds] = None, storage_state: Any = None, client_certificates: Optional[list[Any]] = None, fail_on_status_code: Optional[bool] = None, max_redirects: Optional[int] = None) -> 'AsyncAPIRequestContext': ...",
     "AsyncAPIRequestContext.storage_state": "async def storage_state(self, *, path: Any = None, indexed_db: Optional[bool] = None, opfs: Optional[bool] = None) -> dict[str, Any]: ...",
-    "AsyncPage.wait_for_function": "async def wait_for_function(self, expression: str, *, arg: Any = None, timeout: Optional[float] = None, polling: Any = None) -> 'AsyncJSHandle': ...",
-    "AsyncPage.drag_and_drop": "async def drag_and_drop(self, source: str, target: str, *, source_position: Any = None, target_position: Any = None, force: Optional[bool] = None, no_wait_after: Optional[bool] = None, timeout: Optional[float] = None, strict: Optional[bool] = None, trial: Optional[bool] = None, steps: Optional[int] = None) -> None: ...",
+    "AsyncPage.wait_for_function": "async def wait_for_function(self, expression: str, *, arg: Any = None, timeout: Optional[_Milliseconds] = None, polling: Any = None) -> 'AsyncJSHandle': ...",
+    "AsyncPage.drag_and_drop": "async def drag_and_drop(self, source: str, target: str, *, source_position: Any = None, target_position: Any = None, force: Optional[bool] = None, no_wait_after: Optional[bool] = None, timeout: Optional[_Milliseconds] = None, strict: Optional[bool] = None, trial: Optional[bool] = None, steps: Optional[int] = None) -> None: ...",
     "AsyncPage.opener": "async def opener(self) -> Any: ...",
-    "AsyncFrame.type": "async def type(self, selector: str, text: str, *, delay: Optional[float] = None, strict: Optional[bool] = None, timeout: Optional[float] = None, no_wait_after: Optional[bool] = None) -> None: ...",
-    "AsyncFrame.press": "async def press(self, selector: str, key: str, *, delay: Optional[float] = None, strict: Optional[bool] = None, timeout: Optional[float] = None, no_wait_after: Optional[bool] = None) -> None: ...",
-    "AsyncFrame.drag_and_drop": "async def drag_and_drop(self, source: str, target: str, *, source_position: Any = None, target_position: Any = None, force: Optional[bool] = None, no_wait_after: Optional[bool] = None, strict: Optional[bool] = None, timeout: Optional[float] = None, trial: Optional[bool] = None, steps: Optional[int] = None) -> None: ...",
-    "AsyncLocator.select_option": "async def select_option(self, value: Any = None, *, index: Any = None, label: Any = None, element: Any = None, timeout: Optional[float] = None, no_wait_after: Optional[bool] = None, force: Optional[bool] = None) -> Any: ...",
-    "AsyncLocator.wait_for": "async def wait_for(self, *, timeout: Optional[float] = None, state: Optional[str] = None) -> None: ...",
+    "AsyncFrame.type": "async def type(self, selector: str, text: str, *, delay: Optional[_Milliseconds] = None, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None, no_wait_after: Optional[bool] = None) -> None: ...",
+    "AsyncFrame.press": "async def press(self, selector: str, key: str, *, delay: Optional[_Milliseconds] = None, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None, no_wait_after: Optional[bool] = None) -> None: ...",
+    "AsyncFrame.drag_and_drop": "async def drag_and_drop(self, source: str, target: str, *, source_position: Any = None, target_position: Any = None, force: Optional[bool] = None, no_wait_after: Optional[bool] = None, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None, trial: Optional[bool] = None, steps: Optional[int] = None) -> None: ...",
+    "AsyncLocator.select_option": "async def select_option(self, value: Any = None, *, index: Any = None, label: Any = None, element: Any = None, timeout: Optional[_Milliseconds] = None, no_wait_after: Optional[bool] = None, force: Optional[bool] = None) -> Any: ...",
+    "AsyncLocator.wait_for": "async def wait_for(self, *, timeout: Optional[_Milliseconds] = None, state: Optional[str] = None) -> None: ...",
 }
 
 
@@ -524,13 +499,13 @@ def _parsed_forward_ref(annotation: ast.AST) -> ast.AST:
         return annotation
 
 
-def _wrapper_shape(annotation: Optional[ast.AST]) -> Optional[tuple[str, str]]:
+def _wrapper_shape(annotation: Optional[ast.AST]) -> Optional[str]:
     if annotation is None:
         return None
     annotation = _parsed_forward_ref(annotation)
     name = _annotation_name(annotation)
-    if name in RETURN_WRAPPERS:
-        return ("scalar", RETURN_WRAPPERS[name])
+    if name in TYPE_RENAMES:
+        return "scalar"
     if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
         return _wrapper_shape(annotation.left) or _wrapper_shape(annotation.right)
     if not isinstance(annotation, ast.Subscript):
@@ -546,12 +521,12 @@ def _wrapper_shape(annotation: Optional[ast.AST]) -> Optional[tuple[str, str]]:
         return None
     if container in {"list", "List"} and arguments:
         wrapped = _wrapper_shape(arguments[0])
-        if wrapped is not None and wrapped[0] == "scalar":
-            return ("list", wrapped[1])
+        if wrapped == "scalar":
+            return "list"
     if container in {"dict", "Dict"} and len(arguments) == 2:
         wrapped = _wrapper_shape(arguments[1])
-        if wrapped is not None and wrapped[0] == "scalar":
-            return ("dict", wrapped[1])
+        if wrapped == "scalar":
+            return "dict"
     return None
 
 
@@ -567,10 +542,10 @@ def _is_none_return(annotation: Optional[ast.AST]) -> bool:
     )
 
 
-def _wrap_call(helper: str, value: ast.expr) -> ast.Call:
+def _wrap_call(value: ast.expr) -> ast.Call:
     return ast.Call(
-        func=ast.Name(id="_generated_call_async_api", ctx=ast.Load()),
-        args=[ast.Constant(helper), value],
+        func=ast.Name(id="_generated_wrap", ctx=ast.Load()),
+        args=[value],
         keywords=[],
     )
 
@@ -589,12 +564,15 @@ def _generated_body(
     if _is_none_return(sync_return):
         return [ast.Expr(value=call)]
 
-    shape = _wrapper_shape(sync_return)
-    if shape is None:
+    kind = _wrapper_shape(sync_return)
+    if kind is None:
         return [ast.Return(value=call)]
-    kind, helper = shape
     if kind == "scalar":
-        return [ast.Return(value=_wrap_call(helper, call))]
+        wrapped = _wrap_call(call)
+        name = _annotation_name(_parsed_forward_ref(sync_return))
+        if name in {"Locator", "APIResponse"}:
+            wrapped.args.append(ast.Constant(TYPE_RENAMES[name]))
+        return [ast.Return(value=wrapped)]
 
     result_name = ast.Name(id="result", ctx=ast.Load())
     assign = ast.Assign(
@@ -604,7 +582,7 @@ def _generated_body(
     if kind == "list":
         item = ast.Name(id="item", ctx=ast.Load())
         wrapped: ast.expr = ast.ListComp(
-            elt=_wrap_call(helper, item),
+            elt=_wrap_call(item),
             generators=[
                 ast.comprehension(
                     target=ast.Name(id="item", ctx=ast.Store()),
@@ -617,7 +595,7 @@ def _generated_body(
     elif kind == "dict":
         wrapped = ast.DictComp(
             key=ast.Name(id="key", ctx=ast.Load()),
-            value=_wrap_call(helper, ast.Name(id="value", ctx=ast.Load())),
+            value=_wrap_call(ast.Name(id="value", ctx=ast.Load())),
             generators=[
                 ast.comprehension(
                     target=ast.Tuple(
@@ -675,7 +653,7 @@ def _locator_getters(methods: dict[str, ast.FunctionDef]) -> str:
         forwarded.extend(f"{arg.arg}={arg.arg}" for arg in args.kwonlyargs)
         call = f"self._sync.{method.name}({', '.join(forwarded)})"
         rendered.append(f"    def {method.name}({ast.unparse(args)}) -> 'AsyncLocator':")
-        rendered.append(f"        return _generated_call_async_api('AsyncLocator', {call})")
+        rendered.append(f"        return _generated_wrap({call})")
         rendered.append("")
     return "\n".join(rendered).rstrip()
 
@@ -707,11 +685,10 @@ def generate_async_api(sync_source: str) -> str:
 # sync_api.py sha256: {fingerprint}
 from __future__ import annotations
 
-from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Pattern, Union
 
-from .sync_api import DebuggerLocation, WebStorageItem
+from .sync_api import DebuggerLocation, WebStorageItem, _Milliseconds
 
 
 async def _generated_pointer(owner: Any, method: str, args: dict[str, Any]) -> None:
@@ -774,10 +751,10 @@ async def _generated_run_sync_wait_sliced(sync_owner: Any, func: Any, /, *args: 
     return await _run_sync_wait_sliced(sync_owner, func, *args, **kwargs)
 
 
-def _generated_call_async_api(name: str, value: Any) -> Any:
+def _generated_wrap(value: Any, fallback: Optional[str] = None) -> Any:
     from . import async_api
 
-    return getattr(async_api, name)(value)
+    return async_api._wrap_async(value, getattr(async_api, fallback) if fallback else None)
 
 
 def _generated_unwrap_async_arg(value: Any) -> Any:

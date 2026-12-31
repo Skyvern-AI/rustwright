@@ -77,6 +77,8 @@ mod selector;
 pub use selector::build as selector_builder;
 use selector::{Compiled, Fast};
 mod startup_timing;
+#[cfg(feature = "python")]
+mod storage;
 mod telemetry;
 #[cfg(any(feature = "python", test))]
 mod url_glob;
@@ -1278,12 +1280,27 @@ if (!info.target_focused) {
 return { ok: false, type: 'insert-text', value, info };
 "#;
 
-const LOCATOR_SELECT_PREPARE_TEMPLATE: &str = r#"
+#[cfg(feature = "python")]
+const LOCATOR_SET_INPUT_FILES: &str = r#"
 if (!el) throw new Error('No element matches locator');
-if (!(el instanceof HTMLSelectElement)) throw new Error('Element is not a <select> element');
-const values = __VALUES__;
-const labels = __LABELS__;
-const indexes = __INDEXES__;
+if (!(el instanceof HTMLInputElement) || el.type !== 'file') throw new Error('Element is not a file input');
+const payloads = __PAYLOADS__;
+if (el.webkitdirectory) throw new Error('[webkitdirectory] input requires passing a path to a directory');
+if (!el.multiple && payloads.length > 1) throw new Error('Non-multiple file input can only accept single file');
+const transfer = new DataTransfer();
+for (const payload of payloads) {
+  const binary = atob(payload.buffer || '');
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  transfer.items.add(new File([bytes], payload.name || 'file', { type: payload.mime_type || '' }));
+}
+el.files = transfer.files;
+el.dispatchEvent(new Event('input', { bubbles: true }));
+el.dispatchEvent(new Event('change', { bubbles: true }));
+return true;
+"#;
+
+const LOCATOR_MATCH_OPTIONS: &str = r#"
 const options = [...el.options];
 const foundValues = { __proto__: null };
 const foundLabels = { __proto__: null };
@@ -1292,13 +1309,13 @@ const selectedOptions = [];
 for (const option of options) {
   let matched = false;
   for (const value of values) {
-    if (option.value === value || option.label === value) {
+    if (!foundValues[value] && (option.value === value || option.label === value)) {
       foundValues[value] = true;
       matched = true;
     }
   }
   for (const label of labels) {
-    if (option.label === label) {
+    if (!foundLabels[label] && option.label === label) {
       foundLabels[label] = true;
       matched = true;
     }
@@ -1309,7 +1326,10 @@ for (const option of options) {
       matched = true;
     }
   }
-  if (matched) selectedOptions.push(option);
+  if (matched) {
+    selectedOptions.push(option);
+    if (!el.multiple) break;
+  }
 }
 const hasRequests = values.length > 0 || labels.length > 0 || indexes.length > 0;
 const allRequestedFound =
@@ -1317,6 +1337,17 @@ const allRequestedFound =
   labels.every(label => foundLabels[label]) &&
   indexes.every(index => foundIndexes[index]);
 const ready = !hasRequests || (el.multiple ? allRequestedFound : selectedOptions.length > 0);
+const disabled = selectedOptions.some(option => option.matches(':disabled'));
+"#;
+
+const LOCATOR_SELECT_PREPARE_TEMPLATE: &str = r#"
+if (!el) throw new Error('No element matches locator');
+if (!(el instanceof HTMLSelectElement)) throw new Error('Element is not a <select> element');
+const values = __VALUES__;
+const labels = __LABELS__;
+const indexes = __INDEXES__;
+__MATCH_OPTIONS__
+if (disabled) return { ready: false, result: { ok: false, disabled: true } };
 if (!ready) {
   return {
     ready: false,
@@ -1331,10 +1362,9 @@ if (!ready) {
     payload: null,
   };
 }
-const committedOptions = el.multiple ? selectedOptions : selectedOptions.slice(0, 1);
 return {
   ready: true,
-  result: { ok: true, selected: committedOptions.map(option => option.value) },
+  result: { ok: true, selected: selectedOptions.map(option => option.value) },
   payload: { values, labels, indexes },
 };
 "#;
@@ -1345,44 +1375,11 @@ const { isArray } = [].constructor;
 const values = isArray(prepared.values) ? prepared.values : [];
 const labels = isArray(prepared.labels) ? prepared.labels : [];
 const indexes = isArray(prepared.indexes) ? prepared.indexes : [];
-const options = [...el.options];
-const foundValues = { __proto__: null };
-const foundLabels = { __proto__: null };
-const foundIndexes = { __proto__: null };
-const selectedOptions = [];
-for (const option of options) {
-  let matched = false;
-  for (const value of values) {
-    if (option.value === value || option.label === value) {
-      foundValues[value] = true;
-      matched = true;
-    }
-  }
-  for (const label of labels) {
-    if (option.label === label) {
-      foundLabels[label] = true;
-      matched = true;
-    }
-  }
-  for (const index of indexes) {
-    if (option.index === index) {
-      foundIndexes[index] = true;
-      matched = true;
-    }
-  }
-  if (matched) selectedOptions.push(option);
-}
-const hasRequests = values.length > 0 || labels.length > 0 || indexes.length > 0;
-const allRequestedFound =
-  values.every(value => foundValues[value]) &&
-  labels.every(label => foundLabels[label]) &&
-  indexes.every(index => foundIndexes[index]);
-const ready = !hasRequests || (el.multiple ? allRequestedFound : selectedOptions.length > 0);
-if (!ready) {
+__MATCH_OPTIONS__
+if (!ready || disabled) {
   return { optionListChanged: true };
 }
-const committedOptions = el.multiple ? selectedOptions : selectedOptions.slice(0, 1);
-const committedOptionSet = new WeakSet(committedOptions);
+const committedOptionSet = new WeakSet(selectedOptions);
 for (const option of options) {
   option.selected = committedOptionSet.has(option);
 }
@@ -1556,10 +1553,12 @@ fn locator_select_apply_script(
     }
     Ok(LocatorDispatchScript {
         prepare_body: LOCATOR_SELECT_PREPARE_TEMPLATE
+            .replace("__MATCH_OPTIONS__", LOCATOR_MATCH_OPTIONS)
             .replace("__VALUES__", &values.to_string())
             .replace("__LABELS__", &labels.to_string())
             .replace("__INDEXES__", &indexes.to_string()),
-        dispatch_body: LOCATOR_SELECT_DISPATCH_BODY.to_string(),
+        dispatch_body: LOCATOR_SELECT_DISPATCH_BODY
+            .replace("__MATCH_OPTIONS__", LOCATOR_MATCH_OPTIONS),
     })
 }
 
@@ -7850,9 +7849,8 @@ multiline-compatible = """4.5.6"""
         assert!(args
             .iter()
             .any(|arg| arg == "--disable-blink-features=AutomationControlled"));
-        assert!(args
-            .iter()
-            .any(|arg| arg == "--enable-features=CDPScreenshotNewSurface"));
+        assert!(args.iter().any(|arg| arg
+            == "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies"));
         for switch in [
             "--disable-back-forward-cache",
             "--disable-extensions",
@@ -7869,6 +7867,16 @@ multiline-compatible = """4.5.6"""
             "--disable-component-extensions-with-background-pages",
             "--allow-pre-commit-input",
             "--force-color-profile=srgb",
+            "--enable-unsafe-swiftshader",
+            "--disable-backgrounding-occluded-windows",
+            "--unsafely-disable-devtools-self-xss-warnings",
+            "--disable-stack-profiler",
+            "--disable-infobars",
+            "--optimization-guide-performance-class=8",
+            "--disable-edgeupdater",
+            "--disable-updater-scheduler",
+            "--edge-skip-compat-layer-relaunch",
+            "--do-not-de-elevate",
             "--disable-search-engine-choice-screen",
         ] {
             assert!(args.iter().any(|arg| arg == switch), "missing {switch}");
@@ -7880,7 +7888,7 @@ multiline-compatible = """4.5.6"""
             1
         );
         assert!(args.iter().any(|arg| {
-            arg == "--disable-features=DialMediaRouteProvider,GlobalMediaControls,MediaRouter,OptimizationHints,Translate,HttpsUpgrades,PaintHolding,ThirdPartyStoragePartitioning,DestroyProfileOnBrowserClose,AvoidUnnecessaryBeforeUnloadCheckSync,LensOverlay"
+            arg == "--disable-features=DialMediaRouteProvider,GlobalMediaControls,MediaRouter,OptimizationHints,Translate,HttpsUpgrades,PaintHolding,ThirdPartyStoragePartitioning,DestroyProfileOnBrowserClose,AvoidUnnecessaryBeforeUnloadCheckSync,LensOverlay,HttpsFirstBalancedModeAutoEnable,SuppressFullscreenFromUnfocusedView,AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin,NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion"
         }));
     }
 
@@ -7914,11 +7922,22 @@ multiline-compatible = """4.5.6"""
             "--allow-pre-commit-input",
             "--force-color-profile=srgb",
             "--disable-search-engine-choice-screen",
-            "--disable-features=DialMediaRouteProvider,GlobalMediaControls,MediaRouter,OptimizationHints,Translate,HttpsUpgrades,PaintHolding,ThirdPartyStoragePartitioning,DestroyProfileOnBrowserClose,AvoidUnnecessaryBeforeUnloadCheckSync,LensOverlay",
-            "--enable-features=CDPScreenshotNewSurface",
+            "--disable-features=DialMediaRouteProvider,GlobalMediaControls,MediaRouter,OptimizationHints,Translate,HttpsUpgrades,PaintHolding,ThirdPartyStoragePartitioning,DestroyProfileOnBrowserClose,AvoidUnnecessaryBeforeUnloadCheckSync,LensOverlay,HttpsFirstBalancedModeAutoEnable,SuppressFullscreenFromUnfocusedView,AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin,NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion",
+            "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
+            "--enable-unsafe-swiftshader",
+            "--disable-backgrounding-occluded-windows",
+            "--unsafely-disable-devtools-self-xss-warnings",
+            "--disable-stack-profiler",
+            "--disable-infobars",
+            "--optimization-guide-performance-class=8",
+            "--disable-edgeupdater",
+            "--disable-updater-scheduler",
+            "--edge-skip-compat-layer-relaunch",
+            "--do-not-de-elevate",
             "--mute-audio",
             "--headless=new",
             "--hide-scrollbars",
+            "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
             "--no-sandbox",
             "--no-startup-window",
         ]
@@ -7960,9 +7979,9 @@ multiline-compatible = """4.5.6"""
         let mut expected_user_features = expected_default.clone();
         expected_user_features[7] =
             "--disable-blink-features=AutomationControlled,UserBlink".to_string();
-        expected_user_features[27] = "--disable-features=DialMediaRouteProvider,GlobalMediaControls,MediaRouter,OptimizationHints,Translate,HttpsUpgrades,PaintHolding,ThirdPartyStoragePartitioning,DestroyProfileOnBrowserClose,AvoidUnnecessaryBeforeUnloadCheckSync,LensOverlay,UserFeature".to_string();
+        expected_user_features[27] = "--disable-features=DialMediaRouteProvider,GlobalMediaControls,MediaRouter,OptimizationHints,Translate,HttpsUpgrades,PaintHolding,ThirdPartyStoragePartitioning,DestroyProfileOnBrowserClose,AvoidUnnecessaryBeforeUnloadCheckSync,LensOverlay,HttpsFirstBalancedModeAutoEnable,SuppressFullscreenFromUnfocusedView,AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin,NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion,UserFeature".to_string();
         expected_user_features[28] =
-            "--enable-features=CDPScreenshotNewSurface,UserEnabled".to_string();
+            "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies,UserEnabled".to_string();
         assert_eq!(
             chromium_effective_launch_args(&user_features),
             expected_user_features
@@ -8323,11 +8342,17 @@ multiline-compatible = """4.5.6"""
             .contains(&format!("const fillGuardKey = {:?};", fill.guard_key)));
 
         let select = locator_select_apply_script(r#"["a"]"#, "[]", "[1]").unwrap();
-        for placeholder in ["__VALUES__", "__LABELS__", "__INDEXES__"] {
+        for placeholder in [
+            "__VALUES__",
+            "__LABELS__",
+            "__INDEXES__",
+            "__MATCH_OPTIONS__",
+        ] {
             assert!(!select.prepare_body.contains(placeholder));
         }
         assert!(select.prepare_body.contains(r#"const values = ["a"];"#));
         assert!(select.prepare_body.contains("const indexes = [1];"));
+        assert!(!select.dispatch_body.contains("__MATCH_OPTIONS__"));
         assert!(select.dispatch_body.contains("el.dispatchEvent"));
     }
 
@@ -29374,19 +29399,30 @@ fn proxy_server(proxy: &ProxyOptions) -> RwResult<&str> {
 }
 
 fn normalized_proxy_bypass(proxy: &ProxyOptions) -> Option<String> {
-    let bypass = proxy
-        .bypass
-        .as_deref()?
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>()
-        .join(";");
-    if bypass.is_empty() {
-        None
-    } else {
-        Some(bypass)
+    let mut rules = Vec::new();
+    let mut explicit_loopback = false;
+    for rule in proxy.bypass.as_deref().unwrap_or_default().split(',') {
+        let rule = rule.trim();
+        if rule.is_empty() {
+            continue;
+        }
+        explicit_loopback |= matches!(
+            rule.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "::1" | "[::]" | "[::1]" | "<loopback>" | "<-loopback>"
+        );
+        rules.push(if rule.starts_with('.') {
+            format!("*{rule}")
+        } else {
+            rule.to_string()
+        });
     }
+    if !explicit_loopback
+        && std::env::var_os("PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK")
+            .is_none_or(|value| value.is_empty())
+    {
+        rules.push("<-loopback>".to_string());
+    }
+    (!rules.is_empty()).then(|| rules.join(";"))
 }
 
 fn default_true() -> bool {
@@ -47337,6 +47373,15 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
+    #[pyo3(signature = (frame_id=None))]
+    fn cached_frame_url(&self, frame_id: Option<&str>) -> Option<String> {
+        let Some(frame_id) = frame_id else {
+            return self.inner.cached_main_frame_url();
+        };
+        let state = self.inner.frame_state.lock().ok()?;
+        state.frames.get(frame_id).map(|frame| frame.url.clone())
+    }
+
     #[pyo3(signature = (timeout_ms=None))]
     fn url(&self, timeout_ms: Option<f64>) -> PyResult<String> {
         // Playwright's page.url is a synchronous read of the last-known main-frame
@@ -59929,13 +59974,24 @@ fn chromium_default_launch_args(options: &LaunchOptions) -> Vec<String> {
         "--allow-pre-commit-input".to_string(),
         "--force-color-profile=srgb".to_string(),
         "--disable-search-engine-choice-screen".to_string(),
-        "--disable-features=DialMediaRouteProvider,GlobalMediaControls,MediaRouter,OptimizationHints,Translate,HttpsUpgrades,PaintHolding,ThirdPartyStoragePartitioning,DestroyProfileOnBrowserClose,AvoidUnnecessaryBeforeUnloadCheckSync,LensOverlay".to_string(),
-        "--enable-features=CDPScreenshotNewSurface".to_string(),
-        "--mute-audio".to_string(),
+        "--disable-features=DialMediaRouteProvider,GlobalMediaControls,MediaRouter,OptimizationHints,Translate,HttpsUpgrades,PaintHolding,ThirdPartyStoragePartitioning,DestroyProfileOnBrowserClose,AvoidUnnecessaryBeforeUnloadCheckSync,LensOverlay,HttpsFirstBalancedModeAutoEnable,SuppressFullscreenFromUnfocusedView,AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin,NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion".to_string(),
+        "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies".to_string(),
+        "--enable-unsafe-swiftshader".to_string(),
+        "--disable-backgrounding-occluded-windows".to_string(),
+        "--unsafely-disable-devtools-self-xss-warnings".to_string(),
+        "--disable-stack-profiler".to_string(),
+        "--disable-infobars".to_string(),
+        "--optimization-guide-performance-class=8".to_string(),
+        "--disable-edgeupdater".to_string(),
+        "--disable-updater-scheduler".to_string(),
+        "--edge-skip-compat-layer-relaunch".to_string(),
+        "--do-not-de-elevate".to_string(),
     ];
     if options.headless {
+        default_args.push("--mute-audio".to_string());
         default_args.push("--headless=new".to_string());
         default_args.push("--hide-scrollbars".to_string());
+        default_args.push("--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4".to_string());
     }
     if !options.chromium_sandbox {
         default_args.push("--no-sandbox".to_string());
@@ -60340,6 +60396,9 @@ fn chromium_launch_failure_message(
     match fs::read(stderr_path) {
         Ok(stderr) => {
             let stderr = String::from_utf8_lossy(&stderr);
+            if stderr.contains("Missing X server") || stderr.contains("cannot open display") {
+                message.push_str("\nLooks like you launched a headed browser without having a XServer running. Run headless or use xvfb-run.");
+            }
             let stderr = tail_text(&stderr, 4096);
             if stderr.trim().is_empty() {
                 message.push_str(" Chromium stderr was empty.");
@@ -67784,6 +67843,10 @@ fn _rustwright(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("_ARIA_AGENT", aria::AGENT)?;
     module.add("_ARIA_SNAPSHOT", aria::SNAPSHOT)?;
     module.add("_LOCATOR_FILL_TEMPLATE", LOCATOR_FILL_TEMPLATE)?;
+    module.add("_INDEXED_DB_SNAPSHOT", storage::snapshot())?;
+    module.add("_INDEXED_DB_RESTORE", storage::restore())?;
+    module.add("_OPTION_INDEX", "(option) => option.index")?;
+    module.add("_LOCATOR_SET_INPUT_FILES", LOCATOR_SET_INPUT_FILES)?;
     module.add("_LOCATOR_INNER_TEXT", LOCATOR_INNER_TEXT)?;
     module.add("_DISPATCH_EVENT", DISPATCH_EVENT)?;
     Ok(())

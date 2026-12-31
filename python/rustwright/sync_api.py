@@ -32,6 +32,8 @@ from ._backend import BackendMarker, backend_marker
 from ._delivery import hand_over
 from ._events import internal_context
 
+_Milliseconds = Union[float, timedelta]
+
 # Read deferred imports through the module so callers can still patch them.
 _api = sys.modules[__name__]
 _LAZY_IMPORTS = {
@@ -311,6 +313,8 @@ class ResourceTiming(TypedDict):
 
 class SourceLocation(TypedDict):
     url: str
+    line: int
+    column: int
     lineNumber: int
     columnNumber: int
 
@@ -1410,14 +1414,8 @@ def _update_page_cleanup_complete(page: Any) -> None:
 _CLOSE_WAIT_FALLBACK_MS = 30_000.0
 
 
-def _sync_close_wait_deadline(owner: Any) -> float:
-    try:
-        timeout_ms = float(getattr(owner, "_default_timeout", _CLOSE_WAIT_FALLBACK_MS))
-    except (TypeError, ValueError):
-        timeout_ms = _CLOSE_WAIT_FALLBACK_MS
-    if not math.isfinite(timeout_ms) or timeout_ms <= 0:
-        timeout_ms = _CLOSE_WAIT_FALLBACK_MS
-    return time.monotonic() + max(timeout_ms, 1.0) / 1000
+def _sync_close_wait_deadline() -> float:
+    return time.monotonic() + _CLOSE_WAIT_FALLBACK_MS / 1000
 
 
 def _raise_close_wait_timeout(method: str) -> None:
@@ -1877,40 +1875,17 @@ def _contains_file_payload(files: Any) -> bool:
         return False
 
 
-def _normalize_select_string_options(value: Any, *, method: str, field: str) -> list[str]:
+def _normalize_select_options(value: Any, *, method: str, field: str) -> list[Any]:
     if value is None:
         return []
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, (bool, int, float)):
-        raise TypeError(f"'{type(value).__name__}' object is not iterable")
-    items = list(value)
-    normalized: list[str] = []
+    items = list(value) if isinstance(value, (list, tuple)) else [value]
+    expected, kind = (int, "integer") if field == "index" else (str, "string")
     for index, item in enumerate(items):
-        if not isinstance(item, str):
-            raise Error(f"{method}: options[{index}].{field}: expected string, got {_playwright_type_name(item)}")
-        normalized.append(item)
-    return normalized
-
-
-def _normalize_select_index_options(value: Any, *, method: str) -> list[int]:
-    if value is None:
-        return []
-    if isinstance(value, (bool, str)):
-        items = [value]
-    elif isinstance(value, int):
-        items = [value]
-    elif isinstance(value, float):
-        raise TypeError(f"'{type(value).__name__}' object is not iterable")
-    else:
-        items = list(value)
-
-    normalized: list[int] = []
-    for index, item in enumerate(items):
-        if isinstance(item, bool) or not isinstance(item, int):
-            raise Error(f"{method}: options[{index}].index: expected integer, got {_playwright_type_name(item)}")
-        normalized.append(item)
-    return normalized
+        if item is None:
+            raise Error(f"{method}: options[{index}]: expected object, got null")
+        if isinstance(item, bool) or not isinstance(item, expected):
+            raise Error(f"{method}: options[{index}].{field}: expected {kind}, got {_playwright_type_name(item)}")
+    return items
 
 
 _LOCATOR_ACTION_METHODS = {
@@ -2082,6 +2057,8 @@ _PDF_UNIT_TO_PIXELS = {"px": 1, "in": 96, "cm": 37.8, "mm": 3.78}
 def _convert_print_parameter_to_inches(value: Any, *, name: str) -> Optional[float]:
     if value is None:
         return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value / 96
     if not isinstance(value, str):
         raise Error(f"Page.pdf: {name}: expected string, got {_playwright_type_name(value)}")
     text = str(value)
@@ -2435,6 +2412,8 @@ def _clock_time_ms(value: Any, *, method: str) -> int:
 
 
 def _clock_ticks_ms(value: Any, *, method: str) -> int:
+    if isinstance(value, timedelta):
+        return int(_to_milliseconds(value))
     if value is None:
         return 0
     if isinstance(value, bool):
@@ -3599,10 +3578,12 @@ def _playwright_type_name(value: Any) -> str:
     return "object"
 
 
+def _to_milliseconds(value: Any) -> Any:
+    return value / timedelta(milliseconds=1) if isinstance(value, timedelta) else value
+
+
 def _normalize_wait_timeout(value: Any, *, method: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise Error(f"{method}: wait_timeout: expected float, got {_playwright_type_name(value)}")
-    timeout = float(value)
+    timeout = _normalize_float_option(value, method=method, name="wait_timeout")
     return 1.0 if timeout < 0 else timeout
 
 
@@ -3620,12 +3601,17 @@ def _normalize_timeout_option(value: Any, *, default: float, method: str) -> tup
 
 
 def _validate_timeout_value(value: Any, *, method: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise Error(f"{method}: timeout: expected float, got {_playwright_type_name(value)}")
-    return float(value)
+    return _normalize_float_option(value, method=method, name="timeout")
+
+
+def _page_is_paused(page: "Page") -> bool:
+    debugger = getattr(getattr(page, "_context", None), "_debugger", None)
+    return getattr(debugger, "_pause_resume_token", None) is not None
 
 
 def _effective_default_timeout_value(page: "Page") -> Any:
+    if _page_is_paused(page):
+        return 0
     value = getattr(page, "_default_timeout", 30_000.0)
     if value is not None:
         return value
@@ -3639,6 +3625,8 @@ def _effective_default_timeout_value(page: "Page") -> Any:
 def _effective_navigation_timeout_value(page: "Page", timeout: Any) -> Any:
     if timeout is not None:
         return timeout
+    if _page_is_paused(page):
+        return 0
     value = getattr(page, "_default_navigation_timeout", None)
     if value is not None:
         return value
@@ -3834,9 +3822,7 @@ def _normalize_wait_for_function_polling(value: Any, *, method: str) -> float:
         return _WAIT_FOR_FUNCTION_RAF_POLL_INTERVAL
     if isinstance(value, str):
         raise Error(f"Unknown polling option: {value}")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise Error(f"{method}: polling_interval: expected float, got {_playwright_type_name(value)}")
-    interval = float(value)
+    interval = _normalize_float_option(value, method=method, name="polling_interval")
     if interval <= 0:
         raise Error(f"{method}: Cannot poll with non-positive interval: {value}")
     return interval / 1000
@@ -3891,6 +3877,8 @@ def _normalize_size_option(value: Any, *, method: str, name: str, field_prefix: 
 
 
 def _normalize_float_option(value: Any, *, method: str, name: str) -> float:
+    if name in {"timeout", "wait_timeout", "delay", "slow_mo", "polling_interval"}:
+        value = _to_milliseconds(value)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise Error(f"{method}: {name}: expected float, got {_playwright_type_name(value)}")
     return float(value)
@@ -3909,8 +3897,6 @@ def _capture_aria(page, locator, method, boxes, depth, mode, timeout, as_json):
         depth = _normalize_integer_option(depth, method=method, name="depth")
     if boxes is not None:
         boxes = _normalize_boolean_option(boxes, method=method, name="boxes")
-    if isinstance(timeout, timedelta):
-        timeout = timeout / timedelta(milliseconds=1)
     timeout_ms = _default_timeout_for_method(page, timeout, method=method)
     if locator is not None:
         locator._check_selector_input(method)
@@ -4146,6 +4132,12 @@ def _normalize_context_environment_options(options: Dict[str, Any], *, method: s
     _validate_no_viewport_device_options(options, method=method)
 
 
+def _check_extra_header(name: str, value: Any, method: str) -> None:
+    if not isinstance(value, str):
+        actual = "object" if value is None else _playwright_type_name(value)
+        raise Error(f'{method}: Expected value of header "{name}" to be String, but "{actual}" is found.')
+
+
 def _normalize_extra_http_headers_options(options: Dict[str, Any], *, method: str) -> None:
     headers_key: Optional[str] = None
     if "extra_http_headers" in options:
@@ -4167,7 +4159,9 @@ def _normalize_extra_http_headers_options(options: Dict[str, Any], *, method: st
             raise Error(
                 f"{method}: extraHTTPHeaders[{index}].name: expected string, got {_playwright_type_name(name)}"
             )
-        if value is not None and not isinstance(value, str):
+        if method != "APIRequest.new_context":
+            _check_extra_header(name, value, method)
+        elif value is not None and not isinstance(value, str):
             raise Error(
                 f"{method}: extraHTTPHeaders[{index}].value: expected string, got {_playwright_type_name(value)}"
             )
@@ -4183,7 +4177,9 @@ def _normalize_set_extra_http_headers(headers: Any, *, method: str) -> dict[str,
         if not isinstance(name, str):
             actual = "object" if name is None else _playwright_type_name(name)
             raise Error(f"{method}: headers[{index}].name: expected string, got {actual}")
-        if value is not None and not isinstance(value, str):
+        if method.endswith(".set_extra_http_headers"):
+            _check_extra_header(name, value, method)
+        elif value is not None and not isinstance(value, str):
             raise Error(f"{method}: headers[{index}].value: expected string, got {_playwright_type_name(value)}")
         if value is not None:
             normalized[name] = value
@@ -4440,6 +4436,15 @@ def _normalize_storage_state_payload(
                 method=method,
                 name=f"storageState.origins[{origin_index}].origin",
             )
+            origin = origin_payload["origin"]
+            try:
+                parsed = url_parse.urlsplit(origin)
+                valid = bool(parsed.scheme and parsed.hostname and not any(c.isspace() for c in parsed.netloc))
+                _ = parsed.port
+            except ValueError:
+                valid = False
+            if not valid:
+                raise Error(f"{method}: Error setting storage state: Invalid URL: {origin}")
             if "localStorage" in origin_payload and origin_payload["localStorage"] is not None:
                 local_storage = origin_payload["localStorage"]
                 if isinstance(local_storage, (str, bytes, bytearray)) or not isinstance(local_storage, (list, tuple)):
@@ -4580,6 +4585,11 @@ def _normalize_record_video_size_options(options: Dict[str, Any], *, method: str
     )
     if not has_record_video_dir:
         return
+    fps = options.get("record_video_fps")
+    if fps is not None:
+        fps = _normalize_float_option(fps, method=method, name="recordVideo.fps")
+        if fps <= 0 or not math.isfinite(fps):
+            raise Error(f'{method}: "recordVideo.fps" must be a positive number, got {fps:g}')
 
     size_key: Optional[str] = None
     if "record_video_size" in options:
@@ -4659,7 +4669,7 @@ def _har_content(
             mime_type = value.split(";", 1)[0].strip()
             break
     try:
-        body = response.body()
+        body = response._cache_body(_CLOSE_WAIT_FALLBACK_MS)
     except Error:
         body = b""
     content: dict[str, Any] = {"size": -1 if har_mode == "minimal" else len(body), "mimeType": mime_type}
@@ -4974,6 +4984,9 @@ class Request(_EventEmitter):
     _headers_array_access_error: Optional[str] = field(default=None, init=False, repr=False)
     _post_data_buffer_cache: Optional[bytes] = field(default=None, init=False, repr=False)
 
+    def __repr__(self) -> str:
+        return f"<Request url={self.url!r} method={self.method!r}>"
+
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
         if name == "post_data" and "_post_data_buffer_cache" in self.__dict__:
@@ -5217,6 +5230,9 @@ class Response(_EventEmitter):
     _all_headers_cache: Optional[dict[str, str]] = field(default=None, repr=False)
     _headers_array_cache: list[dict[str, str]] = field(default_factory=list, repr=False)
 
+    def __repr__(self) -> str:
+        return f"<Response url={self.url!r} request={self.request}>"
+
     def __post_init__(
         self,
         request_id: Optional[str],
@@ -5371,6 +5387,9 @@ class APIResponse(_EventEmitter):
     _body: Optional[bytes] = b""
     _headers_array_raw: Optional[list[dict[str, str]]] = field(default=None, repr=False)
     _headers_array_cache: list[dict[str, str]] = field(default_factory=list, repr=False)
+
+    def __repr__(self) -> str:
+        return f"<APIResponse url={self.url!r} status={self.status!r} status_text={self.status_text!r}>"
 
     def __post_init__(self) -> None:
         original_headers = _string_headers(self.headers)
@@ -5986,7 +6005,7 @@ class APIRequestContext(_EventEmitter):
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -6029,7 +6048,7 @@ class APIRequestContext(_EventEmitter):
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -6060,7 +6079,7 @@ class APIRequestContext(_EventEmitter):
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -6091,7 +6110,7 @@ class APIRequestContext(_EventEmitter):
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -6122,7 +6141,7 @@ class APIRequestContext(_EventEmitter):
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -6153,7 +6172,7 @@ class APIRequestContext(_EventEmitter):
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -6184,7 +6203,7 @@ class APIRequestContext(_EventEmitter):
         data: Any = None,
         form: Optional[Union[dict[str, Any], FormData]] = None,
         multipart: Optional[Union[dict[str, Any], FormData]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         fail_on_status_code: Optional[bool] = None,
         ignore_https_errors: Optional[bool] = None,
         max_redirects: Optional[int] = None,
@@ -6275,6 +6294,8 @@ class APIRequestContext(_EventEmitter):
 
 
 def _request_value(value: Any) -> str:
+    if value is None:
+        return "null"
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, float):
@@ -6549,135 +6570,6 @@ _OPFS_SNAPSHOT_SCRIPT = """async () => {
 }"""
 
 
-_INDEXED_DB_SNAPSHOT_SCRIPT = """async () => {
-const requestToPromise = request => new Promise((resolve, reject) => {
-  request.onsuccess = () => resolve(request.result);
-  request.onerror = () => reject(request.error);
-});
-const transactionDone = transaction => new Promise((resolve, reject) => {
-  transaction.oncomplete = () => resolve();
-  transaction.onerror = () => reject(transaction.error);
-  transaction.onabort = () => reject(transaction.error);
-});
-const keyPathPayload = keyPath => {
-  if (Array.isArray(keyPath)) return { keyPathArray: keyPath.map(String) };
-  if (keyPath !== null && keyPath !== undefined) return { keyPath: String(keyPath) };
-  return {};
-};
-if (!('indexedDB' in globalThis) || typeof indexedDB.databases !== 'function') return [];
-const databases = await indexedDB.databases();
-const result = [];
-for (const info of databases) {
-  if (!info || !info.name) continue;
-  const openRequest = indexedDB.open(info.name);
-  const db = await requestToPromise(openRequest);
-  try {
-    const stores = [];
-    for (const storeName of Array.from(db.objectStoreNames)) {
-      const transaction = db.transaction(storeName, 'readonly');
-      const done = transactionDone(transaction);
-      const store = transaction.objectStore(storeName);
-      const storePayload = {
-        name: store.name,
-        autoIncrement: store.autoIncrement,
-        indexes: Array.from(store.indexNames).map(indexName => {
-          const index = store.index(indexName);
-          return {
-            name: index.name,
-            unique: index.unique,
-            multiEntry: index.multiEntry,
-            ...keyPathPayload(index.keyPath)
-          };
-        }),
-        records: []
-      };
-      Object.assign(storePayload, keyPathPayload(store.keyPath));
-      const values = await requestToPromise(store.getAll());
-      const keys = await requestToPromise(store.getAllKeys());
-      await done;
-      for (let index = 0; index < values.length; index++) {
-        const record = { value: values[index] };
-        if (store.keyPath === null || store.keyPath === undefined) record.key = keys[index];
-        storePayload.records.push(record);
-      }
-      stores.push(storePayload);
-    }
-    result.push({ name: db.name, version: db.version, stores });
-  } finally {
-    db.close();
-  }
-}
-return result;
-}"""
-
-
-_INDEXED_DB_RESTORE_SCRIPT = """async databases => {
-const requestToPromise = request => new Promise((resolve, reject) => {
-  request.onsuccess = () => resolve(request.result);
-  request.onerror = () => reject(request.error);
-  request.onblocked = () => resolve(undefined);
-});
-const transactionDone = transaction => new Promise((resolve, reject) => {
-  transaction.oncomplete = () => resolve();
-  transaction.onerror = () => reject(transaction.error);
-  transaction.onabort = () => reject(transaction.error);
-});
-const keyPathFromPayload = payload => {
-  if (Array.isArray(payload.keyPathArray)) return payload.keyPathArray.map(String);
-  if ('keyPath' in payload) return payload.keyPath;
-  return undefined;
-};
-if (!('indexedDB' in globalThis) || !Array.isArray(databases)) return;
-for (const database of databases) {
-  if (!database || !database.name) continue;
-  await requestToPromise(indexedDB.deleteDatabase(String(database.name)));
-  const version = Math.max(1, Number(database.version || 1));
-  const openRequest = indexedDB.open(String(database.name), version);
-  openRequest.onupgradeneeded = () => {
-    const db = openRequest.result;
-    for (const storePayload of database.stores || []) {
-      if (!storePayload || !storePayload.name || db.objectStoreNames.contains(String(storePayload.name))) continue;
-      const options = { autoIncrement: !!storePayload.autoIncrement };
-      const keyPath = keyPathFromPayload(storePayload);
-      if (keyPath !== undefined) options.keyPath = keyPath;
-      const store = db.createObjectStore(String(storePayload.name), options);
-      for (const indexPayload of storePayload.indexes || []) {
-        if (!indexPayload || !indexPayload.name) continue;
-        const indexKeyPath = keyPathFromPayload(indexPayload);
-        if (indexKeyPath === undefined) continue;
-        store.createIndex(String(indexPayload.name), indexKeyPath, {
-          unique: !!indexPayload.unique,
-          multiEntry: !!indexPayload.multiEntry
-        });
-      }
-    }
-  };
-  const db = await requestToPromise(openRequest);
-  if (!db) continue;
-  try {
-    const storeNames = (database.stores || [])
-      .map(store => store && store.name ? String(store.name) : '')
-      .filter(name => name && db.objectStoreNames.contains(name));
-    if (!storeNames.length) continue;
-    const transaction = db.transaction(storeNames, 'readwrite');
-    const done = transactionDone(transaction);
-    for (const storePayload of database.stores || []) {
-      if (!storePayload || !storePayload.name || !db.objectStoreNames.contains(String(storePayload.name))) continue;
-      const store = transaction.objectStore(String(storePayload.name));
-      for (const record of storePayload.records || []) {
-        if (!record || !('value' in record)) continue;
-        if ('key' in record) store.put(record.value, record.key);
-        else store.put(record.value);
-      }
-    }
-    await done;
-  } finally {
-    db.close();
-  }
-}
-}"""
-
-
 def _normalize_cookie_urls(urls: Any, *, method: str = "BrowserContext.cookies") -> list[str]:
     if urls is None:
         return []
@@ -6719,6 +6611,9 @@ def _cookie_matches_clear_filters(
 
 
 class APIRequest(_EventEmitter):
+    def __init__(self):
+        self._contexts: weakref.WeakSet[APIRequestContext] = weakref.WeakSet()
+
     def new_context(
         self,
         *,
@@ -6728,7 +6623,7 @@ class APIRequest(_EventEmitter):
         ignore_https_errors: Optional[bool] = None,
         proxy: Optional[dict[str, Any]] = None,
         user_agent: Optional[str] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         storage_state: Any = None,
         client_certificates: Optional[list[Any]] = None,
         fail_on_status_code: Optional[bool] = None,
@@ -6765,7 +6660,7 @@ class APIRequest(_EventEmitter):
             )
         if max_redirects is not None:
             max_redirects = _normalize_integer_option(max_redirects, method=method, name="max_redirects")
-        return APIRequestContext(
+        context = APIRequestContext(
             base_url=base_url,
             extra_http_headers=extra_http_headers,
             user_agent=user_agent,
@@ -6779,6 +6674,8 @@ class APIRequest(_EventEmitter):
             client_certificates=client_certificates,
             browser_context=None,
         )
+        self._contexts.add(context)
+        return context
 
 
 def _normalize_resource_type(value: Any) -> str:
@@ -8532,6 +8429,9 @@ def _http_status_phrase(status: int) -> str:
 
 
 class Route(_EventEmitter):
+    def __repr__(self) -> str:
+        return f"<Route request={self._request}>"
+
     def __init__(
         self,
         page: "Page",
@@ -8693,7 +8593,7 @@ class Route(_EventEmitter):
         post_data: Any = None,
         max_redirects: Optional[int] = None,
         max_retries: Optional[int] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> APIResponse:
         self._raise_if_handled()
         if url is not None:
@@ -8711,7 +8611,7 @@ class Route(_EventEmitter):
         return context._request(
             method or self._request.method or "GET", target_url, api_name="Route.fetch", headers=headers,
             data=self._request.post_data_buffer if post_data is None else post_data,
-            timeout=self._page._default_timeout if timeout is None else timeout,
+            timeout=self._page._default_timeout if timeout is None else _to_milliseconds(timeout),
             max_retries=max_retries, max_redirects=max_redirects, fail_on_status_code=False,
         )
 
@@ -8755,55 +8655,43 @@ class Route(_EventEmitter):
         response: Optional[APIResponse] = None,
     ) -> None:
         self._raise_if_handled()
-        if status is not None:
-            status = _normalize_integer_option(status, method="Route.fulfill", name="status")
-        if body is not None and json is not None:
-            raise Error("Can specify either body or json parameters")
-        if body is not None and not isinstance(body, (str, bytes)):
-            raise Error(f"Route.fulfill: body: expected string, got {_playwright_type_name(body)}")
-        if content_type is not None:
-            content_type = _normalize_string_option(
-                content_type,
-                method="Route.fulfill",
-                name="headers[0].value",
-            )
-        response_headers = list(response.headers_array) if response is not None else []
-        if headers is not None:
-            for key, value in headers.items():
-                key.lower()
-                if value is None:
-                    _drop_header_entries(response_headers, key)
-                else:
-                    _set_header_entries(response_headers, key, str(value))
-        response_status = int(status if status else (response.status if response is not None else 200))
-        response_phrase = _http_status_phrase(response_status)
-        payload: bytes
         if json is not None:
-            payload = __import__("json").dumps(json).encode("utf-8")
-            if content_type:
-                _set_header_entries(response_headers, "content-type", content_type)
-            elif json:
-                _set_header_entries(response_headers, "content-type", "application/json")
-        elif path is not None:
-            path_value = Path(path)
-            with open(path_value, "rb") as handle:
-                payload = handle.read()
-            inferred_content_type = content_type or _api.mimetypes.guess_type(str(path_value))[0] or "application/octet-stream"
-            _set_header_entries(response_headers, "content-type", inferred_content_type)
-        elif body is not None:
-            payload = body if isinstance(body, bytes) else str(body).encode("utf-8")
-            if content_type:
-                _set_header_entries(response_headers, "content-type", content_type)
-        elif response is not None:
-            payload = response.body()
-            if content_type:
-                _set_header_entries(response_headers, "content-type", content_type)
+            if body is not None:
+                raise Error("Can specify either body or json parameters")
+            body = _request_json(json)
+        if isinstance(response, APIResponse):
+            if status is None:
+                status = response.status
+            if body is None and path is None:
+                body = response.body()
+        if path:
+            payload = Path(path).read_bytes()
+        elif isinstance(body, str):
+            payload = body.encode("utf-8")
+        elif body is None or isinstance(body, bytes):
+            payload = body or b""
         else:
-            payload = b""
-            if content_type:
-                _set_header_entries(response_headers, "content-type", content_type)
+            raise Error(f"Route.fulfill: body: expected string, got {_playwright_type_name(body)}")
+
+        if headers is None and isinstance(response, APIResponse):
+            # Chromium needs a separate entry for each Set-Cookie field.
+            response_headers = response.headers_array
+        else:
+            response_headers = _headers_array({
+                key.lower(): _request_value(value) for key, value in (headers or {}).items()
+            })
+        if content_type:
+            _set_header_entries(response_headers, "content-type", _request_value(content_type))
+        elif json is not None:
+            if not _has_header_entry(response_headers, "content-type"):
+                _set_header_entries(response_headers, "content-type", "application/json")
+        elif path:
+            mime = _api.mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+            _set_header_entries(response_headers, "content-type", mime)
         if payload and not _has_header_entry(response_headers, "content-length"):
             _set_header_entries(response_headers, "content-length", str(len(payload)))
+        response_status = _normalize_integer_option(status or 200, method="Route.fulfill", name="status")
+        response_phrase = _http_status_phrase(response_status)
         # Internal handlers relay a server response and must preserve its CORS policy.
         _call(
             self._page._core.fetch_fulfill,
@@ -8866,6 +8754,9 @@ class _RouteRegistration:
 
 
 class Dialog(_EventEmitter):
+    def __repr__(self) -> str:
+        return f"<Dialog type={self.type} message={self.message} default_value={self.default_value}>"
+
     def __init__(self, page: "Page", payload: dict[str, Any]):
         self._page = page
         self._before_commit = bool(payload.get("before_commit"))
@@ -8951,7 +8842,12 @@ class Dialog(_EventEmitter):
         try:
             if prompt_text is not None and not isinstance(prompt_text, str):
                 raise Error(f"Dialog.accept: prompt_text: expected string, got {_playwright_type_name(prompt_text)}")
-            _call(self._page._core.handle_dialog, action == "accept", prompt_text, self._page._default_timeout)
+            closing = (
+                getattr(self._page, "_rustwright_sync_close_state", None) == _SYNC_CLOSE_CLOSING
+                or getattr(self._page, "_rustwright_async_close_state", None) == "closing"
+            )
+            timeout = _CLOSE_WAIT_FALLBACK_MS if closing else self._page._default_timeout
+            _call(self._page._core.handle_dialog, action == "accept", prompt_text, timeout)
             self._mark_handled()
         finally:
             with self._fallback_lock:
@@ -8961,7 +8857,12 @@ class Dialog(_EventEmitter):
         self._handle("accept", self.default_value if prompt_text is None and self.type == "prompt" else prompt_text)
 
     def dismiss(self) -> None:
-        self._handle("dismiss", None)
+        if _owner_is_closed(self._page):
+            return
+        try:
+            self._handle("dismiss", None)
+        except TargetClosedError:
+            self._mark_handled()
 
 
 def _console_arg_handle_payload(value: Any) -> dict[str, Any]:
@@ -8982,6 +8883,12 @@ def _console_arg_handle_payload(value: Any) -> dict[str, Any]:
 
 
 class ConsoleMessage(_EventEmitter):
+    def __repr__(self) -> str:
+        return f"<ConsoleMessage type={self.type} text={self.text}>"
+
+    def __str__(self) -> str:
+        return self.text
+
     def __init__(self, page: Optional["Page"], payload: dict[str, Any], *, worker: Optional["Worker"] = None):
         self.page = page
         self._worker = worker
@@ -9007,6 +8914,8 @@ class ConsoleMessage(_EventEmitter):
             "lineNumber": 0,
             "columnNumber": 0,
         }
+        for key in ("line", "column"):
+            self.location[key] = self.location.setdefault(key + "Number", self.location.get(key, 0))
 
     @property
     def worker(self) -> Optional["Worker"]:
@@ -9014,6 +8923,9 @@ class ConsoleMessage(_EventEmitter):
 
 
 class Download(_EventEmitter):
+    def __repr__(self) -> str:
+        return f"<Download url={self.url!r} suggested_filename={self.suggested_filename!r}>"
+
     def __init__(self, page: "Page", payload: dict[str, Any], *, accepted: bool = True):
         self._page = page
         self.url = str(payload.get("url") or "")
@@ -9088,6 +9000,9 @@ class Download(_EventEmitter):
 
 
 class FileChooser(_EventEmitter):
+    def __repr__(self) -> str:
+        return f"<FileChooser page={self._page} element={JSHandle._NODE_PREVIEW}>"
+
     def __init__(self, page: "Page", payload: dict[str, Any]):
         self._page = page
         self._frame_id = str(payload.get("frame_id") or "")
@@ -9188,7 +9103,7 @@ class FileChooser(_EventEmitter):
                 pass
         return _element_handle_from_locator(self._page.locator("input[type=file]").first)
 
-    def set_files(self, files: Any, *, timeout: Optional[float] = None, no_wait_after: Optional[bool] = None) -> None:
+    def set_files(self, files: Any, *, timeout: Optional[_Milliseconds] = None, no_wait_after: Optional[bool] = None) -> None:
         timeout_ms = _default_timeout_for_method(self._page, timeout, method="FileChooser.set_files")
         deadline = _file_chooser_deadline(timeout_ms)
         upload_files = files
@@ -9329,6 +9244,8 @@ class FileChooser(_EventEmitter):
 
 
 class JSHandle(_EventEmitter):
+    _NODE_PREVIEW = "JSHandle@node"
+
     def __init__(self, page: Any, payload: dict[str, Any], *, owner_frame: Optional[Any] = None):
         self._page = page
         self._payload = payload
@@ -9349,7 +9266,7 @@ class JSHandle(_EventEmitter):
 
     def _preview(self) -> str:
         if self._payload.get("subtype") == "node":
-            return "JSHandle@node"
+            return self._NODE_PREVIEW
         if self._payload.get("type") == "undefined":
             return "undefined"
         if self._payload.get("subtype") == "null":
@@ -9479,6 +9396,9 @@ def json_module_dumps(value: Any) -> str:
 
 
 class BrowserType(_EventEmitter):
+    def __repr__(self) -> str:
+        return f"<BrowserType name={self.name} executable_path={self.executable_path}>"
+
     def __init__(self, name: str):
         self.name = name
 
@@ -9549,6 +9469,8 @@ class BrowserType(_EventEmitter):
         method: str,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         normalized_proxy = _normalize_proxy_option(proxy, method=method)
+        if isinstance(proxy, dict) and proxy.get("server") in ("per-context", "http://per-context"):
+            normalized_proxy = None
         normalized_executable_path = (
             _normalize_executable_path_option(executable_path, method=method)
             if executable_path is not None
@@ -9629,6 +9551,7 @@ class BrowserType(_EventEmitter):
     def _launch_with_normalized_options(self, options: dict[str, Any], launch_options: dict[str, Any]) -> "Browser":
         return Browser(
             _call(_rustwright.launch_chromium, json.dumps(options)),
+            browser_type=self,
             launch_options=launch_options,
         )
 
@@ -9642,12 +9565,12 @@ class BrowserType(_EventEmitter):
         handle_sigint: Optional[bool] = None,
         handle_sigterm: Optional[bool] = None,
         handle_sighup: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         env: Optional[Dict[str, Any]] = None,
         headless: Optional[bool] = None,
         proxy: Optional[dict[str, Any]] = None,
         downloads_path: Optional[Union[str, Path]] = None,
-        slow_mo: Optional[float] = None,
+        slow_mo: Optional[_Milliseconds] = None,
         traces_dir: Optional[Union[str, Path]] = None,
         artifacts_dir: Optional[Union[str, Path]] = None,
         chromium_sandbox: Optional[bool] = None,
@@ -9689,12 +9612,12 @@ class BrowserType(_EventEmitter):
         handle_sigint: Optional[bool] = None,
         handle_sigterm: Optional[bool] = None,
         handle_sighup: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         env: Optional[Dict[str, Any]] = None,
         headless: Optional[bool] = None,
         proxy: Optional[dict[str, Any]] = None,
         downloads_path: Optional[Union[str, Path]] = None,
-        slow_mo: Optional[float] = None,
+        slow_mo: Optional[_Milliseconds] = None,
         viewport: Optional[dict[str, Any]] = None,
         screen: Optional[dict[str, Any]] = None,
         no_viewport: Optional[bool] = None,
@@ -9725,6 +9648,7 @@ class BrowserType(_EventEmitter):
         record_har_omit_content: Optional[bool] = None,
         record_video_dir: Optional[Union[str, Path]] = None,
         record_video_size: Optional[dict[str, Any]] = None,
+        record_video_fps: Optional[float] = None,
         base_url: Optional[str] = None,
         strict_selectors: Optional[bool] = None,
         service_workers: Optional[str] = None,
@@ -9823,6 +9747,7 @@ class BrowserType(_EventEmitter):
                 "record_har_omit_content": record_har_omit_content,
                 "record_video_dir": _normalize_path_like_option(record_video_dir) if record_video_dir is not None else None,
                 "record_video_size": record_video_size,
+                "record_video_fps": record_video_fps,
                 "base_url": base_url,
                 "strict_selectors": strict_selectors,
                 "service_workers": service_workers,
@@ -9865,8 +9790,8 @@ class BrowserType(_EventEmitter):
         self,
         endpoint_url: str,
         *,
-        timeout: Optional[float] = None,
-        slow_mo: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
+        slow_mo: Optional[_Milliseconds] = None,
         headers: Optional[dict[str, str]] = None,
         is_local: Optional[bool] = None,
     ) -> "Browser":
@@ -9895,6 +9820,7 @@ class BrowserType(_EventEmitter):
         deadline = time.monotonic() + budget / 1000 if budget > 0 else None
         return Browser(
             _call_with_method_prefix(method, _rustwright.connect_over_cdp, endpoint, normalized_timeout, headers_json),
+            browser_type=self,
             launch_options={
                 "slow_mo": normalized_slow_mo,
                 "_connected_over_cdp": True,
@@ -9908,8 +9834,8 @@ class BrowserType(_EventEmitter):
         endpoint: str,
         *,
         headers: Optional[dict[str, str]] = None,
-        slow_mo: Optional[float] = None,
-        timeout: Optional[float] = None,
+        slow_mo: Optional[_Milliseconds] = None,
+        timeout: Optional[_Milliseconds] = None,
         expose_network: Optional[str] = None,
     ) -> "Browser":
         method = "BrowserType.connect"
@@ -9953,7 +9879,10 @@ class Playwright(_EventEmitter):
         return copy.deepcopy(self._devices)
 
     def stop(self) -> None:
-        return None
+        for context in list(self.request._contexts):
+            if not context._closed:
+                context.dispose(reason=_TARGET_CLOSED_MESSAGE)
+        self.request._contexts.clear()
 
 
 class _SyncPlaywrightContextManager:
@@ -10046,11 +9975,9 @@ class CDPSession:
     def _detached(self) -> bool:
         return self._released or (self._owner is not None and self._core.end_reason() is not None)
 
-    def _timeout(self, timeout: Optional[Union[float, timedelta]]) -> float:
+    def _timeout(self, timeout: Optional[_Milliseconds]) -> float:
         if timeout is None:
             return 0 if self._owner is not None else 30_000.0
-        if isinstance(timeout, timedelta):
-            timeout = timeout / timedelta(milliseconds=1)
         ms = _validate_timeout_value(timeout, method="CDPSession.send")
         if not math.isfinite(ms):
             try:
@@ -10069,7 +9996,7 @@ class CDPSession:
 
     def send(
         self, method: str, params: Optional[dict[str, Any]] = None, *,
-        timeout: Optional[Union[float, timedelta]] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> dict[str, Any]:
         if self._owner is not None:
             self._delivery.before_call()
@@ -10125,7 +10052,7 @@ class CDPSession:
         if kind == "end":
             self._forget()
             if payload == "detached" or (payload == "owner_closed" and self._owner_page is not None):
-                return [("close", getattr(self, "_rustwright_async_cdp_session", self))]
+                return [("close", getattr(self, "_rustwright_async_wrapper", self))]
             return []
         event = json.loads(payload)
         return [(event["method"], event["params"]), ("event", event)]
@@ -10288,7 +10215,12 @@ class _CDPSessionOwner:
 
 
 class Browser(_CDPSessionOwner):
-    def __init__(self, core: Any, *, launch_options: Optional[Dict[str, Any]] = None):
+    def __repr__(self) -> str:
+        return f"<Browser type={self._browser_type} version={self._version}>"
+
+    def __init__(self, core: Any, *, browser_type: Optional[BrowserType] = None, launch_options: Optional[Dict[str, Any]] = None):
+        self._browser_type = browser_type or BrowserType("chromium")
+        self._version = core.version() if callable(getattr(core, "version", None)) else ""
         self._core = core
         launch_options = launch_options or {}
         self._launch_proxy = launch_options.get("proxy")
@@ -10388,6 +10320,7 @@ class Browser(_CDPSessionOwner):
         record_har_omit_content: Optional[bool] = None,
         record_video_dir: Any = None,
         record_video_size: Any = None,
+        record_video_fps: Optional[float] = None,
         storage_state: Any = None,
         base_url: Optional[str] = None,
         strict_selectors: Optional[bool] = None,
@@ -10464,6 +10397,7 @@ class Browser(_CDPSessionOwner):
         record_har_omit_content: Optional[bool] = None,
         record_video_dir: Any = None,
         record_video_size: Any = None,
+        record_video_fps: Optional[float] = None,
         storage_state: Any = None,
         base_url: Optional[str] = None,
         strict_selectors: Optional[bool] = None,
@@ -10522,9 +10456,10 @@ class Browser(_CDPSessionOwner):
             ):
                 raise Error(f"{method}: Browser is closed")
             self._contexts.append(context)
+        _emit_event(self._event_handlers, "context", context)
 
     def _wait_for_context_creations(self) -> None:
-        deadline = _sync_close_wait_deadline(self)
+        deadline = _sync_close_wait_deadline()
         with self._rustwright_sync_close_condition:
             while self._rustwright_sync_close_context_creation_pending:
                 remaining = deadline - time.monotonic()
@@ -10535,7 +10470,7 @@ class Browser(_CDPSessionOwner):
 
     def _begin_browser_close(self) -> bool:
         current_thread = threading.get_ident()
-        deadline = _sync_close_wait_deadline(self)
+        deadline = _sync_close_wait_deadline()
         with self._rustwright_sync_close_condition:
             while self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSING:
                 if self._rustwright_sync_close_owner == current_thread:
@@ -10773,11 +10708,11 @@ class Browser(_CDPSessionOwner):
 
     @property
     def version(self) -> str:
-        return _call(self._core.version)
+        return self._version
 
     @property
     def browser_type(self) -> BrowserType:
-        return BrowserType("chromium")
+        return self._browser_type
 
     def _browser_command(self, method: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         payload = json.loads(_call(self._core.browser_command, method, json.dumps(params or {})))
@@ -11104,7 +11039,7 @@ class Screencast(_EventEmitter):
         self._session = None
         self._thread = None
 
-    def show_overlay(self, html: str, *, duration: Optional[float] = None) -> None:
+    def show_overlay(self, html: str, *, duration: Optional[_Milliseconds] = None) -> None:
         self._page.evaluate(
             """([html, duration]) => {
             let overlay = document.getElementById('__rustwright_screencast_overlay');
@@ -11118,7 +11053,7 @@ class Screencast(_EventEmitter):
             if (duration) setTimeout(() => overlay.remove(), Number(duration));
             return true;
             }""",
-            [html, duration],
+            [html, _to_milliseconds(duration)],
         )
 
     def hide_overlays(self) -> None:
@@ -11136,7 +11071,7 @@ class Screencast(_EventEmitter):
     def hide_actions(self) -> None:
         return None
 
-    def show_chapter(self, title: str, *, description: Optional[str] = None, duration: Optional[float] = None) -> None:
+    def show_chapter(self, title: str, *, description: Optional[str] = None, duration: Optional[_Milliseconds] = None) -> None:
         text = f"<strong>{_api.escape(str(title))}</strong>"
         if description:
             text += f"<div>{_api.escape(str(description))}</div>"
@@ -11144,6 +11079,9 @@ class Screencast(_EventEmitter):
 
 
 class Video(_EventEmitter):
+    def __repr__(self) -> str:
+        return f"<Video page={self._page}>"
+
     def __init__(
         self,
         page: "Page",
@@ -11165,6 +11103,7 @@ class Video(_EventEmitter):
         self._frame_extension = ".jpg"
         self._frame_lock = threading.Lock()
         self._quality = int(quality)
+        self._fps = page._context._options.get("record_video_fps", 8) if page._context else 8
         self._size = dict(size) if size is not None else None
         self._owns_screencast = False
         self._deleted = False
@@ -11205,7 +11144,7 @@ class Video(_EventEmitter):
             self._frame_path.touch()
             return
         try:
-            self._page.screenshot(path=str(self._frame_path))
+            self._page.screenshot(path=str(self._frame_path), timeout=_CLOSE_WAIT_FALLBACK_MS)
         except Error:
             self._frame_path.touch()
 
@@ -11241,7 +11180,7 @@ class Video(_EventEmitter):
             "-loglevel",
             "error",
             "-framerate",
-            "8",
+            str(self._fps),
             "-i",
             str(self._frames_dir / f"frame-%06d{self._frame_extension}"),
             "-an",
@@ -11808,6 +11747,9 @@ class Tracing(_EventEmitter):
 
 
 class BrowserContext:
+    def __repr__(self) -> str:
+        return f"<BrowserContext browser={self._browser}>"
+
     def __init__(
         self,
         core: Any,
@@ -11930,6 +11872,7 @@ class BrowserContext:
         initial_storage_state = _option_value(self._options, "storage_state", "storageState")
         if initial_storage_state is not None:
             self.set_storage_state(initial_storage_state)
+        self._grants: dict[str, list[str]] = {}
         permissions = self._options.get("permissions")
         if permissions:
             self.grant_permissions(
@@ -12130,7 +12073,7 @@ class BrowserContext:
                 browser_condition.release()
 
     def _wait_for_page_creations(self) -> None:
-        deadline = _sync_close_wait_deadline(self)
+        deadline = _sync_close_wait_deadline()
         with self._rustwright_sync_close_condition:
             while self._rustwright_sync_close_page_creation_pending:
                 remaining = deadline - time.monotonic()
@@ -12485,7 +12428,7 @@ class BrowserContext:
 
     def _begin_close(self) -> bool:
         current_thread = threading.get_ident()
-        deadline = _sync_close_wait_deadline(self)
+        deadline = _sync_close_wait_deadline()
         with self._rustwright_sync_close_condition:
             while self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSING:
                 if self._rustwright_sync_close_owner == current_thread:
@@ -12720,13 +12663,13 @@ class BrowserContext:
     def is_closed(self) -> bool:
         return self._closed
 
-    def set_default_timeout(self, timeout: float) -> None:
-        self._default_timeout = timeout
+    def set_default_timeout(self, timeout: _Milliseconds) -> None:
+        self._default_timeout = _to_milliseconds(timeout)
         for page in self._pages:
             page.set_default_timeout(timeout)
 
-    def set_default_navigation_timeout(self, timeout: float) -> None:
-        self._default_navigation_timeout = timeout
+    def set_default_navigation_timeout(self, timeout: _Milliseconds) -> None:
+        self._default_navigation_timeout = _to_milliseconds(timeout)
         for page in self._pages:
             page.set_default_navigation_timeout(timeout)
 
@@ -12806,9 +12749,8 @@ class BrowserContext:
                 method="BrowserContext.grant_permissions",
                 name="origin",
             )
-        self._options["permissions"] = list(normalized_permissions)
-        if origin is not None:
-            self._options["permissions_origin"] = origin
+        key = _url_origin(origin) if origin else "*"
+        normalized_permissions = list(dict.fromkeys([*self._grants.get(key, ()), *normalized_permissions]))
         if self._core is not None:
             _call_with_method_prefix(
                 "BrowserContext.grant_permissions",
@@ -12831,14 +12773,14 @@ class BrowserContext:
                 fallback_params = dict(params)
                 fallback_params["permissions"] = fallback_permissions
                 self._send_default_context_browser_command("Browser.grantPermissions", fallback_params)
+        self._grants[key] = normalized_permissions
 
     def clear_permissions(self) -> None:
-        self._options.pop("permissions", None)
-        self._options.pop("permissions_origin", None)
         if self._core is not None:
             _call(self._core.clear_permissions, 30_000.0)
         elif self._browser is not None:
             self._send_default_context_browser_command("Browser.resetPermissions")
+        self._grants.clear()
 
     def set_geolocation(self, geolocation: Optional[Dict[str, Any]] = None) -> None:
         if geolocation is None:
@@ -12965,6 +12907,8 @@ class BrowserContext:
         _raise_first_route_handler_error("BrowserContext.unroute_all", removed)
 
     def _cookie_context(self) -> Any:
+        if self._closed:
+            raise TargetClosedError(_TARGET_CLOSED_MESSAGE)
         if self._core is not None:
             return self._core
         if self._browser is None:
@@ -13035,7 +12979,10 @@ class BrowserContext:
             }
             if indexed_db:
                 try:
-                    origin_payload["indexedDB"] = page.evaluate(_INDEXED_DB_SNAPSHOT_SCRIPT) or []
+                    origin_payload["indexedDB"] = _evaluate_value(
+                        page, None, _rustwright._INDEXED_DB_SNAPSHOT, None, "BrowserContext.storage_state",
+                        kind="engine_read", timeout=page._default_timeout,
+                    ) or []
                 except Error:
                     origin_payload["indexedDB"] = []
             if opfs:
@@ -13108,11 +13055,14 @@ class BrowserContext:
         indexed_db_payload = payload.get("indexedDB")
         if isinstance(indexed_db_payload, list):
             try:
-                page.evaluate(_INDEXED_DB_RESTORE_SCRIPT, indexed_db_payload)
+                _evaluate_value(
+                    page, None, _rustwright._INDEXED_DB_RESTORE, indexed_db_payload, "BrowserContext.set_storage_state",
+                    kind="engine_write", timeout=page._default_timeout,
+                )
             except Error:
                 return
 
-    def expect_page(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _LocalEventContextManager:
+    def expect_page(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _LocalEventContextManager:
         return _LocalEventContextManager(self, "page", predicate, timeout)
 
     def _background_page_event_waiter(self) -> Any:
@@ -13208,7 +13158,7 @@ class BrowserContext:
         event: str,
         predicate: Any = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Any:
         with self.expect_event(event, predicate, timeout=timeout) as event_info:
             pass
@@ -13219,7 +13169,7 @@ class BrowserContext:
         event: str,
         predicate: Any = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _LocalEventContextManager:
         if event in {
             "page",
@@ -13246,7 +13196,7 @@ class BrowserContext:
         self,
         predicate: Any = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> "_ContextConsoleEventContextManager":
         return _ContextConsoleEventContextManager(self, predicate, timeout)
 
@@ -13399,7 +13349,12 @@ class _LocatorGetters:
 
 class Frame(_LocatorGetters, _EventEmitter):
     def __repr__(self) -> str:
-        return f"<Frame name={self.name} url={self.url!r}>"
+        url = self._url
+        if self._is_main:
+            url = self._page._cached_url() or self._page._last_url
+        elif self._frame_id and not self._detached:
+            url = self._page._cached_url(self._frame_id) or url
+        return f"<Frame name={self._name} url={url!r}>"
 
     def __init__(
         self,
@@ -13632,7 +13587,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         selector: str,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         state: Optional[str] = None,
     ) -> Optional["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="Frame.wait_for_selector")
@@ -13692,7 +13647,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         event_init: Optional[dict[str, Any]] = None,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         selector = _normalize_selector_option(selector, method="Frame.dispatch_event")
         type = _normalize_required_string_argument(type, method="Frame.dispatch_event", name="type")
@@ -13719,7 +13674,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         self,
         html: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         wait_until: Optional[str] = None,
     ) -> None:
         html = _normalize_required_string_argument(html, method="Frame.set_content", name="html")
@@ -13758,7 +13713,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         self,
         url: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         wait_until: Optional[str] = None,
         referer: Optional[str] = None,
     ) -> Optional[Response]:
@@ -13775,9 +13730,7 @@ class Frame(_LocatorGetters, _EventEmitter):
                     raise error_type(f"Frame.goto:{message[len('Page.goto:'):]}") from None
                 raise
         target_url = self._page._resolve_url(url)
-        normalized_referer = None
-        if referer is not None:
-            normalized_referer = _normalize_string_option(referer, method="Frame.goto", name="referer")
+        normalized_referer = self._page._navigation_referer(target_url, referer, "Frame.goto")
         if timeout_ms <= 0:
             timeout_ms = 24 * 60 * 60 * 1000
         deadline = time.monotonic() + (timeout_ms / 1000)
@@ -13828,21 +13781,22 @@ class Frame(_LocatorGetters, _EventEmitter):
         if payload is None or target_scheme in {"about", "data"}:
             return None
         response = _response_from_payload(self._page, payload, fallback_url=target_url)
+        self._url = response.url if response else target_url
         return self._page._remember_navigation_response(response)
 
     def wait_for_url(
         self,
         url: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         wait_until: Optional[str] = None,
     ) -> None:
         _DocumentWait(self, "url", wait_until, timeout, url).run()
 
-    def wait_for_load_state(self, state: str = "load", *, timeout: Optional[float] = None) -> None:
+    def wait_for_load_state(self, state: str = "load", *, timeout: Optional[_Milliseconds] = None) -> None:
         _DocumentWait(self, "state", state, timeout).run()
 
-    def wait_for_timeout(self, timeout: float) -> None:
+    def wait_for_timeout(self, timeout: _Milliseconds) -> None:
         _sleep(_normalize_wait_timeout(timeout, method="Frame.wait_for_timeout") / 1000)
 
     def wait_for_function(
@@ -13850,7 +13804,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         expression: str,
         *,
         arg: Any = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         polling: Any = None,
     ) -> JSHandle:
         return self._wait_for_function(
@@ -13871,7 +13825,7 @@ class Frame(_LocatorGetters, _EventEmitter):
             timeout, default=_effective_default_timeout_value(self._page), method=method
         )
         interval = _normalize_wait_for_function_polling(polling, method=method)
-        if timeout is not None and float(timeout) < 0:
+        if timeout is not None and _to_milliseconds(timeout) < 0:
             raise TimeoutError(f"{method}: Timeout {timeout_display}ms exceeded.")
         try:
             return _evaluate_value(self._page, self, expression, arg, method, by_value=False,
@@ -13956,10 +13910,10 @@ class Frame(_LocatorGetters, _EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        delay: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
         button: Optional[str] = None,
         click_count: Optional[int] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -13975,9 +13929,9 @@ class Frame(_LocatorGetters, _EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        delay: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
         button: Optional[str] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -13992,7 +13946,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         selector: str,
         value: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         force: Optional[bool] = None,
@@ -14023,8 +13977,8 @@ class Frame(_LocatorGetters, _EventEmitter):
         selector: str,
         text: str,
         *,
-        delay: Optional[float] = None,
-        timeout: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
     ) -> None:
@@ -14045,8 +13999,8 @@ class Frame(_LocatorGetters, _EventEmitter):
         selector: str,
         key: str,
         *,
-        delay: Optional[float] = None,
-        timeout: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
     ) -> None:
@@ -14070,7 +14024,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -14086,7 +14040,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -14095,7 +14049,7 @@ class Frame(_LocatorGetters, _EventEmitter):
     ) -> None:
         _PointerCall(self, "Frame.tap", locals()).run()
 
-    def focus(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    def focus(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         selector = _normalize_selector_option(selector, method="Frame.focus")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.focus")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
@@ -14106,7 +14060,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         selector: str,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -14120,7 +14074,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         selector: str,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -14135,7 +14089,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         checked: bool,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -14152,7 +14106,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         index: Any = None,
         label: Any = None,
         element: Any = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         force: Optional[bool] = None,
@@ -14177,7 +14131,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         files: Any,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
     ) -> None:
         selector = _normalize_selector_option(selector, method="Frame.set_input_files")
@@ -14201,7 +14155,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         trial: Optional[bool] = None,
         steps: Optional[int] = None,
     ) -> None:
@@ -14235,7 +14189,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         selector: str,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Optional[str]:
         selector = _normalize_selector_option(selector, method="Frame.text_content")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.text_content")
@@ -14247,7 +14201,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         selector: str,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Optional[str]:
         selector = _normalize_selector_option(selector, method="Frame.inner_text")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.inner_text")
@@ -14259,7 +14213,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         selector: str,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Optional[str]:
         selector = _normalize_selector_option(selector, method="Frame.inner_html")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.inner_html")
@@ -14272,7 +14226,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         name: str,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Optional[str]:
         selector = _normalize_selector_option(selector, method="Frame.get_attribute")
         name = _normalize_required_string_argument(name, method="Frame.get_attribute", name="name")
@@ -14280,7 +14234,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         locator, lookup = self._selector_locator(selector, {"strict": strict})
         return locator._get_attribute(name, timeout=timeout, lookup=lookup)
 
-    def input_value(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> str:
+    def input_value(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> str:
         selector = _normalize_selector_option(selector, method="Frame.input_value")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.input_value")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
@@ -14296,25 +14250,25 @@ class Frame(_LocatorGetters, _EventEmitter):
         locator, lookup = self._selector_locator(selector, {"strict": strict})
         return not locator._is_visible(lookup=lookup)
 
-    def is_enabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
+    def is_enabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Frame.is_enabled")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.is_enabled")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
         return locator._is_enabled_with_method("Frame.is_enabled", timeout=timeout, lookup=lookup)
 
-    def is_disabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
+    def is_disabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Frame.is_disabled")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.is_disabled")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
         return not locator._is_enabled_with_method("Frame.is_disabled", timeout=timeout, lookup=lookup)
 
-    def is_checked(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
+    def is_checked(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Frame.is_checked")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.is_checked")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
         return locator._is_checked_with_method("Frame.is_checked", timeout=timeout, lookup=lookup)
 
-    def is_editable(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
+    def is_editable(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Frame.is_editable")
         timeout = _default_timeout_for_method(self._page, timeout, method="Frame.is_editable")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
@@ -14371,7 +14325,7 @@ class Frame(_LocatorGetters, _EventEmitter):
         *,
         url: Any = None,
         wait_until: Optional[str] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _NavigationContextManager:
         _validate_url_glob(self._page._base_url, url, method="Frame.expect_navigation")
         return _NavigationContextManager(self, url, wait_until, timeout)
@@ -14444,6 +14398,14 @@ _PAGE_OBSERVATION_EVENTS = {
 
 class Page(_LocatorGetters, _CDPSessionOwner):
     _disconnecting_over_cdp = False
+    def _cached_url(self, frame_id: Optional[str] = None) -> str:
+        try:
+            return self._core.cached_frame_url(frame_id) or ""
+        except Exception:
+            return ""
+
+    def __repr__(self) -> str:
+        return f"<Page url={self._cached_url() or self._last_url!r}>"
 
     def __init__(
         self,
@@ -15059,11 +15021,11 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             return url_parse.urljoin(self._base_url, url)
         return url
 
-    def set_default_timeout(self, timeout: float) -> None:
-        self._default_timeout = timeout
+    def set_default_timeout(self, timeout: _Milliseconds) -> None:
+        self._default_timeout = _to_milliseconds(timeout)
 
-    def set_default_navigation_timeout(self, timeout: float) -> None:
-        self._default_navigation_timeout = timeout
+    def set_default_navigation_timeout(self, timeout: _Milliseconds) -> None:
+        self._default_navigation_timeout = _to_milliseconds(timeout)
 
     def _navigation_timeout(self, timeout: Optional[float]) -> float:
         return _validate_timeout_value(_effective_navigation_timeout_value(self, timeout), method="Page")
@@ -15364,7 +15326,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self,
         url: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         wait_until: Optional[str] = None,
         referer: Optional[str] = None,
     ) -> Optional[Response]:
@@ -15377,10 +15339,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         navigation_timeout = _navigation_timeout_for_method(self, timeout, method="Page.goto")
         deadline = time.monotonic() + (navigation_timeout or 86_400_000) / 1000
         normalized_state = _normalize_lifecycle_state(wait_until, label="wait_until", method="Page.goto")
-        normalized_referer = None
-        if referer is not None:
-            normalized_referer = _normalize_string_option(referer, method="Page.goto", name="referer")
         target_url = self._resolve_url(url)
+        normalized_referer = self._navigation_referer(target_url, referer, "Page.goto")
         self._mark_context_pageload_pending()
         call_id = self._trace_begin_action(
             "goto",
@@ -15456,6 +15416,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     max(0.0, (deadline - time.monotonic()) * 1000),
                 )
             if payload is None or target_url.lower().startswith(("about:", "data:")):
+                self._last_url = target_url
                 if self._context is not None:
                     self._context._apply_storage_state_to_page(self)
                 self._slow_mo()
@@ -15464,6 +15425,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 self._trace_end_action(call_id, result={"response": None})
                 return None
             response = _response_from_payload(self, payload, fallback_url=target_url)
+            self._last_url = response.url if response else target_url
             if self._context is not None:
                 self._context._apply_storage_state_to_page(self)
             self._slow_mo()
@@ -15490,7 +15452,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     def reload(
         self,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         wait_until: Optional[str] = None,
     ) -> Optional[Response]:
         return self._navigate_document("Page.reload", self._core.reload, wait_until, timeout)
@@ -15498,7 +15460,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     def go_back(
         self,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         wait_until: Optional[str] = None,
     ) -> Optional[Response]:
         return self._navigate_document("Page.go_back", self._core.go_back, wait_until, timeout)
@@ -15506,7 +15468,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     def go_forward(
         self,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         wait_until: Optional[str] = None,
     ) -> Optional[Response]:
         return self._navigate_document("Page.go_forward", self._core.go_forward, wait_until, timeout)
@@ -15539,7 +15501,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self,
         url: str | Pattern[str] | Callable[[str], bool],
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         wait_until: Optional[str] = None,
     ) -> None:
         _DocumentWait(self, "url", wait_until, timeout, url).run()
@@ -15572,7 +15534,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self,
         url_or_predicate: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _EventContextManager:
         return _event_context_manager(self, "request", url_or_predicate, timeout, method="Page.expect_request")
 
@@ -15580,7 +15542,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self,
         url_or_predicate: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _EventContextManager:
         return _event_context_manager(self, "response", url_or_predicate, timeout, method="Page.expect_response")
 
@@ -15605,7 +15567,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self,
         predicate: Any = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _ConsoleEventContextManager:
         return _event_context_manager(self, "console", predicate, timeout)
 
@@ -15696,7 +15658,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self,
         predicate: Any = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _DownloadEventContextManager:
         return _event_context_manager(self, "download", predicate, timeout)
 
@@ -15724,7 +15686,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self,
         predicate: Any = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _FileChooserEventContextManager:
         return _event_context_manager(self, "filechooser", predicate, timeout)
 
@@ -15780,7 +15742,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             reject_on_close=reject_on_close,
         )
 
-    def expect_popup(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _PopupEventContextManager:
+    def expect_popup(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _PopupEventContextManager:
         return _event_context_manager(self, "popup", predicate, timeout)
 
     def _wait_for_websocket_event(
@@ -15800,7 +15762,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             reject_on_close=reject_on_close,
         )
 
-    def expect_websocket(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _WebSocketEventContextManager:
+    def expect_websocket(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _WebSocketEventContextManager:
         return _event_context_manager(self, "websocket", predicate, timeout, method="Page.expect_websocket")
 
     def _sync_worker_event_interest_locked(self) -> None:
@@ -16053,7 +16015,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             reject_on_close=reject_on_close,
         )
 
-    def expect_worker(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _WorkerEventContextManager:
+    def expect_worker(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _WorkerEventContextManager:
         return _event_context_manager(self, "worker", predicate, timeout, method="Page.expect_worker")
 
     def _wait_for_page_cdp_event(
@@ -16086,13 +16048,15 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 return self.main_frame
             frame = self._known_frame_for_id(str(frame_id), None)
             frame._url = str(params.get("url") or frame._url)
+            if frame._is_main:
+                self._last_url = frame._url
             return frame
         frame_id = None if frame_payload.get("id") is None else str(frame_payload.get("id"))
         url = str(frame_payload.get("url") or "")
         name = str(frame_payload.get("name") or "")
         if not frame_payload.get("parentId"):
             self._main_frame._frame_id = frame_id or self._main_frame._frame_id
-            self._main_frame._url = url
+            self._last_url = self._main_frame._url = url
             return self.main_frame
         if frame_id is not None:
             cached = self._frame_event_cache.get(frame_id)
@@ -16206,7 +16170,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         event: str,
         predicate: Any = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Any:
         if event == "request":
             return self._wait_for_network_event("request", predicate, timeout=timeout)
@@ -16263,7 +16227,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         event: str,
         predicate: Any = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Any:
         if event == "request":
             return self.expect_request(predicate, timeout=timeout)
@@ -16362,10 +16326,10 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         if not has_routes:
             self._redirect_headers.clear()
 
-    def _disable_fetch(self, *, force_cache_reset: bool = False) -> None:
+    def _disable_fetch(self, *, force_cache_reset: bool = False, timeout_ms: Optional[float] = None) -> None:
         cache_disabled = False if force_cache_reset or self._fetch_cache_disabled else None
         try:
-            _call(self._core.disable_fetch, self._default_timeout, cache_disabled)
+            _call(self._core.disable_fetch, self._default_timeout if timeout_ms is None else timeout_ms, cache_disabled)
             self._fetch_cache_disabled = False
         finally:
             self._fetch_enabled = False
@@ -16687,7 +16651,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self,
         state: str = "load",
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         _DocumentWait(self, "state", state, timeout).run()
 
@@ -16695,7 +16659,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self,
         html: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         wait_until: Optional[str] = None,
     ) -> None:
         html = _normalize_required_string_argument(
@@ -16933,6 +16897,16 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             }""",
             [self._binding_handles_name, str(handle_id)],
         )
+
+    def _navigation_referer(self, url: str, referer: Optional[str], method: str) -> Optional[str]:
+        if referer is not None:
+            referer = _normalize_string_option(referer, method=method, name="referer")
+            header = _request_header_value(self._page_extra_http_headers, "referer")
+            if header is None:
+                header = _request_header_value(self._context_extra_http_headers, "referer")
+            if header is not None and header != referer:
+                raise Error(f'{method}: "referer" is already specified as extra HTTP header\n  - navigating to "{url}"')
+        return referer
 
     def _apply_effective_extra_http_headers(self) -> None:
         overridden = {key.lower() for key in self._page_extra_http_headers}
@@ -17234,7 +17208,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         expression: str,
         *,
         arg: Any = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         polling: Any = None,
     ) -> JSHandle:
         if expression is None:
@@ -17360,7 +17334,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         type: str,
         event_init: Optional[dict[str, Any]] = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         strict: Optional[bool] = None,
     ) -> None:
         selector = _normalize_selector_option(
@@ -17384,7 +17358,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         name: str,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Optional[str]:
         selector = _normalize_selector_option(
             selector,
@@ -17406,7 +17380,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         selector: str,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Optional[str]:
         selector = _normalize_selector_option(
             selector,
@@ -17432,7 +17406,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self,
         selector: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         state: Optional[str] = None,
         strict: Optional[bool] = None,
     ) -> Optional["ElementHandle"]:
@@ -17466,10 +17440,10 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        delay: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
         button: Optional[str] = None,
         click_count: Optional[int] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -17485,9 +17459,9 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        delay: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
         button: Optional[str] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -17502,7 +17476,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         selector: str,
         value: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
         force: Optional[bool] = None,
@@ -17527,7 +17501,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             {
                 "selector": selector,
                 "value": value,
-                "timeout": self._default_timeout if timeout is None else timeout,
+                "timeout": timeout,
                 **action_options,
             },
         )
@@ -17550,8 +17524,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         selector: str,
         text: str,
         *,
-        delay: Optional[float] = None,
-        timeout: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
     ) -> None:
@@ -17581,8 +17555,8 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         selector: str,
         key: str,
         *,
-        delay: Optional[float] = None,
-        timeout: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
     ) -> None:
@@ -17609,7 +17583,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -17625,7 +17599,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -17643,7 +17617,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         target_position: Optional[dict[str, Any]] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         strict: Optional[bool] = None,
         trial: Optional[bool] = None,
         steps: Optional[int] = None,
@@ -17683,7 +17657,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             lookup=lookup,
         )
 
-    def focus(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    def focus(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         selector = _normalize_selector_option(
             selector,
             method="Page.focus",
@@ -17698,7 +17672,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         selector: str,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -17712,7 +17686,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         selector: str,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -17729,7 +17703,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         index: Any = None,
         label: Any = None,
         element: Any = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -17757,7 +17731,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         selector: str,
         files: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         strict: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
     ) -> None:
@@ -17781,7 +17755,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         selector: str,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Optional[str]:
         selector = _normalize_selector_option(
             selector,
@@ -17797,7 +17771,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         selector: str,
         *,
         strict: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Optional[str]:
         selector = _normalize_selector_option(
             selector,
@@ -17808,17 +17782,17 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         locator, lookup = self._selector_locator(selector, {"strict": strict})
         return locator._inner_text(timeout=timeout, lookup=lookup)
 
-    def is_visible(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
+    def is_visible(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Page.is_visible")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
         return locator._is_visible(timeout=timeout, lookup=lookup)
 
-    def is_hidden(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
+    def is_hidden(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> bool:
         selector = _normalize_selector_option(selector, method="Page.is_hidden")
         locator, lookup = self._selector_locator(selector, {"strict": strict})
         return not locator._is_visible(timeout=timeout, lookup=lookup)
 
-    def is_enabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
+    def is_enabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> bool:
         selector = _normalize_selector_option(
             selector,
             method="Page.is_enabled",
@@ -17828,7 +17802,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         locator, lookup = self._selector_locator(selector, {"strict": strict})
         return locator._is_enabled_with_method("Page.is_enabled", timeout=timeout, lookup=lookup)
 
-    def is_disabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
+    def is_disabled(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> bool:
         selector = _normalize_selector_option(
             selector,
             method="Page.is_disabled",
@@ -17838,7 +17812,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         locator, lookup = self._selector_locator(selector, {"strict": strict})
         return not locator._is_enabled_with_method("Page.is_disabled", timeout=timeout, lookup=lookup)
 
-    def is_checked(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
+    def is_checked(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> bool:
         selector = _normalize_selector_option(
             selector,
             method="Page.is_checked",
@@ -17854,7 +17828,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         checked: bool,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         strict: Optional[bool] = None,
@@ -17863,7 +17837,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
     ) -> None:
         _PointerCall(self, "Page.set_checked", locals()).run()
 
-    def is_editable(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> bool:
+    def is_editable(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> bool:
         selector = _normalize_selector_option(
             selector,
             method="Page.is_editable",
@@ -17873,7 +17847,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         locator, lookup = self._selector_locator(selector, {"strict": strict})
         return locator._is_editable_with_method("Page.is_editable", timeout=timeout, lookup=lookup)
 
-    def input_value(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[float] = None) -> str:
+    def input_value(self, selector: str, *, strict: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> str:
         selector = _normalize_selector_option(
             selector,
             method="Page.input_value",
@@ -17909,7 +17883,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         path: Optional[Union[str, Path]] = None,
         full_page: bool = False,
         clip: Optional[dict[str, float]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         type: Optional[Literal["jpeg", "png", "webp"]] = None,
         quality: Optional[int] = None,
         omit_background: Optional[bool] = None,
@@ -18168,7 +18142,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         with self._worker_state_lock:
             return list(self._workers.values())
 
-    def wait_for_timeout(self, timeout: float) -> None:
+    def wait_for_timeout(self, timeout: _Milliseconds) -> None:
         _sleep(_normalize_wait_timeout(timeout, method="Page.wait_for_timeout") / 1000)
 
     def is_closed(self) -> bool:
@@ -18214,7 +18188,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         _call_with_method_prefix("Page.bring_to_front", self._core.bring_to_front)
 
     def opener(self) -> Optional["Page"]:
-        return self._opener
+        return self._opener if self._opener and not self._opener.is_closed() else None
 
 
     def requests(self) -> list[Request]:
@@ -18333,7 +18307,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                 return handler
         return None
 
-    def expect_request_finished(self, predicate: Any = None, *, timeout: Optional[float] = None) -> _EventContextManager:
+    def expect_request_finished(self, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> _EventContextManager:
         return _event_context_manager(self, "requestfinished", predicate, timeout, method="Page.expect_request_finished")
 
     def expect_navigation(
@@ -18341,7 +18315,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         *,
         url: Any = None,
         wait_until: Optional[str] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _NavigationContextManager:
         _validate_url_glob(self._base_url, url, method="Page.expect_navigation")
         return _NavigationContextManager(self, url, wait_until, timeout)
@@ -18537,7 +18511,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         boxes: Optional[bool] = None,
         depth: Optional[int] = None,
         mode: Optional[Literal["ai", "default"]] = None,
-        timeout: Optional[Union[float, timedelta]] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> str:
         return _capture_aria(self, None, "Page.aria_snapshot", boxes, depth, mode, timeout, False)
 
@@ -18547,7 +18521,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         boxes: Optional[bool] = None,
         depth: Optional[int] = None,
         mode: Optional[Literal["ai", "default"]] = None,
-        timeout: Optional[Union[float, timedelta]] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Any:
         return _capture_aria(self, None, "Page.aria_snapshot_json", boxes, depth, mode, timeout, True)
 
@@ -18565,7 +18539,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             return generation
 
     def _wait_for_sync_close_generation(self, generation: int) -> None:
-        deadline = _sync_close_wait_deadline(self)
+        deadline = _sync_close_wait_deadline()
         with self._rustwright_sync_close_condition:
             try:
                 while generation not in self._rustwright_sync_close_outcomes:
@@ -18595,7 +18569,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
 
     def _begin_sync_close(self) -> bool:
         current_thread = threading.get_ident()
-        deadline = _sync_close_wait_deadline(self)
+        deadline = _sync_close_wait_deadline()
         with self._rustwright_sync_close_condition:
             while (
                 self._rustwright_sync_close_state == _SYNC_CLOSE_CLOSING
@@ -18688,7 +18662,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
         self,
         initial_beforeunload_count: Optional[int] = None,
     ) -> bool:
-        deadline = _sync_close_wait_deadline(self)
+        deadline = _sync_close_wait_deadline()
         with self._event_dispatch_condition:
             while True:
                 if (
@@ -18834,7 +18808,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
             try:
                 if not acquired or self._fetch_enabled or self._fetch_auth_enabled or self._fetch_cache_disabled:
                     try:
-                        self._disable_fetch(force_cache_reset=not acquired)
+                        self._disable_fetch(force_cache_reset=not acquired, timeout_ms=_CLOSE_WAIT_FALLBACK_MS)
                     except Error:
                         pass
                     else:
@@ -18861,7 +18835,7 @@ class Page(_LocatorGetters, _CDPSessionOwner):
                     self._closing = True
                 native_attempted = True
                 try:
-                    _call(self._core.close, self._default_timeout, run_before_unload)
+                    _call(self._core.close, _CLOSE_WAIT_FALLBACK_MS, run_before_unload)
                 except Error as exc:
                     if not _is_ignorable_close_error(exc):
                         raise
@@ -20148,7 +20122,7 @@ class Locator(_LocatorGetters, _EventEmitter):
             self._page._core.locator_eval,
             self._selector, lookup.strict,
             body,
-            self._page._default_timeout if timeout is None else timeout,
+            self._page._default_timeout if timeout is None else _to_milliseconds(timeout),
             write,
         )
         result = _call_with_method_prefix(method, *args, **self._frame_args())
@@ -20175,7 +20149,7 @@ class Locator(_LocatorGetters, _EventEmitter):
             self._selector, lookup.strict,
             operation,
             _json(payload),
-            self._page._default_timeout if timeout is None else timeout,
+            self._page._default_timeout if timeout is None else _to_milliseconds(timeout),
             **self._frame_args(),
         )
         return _decode_json_result_json(result)
@@ -20482,7 +20456,7 @@ class Locator(_LocatorGetters, _EventEmitter):
             self._page._core.locator_probe_state,
             self._selector, lookup.strict,
             _json(options),
-            self._page._default_timeout if timeout is None else timeout,
+            self._page._default_timeout if timeout is None else _to_milliseconds(timeout),
             **_action_cancel_kwargs(),
             **self._frame_args(),
         )
@@ -20670,10 +20644,10 @@ class Locator(_LocatorGetters, _EventEmitter):
         return _evaluate_value(
             self._page, self._owner_frame(), expression, arg, method, locator=self, by_value=True, kind=kind,
             lookup_selector=lookup_selector, report_miss=report_miss, strict=lookup.strict,
-            timeout=self._page._default_timeout if timeout is None else timeout,
+            timeout=self._page._default_timeout if timeout is None else _to_milliseconds(timeout),
         )
 
-    def evaluate(self, expression: str, arg: Any = None, *, timeout: Optional[float] = None) -> Any:
+    def evaluate(self, expression: str, arg: Any = None, *, timeout: Optional[_Milliseconds] = None) -> Any:
         return self._evaluate_with_method(expression, arg, timeout=timeout, method="Locator.evaluate")
 
     def _evaluate_handle_with_method(
@@ -20688,10 +20662,10 @@ class Locator(_LocatorGetters, _EventEmitter):
         self._validate_selector(method)
         return _evaluate_value(
             self._page, self._owner_frame(), expression, arg, method, locator=self, by_value=False,
-            timeout=self._page._default_timeout if timeout is None else timeout,
+            timeout=self._page._default_timeout if timeout is None else _to_milliseconds(timeout),
         )
 
-    def evaluate_handle(self, expression: str, arg: Any = None, *, timeout: Optional[float] = None) -> JSHandle:
+    def evaluate_handle(self, expression: str, arg: Any = None, *, timeout: Optional[_Milliseconds] = None) -> JSHandle:
         return self._evaluate_handle_with_method(expression, arg, timeout=timeout, method="Locator.evaluate_handle")
 
     def _evaluate_all_with_method(
@@ -20751,10 +20725,10 @@ class Locator(_LocatorGetters, _EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        delay: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
         button: Optional[str] = None,
         click_count: Optional[int] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -20768,7 +20742,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         type: str,
         event_init: Optional[dict[str, Any]] = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         return self._dispatch_event(type, event_init, timeout=timeout)
 
@@ -20798,9 +20772,9 @@ class Locator(_LocatorGetters, _EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        delay: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
         button: Optional[str] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -20836,7 +20810,7 @@ class Locator(_LocatorGetters, _EventEmitter):
             self._page._core.dispatch_drag,
             self._selector, lookup.strict,
             json.dumps(action),
-            self._page._default_timeout if timeout is None else timeout,
+            self._page._default_timeout if timeout is None else _to_milliseconds(timeout),
             **_action_cancel_kwargs(),
             **self._frame_args(),
         )
@@ -20892,7 +20866,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         self,
         value: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
     ) -> None:
@@ -20919,8 +20893,8 @@ class Locator(_LocatorGetters, _EventEmitter):
         self,
         text: str,
         *,
-        delay: Optional[float] = None,
-        timeout: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
     ) -> None:
         return self._type(text, delay=delay, timeout=timeout, no_wait_after=no_wait_after)
@@ -20967,8 +20941,8 @@ class Locator(_LocatorGetters, _EventEmitter):
         self,
         key: str,
         *,
-        delay: Optional[float] = None,
-        timeout: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
     ) -> None:
         return self._press(key, delay=delay, timeout=timeout, no_wait_after=no_wait_after)
@@ -21014,7 +20988,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -21028,7 +21002,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -21040,7 +21014,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         self,
         target: "Locator",
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         trial: Optional[bool] = None,
         force: Optional[bool] = None,
         source_position: Optional[dict[str, Any]] = None,
@@ -21128,7 +21102,7 @@ class Locator(_LocatorGetters, _EventEmitter):
         )
         self._page._slow_mo()
 
-    def focus(self, *, timeout: Optional[float] = None) -> None:
+    def focus(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         return self._focus_impl(timeout=timeout)
 
     def _focus_impl(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> None:
@@ -21190,7 +21164,7 @@ return true;
         except Exception:
             pass
 
-    def blur(self, *, timeout: Optional[float] = None) -> None:
+    def blur(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         self._wait_for_single("blur", state="attached", timeout=timeout)
         _call_action(
             self._eval_write,
@@ -21206,7 +21180,7 @@ return true;
     def clear(
         self,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
     ) -> None:
@@ -21218,7 +21192,7 @@ return true;
                 method,
                 self._page._core.locator_check_apply,
                 self._selector, lookup.strict,
-                self._page._default_timeout if timeout is None else timeout,
+                self._page._default_timeout if timeout is None else _to_milliseconds(timeout),
                 **self._frame_args(),
             )
         )
@@ -21230,7 +21204,7 @@ return true;
         self,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -21242,7 +21216,7 @@ return true;
         self,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -21255,7 +21229,7 @@ return true;
         checked: bool,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -21270,7 +21244,7 @@ return true;
         index: Any = None,
         label: Any = None,
         element: Any = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
     ) -> list[str]:
@@ -21301,22 +21275,24 @@ return true;
         started = time.monotonic()
         timeout_ms = _default_timeout_for_method(self._page, timeout, method=method)
         forced = bool(force)
-        raw_values = _normalize_select_string_options(value, method=method, field="valueOrLabel")
-        raw_labels = _normalize_select_string_options(label, method=method, field="label")
-        raw_indexes = _normalize_select_index_options(index, method=method)
+        raw_values = _normalize_select_options(value, method=method, field="valueOrLabel")
+        raw_labels = _normalize_select_options(label, method=method, field="label")
+        raw_indexes = _normalize_select_options(index, method=method, field="index")
         try:
             self._wait_for_single("select option", state="enabled" if forced else "selectable", timeout=timeout_ms, lookup=lookup)
         except TimeoutError:
             raise _method_timeout_error(method, timeout_ms) from None
         if element is not None:
-            elements = element
-            if not isinstance(elements, (list, tuple)):
-                elements = [elements]
-            raw_values.extend(element.evaluate("(option) => option.value") for element in elements)
-        deadline = started + max(timeout_ms, 0.0) / 1000
+            elements = element if isinstance(element, (list, tuple)) else [element]
+            for option in elements:
+                raw_indexes.append(option._evaluate_with_timeout(
+                    _rustwright._OPTION_INDEX, timeout_ms=timeout_ms, method=method, kind="engine_read",
+                ))
+        deadline = started + timeout_ms / 1000 if timeout_ms > 0 else float("inf")
+        disabled = False
         while True:
             remaining_ms = max((deadline - time.monotonic()) * 1000, 1.0)
-            command_timeout = _actionability_probe_timeout(remaining_ms)
+            command_timeout = _actionability_probe_timeout(remaining_ms, timeout_ms <= 0)
             try:
                 result = self._select_apply(
                     raw_values,
@@ -21338,10 +21314,14 @@ return true;
                 selected = [str(item) for item in result.get("selected") or []]
                 self._page._slow_mo()
                 return selected
+            disabled = isinstance(result, dict) and bool(result.get("disabled"))
             if time.monotonic() >= deadline:
                 break
             _sleep_until_next_poll(deadline)
-        raise _method_timeout_error(method, timeout_ms)
+        error = _method_timeout_error(method, timeout_ms)
+        if disabled:
+            raise TimeoutError(f"{error}\nCall log:\n  - option being selected is not enabled")
+        raise error
 
     def _set_input_files_impl(
         self,
@@ -21356,23 +21336,7 @@ return true;
         payloads = _file_payloads(files)
         _call_action(
             self._eval_write,
-            f"""
-if (!el) throw new Error('No element matches locator');
-if (!(el instanceof HTMLInputElement) || el.type !== 'file') throw new Error('Element is not a file input');
-const payloads = {json.dumps(payloads)};
-if (!el.multiple && payloads.length > 1) throw new Error('Non-multiple file input can only accept single file');
-const transfer = new DataTransfer();
-for (const payload of payloads) {{
-  const binary = atob(payload.buffer || '');
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-  transfer.items.add(new File([bytes], payload.name || 'file', {{ type: payload.mime_type || '' }}));
-}}
-el.files = transfer.files;
-el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-return true;
-""",
+            _rustwright._LOCATOR_SET_INPUT_FILES.replace("__PAYLOADS__", json.dumps(payloads)),
             timeout,
             method=method,
             lookup=lookup,
@@ -21383,7 +21347,7 @@ return true;
         self,
         files: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
     ) -> None:
         self._set_input_files_impl(
@@ -21393,7 +21357,7 @@ return true;
             no_wait_after=no_wait_after,
         )
 
-    def text_content(self, *, timeout: Optional[float] = None) -> Optional[str]:
+    def text_content(self, *, timeout: Optional[_Milliseconds] = None) -> Optional[str]:
         return self._text_content(timeout=timeout)
 
     def _text_content(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> Optional[str]:
@@ -21425,7 +21389,7 @@ return true;
             **self._frame_args(),
         )
 
-    def get_attribute(self, name: str, *, timeout: Optional[float] = None) -> Optional[str]:
+    def get_attribute(self, name: str, *, timeout: Optional[_Milliseconds] = None) -> Optional[str]:
         return self._get_attribute(name, timeout=timeout)
 
     def _get_attribute(self, name: str, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> Optional[str]:
@@ -21476,7 +21440,7 @@ return el.getAttribute({json.dumps(str(name))});
             lookup=lookup,
         )
 
-    def inner_html(self, *, timeout: Optional[float] = None) -> Optional[str]:
+    def inner_html(self, *, timeout: Optional[_Milliseconds] = None) -> Optional[str]:
         return self._inner_html(timeout=timeout)
 
     def _inner_html(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> Optional[str]:
@@ -21494,7 +21458,7 @@ return el.getAttribute({json.dumps(str(name))});
             lookup=lookup,
         )
 
-    def inner_text(self, *, timeout: Optional[float] = None) -> Optional[str]:
+    def inner_text(self, *, timeout: Optional[_Milliseconds] = None) -> Optional[str]:
         return self._inner_text(timeout=timeout)
 
     def _inner_text(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> Optional[str]:
@@ -21526,7 +21490,7 @@ return el.getAttribute({json.dumps(str(name))});
             **self._frame_args(),
         )
 
-    def is_visible(self, *, timeout: Optional[float] = None) -> bool:
+    def is_visible(self, *, timeout: Optional[_Milliseconds] = None) -> bool:
         return self._is_visible(timeout=timeout)
 
     def _is_visible(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> bool:
@@ -21553,7 +21517,7 @@ return el.getAttribute({json.dumps(str(name))});
             )
         )
 
-    def is_hidden(self, *, timeout: Optional[float] = None) -> bool:
+    def is_hidden(self, *, timeout: Optional[_Milliseconds] = None) -> bool:
         return not self._is_visible(timeout=timeout, lookup=_Lookup("Locator.is_hidden"))
 
     def _wait_for_attached_with_method(self, method: str, timeout_ms: float, *, lookup: _Lookup = _LOCATOR_CALL) -> None:
@@ -21574,10 +21538,10 @@ return el.getAttribute({json.dumps(str(name))});
         self._wait_for_attached_with_method(method, timeout_ms, lookup=lookup)
         return bool(self._eval("return !!el && !disabledState(stateTarget(el));", timeout_ms, method=method, lookup=lookup))
 
-    def is_enabled(self, *, timeout: Optional[float] = None) -> bool:
+    def is_enabled(self, *, timeout: Optional[_Milliseconds] = None) -> bool:
         return self._is_enabled_with_method("Locator.is_enabled", timeout=timeout)
 
-    def is_disabled(self, *, timeout: Optional[float] = None) -> bool:
+    def is_disabled(self, *, timeout: Optional[_Milliseconds] = None) -> bool:
         return not self._is_enabled_with_method("Locator.is_disabled", timeout=timeout)
 
     def _is_checked_with_method(self, method: str, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> bool:
@@ -21587,7 +21551,7 @@ return el.getAttribute({json.dumps(str(name))});
         state = self._checked_state_now(method, timeout=timeout_ms, lookup=lookup)
         return bool(state.get("checked"))
 
-    def is_checked(self, *, timeout: Optional[float] = None) -> bool:
+    def is_checked(self, *, timeout: Optional[_Milliseconds] = None) -> bool:
         return self._is_checked_with_method("Locator.is_checked", timeout=timeout)
 
     def _is_editable_with_method(self, method: str, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> bool:
@@ -21607,10 +21571,10 @@ return el.getAttribute({json.dumps(str(name))});
             "and does not have a role allowing [aria-readonly]"
         )
 
-    def is_editable(self, *, timeout: Optional[float] = None) -> bool:
+    def is_editable(self, *, timeout: Optional[_Milliseconds] = None) -> bool:
         return self._is_editable_with_method("Locator.is_editable", timeout=timeout)
 
-    def input_value(self, *, timeout: Optional[float] = None) -> str:
+    def input_value(self, *, timeout: Optional[_Milliseconds] = None) -> str:
         return self._input_value(timeout=timeout)
 
     def _input_value(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> str:
@@ -21687,7 +21651,7 @@ return { ok: false };
     def element_handles(self) -> list["ElementHandle"]:
         return [_element_handle_from_locator(self, index, lookup=_COLLECTION_CALL) for index in range(self.count())]
 
-    def bounding_box(self, *, timeout: Optional[float] = None) -> Optional[dict[str, float]]:
+    def bounding_box(self, *, timeout: Optional[_Milliseconds] = None) -> Optional[dict[str, float]]:
         return self._bounding_box(timeout=timeout)
 
     def _bounding_box(self, *, timeout: Optional[float] = None, lookup: _Lookup = _LOCATOR_CALL) -> Optional[dict[str, float]]:
@@ -21700,10 +21664,10 @@ return { ok: false };
             return None
         return {key: float(rect[key]) for key in ("x", "y", "width", "height")}
 
-    def scroll_into_view_if_needed(self, *, timeout: Optional[float] = None) -> None:
+    def scroll_into_view_if_needed(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         _PointerCall(self, "Locator.scroll_into_view_if_needed", locals()).run()
 
-    def select_text(self, *, force: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    def select_text(self, *, force: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         self._wait_for_single("select text", state="attached" if force else "visible", timeout=timeout)
         _call_action(
             self._eval_write,
@@ -21729,8 +21693,8 @@ return true;
         self,
         text: str,
         *,
-        delay: Optional[float] = None,
-        timeout: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
     ) -> None:
         return self._press_sequentially(text, delay=delay, timeout=timeout, no_wait_after=no_wait_after)
@@ -21774,7 +21738,7 @@ return true;
     def screenshot(
         self,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         type: Optional[Literal["jpeg", "png", "webp"]] = None,
         path: Optional[Union[str, Path]] = None,
         quality: Optional[int] = None,
@@ -21814,7 +21778,7 @@ return true;
         boxes: Optional[bool] = None,
         depth: Optional[int] = None,
         mode: Optional[Literal["ai", "default"]] = None,
-        timeout: Optional[Union[float, timedelta]] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> str:
         return _capture_aria(self._page, self, "Locator.aria_snapshot", boxes, depth, mode, timeout, False)
 
@@ -21824,7 +21788,7 @@ return true;
         boxes: Optional[bool] = None,
         depth: Optional[int] = None,
         mode: Optional[Literal["ai", "default"]] = None,
-        timeout: Optional[Union[float, timedelta]] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> Any:
         return _capture_aria(self._page, self, "Locator.aria_snapshot_json", boxes, depth, mode, timeout, True)
 
@@ -21832,7 +21796,7 @@ return true;
         self,
         *,
         state: str = "visible",
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         return self._wait_for(state=state, timeout=timeout)
 
@@ -21859,7 +21823,7 @@ return true;
         except TimeoutError as exc:
             raise _copy_wire_error_metadata(exc, TimeoutError(f"{exc}{self._waiting_log()}")) from None
 
-    def element_handle(self, *, timeout: Optional[float] = None) -> Optional["ElementHandle"]:
+    def element_handle(self, *, timeout: Optional[_Milliseconds] = None) -> Optional["ElementHandle"]:
         self._wait_for_single("resolve element handle", state="attached", timeout=timeout)
         self.wait_for(state="attached", timeout=timeout)
         return _element_handle_from_locator(self)
@@ -21948,10 +21912,10 @@ class ElementHandle(_EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        delay: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
         button: Optional[str] = None,
         click_count: Optional[int] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -21965,9 +21929,9 @@ class ElementHandle(_EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        delay: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
         button: Optional[str] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -21980,7 +21944,7 @@ class ElementHandle(_EventEmitter):
         self,
         value: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
     ) -> None:
@@ -21994,8 +21958,8 @@ class ElementHandle(_EventEmitter):
         self,
         text: str,
         *,
-        delay: Optional[float] = None,
-        timeout: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
     ) -> None:
         text = _normalize_required_string_argument(text, method="ElementHandle.type", name="text")
@@ -22008,8 +21972,8 @@ class ElementHandle(_EventEmitter):
         self,
         key: str,
         *,
-        delay: Optional[float] = None,
-        timeout: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
     ) -> None:
         method = "ElementHandle.press"
@@ -22025,7 +21989,7 @@ class ElementHandle(_EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
         force: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -22039,7 +22003,7 @@ class ElementHandle(_EventEmitter):
         *,
         modifiers: Optional[Iterable[str]] = None,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -22174,7 +22138,7 @@ class ElementHandle(_EventEmitter):
         selector: str,
         *,
         state: Optional[str] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         strict: Optional[bool] = None,
     ) -> Optional["ElementHandle"]:
         selector = _normalize_selector_option(selector, method="ElementHandle.wait_for_selector")
@@ -22205,7 +22169,7 @@ class ElementHandle(_EventEmitter):
         self,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -22217,7 +22181,7 @@ class ElementHandle(_EventEmitter):
         self,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -22230,7 +22194,7 @@ class ElementHandle(_EventEmitter):
         checked: bool,
         *,
         position: Optional[dict[str, Any]] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
         trial: Optional[bool] = None,
@@ -22245,7 +22209,7 @@ class ElementHandle(_EventEmitter):
         index: Any = None,
         label: Any = None,
         element: Any = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         force: Optional[bool] = None,
         no_wait_after: Optional[bool] = None,
     ) -> Any:
@@ -22266,7 +22230,7 @@ class ElementHandle(_EventEmitter):
         self,
         files: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         no_wait_after: Optional[bool] = None,
     ) -> None:
         timeout = self._timeout_for_method(timeout, "ElementHandle.set_input_files")
@@ -22319,7 +22283,7 @@ class ElementHandle(_EventEmitter):
         assert locator is not None
         return locator._is_editable_with_method("ElementHandle.is_editable")
 
-    def input_value(self, *, timeout: Optional[float] = None) -> str:
+    def input_value(self, *, timeout: Optional[_Milliseconds] = None) -> str:
         self._ensure_not_disposed("input_value")
         result = self._handle.evaluate(
             """(el) => {
@@ -22344,16 +22308,16 @@ class ElementHandle(_EventEmitter):
         locator = self._live_locator("bounding_box", require_attached=False)
         return None if locator is None else locator.bounding_box()
 
-    def scroll_into_view_if_needed(self, *, timeout: Optional[float] = None) -> None:
+    def scroll_into_view_if_needed(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         _PointerCall(self, "ElementHandle.scroll_into_view_if_needed", locals()).run()
 
-    def select_text(self, *, force: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    def select_text(self, *, force: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         timeout = self._timeout_for_method(timeout, "ElementHandle.select_text")
         locator = self._live_locator("select_text")
         assert locator is not None
         locator.select_text(force=force, timeout=timeout)
 
-    def wait_for_element_state(self, state: str, *, timeout: Optional[float] = None) -> None:
+    def wait_for_element_state(self, state: str, *, timeout: Optional[_Milliseconds] = None) -> None:
         state = _normalize_element_handle_wait_state(state)
         timeout = self._timeout_for_method(timeout, "ElementHandle.wait_for_element_state")
         timeout_message = f"ElementHandle.wait_for_element_state: Timeout {_format_timeout_value(timeout)}ms exceeded."
@@ -22394,7 +22358,7 @@ class ElementHandle(_EventEmitter):
     def screenshot(
         self,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         type: Optional[Literal["jpeg", "png", "webp"]] = None,
         path: Optional[Union[str, Path]] = None,
         quality: Optional[int] = None,
@@ -22685,7 +22649,7 @@ class Keyboard(_EventEmitter):
         self._uncertain_pressed_key: Optional[str] = None
         self._primary_modifier = str(_call(self._page._core.keyboard_primary_modifier))
 
-    def type(self, text: str, *, delay: Optional[float] = None) -> None:
+    def type(self, text: str, *, delay: Optional[_Milliseconds] = None) -> None:
         self._ensure_input_state_usable()
         text = _normalize_string_option(text, method="Keyboard.type", name="text")
         delay_value = None if delay is None else _normalize_float_option(delay, method="Keyboard.type", name="delay")
@@ -22723,7 +22687,7 @@ class Keyboard(_EventEmitter):
         text = _normalize_string_option(text, method="Keyboard.insert_text", name="text")
         self._send("Input.insertText", {"text": text})
 
-    def press(self, key: str, *, delay: Optional[float] = None) -> None:
+    def press(self, key: str, *, delay: Optional[_Milliseconds] = None) -> None:
         self._ensure_input_state_usable()
         key = _normalize_string_option(key, method="Keyboard.press", name="key")
         delay_value = None if delay is None else _normalize_float_option(delay, method="Keyboard.press", name="delay")
@@ -23281,7 +23245,7 @@ class Mouse(_EventEmitter):
         x: float,
         y: float,
         *,
-        delay: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
         button: Optional[str] = None,
         click_count: Optional[int] = None,
     ) -> None:
@@ -23304,7 +23268,7 @@ class Mouse(_EventEmitter):
         x: float,
         y: float,
         *,
-        delay: Optional[float] = None,
+        delay: Optional[_Milliseconds] = None,
         button: Optional[str] = None,
     ) -> None:
         self._dblclick(x, y, delay=delay, button=button)
@@ -23749,6 +23713,9 @@ class WebSocketRoute(_EventEmitter):
 class WebSocket(_EventEmitter):
     _CORE_EVENTS = {"close", "framesent", "framereceived", "socketerror"}
 
+    def __repr__(self) -> str:
+        return f"<WebSocket url={self._url!r}>"
+
     def __init__(
         self,
         url: str = "",
@@ -23770,7 +23737,7 @@ class WebSocket(_EventEmitter):
     def is_closed(self) -> bool:
         return self._closed
 
-    def wait_for_event(self, event: str, predicate: Any = None, *, timeout: Optional[float] = None) -> Any:
+    def wait_for_event(self, event: str, predicate: Any = None, *, timeout: Optional[_Milliseconds] = None) -> Any:
         return self._wait_for_event(event, predicate=predicate, timeout=timeout)
 
     def expect_event(
@@ -23778,7 +23745,7 @@ class WebSocket(_EventEmitter):
         event: str,
         predicate: Any = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _LocalEventContextManager | _WebSocketObjectEventContextManager:
         if event in self._CORE_EVENTS:
             return _event_context_manager(self, f"websocket.{event}", predicate, timeout)
@@ -23849,6 +23816,9 @@ class WebSocket(_EventEmitter):
 
 
 class Worker(_EventEmitter):
+    def __repr__(self) -> str:
+        return f"<Worker url={self._url!r}>"
+
     def __init__(self, url: str = "", page: Optional[Page] = None, core: Any = None):
         self._core = core
         self._url = str(url or (getattr(core, "url", "") if core is not None else ""))
@@ -23965,7 +23935,7 @@ class Worker(_EventEmitter):
         event: str,
         predicate: Any = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> _WorkerObjectEventContextManager | _LocalEventContextManager:
         if event not in {"close", "console"}:
             return _LocalEventContextManager(self, event, predicate, timeout)
@@ -24153,16 +24123,14 @@ class _Expectation:
                 raise AssertionError(f"{self._custom_message}\n{detail}")
             raise AssertionError(detail)
 
-    def _timeout_ms(self, timeout: Optional[float], api_method: str) -> float:
+    def _timeout_ms(self, timeout: Optional[_Milliseconds], api_method: str) -> float:
         value = timeout if timeout is not None else self._timeout or 5_000.0
-        if isinstance(value, timedelta):
-            value = value / timedelta(milliseconds=1)
         ms = _normalize_float_option(value, method=api_method, name="timeout")
         if not math.isfinite(ms):
             raise Error("Out of range float values are not JSON compliant")
         return ms
 
-    def _expect(self, method: str, timeout: Optional[float], kind: str, want: Any = _MISSING, **matcher: Any) -> Any:
+    def _expect(self, method: str, timeout: Optional[_Milliseconds], kind: str, want: Any = _MISSING, **matcher: Any) -> Any:
         locator = self.actual if isinstance(self.actual, Locator) else None
         api = ("LocatorAssertions." if locator is not None else "PageAssertions.") + method
         ms = self._timeout_ms(timeout, api)
@@ -24384,7 +24352,7 @@ class _Expectation:
         self,
         expected: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         ignore_case: Optional[bool] = None,
         use_inner_text: Optional[bool] = None,
     ) -> None:
@@ -24396,7 +24364,7 @@ class _Expectation:
         self,
         expected: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         ignore_case: Optional[bool] = None,
         use_inner_text: Optional[bool] = None,
     ) -> None:
@@ -24404,19 +24372,19 @@ class _Expectation:
         return self._expect("to_contain_text", timeout, "text", value, contains=True,
                             ignore_case=ignore_case, inner=bool(use_inner_text))
 
-    def to_be_visible(self, *, visible: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    def to_be_visible(self, *, visible: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_be_visible", timeout, "visible" if visible is None or visible else "hidden")
 
-    def to_be_hidden(self, *, timeout: Optional[float] = None) -> None:
+    def to_be_hidden(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_be_hidden", timeout, "hidden")
 
-    def to_be_enabled(self, *, enabled: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    def to_be_enabled(self, *, enabled: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_be_enabled", timeout, "enabled" if enabled is None or enabled else "disabled")
 
-    def to_be_disabled(self, *, timeout: Optional[float] = None) -> None:
+    def to_be_disabled(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_be_disabled", timeout, "disabled")
 
-    def to_be_editable(self, *, editable: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    def to_be_editable(self, *, editable: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_be_editable", timeout, "editable" if editable is None or editable else "readonly")
 
     def to_be_checked(
@@ -24424,30 +24392,30 @@ class _Expectation:
         *,
         checked: Optional[bool] = None,
         indeterminate: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         return self._expect("to_be_checked", timeout, "checked", checked=None if checked is None else checked is not False,
                             indeterminate=bool(indeterminate))
 
-    def to_be_attached(self, *, attached: Optional[bool] = None, timeout: Optional[float] = None) -> None:
+    def to_be_attached(self, *, attached: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_be_attached", timeout, "attached" if attached is None or attached else "detached")
 
-    def to_be_empty(self, *, timeout: Optional[float] = None) -> None:
+    def to_be_empty(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_be_empty", timeout, "empty")
 
-    def to_be_focused(self, *, timeout: Optional[float] = None) -> None:
+    def to_be_focused(self, *, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_be_focused", timeout, "focused")
 
-    def to_have_count(self, count: Any, *, timeout: Optional[float] = None) -> None:
+    def to_have_count(self, count: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         value = _required_expectation_arg(count, "to_have_count", "count")
         if value is not None:
             value = _normalize_float_option(value, method="LocatorAssertions.to_have_count", name="expected_number")
         return self._expect("to_have_count", timeout, "count", value)
 
-    def to_have_value(self, value: Any, *, timeout: Optional[float] = None) -> None:
+    def to_have_value(self, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_have_value", timeout, "value", _required_expectation_arg(value, "to_have_value", "value"))
 
-    def to_have_values(self, values: Any, *, timeout: Optional[float] = None) -> None:
+    def to_have_values(self, values: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_have_values", timeout, "values", _required_expectation_arg(values, "to_have_values", "values"))
 
     def to_have_attribute(
@@ -24456,22 +24424,22 @@ class _Expectation:
         value: Any,
         *,
         ignore_case: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         return self._expect("to_have_attribute", timeout, "attribute", value, name=name, ignore_case=ignore_case)
 
-    def to_have_id(self, id: Any, *, timeout: Optional[float] = None) -> None:
+    def to_have_id(self, id: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_have_id", timeout, "id", _required_expectation_arg(id, "to_have_id", "id"))
 
-    def to_have_class(self, expected: Any, *, timeout: Optional[float] = None) -> None:
+    def to_have_class(self, expected: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         value = _required_expectation_arg(expected, "to_have_class", "expected")
         return self._expect("to_have_class", timeout, "class", value, contains=False)
 
-    def to_contain_class(self, expected: Any, *, timeout: Optional[float] = None) -> None:
+    def to_contain_class(self, expected: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         value = _required_expectation_arg(expected, "to_contain_class", "expected")
         return self._expect("to_contain_class", timeout, "class", value, contains=True)
 
-    def to_have_role(self, role: Any, *, timeout: Optional[float] = None) -> None:
+    def to_have_role(self, role: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         value = _required_expectation_arg(role, "to_have_role", "role")
         if _is_regex_like(value):
             raise Error('"role" argument in to_have_role must be a string')
@@ -24482,7 +24450,7 @@ class _Expectation:
         name: Any,
         *,
         ignore_case: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         value = _required_expectation_arg(name, "to_have_accessible_name", "name")
         return self._expect("to_have_accessible_name", timeout, "accessible", value,
@@ -24493,7 +24461,7 @@ class _Expectation:
         description: Any,
         *,
         ignore_case: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         value = _required_expectation_arg(description, "to_have_accessible_description", "description")
         return self._expect("to_have_accessible_description", timeout, "accessible", value,
@@ -24504,27 +24472,25 @@ class _Expectation:
         error_message: Any,
         *,
         ignore_case: Optional[bool] = None,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> None:
         value = _required_expectation_arg(error_message, "to_have_accessible_error_message", "error_message")
         return self._expect("to_have_accessible_error_message", timeout, "accessible", value,
                             field="error", ignore_case=ignore_case)
 
-    def to_match_aria_snapshot(
-        self, expected: str, *, timeout: Optional[Union[float, timedelta]] = None,
-    ) -> None:
+    def to_match_aria_snapshot(self, expected: str, *, timeout: Optional[_Milliseconds] = None) -> None:
         if not isinstance(expected, str) and expected not in (None, False, 0):
             subject = "Locator" if isinstance(self.actual, Locator) else "Page"
             raise Error(f"{subject}Assertions.to_match_aria_snapshot: source is not a string")
         return self._expect("to_match_aria_snapshot", timeout, "aria", expected or "")
 
-    def to_have_css(self, name: str, value: Any, *, timeout: Optional[float] = None) -> None:
+    def to_have_css(self, name: str, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_have_css", timeout, "css", value, name=name)
 
-    def to_have_js_property(self, name: str, value: Any, *, timeout: Optional[float] = None) -> None:
+    def to_have_js_property(self, name: str, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         return self._expect("to_have_js_property", timeout, "property", value, name=name)
 
-    def to_be_in_viewport(self, *, ratio: Optional[float] = None, timeout: Optional[float] = None) -> None:
+    def to_be_in_viewport(self, *, ratio: Optional[float] = None, timeout: Optional[_Milliseconds] = None) -> None:
         value = 0.0 if ratio is None else _normalize_float_option(
             ratio, method="LocatorAssertions.to_be_in_viewport", name="expected_number"
         )
@@ -24535,7 +24501,7 @@ class _Expectation:
             raise AssertionError("to_be_ok expects a Response or APIResponse")
         self._assert(self.actual.ok, f"response to be OK, got status {self.actual.status}")
 
-    def to_have_title(self, title_or_reg_exp: Any, *, timeout: Optional[float] = None) -> None:
+    def to_have_title(self, title_or_reg_exp: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
         value = _required_expectation_arg(title_or_reg_exp, "to_have_title", "title_or_reg_exp")
         return self._expect("to_have_title", timeout, "title", value)
 
@@ -24543,7 +24509,7 @@ class _Expectation:
         self,
         url_or_reg_exp: Any,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
         ignore_case: Optional[bool] = None,
     ) -> None:
         value = _required_expectation_arg(url_or_reg_exp, "to_have_url", "url_or_reg_exp")
@@ -24555,7 +24521,7 @@ class _Expectation:
 def _install_expectation_negated_aliases() -> None:
     def make_alias(target_name: str) -> Callable[..., Any]:
         if target_name == "to_be_checked":
-            def alias(self: _Expectation, *, timeout: Optional[float] = None) -> Any:
+            def alias(self: _Expectation, *, timeout: Optional[_Milliseconds] = None) -> Any:
                 return self.not_to.to_be_checked(timeout=timeout)
 
             alias.__name__ = "not_to_be_checked"
@@ -24834,7 +24800,7 @@ class Expect:
         actual: Any,
         message: Optional[str] = None,
         *,
-        timeout: Optional[float] = None,
+        timeout: Optional[_Milliseconds] = None,
     ) -> APIResponseAssertions | LocatorAssertions | PageAssertions:
         if not isinstance(actual, (Page, Locator, Response, APIResponse)):
             raise ValueError(f"Unsupported type: {type(actual)}")
