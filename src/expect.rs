@@ -1,4 +1,6 @@
 use super::*;
+use crate::call_log::assertion::{Detail, Root};
+use crate::call_log::{CallLog, Event};
 
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
@@ -152,6 +154,11 @@ struct Observation {
     value: Option<String>,
     #[serde(default)]
     snapshot: Option<String>,
+    #[serde(default)]
+    shallow: bool,
+    root: Option<Box<Root>>,
+    #[serde(default)]
+    display: Option<String>,
     problem: Option<Problem>,
     message: Option<String>,
 }
@@ -162,10 +169,38 @@ pub(super) struct ExpectResult {
     timed_out: bool,
     reason: Option<RwError>,
     events: VecDeque<(Observation, usize)>,
+    log: CallLog<'static>,
+    snapshot: Option<String>,
+    deadline: Option<OperationDeadline>,
 }
 
 impl ExpectResult {
-    fn record(&mut self, observation: Observation) {
+    fn record(&mut self, mut observation: Observation, collection: bool, aria: bool) {
+        self.snapshot = observation.snapshot.take();
+        if observation.problem.is_none() {
+            // ARIA comparison runs here. Its wire has the tree, not a second HTML preview.
+            if collection || aria {
+                self.log.detail(Detail::Count(observation.count));
+            } else if let Some(root) = observation.root.take() {
+                self.log.detail(Detail::Document(root));
+            } else if let Some(node) = observation.previews.first() {
+                self.log.push(Event::Resolved(node.clone()));
+            }
+            if let Some(raw) = observation.value.as_deref() {
+                if let Some(display) = &observation.display {
+                    self.log.unexpected(display, false);
+                } else if !aria && raw.starts_with(r#"{"__rustwright_cdp_object__":"#) {
+                    self.log.unexpected("[object Object]", false);
+                } else if !aria && raw.starts_with(r#"{"__rustwright_cdp_undefined__":"#) {
+                    self.log.unexpected("undefined", false);
+                } else if aria
+                    || (!raw.starts_with(r#"{"__rustwright_cdp_array__":"#)
+                        && !raw.starts_with('['))
+                {
+                    self.log.unexpected(raw, !aria && raw.starts_with('"'));
+                }
+            }
+        }
         if let Some((last, repeats)) = self.events.back_mut() {
             if last == &observation {
                 *repeats += 1;
@@ -209,6 +244,13 @@ impl Drop for PendingRead {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    Compare,
+    WithSnapshot,
+    SnapshotOnly,
+}
+
 struct Request<'a> {
     selector: Option<Arc<Value>>,
     frame: Option<&'a str>,
@@ -223,6 +265,7 @@ struct Request<'a> {
     visibility: bool,
 }
 
+#[cfg(test)]
 pub(super) async fn expect_locator(
     page: &Arc<PageInner>,
     selector: &Compiled,
@@ -232,7 +275,19 @@ pub(super) async fn expect_locator(
     ms: f64,
     cancel: Option<CancelToken>,
 ) -> RwResult<ExpectResult> {
-    let request = Request {
+    locator_request(selector, frame, matcher, negated, cancel)?
+        .run(page, timeout(ms)?, None)
+        .await
+}
+
+fn locator_request<'a>(
+    selector: &Compiled,
+    frame: Option<&'a str>,
+    matcher: LocatorMatcher,
+    negated: bool,
+    cancel: Option<CancelToken>,
+) -> RwResult<Request<'a>> {
+    Ok(Request {
         selector: Some(selector::lowered(selector.wire(matcher.strict()))?),
         frame,
         matcher: serde_json::to_value(&matcher)?,
@@ -250,8 +305,7 @@ pub(super) async fn expect_locator(
             _ => None,
         },
         visibility: matches!(matcher, LocatorMatcher::Visible | LocatorMatcher::Hidden),
-    };
-    request.run(page, timeout(ms)?).await
+    })
 }
 
 pub(super) async fn expect_page(
@@ -276,7 +330,7 @@ pub(super) async fn expect_page(
         property_attempt: None,
         visibility: false,
     }
-    .run(page, timeout(ms)?)
+    .run(page, timeout(ms)?, None)
     .await
 }
 
@@ -285,11 +339,15 @@ impl Request<'_> {
         mut self,
         page: &Arc<PageInner>,
         deadline: Option<OperationDeadline>,
+        prior: Option<ExpectResult>,
     ) -> RwResult<ExpectResult> {
-        let mut result = ExpectResult {
+        let mut result = prior.unwrap_or_else(|| ExpectResult {
+            deadline,
             matches: self.negated,
+            log: CallLog::for_assertion(deadline.is_some()),
             ..Default::default()
-        };
+        });
+        let deadline = result.deadline;
         if self.matcher["kind"] == "aria" {
             match aria::Template::prepare(
                 self.matcher["expected"].as_str().unwrap_or_default(),
@@ -325,7 +383,65 @@ impl Request<'_> {
                 _ => return Err(error),
             }
         }
+        if result.timed_out
+            && self.diagnostic()
+            && result.snapshot.is_none()
+            && locator_wait_terminal_error(page).is_none()
+        {
+            result.snapshot = self.snapshot(page).await;
+        }
         Ok(result)
+    }
+
+    fn diagnostic(&self) -> bool {
+        self.strict && self.aria.is_none()
+    }
+
+    async fn snapshot(&self, page: &Arc<PageInner>) -> Option<String> {
+        let limit = OperationDeadline::new(Duration::from_millis(500));
+        let read = self.attempt(page, limit, Read::SnapshotOnly);
+        let observed = tokio::time::timeout_at(limit.at, page.until_frame_end(self.frame, read))
+            .await
+            .ok()?
+            .ok()?;
+        observed?.snapshot
+    }
+
+    async fn navigation(
+        page: &PageInner,
+        deadline: Option<OperationDeadline>,
+        log: &mut CallLog<'static>,
+    ) -> RwResult<()> {
+        let mut waiting = false;
+        let mut prior_document = None;
+        loop {
+            let change = {
+                let mut events = page.browser.client.event_log.lock().unwrap();
+                let docs = events.documents.page(&page.session_id)?;
+                let pending = docs.navigation_pending_since(&docs.main_frame, 0);
+                if !waiting && pending {
+                    log.detail(Detail::Navigation(docs.pending_navigation_url(), true));
+                    prior_document = docs.pin_documents(&docs.main_frame, &page.session_id).ok();
+                    waiting = true;
+                }
+                if !pending {
+                    if waiting && prior_document.is_none_or(|same| !same(docs)) {
+                        if let Some(url) = docs.frame_url(&docs.main_frame) {
+                            log.detail(Detail::Navigation(Some(url.clone()), false));
+                        }
+                    }
+                    return Ok(());
+                }
+                docs.changed.clone().notified_owned()
+            };
+            if let Some(d) = deadline {
+                tokio::time::timeout_at(d.at, change)
+                    .await
+                    .map_err(|_| locator_wait_timeout(d.timeout))?;
+            } else {
+                change.await;
+            }
+        }
     }
 
     async fn poll(
@@ -337,8 +453,9 @@ impl Request<'_> {
         // A value compared in Python resumes at the next delay, without a second free read.
         let attempt = self.property_attempt.unwrap_or_default();
         let mut first = attempt == 0;
-        let mut schedule =
-            delays(deadline.map(|d| d.timeout)).skip(attempt.saturating_sub(1).min(5));
+        let mut schedule = delays(deadline.map(|d| d.timeout))
+            .skip(attempt.saturating_sub(1).min(5))
+            .peekable();
         loop {
             // The first read and unlimited waits retain only CDP's transport limit.
             let budget = if first { None } else { deadline };
@@ -351,10 +468,22 @@ impl Request<'_> {
                         tokio::time::sleep(delay).await;
                     }
                 }
+                Self::navigation(page, deadline, &mut result.log).await?;
+                let next = *schedule.peek().unwrap();
+                let final_poll = self.diagnostic()
+                    && self.property_attempt.is_none()
+                    && deadline.is_some_and(|d| {
+                        d.at.saturating_duration_since(tokio::time::Instant::now()) <= next
+                    });
+                let read = if final_poll {
+                    Read::WithSnapshot
+                } else {
+                    Read::Compare
+                };
                 let transport = budget
                     .unwrap_or_else(|| OperationDeadline::new(BrowserInner::command_timeout(None)));
                 transport.remaining()?;
-                self.attempt(page, transport).await
+                self.attempt(page, transport, read).await
             };
             let outcome = match budget {
                 Some(d) => tokio::time::timeout_at(d.at, attempt)
@@ -372,10 +501,10 @@ impl Request<'_> {
                     let fatal = observation.problem.is_some()
                         && observation.problem != Some(Problem::Missing);
                     let read = self.property_attempt.is_some() && observation.value.is_some();
-                    if self.aria.is_some() || observation.snapshot.is_some() {
+                    if self.aria.is_some() {
                         result.events.clear();
                     }
-                    result.record(observation);
+                    result.record(observation, !self.strict, self.aria.is_some());
                     if fatal || read {
                         return Ok(());
                     }
@@ -407,6 +536,7 @@ impl Request<'_> {
         &self,
         page: &Arc<PageInner>,
         deadline: OperationDeadline,
+        read: Read,
     ) -> RwResult<Option<Observation>> {
         let client = &page.browser.client;
         let mut route = page.resolve_frame(self.frame, deadline, false).await?;
@@ -418,7 +548,7 @@ impl Request<'_> {
                 Arc::clone(query),
                 self.frame,
                 deadline,
-                self.visibility.then_some(&mut visible),
+                (self.visibility || read != Read::Compare).then_some(&mut visible),
             )
             .await?;
             spec = Some(selector::lowered(&route.locator_json)?);
@@ -431,7 +561,7 @@ impl Request<'_> {
                 owner,
                 deadline,
                 true,
-                self.visibility.then_some(&mut visible),
+                (self.visibility || read != Read::Compare).then_some(&mut visible),
             )
             .await
             .map_err(|error| match error {
@@ -461,14 +591,15 @@ impl Request<'_> {
             .documents
             .page(&page.session_id)?
             .pin_documents(frame, session)?;
-        let local = self.property
+        let property = self.property && read != Read::SnapshotOnly;
+        let local = property
             && if session == &page.session_id {
                 page.main_frame_id.lock().unwrap().as_deref() != Some(frame)
             } else {
                 let state = page.frame_state.lock().unwrap();
                 state.page.root(session).is_none_or(|root| root != frame)
             };
-        let world = if self.property {
+        let world = if property {
             if local {
                 client
                     .worlds()
@@ -499,45 +630,72 @@ impl Request<'_> {
             };
             check()?;
             let page_read = spec.is_none();
-            let runtime =
-                if self.aria.is_some() || (self.matcher["kind"] == "visible" && !self.negated) {
-                    full_locator_template(true).runtime()
-                } else {
-                    full_locator_runtime()
-                };
+            let snapshot = read != Read::Compare;
+            let runtime = if self.aria.is_some() || snapshot {
+                full_locator_template(true).runtime()
+            } else {
+                full_locator_runtime()
+            };
             let mut guard = LocatorCommandGuard {
                 realm: &world,
                 object_id: &codec,
-                installed: 1 << (ARIA_LOCATOR_KIND + if page_read { 2 } else { 1 }),
+                installed: if read == Read::SnapshotOnly {
+                    0
+                } else {
+                    1 << (ARIA_LOCATOR_KIND + if page_read { 2 } else { 1 })
+                },
                 succeeded: false,
             };
             let installed = world.state.lock().unwrap().confirmed_locator_kinds;
-            let declaration = comparison_script(page_read, installed & guard.installed == 0);
-            let with_probe;
-            let probe = 1 << (ARIA_LOCATOR_KIND + 3);
-            let declaration = if installed & probe == 0
-                && self.matcher["sources"].as_array().is_some_and(|a| !a.is_empty())
-            {
-                guard.installed |= probe;
-                with_probe = format!(
-                    "function(){{this.ariaProbe??=({});return ({declaration}).apply(this,arguments)}}",
-                    aria::PROBE
-                );
-                with_probe.as_str()
+            let index = runtime.bit.trailing_zeros();
+            let extended;
+            let (declaration, mut args) = if read == Read::SnapshotOnly {
+                (
+                    snapshot_script(),
+                    json!([
+                        {"value":spec.as_deref()}, {"value":self.matcher["kind"]},
+                        {"value":visible}, {"value":index}
+                    ]),
+                )
             } else {
-                declaration
-            };
-            let mut args = if let Some(spec) = &spec {
-                json!([
-                    {"value":spec.as_ref()}, {"value":self.matcher}, {"value":self.strict},
-                    {"value":self.negated}, {"value":visible}, {"value":runtime.bit.trailing_zeros()}
-                ])
-            } else {
-                json!([{"value": self.matcher}, {"value": self.negated}])
+                let declaration =
+                    comparison_script(page_read, property, installed & guard.installed == 0);
+                let probe = 1 << (ARIA_LOCATOR_KIND + 3);
+                let probes = self.matcher["sources"].as_array();
+                let declaration = if installed & probe == 0 && probes.is_some_and(|a| !a.is_empty())
+                {
+                    guard.installed |= probe;
+                    extended = format!(
+                        "function(){{this.ariaProbe??=({});return ({declaration}).apply(this,arguments)}}",
+                        aria::PROBE
+                    );
+                    extended.as_str()
+                } else if snapshot {
+                    // Only the last candidate carries the reader and its callback.
+                    extended =
+                        declaration.replace("...arguments)", &format!("...arguments,{CAPTURE})"));
+                    extended.as_str()
+                } else {
+                    declaration
+                };
+                let mut args = if let Some(spec) = &spec {
+                    json!([
+                        {"value":spec.as_ref()}, {"value":self.matcher}, {"value":self.strict},
+                        {"value":self.negated}, {"value":visible}, {"value":index}
+                    ])
+                } else if snapshot {
+                    json!([{"value":self.matcher}, {"value":self.negated}, {"value":index}])
+                } else {
+                    json!([{"value": self.matcher}, {"value": self.negated}])
+                };
+                if snapshot && self.accepts_missing {
+                    args[1]["value"]["acceptsMissing"] = true.into();
+                }
+                (declaration, args)
             };
             let mut temp = TemporaryObjects::new(client, session);
             let mut bound;
-            let declaration = if self.property && aria::has_ref(&route.locator_json) {
+            let declaration = if property && aria::has_ref(&route.locator_json) {
                 bound = declaration.to_owned();
                 let values = args.as_array_mut().ok_or(RwError::EvaluationNotDispatched)?;
                 aria::bind(&mut temp, &world, &route, values, &mut bound, deadline).await?;
@@ -551,7 +709,7 @@ impl Request<'_> {
                 &world,
                 &codec,
                 declaration,
-                (!page_read).then_some(runtime),
+                (!page_read || snapshot).then_some(runtime),
                 deadline,
                 args,
                 true,
@@ -584,9 +742,12 @@ impl Request<'_> {
                 .compare(value, self.negated, deadline, self.cancel.as_ref())?
                 .map(|raw| Observation {
                     count: 1,
-                    previews: vec![],
+                    previews: Vec::new(),
                     value: Some(raw),
                     snapshot: None,
+                    shallow: false,
+                    root: None,
+                    display: None,
                     problem: None,
                     message: None,
                 }));
@@ -599,20 +760,20 @@ impl Request<'_> {
                 previews: Vec::new(),
                 value: None,
                 snapshot: None,
+                shallow: false,
+                root: None,
+                display: None,
                 problem: Some(Problem::Missing),
-                message: Some(
-                    if self.property_attempt.is_some() {
-                        "no element matched"
-                    } else {
-                        "element(s) not found"
-                    }
-                    .into(),
-                ),
+                message: Some("element(s) not found".into()),
             })),
             failure => {
                 let mut observation: Observation = serde_json::from_value(failure)?;
+                if observation.problem == Some(Problem::Missing) {
+                    observation.message = Some("element(s) not found".into());
+                }
                 if let Some(wire) = observation.snapshot.take() {
-                    observation.snapshot = aria::diagnostic(&wire, deadline).ok();
+                    observation.snapshot =
+                        aria::diagnostic(&wire, observation.shallow.then_some(1), deadline).ok();
                 }
                 Ok(Some(observation))
             }
@@ -626,21 +787,56 @@ fn full_locator_runtime() -> &'static LocatorRuntime {
     FULL.get_or_init(|| full_locator_template(false).runtime())
 }
 
-fn comparison_script(page: bool, install: bool) -> &'static str {
+// These internal fragments use explicit semicolons and whole-line comments.
+fn compact(source: &str) -> String {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .collect()
+}
+
+fn snapshot_script() -> &'static str {
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| format!(
+        "function(spec,kind,frameVisible,index){{const capture={CAPTURE};const api=this.locators[index](document);const nodes=spec?api.all(spec):[];if(nodes.length>1)return {{count:0}};const el=nodes[0];return capture({{count:0}},el,kind,frameVisible,api)}}"
+    ))
+}
+
+fn comparison_script(page: bool, property: bool, install: bool) -> &'static str {
     static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static LOCATOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    // Main and utility worlds have separate holders. Only the main world reads JS properties.
+    static PROPERTY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     match (page, install) {
         (true, false) => "function(){return this.page(...arguments)}",
         (false, false) => "function(){return this.compare(...arguments)}",
         (true, true) => PAGE.get_or_init(|| format!(
-            "function(){{this.page??=(()=>{{{}{}{}return {PAGE_COMPARE}}})();return this.page(...arguments)}}",
-            aria::rules::NORMALIZE, REGEX_FOR, EXPECTED_TEXT
+            "function(){{this.page??=(()=>{{{}{}{}return {}}})();return this.page(...arguments)}}",
+            compact(aria::rules::NORMALIZE), compact(REGEX_FOR), compact(EXPECTED_TEXT), compact(PAGE_COMPARE)
         )),
-        (false, true) => LOCATOR.get_or_init(|| format!(
-            "function(){{this.compare??=(()=>{{{EXPECTED_TEXT}return {COMPARE}}})();return this.compare(...arguments)}}"
+        (false, true) => (if property { &PROPERTY } else { &LOCATOR }).get_or_init(|| format!(
+            "function(){{this.compare??=(()=>{{{}{}return {}}})();return this.compare(...arguments)}}",
+            if property { String::new() } else { compact(EXPECTED_TEXT) },
+            compact(actions::PREVIEW),
+            compact(COMPARE) + &compact(if property { PROPERTY_COMPARE } else { LOCATOR_COMPARE })
         )),
     }
 }
+
+const CAPTURE: &str = r#"
+  (out, el, kind, frameVisible, api) => {
+    try {
+      const target = el && frameVisible && api.visible(el);
+      const root = target ? el : document.body;
+      if (root) {
+        out.shallow = !!target && kind !== 'text';
+        out.snapshot = api.ariaSnapshot(root, false, false);
+      }
+    } catch {}
+    return out;
+  }
+"#;
 
 const EXPECTED_TEXT: &str = r#"
   const textMatcher = (want, options, normalize, regexFor) => {
@@ -658,17 +854,20 @@ const EXPECTED_TEXT: &str = r#"
   };
 "#;
 
-const PAGE_COMPARE: &str = r#"function(m, negated) {
-  if (!document.documentElement) return false;
-  const value = m.kind === 'title' ? document.title : document.location.href;
-  return textMatcher(m.expected, m, normalize, regexFor)(value) !== negated ||
-    {count:1, value:this.serialize(value)};
+const PAGE_COMPARE: &str = r#"function(m, negated, index, capture) {
+  const el=document.documentElement;
+  if (!el) return false;
+  const v=m.kind==='title'?document.title:document.location.href;
+  if (textMatcher(m.expected,m,normalize,regexFor)(v)!==negated) return true;
+  const out={count:1,value:this.serialize(v),root:[el.localName,Array.from(el.attributes,a=>[a.name,a.value]),!!el.firstChild]};
+  return capture?capture(out,null,m.kind,true,this.locators[index](document)):out;
 }"#;
 
-const COMPARE: &str = r#"function(spec, m, strict, negated, frameVisible, runtime) {
-  const {all, visible, checkInfo, stateTarget, disabledState, editability, locatorRoleOf, outer,
+const COMPARE: &str = r#"function(spec, m, strict, negated, frameVisible, runtime, capture) {
+  const api = this.locators[runtime](document);
+  const {all, visible, checkInfo, stateTarget, disabledState, editability, locatorRoleOf,
     accessibleName, accessibleDescription, accessibleError, selectorText, normalize, regexFor, ariaSnapshot} =
-    this.locators[runtime](document);
+    api;
   let nodes;
   try {
     nodes = spec ? all(spec) : [];
@@ -679,16 +878,73 @@ const COMPARE: &str = r#"function(spec, m, strict, negated, frameVisible, runtim
   const count = nodes.length, el = nodes[0];
   const failure = (problem, message) => {
     const previews = [], limit = strict ? 10 : 1;
-    for (let i = 0; i < count && i < limit; ++i) previews[i] = outer(nodes[i]).slice(0, 160);
+    for (let i = 0; i < count && i < limit; ++i) previews[i] = preview(nodes[i]);
     return {count, problem, message, previews};
   };
   if (strict && count > 1) return failure('strict');
-  if (strict && !count) return false;
+  if (strict && !count)
+    return capture && !m.acceptsMissing ? capture(failure('missing'), null, m.kind, frameVisible, api) : false;
   const invalid = message => failure('invalid', message);
-  const observed = actual => ({...failure(), value:this.serialize(actual)});
+  const observed = actual => {
+    const out = {...failure(), value:this.serialize(actual)};
+    if (kind === 'property' && !this.isArray(actual)) {
+      if (actual === undefined || typeof actual === 'symbol' || typeof actual === 'function') out.display = 'undefined';
+      else if (typeof actual === 'bigint' || typeof actual === 'number') out.display = String(actual);
+      else if (actual !== null && typeof actual === 'object') {
+        try {
+          if (actual instanceof Date || actual instanceof URL || actual instanceof RegExp || actual instanceof Error)
+            out.display = String(actual);
+        } catch {}
+      }
+    }
+    return capture ? capture(out, el, kind, frameVisible, api) : out;
+  };
   const compare = (ok, actual) => ok !== negated || observed(actual);
-  const state = actual => compare(actual === m.kind, actual);
   const {expected, kind, contains} = m;
+"#;
+
+const PROPERTY_COMPARE: &str = r#"
+  const {apply, ownKeys, enumerable, descriptor, isArray} = this;
+  const keys = object => {
+    const all = ownKeys(object), result = [];
+    for (let i = 0; i < all.length; ++i) {
+      const key = all[i];
+      if (typeof key === 'string' && apply(enumerable, object, [key])) result[result.length] = key;
+    }
+    return result;
+  };
+  const equal = (a, b) => {
+    if (b === null) return a == null || typeof a === 'symbol' || typeof a === 'function';
+    // Preserve numeric equivalence for BigInt and Number.
+    if (typeof a === 'bigint' && typeof b === 'number') return a == b;
+    if (typeof b !== 'object') return a === b || (a !== a && b !== b);
+    if (!a || typeof a !== 'object' || isArray(a) !== isArray(b)) return false;
+    if (isArray(b)) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < b.length; ++i) if (!equal(a[i], b[i])) return false;
+    } else {
+      const names = keys(b);
+      if (keys(a).length !== names.length) return false;
+      for (let i = 0; i < names.length; ++i) {
+        const key = names[i];
+        if (!descriptor(a, key) || !equal(a[key], b[key])) return false;
+      }
+    }
+    return true;
+  };
+  const path = m.path, last = path.length - 1;
+  let actual = el;
+  for (let i = 0; i < last; ++i) {
+    if (typeof actual !== 'object' || !(path[i] in actual)) return compare(false, undefined);
+    actual = actual[path[i]];
+  }
+  actual = actual[path[last]];
+  if (kind === 'read_property') return observed(actual);
+  return compare(equal(actual, this.deserialize(expected, [], 0, {__proto__:null})), actual);
+}"#;
+
+const LOCATOR_COMPARE: &str = r#"
+  const state = actual => compare(actual === m.kind, actual);
   const build = want => {
     if (kind === 'class' && contains) {
       const tokens = want.split(/\s+/).filter(Boolean);
@@ -712,12 +968,7 @@ const COMPARE: &str = r#"function(spec, m, strict, negated, frameVisible, runtim
     case 'aria': return ariaSnapshot(el, false, false, null, m.sources, undefined, this.ariaProbe);
     case 'count': return compare(count === expected, count);
     case 'attached': case 'detached': return state('attached');
-    case 'visible': case 'hidden': {
-      const observed = state(frameVisible && visible(el) ? 'visible' : 'hidden');
-      if (kind === 'visible' && !negated && observed !== true && document.body)
-        observed.snapshot = ariaSnapshot(document.body, false, false);
-      return observed;
-    }
+    case 'visible': case 'hidden': return state(frameVisible && visible(el) ? 'visible' : 'hidden');
     case 'enabled': case 'disabled': return state(disabledState(stateTarget(el)) ? 'disabled' : 'enabled');
     case 'editable': case 'readonly': {
       actual = editability(stateTarget(el));
@@ -744,7 +995,7 @@ const COMPARE: &str = r#"function(spec, m, strict, negated, frameVisible, runtim
       const r = el.getBoundingClientRect();
       const overlap = (a, b, limit) => Math.max(0, Math.min(limit, b) - Math.max(0, a));
       actual = overlap(r.left, r.right, innerWidth) * overlap(r.top, r.bottom, innerHeight) / Math.max(1, r.width * r.height);
-      return compare(actual > 0 && actual >= m.ratio, actual);
+      return compare(actual > 0 && actual >= m.ratio, `viewport ratio ${actual}`);
     }
     case 'text': case 'class': {
       const read = node => {
@@ -773,45 +1024,6 @@ const COMPARE: &str = r#"function(spec, m, strict, negated, frameVisible, runtim
     case 'accessible': actual = m.field === 'name' ? accessibleName(el) :
       m.field === 'description' ? accessibleDescription(el) : accessibleError(el); break;
     case 'css': actual = getComputedStyle(el).getPropertyValue(m.name); break;
-    case 'property': case 'read_property': {
-      const {apply, ownKeys, enumerable, descriptor, isArray} = this;
-      const keys = object => {
-        const all = ownKeys(object), result = [];
-        for (let i = 0; i < all.length; ++i) {
-          const key = all[i];
-          if (typeof key === 'string' && apply(enumerable, object, [key])) result[result.length] = key;
-        }
-        return result;
-      };
-      const equal = (a, b) => {
-        if (b === null) return a == null || typeof a === 'symbol' || typeof a === 'function';
-        // Preserve numeric equivalence for BigInt and Number.
-        if (typeof a === 'bigint' && typeof b === 'number') return a == b;
-        if (typeof b !== 'object') return a === b || (a !== a && b !== b);
-        if (!a || typeof a !== 'object' || isArray(a) !== isArray(b)) return false;
-        if (isArray(b)) {
-          if (a.length !== b.length) return false;
-          for (let i = 0; i < b.length; ++i) if (!equal(a[i], b[i])) return false;
-        } else {
-          const names = keys(b);
-          if (keys(a).length !== names.length) return false;
-          for (let i = 0; i < names.length; ++i) {
-            const key = names[i];
-            if (!descriptor(a, key) || !equal(a[key], b[key])) return false;
-          }
-        }
-        return true;
-      };
-      const path = m.path, last = path.length - 1;
-      actual = el;
-      for (let i = 0; i < last; ++i) {
-        if (typeof actual !== 'object' || !(path[i] in actual)) return compare(false, undefined);
-        actual = actual[path[i]];
-      }
-      actual = actual[path[last]];
-      if (kind === 'read_property') return observed(actual);
-      return compare(equal(actual, this.deserialize(expected, [], 0, {__proto__:null})), actual);
-    }
   }
   return compare(actual != null && build(expected)(actual, 0), actual);
 }"#;
@@ -867,40 +1079,86 @@ pub(super) fn execute(
     cancel: Option<PyRef<'_, PyRustCancelToken>>,
     asynchronous: bool,
 ) -> PyResult<Py<PyAny>> {
-    let input = data(matcher.as_any(), 0)?;
-    let aria =
-        (input["kind"] == "aria").then(|| (input.clone(), locator.as_ref().map(|l| l.0.clone())));
+    let (mut input, prior) = if let Some(resume) = matcher.get_item("resume")? {
+        let prior = resume.extract::<PyRefMut<'_, Resume>>()?.0.take();
+        let fields = matcher.copy()?;
+        fields.del_item("resume")?;
+        (data(fields.as_any(), 0)?, prior)
+    } else {
+        (data(matcher.as_any(), 0)?, None)
+    };
+    let read_property = input["kind"] == "read_property";
+    let aria = input["kind"] == "aria";
+    let method = input.as_object_mut().and_then(|map| map.remove("method"));
     let token = cancel.map(|c| c.token.clone());
     let page = Arc::clone(page);
     let browser = Arc::clone(&page.browser);
-    let cpu = aria.as_ref().map(|_| token.clone().unwrap_or_default());
+    let cpu = aria.then(|| token.clone().unwrap_or_default());
     let interrupt = cpu.clone();
     let operation = cancelable(token, async move {
-        if let Some((selector, scope, frame)) = locator {
-            let compiled = compile_selector(&selector, &scope)?;
-            let matcher = serde_json::from_value(input)?;
-            expect_locator(
-                &page,
-                &compiled,
-                frame.as_deref(),
-                matcher,
-                negated,
-                ms,
-                cpu,
-            )
-            .await
+        let mut result = if let Some((selector, scope, frame)) = &locator {
+            match compile_selector(selector, scope) {
+                Ok(compiled) => {
+                    let matcher = serde_json::from_value(input)?;
+                    locator_request(&compiled, frame.as_deref(), matcher, negated, cpu)?
+                        .run(&page, timeout(ms)?, prior)
+                        .await?
+                }
+                Err(error) => ExpectResult {
+                    matches: negated,
+                    reason: Some(error),
+                    ..Default::default()
+                },
+            }
         } else {
-            expect_page(&page, serde_json::from_value(input)?, negated, ms, cpu).await
+            expect_page(&page, serde_json::from_value(input)?, negated, ms, cpu).await?
+        };
+        if read_property
+            && result.matches == negated
+            && !result.timed_out
+            && result.reason.is_none()
+            && result
+                .events
+                .back()
+                .is_some_and(|(last, _)| last.value.is_some())
+        {
+            return Ok(Completion::Property(result));
         }
+        if result.matches == negated {
+            let method = method.as_ref().and_then(Value::as_str).unwrap_or("expect");
+            let mut log = CallLog::for_assertion(true);
+            let prefix = if negated { "not_" } else { "" };
+            let mut title = format!("Expect \"{prefix}{method}\"");
+            if let Some((selector, _, _)) = &locator {
+                title.push(' ');
+                title.push_str(&selector::render(selector));
+            }
+            if ms != 0.0 {
+                title.push_str(&format!(" with timeout {ms}ms"));
+            }
+            log.detail(Detail::Message(title));
+            if let Some((selector, _, _)) = &locator {
+                log.push(Event::Waiting(selector));
+            }
+            let attempts = std::mem::take(&mut result.log);
+            log.append(attempts);
+            if let Some(reason) = &result.reason {
+                if closed(reason) {
+                    log.detail(Detail::Message(reason.to_string()));
+                }
+            }
+            return Ok(Completion::Failed(result, log.render()));
+        }
+        Ok(Completion::Matched)
     });
     if let Some(token) = interrupt.filter(|_| asynchronous) {
         let (future, _) = python_future_on_with_delivery(
             py,
             browser.runtime.handle().clone(),
             operation,
-            move |py, result| {
+            |py, result| {
                 Ok(PythonFutureOutput {
-                    value: to_python(py, result, negated, ms, aria)?,
+                    value: to_python(py, result)?,
                     on_delivered: None,
                 })
             },
@@ -908,56 +1166,63 @@ pub(super) fn execute(
         )?;
         Ok(future)
     } else if asynchronous {
-        python_future_on(
-            py,
-            browser.runtime.handle().clone(),
-            operation,
-            move |py, result| to_python(py, result, negated, ms, aria),
-        )
+        python_future_on(py, browser.runtime.handle().clone(), operation, to_python)
     } else {
-        let result = wait_with_signals(py, &browser, operation)?;
-        to_python(py, result, negated, ms, aria)
+        to_python(py, wait_with_signals(py, &browser, operation)?)
     }
 }
 
 #[cfg(feature = "python")]
-fn to_python(
-    py: Python<'_>,
-    result: ExpectResult,
-    negated: bool,
-    ms: f64,
-    aria: Option<(Value, Option<String>)>,
-) -> PyResult<Py<PyAny>> {
-    if result.matches != negated {
-        return Ok(py.None());
-    }
+fn closed(error: &RwError) -> bool {
+    matches!(
+        error,
+        RwError::Closed | RwError::Disconnected | RwError::TargetClosed(_)
+    )
+}
+
+#[cfg(feature = "python")]
+#[pyclass]
+// A Python-only equality check can resume this wait without losing the original deadline.
+struct Resume(Option<ExpectResult>);
+
+#[cfg(feature = "python")]
+enum Completion {
+    Matched,
+    Property(ExpectResult),
+    Failed(ExpectResult, String),
+}
+
+#[cfg(feature = "python")]
+fn to_python(py: Python<'_>, completion: Completion) -> PyResult<Py<PyAny>> {
+    let (result, log) = match completion {
+        Completion::Matched => return Ok(py.None()),
+        Completion::Property(result) => {
+            let out = PyDict::new(py);
+            out.set_item(
+                "value",
+                result
+                    .events
+                    .back()
+                    .and_then(|(last, _)| last.value.as_deref()),
+            )?;
+            out.set_item("resume", Py::new(py, Resume(Some(result)))?)?;
+            return Ok(out.unbind().into_any());
+        }
+        Completion::Failed(result, log) => (result, log),
+    };
     let out = PyDict::new(py);
-    if let Some((input, selector)) = aria {
-        let last = result.events.back().map(|(event, _)| event);
-        let reason = result.reason.as_ref().map(ToString::to_string);
-        out.set_item(
-            "aria_error",
-            aria::failure(
-                &input,
-                selector.as_deref(),
-                negated,
-                ms,
-                last.and_then(|e| e.value.as_deref()),
-                reason
-                    .as_deref()
-                    .or_else(|| last.and_then(|e| e.message.as_deref())),
-                last.map_or(0, |e| e.count),
-            ),
-        )?;
-        return Ok(out.unbind().into_any());
-    }
+    out.set_item("log", log)?;
     out.set_item("matches", result.matches)?;
     out.set_item("timed_out", result.timed_out)?;
-    if let Some((last, _)) = result.events.back() {
+    let fatal = matches!(
+        result.reason,
+        Some(RwError::InvalidSelector(_) | RwError::JavaScript(_) | RwError::StrictViolation(_))
+    );
+    if let Some(snapshot) = result.snapshot.as_deref().filter(|_| !fatal) {
+        out.set_item("aria_snapshot", snapshot)?;
+    }
+    if let Some((last, _)) = result.events.back().filter(|_| !fatal) {
         out.set_item("value", last.value.as_deref())?;
-        if let Some(snapshot) = &last.snapshot {
-            out.set_item("aria_snapshot", snapshot)?;
-        }
         out.set_item("count", last.count)?;
         out.set_item("previews", last.previews.as_slice())?;
         out.set_item("message", last.message.as_deref())?;
@@ -976,13 +1241,7 @@ fn to_python(
     out.set_item("events", PyList::new(py, events)?)?;
     if let Some(error) = result.reason {
         out.set_item("reason", error.to_string())?;
-        out.set_item(
-            "closed",
-            matches!(
-                error,
-                RwError::Closed | RwError::Disconnected | RwError::TargetClosed(_)
-            ),
-        )?;
+        out.set_item("closed", closed(&error))?;
     }
     Ok(out.unbind().into_any())
 }
@@ -1028,15 +1287,25 @@ mod tests {
         drop(pending);
         assert!(!writer.begin_write());
 
-        let mut result = ExpectResult::default();
+        let mut result = ExpectResult {
+            log: CallLog::for_assertion(true),
+            ..Default::default()
+        };
+        result.log.detail(Detail::Message("Expect".into()));
         for value in ["0", "false", "false"] {
             result.record(
                 serde_json::from_value(json!({
                     "count": 1, "value": value, "previews": ["<input>"]
                 }))
                 .unwrap(),
+                false,
+                false,
             );
         }
+        assert_eq!(
+            result.log.render(),
+            "\nCall log:\n  - Expect\n    - locator resolved to <input>\n    - unexpected value \"0\"\n    2 × locator resolved to <input>\n      - unexpected value \"false\""
+        );
         let (last, repeats) = result.events.back().unwrap();
         assert_eq!(last.value.as_deref(), Some("false"));
         assert_eq!(last.previews, ["<input>"]);

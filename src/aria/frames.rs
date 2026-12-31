@@ -174,6 +174,7 @@ pub(crate) async fn bind(
     let spec = selector::lowered(&route.locator_json)?;
     let mut work = vec![(spec.as_ref(), String::from("spec"))];
     let mut setup = String::new();
+    let given = args.len();
     while let Some((v, path)) = work.pop() {
         if v.get("kind").is_some_and(|k| k == "aria-ref") {
             let params = json!({"objectId":codec, "functionDeclaration":"function(k){return this.locators?.[7]?.(document).ariaSnapshot.lookup(k) || null}",
@@ -206,7 +207,11 @@ pub(crate) async fn bind(
     if let Some(i) = script.rfind("  const matches = all(spec);") {
         script.insert_str(i, &setup);
     } else if let Some(i) = script.rfind("return this.compare(") {
-        script.insert_str(i, &format!("const spec=arguments[0];{setup}"));
+        // The comparison takes its own arguments only, not the bound nodes.
+        script.insert_str(
+            i,
+            &format!("const spec=arguments[0];{setup}arguments.length={given};"),
+        );
     } else {
         return Err(RwError::EvaluationNotDispatched);
     }

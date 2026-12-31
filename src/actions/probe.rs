@@ -1,14 +1,6 @@
 use super::*;
 
-// The receiver is the utility world's private codec. Only CDP has its object id.
-const INSTALL: &str = r#"
-this.pointer ??= (() => {
-  const pins = new Map();
-  const add = EventTarget.prototype.addEventListener;
-  let history = new WeakMap(), entries = 0;
-  const installed = new WeakSet();
-  const up = node => node.assignedSlot || node.parentElement || node.getRootNode().host;
-  const preview = node => {
+pub(crate) const PREVIEW: &str = r#"  const preview = node => {
     const trim = (value, limit) => Array.from(value).length > limit
       ? Array.from(value).slice(0, limit - 1).join('') + '…' : value;
     const line = s => s.replace(/\n/g, '↵').replace(/\t/g, '⇆');
@@ -26,7 +18,17 @@ this.pointer ??= (() => {
       ? trim(node.textContent, 50) : '…';
     return line(start + '>' + text + '</' + tag + '>');
   };
-  function blocker(target, x, y) {
+"#;
+
+// The receiver is the utility world's private codec. Only CDP has its object id.
+const INSTALL: &str = r#"
+this.pointer ??= (() => {
+  const pins = new Map();
+  const add = EventTarget.prototype.addEventListener;
+  let history = new WeakMap(), entries = 0;
+  const installed = new WeakSet();
+  const up = node => node.assignedSlot || node.parentElement || node.getRootNode().host;
+__PREVIEW__  function blocker(target, x, y) {
     const roots = [];
     for (let n = target; n;) {
       const root = n.getRootNode();
@@ -420,7 +422,11 @@ fn runtime(spec: &Value) -> (&'static LocatorRuntime, usize) {
         };
         LocatorRuntime {
             bit: 1 << (kind + 8),
-            installer: format!("{}{}", template.runtime().installer, INSTALL),
+            installer: format!(
+                "{}{}",
+                template.runtime().installer,
+                INSTALL.replace("__PREVIEW__", PREVIEW)
+            ),
             declarations: String::new(),
             inline: String::new(),
         }

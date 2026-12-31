@@ -1,10 +1,15 @@
 use std::fmt::Write;
 
+#[cfg(any(feature = "python", test))]
+pub(crate) mod assertion;
+
 #[derive(PartialEq)]
 pub(crate) enum Event<'a> {
     Waiting(&'a str),
     Resolved(String),
     Detached,
+    #[cfg(any(feature = "python", test))]
+    Assertion(assertion::Detail),
     Attempt(&'static str, bool, bool),
     Delay(u64),
     Detail(&'static str),
@@ -12,8 +17,9 @@ pub(crate) enum Event<'a> {
     Performing(&'static str),
 }
 
+// Finite assertions retain every repetition. Unlimited waits must stay bounded.
 #[derive(Default)]
-pub(crate) struct CallLog<'a>(Vec<Event<'a>>, usize);
+pub(crate) struct CallLog<'a>(Vec<Event<'a>>, usize, bool);
 
 // Prefer the shortest period when two blocks cover the same number of lines.
 fn block(lines: &[Event<'_>]) -> (usize, usize) {
@@ -30,9 +36,15 @@ fn block(lines: &[Event<'_>]) -> (usize, usize) {
 
 impl<'a> CallLog<'a> {
     pub fn push(&mut self, event: Event<'a>) {
+        if self.2 {
+            self.0.push(event);
+            return;
+        }
         // Keep a full minute of ordinary retries and cap variable-length previews.
         let size = |e: &Event<'_>| match e {
             Event::Resolved(s) | Event::Blocked(s) => s.len(),
+            #[cfg(any(feature = "python", test))]
+            Event::Assertion(assertion::Detail::Unexpected(value, _)) => value.len(),
             _ => 0,
         };
         let bytes = size(&event);
@@ -47,7 +59,7 @@ impl<'a> CallLog<'a> {
                 .enumerate()
                 .skip(start + 1)
                 .find(|(_, e)| matches!(e, Event::Attempt(..)))
-                .map_or(self.0.len(), |(index, _)| index);
+                .map_or(start + 1, |(index, _)| index);
             for old in self.0.drain(start..end) {
                 self.1 -= size(&old);
             }
@@ -67,6 +79,9 @@ impl<'a> CallLog<'a> {
                     event,
                     Event::Waiting(_) | Event::Attempt(..) | Event::Detached
                 );
+                #[cfg(any(feature = "python", test))]
+                let outer =
+                    outer || matches!(event, Event::Assertion(assertion::Detail::Message(_)));
                 out.push_str(if outer { "\n  " } else { "\n    " });
                 if count > 1 && index == 0 {
                     out.push_str(&prefix);
@@ -83,6 +98,10 @@ impl<'a> CallLog<'a> {
                     Event::Detached => out.push_str("element was detached from the DOM, retrying"),
                     Event::Resolved(node) => {
                         let _ = write!(out, "locator resolved to {node}");
+                    }
+                    #[cfg(any(feature = "python", test))]
+                    Event::Assertion(detail) => {
+                        let _ = write!(out, "{detail}");
                     }
                     Event::Attempt(name, retry, trial) => {
                         out.push_str(if *retry { "retrying " } else { "attempting " });
