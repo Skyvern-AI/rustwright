@@ -1,131 +1,63 @@
 // The factory outlives individual queries. Keep only weak identities between reads.
-pub(crate) const IDENTITIES: &str = "const ariaRefs=new WeakMap(),agentMarks=[];let lastRef=0;";
+pub(crate) const IDENTITIES: &str =
+    "const ariaRefs=new WeakMap(),agentMarks=[];let lastRef=0,lastAria=Object.create(null);";
 
 pub(crate) const SNAPSHOT: &str = r#"
   // Keep unmatched UTF-16 units distinct from both real Unicode and literal backslashes.
   const wireText = s => s.replace(/[\ue000\ud800-\udfff]/gu, c => '\ue000' + c.charCodeAt(0).toString(16));
-  const protectStrings = (doc, options) => {
-    if (!options) return wireText;
-    const secrets = [];
-    if (options.maskPasswordValues) {
-      // An echo can precede the password control, or live in a different open shadow root.
-      for (const input of queryTrees(doc, 'input[type=password i]', {})) {
-        for (const value of [input.value, attrOf(input, 'value')]) {
-          if (!value) continue;
-          for (const form of [value, flat(value), normalize(value)])
-            if (form && !secrets.includes(form)) secrets.push(form);
-        }
-      }
-      secrets.sort((a, b) => b.length - a.length);
-    }
-    const redact = value => {
-      for (const secret of secrets) value = value.replaceAll(secret, '••••••');
-      return value;
+  // Bound the inner JSON before stringify. The outer CDP string can double
+  // escapes, still leaving room in the 256 MiB message for its envelope.
+  const snapshotBudget = () => {
+    let remaining = 64 * 1024 * 1024 - 128;
+    const take = n => {
+      if ((remaining -= n) < 0) throw new Error('Accessibility snapshot exceeds the 64 MiB size limit');
     };
-    // A visible echo may cross inline elements. Scrub that run before it
-    // leaves the world, without changing the boundaries of unrelated text.
-    if (secrets.length) options.scrubRuns = rows => {
-      for (let i = 0; i < rows.length;) {
-        if (typeof rows[i] !== 'string') { ++i; continue; }
-        const first = i;
-        let run = '';
-        while (typeof rows[i] === 'string' || rows[i] === 1) {
-          run += rows[i] === 1 ? ' ' : rows[i];
-          ++i;
-        }
-        const normalized = normalize(run), masked = redact(normalized);
-        if (masked !== normalized) {
-          rows[first] = masked;
-          rows.fill('', first + 1, i);
-        }
+    const string = s => {
+      take(3 + s.length);
+      if (/[^\x20-\x7e]|["\\]/.test(s)) for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c < 32) take(5);
+        else if (c === 34 || c === 92 || (c > 127 && c < 2048)) take(1);
+        else if (c >= 2048) take(2);
       }
     };
-    let remaining = (options.maxChars ?? Infinity) * 2;
-    return value => {
-      value = redact(value);
-      if (value.length > options.maxChars || (remaining -= value.length) < 0) {
-        options.truncated = true;
-        return '';
-      }
-      return wireText(value);
-    };
+    return {take,string};
   };
-  // Test only string candidates. Each token owns two slots, the second for a URL.
-  // Text runs use the first token's slot, including an initial block boundary.
-  const regexPairs = (rows, sources, result) => {
-    const patterns = sources.map((source, i) => {
-      try { return new RegExp(source); } catch (e) {
-        (result.invalid ??= []).push([i, e.message]);
-        return null;
-      }
-    });
-    const hits = [];
-    const probe = (slot, value) => {
-      if (!value) return;
-      value = value.replace(/\ue000([0-9a-f]{4})/g, (_, code) => String.fromCharCode(parseInt(code, 16)));
-      for (let i = 0; i < patterns.length; ++i)
-        if (patterns[i]?.test(value)) hits.push([i, slot]);
-    };
-    // Empty generics disappear before Rust joins adjacent strings.
-    const stack = [], ignored = Object.create(null);
-    let lastContent = -1;
-    for (let i = 0; i < rows.length; ++i) {
-      const t = rows[i];
-      if (typeof t === 'string') {
-        if (normalize(t)) lastContent = i;
-      } else if (t === 0) {
-        const start = stack.pop();
-        if (rows[start][0] === 'generic' && lastContent < start) ignored[start] = i;
-        else lastContent = i;
-      } else if (t !== 1) stack.push(i);
-    }
-    let run = '', first = -1;
-    for (let i = 0; i <= rows.length; ++i) {
-      if (ignored[i]) { i = ignored[i]; continue; }
-      const t = rows[i];
-      if (typeof t === 'string' || t === 1) {
-        if (first < 0) first = i;
-        run += t === 1 ? ' ' : t;
-        continue;
-      }
-      if (first >= 0) {
-        probe(first * 2, normalize(run));
-        first = -1;
-        run = '';
-      }
-      if (t && typeof t[1] === 'string') probe(i * 2, t[1]);
-      if (t && t[0] === 'link' && t[t.length - 2] === 8) probe(i * 2 + 1, t[t.length - 1]);
-    }
-    return hits;
-  };
-  const ariaSnapshot = (root, ai, boxes, agent, sources) => {
+  const lookupAria = key => lastAria[key];
+  const ariaSnapshot = (root, ai, boxes, agent, sources, seq, probe) => {
     if (agent) return agent((el, options) => {
       snapshotOptions = options;
       try { return ariaSnapshot(el, false, false); }
       finally { snapshotOptions = undefined; }
-    }, agentMarks);
+    }, agentMarks, {queryTrees,attrOf,flat,normalize,wireText,element,nameOf,locatorRoleOf,tables});
     if (!root || typeOf(root) !== 1) throw new Error('Can only capture aria snapshot of Element nodes.');
     const rows = [], seen = new WeakSet(), doc = ownerDoc(root);
-    const safe = protectStrings(doc, snapshotOptions);
-    const readName = node => safe(nameInfo(node, false, true).text);
-    if (snapshotOptions?.fingerprint) {
-      // A reconnected agent has a new holder. Adopt only the exact marker it found.
-      const mark = snapshotOptions.restore;
-      if (mark) {
-        if (attrOf(root, mark.attr) !== mark.marker) return null;
-        agentMarks.push({...mark, weak:new WeakRef(root)});
+    const protect = snapshotOptions ? snapshotOptions.protect(doc, snapshotOptions) : wireText, budget = snapshotBudget();
+    const safe = value => {
+      if (!snapshotOptions && value.length > 9000000) {
+        let bytes = 0;
+        for (const c of value) {
+          const code = c.codePointAt(0);
+          bytes += code === 0xe000 || (code >= 0xd800 && code <= 0xdfff) ? 7 :
+            code < 32 ? 6 : code < 128 ? 1 : code < 2048 ? 2 : code < 65536 ? 3 : 4;
+          if (bytes > 64 * 1024 * 1024) budget.take(bytes);
+        }
       }
-      const frame = ['IFRAME','FRAME'].includes(nameOf(root));
-      const role = frame ? 'iframe' : locatorRoleOf(root);
-      const name = frame ? '' : readName(root);
-      if (snapshotOptions.truncated || !role || tables().presentation(role)) return null;
-      return {role, name};
-    }
+      const s = protect(value);
+      budget.string(s);
+      return s;
+    };
+    const readName = node => safe(nameInfo(node, false, true).text);
+    if (snapshotOptions?.inspect) return snapshotOptions.inspect(root,doc,readName);
     const text = value => { if (value) rows.push(safe(value)); };
+    const byRef = ai ? Object.create(null) : null, ids = ai ? new WeakMap() : null;
+    const active = ai && doc.hasFocus?.() ? doc.activeElement : null;
+    if (ai) rows.push([14, safe(doc.baseURI || ''), seq || 0]);
     const stateKeys = Object.keys(states);
     const pending = [{children:[root].values()}];
     let depth = 0;
     while (pending.length) {
+      budget.take(2);
       const parent = pending[pending.length - 1];
       const {value:node, done} = snapshotOptions?.truncated ? {done:true} : parent.children.next();
       if (done) {
@@ -154,6 +86,15 @@ pub(crate) const SNAPSHOT: &str = r#"
           } else {
             if (parent.url !== undefined) parent.row.push(8, parent.url);
             if (parent.placeholder !== undefined) parent.row.push(9, parent.placeholder);
+            if (parent.contributors) {
+              for (const source of parent.contributors) {
+                const id = ids.get(source);
+                if (id && source !== parent.exit) {
+                  budget.take(16);
+                  parent.row.push(17,id);
+                }
+              }
+            }
             parent.completeChild = true;
             rows.push(0);
           }
@@ -188,7 +129,8 @@ pub(crate) const SNAPSHOT: &str = r#"
           continue;
         }
         ++depth;
-        const name = frame ? '' : readName(node);
+        const info = ai && !frame ? nameInfo(node, false, true, true) : null;
+        const name = info ? safe(info.text) : frame ? '' : readName(node);
         const row = name ? [role, name] : [role];
         for (let i = 0; i < stateKeys.length; ++i) {
           const key = stateKeys[i];
@@ -206,11 +148,17 @@ pub(crate) const SNAPSHOT: &str = r#"
             ariaRefs.set(node, prior);
           }
           row.push(10, prior.id);
+          if (style.cursor === 'pointer') row.push(15);
+          ids.set(node,prior.id);
+          byRef[(seq ? 'f' + seq : '') + 'e' + prior.id] = node;
+          entry.contributors = info?.elements;
         }
+        if (node === active) row.push(16);
         if (boxes) {
           const r = element.getBoundingClientRect.call(node);
           row.push(11, r.x, r.y, r.width, r.height);
         }
+        budget.take(role.length + 5 + 4 * row.length + (boxes ? 100 : 0));
         entry.row = row;
         entry.name = name;
         rows.push(row);
@@ -227,19 +175,226 @@ pub(crate) const SNAPSHOT: &str = r#"
       text(cssContent(node, '::before'));
     }
     snapshotOptions?.scrubRuns?.(rows);
+    if (sources?.length) return probe(rows, sources, budget, normalize);
     const wire = JSON.stringify(rows);
-    if (!sources) return wire;
-    const result = {wire, hits:[]};
-    if (sources.length) result.hits = regexPairs(rows, sources, result);
-    return result;
+    if (seq !== undefined) lastAria = byRef || Object.create(null);
+    return sources ? {wire} : wire;
   };
+  ariaSnapshot.lookup = lookupAria;
+"#;
+
+#[cfg(any(feature = "python", test))]
+pub(crate) const PROBE: &str = r#"
+  // Intern candidate strings. Group names by role and applicable states so
+  // repeated buttons cost one regex test per distinct name.
+  (rows, spec, budget, normalize) => {
+    const ids = new Map(), strings = [], groups = new Map(), texts = new Map(), urls = new Map();
+    const intern = s => {
+      if (!ids.has(s)) { ids.set(s, strings.length); strings.push(s); }
+      return ids.get(s);
+    };
+    // Empty generics disappear before Rust joins adjacent strings.
+    const stack = [], ignored = Object.create(null);
+    let lastContent = -1;
+    for (let i = 0; i < rows.length; ++i) {
+      const t = rows[i];
+      if (typeof t === 'string') {
+        if (normalize(t)) lastContent = i;
+      } else if (t === 0) {
+        const start = stack.pop();
+        if (rows[start][0] === 'generic' && lastContent < start) ignored[start] = i;
+        else lastContent = i;
+      } else if (t !== 1) stack.push(i);
+    }
+    const wantText = spec.some(([,fields]) => fields & 1);
+    let run = '';
+    for (let i = 0; i <= rows.length; ++i) {
+      if (ignored[i]) { i = ignored[i]; continue; }
+      const t = rows[i];
+      if (typeof t === 'string' || t === 1) {
+        if (wantText) run += t === 1 ? ' ' : t;
+        if (t !== 1) { budget.take(8); rows[i] = intern(t) + 2; }
+        continue;
+      }
+      if (run) {
+        const s = normalize(run);
+        // A lone child equal to its parent's name disappears in the tree.
+        if (s && !(t === 0 && stack[stack.length-1] === s)) {
+          if (!ids.has(s)) budget.string(s);
+          texts.set(intern(s), true);
+        }
+        run = '';
+      }
+      if (wantText) {
+        if (t === 0) stack.pop();
+        else if (t) {
+          if (stack.length) stack[stack.length-1] = null;
+          stack.push(t[1]);
+        }
+      }
+      if (!t) continue;
+      const hasUrl = t[0] === 'link' && t[t.length-2] === 8;
+      if (hasUrl) {
+        const id = intern(t[t.length-1]);
+        budget.take(8);
+        t[t.length-1] = id;
+        if (strings[id]) urls.set(id,true);
+      }
+      if (typeof t[1] !== 'string') continue;
+      const id = intern(t[1]), states = [];
+      for (let j = 2; j < t.length;) {
+        const tag = t[j++];
+        if (tag >= 8) break;
+        if (tag < 0) states[-tag-1] = -tag === 5 ? 0 : false;
+        else { const value = t[j++]; states[tag] = tag !== 4 && value === 1 ? true : value; }
+      }
+      const key = t[0] + JSON.stringify(states);
+      if (!groups.has(key)) groups.set(key, {role:t[0],states,ids:new Map()});
+      groups.get(key).ids.set(id,true);
+      budget.take(12);
+      t.splice(1,1,13,id);
+    }
+    const invalid = [];
+    let hits = '';
+    for (let i = 0; i < spec.length; ++i) {
+      const [source,fields,names] = spec[i], tested = new Map();
+      let re, bad = false;
+      const probe = candidates => {
+        for (const id of candidates.keys()) {
+          if (tested.has(id)) continue;
+          tested.set(id,true);
+          if (!re) {
+            try { re = new RegExp(source.replace(/\ue000([0-9a-f]{4})/g, (_, code) => String.fromCharCode(parseInt(code,16)))); }
+            catch (err) { budget.take(16); budget.string(err.message); invalid.push([i,err.message]); bad = true; return; }
+          }
+          const s = strings[id].replace(/\ue000([0-9a-f]{4})/g, (_, code) => String.fromCharCode(parseInt(code,16)));
+          if (re.test(s)) {
+            const pair = i + ',' + id + ';';
+            budget.take(pair.length);
+            hits += pair;
+          }
+        }
+      };
+      if (fields & 1) probe(texts);
+      if (!bad && fields & 2) probe(urls);
+      for (const [role,flags] of names) {
+        if (bad) break;
+        for (const group of groups.values()) {
+          if ((role === 'fragment' || role === group.role) && flags.every(([k,v]) => group.states[k] === v))
+            probe(group.ids);
+          if (bad) break;
+        }
+      }
+    }
+    return {wire:JSON.stringify(rows),strings,hits,invalid};
+  }
 "#;
 
 // The opt-in agent keeps its own reference ranges. Cleanup touches only elements
 // tagged by this holder, including those in shadow trees and detached subtrees.
 #[cfg(feature = "python")]
 pub(crate) const AGENT: &str = r#"
-({attr, generation, startAt, maxRefs, maxChars, maskPasswordValues, maxDepth, keep}) => (read, marks) => {
+(config, target) => (read, marks, {queryTrees,attrOf,flat,normalize,wireText,element,nameOf,locatorRoleOf,tables}) => {
+  const {attr, generation, startAt, maxRefs, maxChars, maskPasswordValues, maxDepth, keep} = config;
+  const protectStrings = (doc, options) => {
+    if (!options) return wireText;
+    const secrets = [];
+    if (options.maskPasswordValues) {
+      // An echo can precede the password control, or live in a different open shadow root.
+      for (const input of queryTrees(doc, 'input[type=password i]', {})) {
+        for (const value of [input.value, attrOf(input, 'value')]) {
+          if (!value) continue;
+          for (const form of [value, flat(value), normalize(value)])
+            if (form && !secrets.includes(form)) secrets.push(form);
+        }
+      }
+      secrets.sort((a, b) => b.length - a.length);
+    }
+    const redact = value => {
+      for (const secret of secrets) {
+        if (value === secret) return '••••••';
+        if (secret.length >= 4) value = value.replaceAll(secret, '••••••');
+      }
+      return value;
+    };
+    if (options.entries) {
+      options.title = redact(doc.title || '').slice(0, options.maxChars);
+      options.url = redact(doc.URL || '').slice(0, options.maxChars);
+    }
+    // A visible echo may cross inline elements. Scrub that run before it
+    // leaves the world, without changing the boundaries of unrelated text.
+    if (secrets.length) options.scrubRuns = rows => {
+      for (let i = 0; i < rows.length;) {
+        if (typeof rows[i] !== 'string') { ++i; continue; }
+        const first = i;
+        let run = '';
+        while (typeof rows[i] === 'string' || rows[i] === 1) {
+          run += rows[i] === 1 ? ' ' : rows[i];
+          ++i;
+        }
+        const normalized = normalize(run), masked = redact(normalized);
+        if (masked !== normalized) {
+          if (masked.length > options.maxChars || (remaining -= masked.length - run.length) < 0) {
+            options.truncated = true;
+            rows[first] = '';
+          } else rows[first] = masked;
+          rows.fill('', first + 1, i);
+        }
+      }
+    };
+    let remaining = (options.maxChars ?? Infinity) * 2;
+    return value => {
+      value = redact(value);
+      if (value.length > options.maxChars || (remaining -= value.length) < 0) {
+        options.truncated = true;
+        return '';
+      }
+      return wireText(value);
+    };
+  };
+  if (config.fingerprint || config.restoreAll) {
+    const snapshotOptions = {...config, protect:protectStrings};
+    snapshotOptions.inspect = (root,doc,readName) => {
+      if (snapshotOptions?.restoreAll) {
+        const {attr,session,dirty} = snapshotOptions.restoreAll;
+        let epoch = 0;
+        const found = [];
+        for (const node of queryTrees(doc, '[' + attr + ']', {})) {
+          const marker = attrOf(node,attr);
+          if (!marker?.startsWith(session + ':g')) continue;
+          const id = /^([1-9]\d*):(e[1-9]\d*)$/.exec(marker.slice(session.length + 2));
+          if (!id) continue;
+          const number = Number(id[1]), ref = id[2], generation = session + ':g' + number;
+          epoch = Math.max(epoch, number);
+          found.push({weak:new WeakRef(node), marker, ref, session, generation, attr, number});
+        }
+        const active = Object.create(null);
+        for (const mark of found) {
+          const node = mark.weak.deref();
+          if (dirty || mark.number !== epoch) { element.removeAttribute.call(node,attr); continue; }
+          marks.push(mark);
+          if (snapshotOptions.truncated) continue;
+          const frame = ['IFRAME','FRAME'].includes(nameOf(node));
+          const role = frame ? 'iframe' : locatorRoleOf(node);
+          const name = frame ? '' : readName(node);
+          if (role && !tables().presentation(role) && !snapshotOptions.truncated) active[mark.ref] = {role,name};
+        }
+        return {epoch,active};
+      }
+      if (snapshotOptions?.fingerprint) {
+        if (snapshotOptions.marker) {
+          const mark = marks.find(m => m.marker === snapshotOptions.marker);
+          if (!mark || mark.weak.deref() !== root) return null;
+        }
+        const frame = ['IFRAME','FRAME'].includes(nameOf(root));
+        const role = frame ? 'iframe' : locatorRoleOf(root);
+        const name = frame ? '' : readName(root);
+        if (snapshotOptions.truncated || !role || tables().presentation(role)) return null;
+        return {role, name};
+      }
+    };
+    return read(target,snapshotOptions);
+  }
   const session = generation.slice(0, generation.lastIndexOf(':g'));
   const retained = Object.create(null);
   for (const ref of keep || []) retained[ref] = true;
@@ -255,7 +410,7 @@ pub(crate) const AGENT: &str = r#"
   if (keep) return;
   const entries = [];
   const options = {
-    maskPasswordValues, remaining: 5000, maxDepth, maxChars, maxRefs, entries, truncated: false,
+    protect:protectStrings, maskPasswordValues, remaining: 5000, maxDepth, maxChars, maxRefs, entries, truncated: false,
     track(node, row) {
       const id = startAt + entries.length + 1;
       row.push(10, id);
@@ -277,6 +432,6 @@ pub(crate) const AGENT: &str = r#"
     }
     throw error;
   }
-  return {wire, partial: options.truncated};
+  return {wire, partial: options.truncated, title:options.title, url:options.url};
 }
 "#;

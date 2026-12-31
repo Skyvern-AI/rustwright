@@ -30,18 +30,55 @@ pub(super) struct Pattern {
 pub(crate) struct Template {
     pub(super) nodes: Vec<Pattern>,
     pub(super) root: usize,
-    pub(crate) sources: Vec<String>,
+    sources: Vec<String>,
+    indices: std::collections::HashMap<String, usize>,
 }
 
 type Parsed<T> = Result<T, String>;
 
 impl Template {
     fn regex(&mut self, source: &str) -> usize {
-        if let Some(id) = self.sources.iter().position(|s| s == source) {
+        if let Some(&id) = self.indices.get(source) {
             return id;
         }
+        let id = self.sources.len();
+        self.indices.insert(source.to_owned(), id);
         self.sources.push(source.to_owned());
-        self.sources.len() - 1
+        id
+    }
+
+    // Each source carries a field mask (text, URL) and the name filters
+    // that can reach it. Other properties are never evaluated.
+    pub(crate) fn probes(&self) -> Value {
+        let mut specs: Vec<_> = self.sources.iter().map(|s| (s, 0u8, Vec::new())).collect();
+        for node in &self.nodes {
+            if let Some(id) = node.name.regex {
+                let flags: Vec<_> = node
+                    .states
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        super::tree::STATES
+                            .iter()
+                            .position(|s| *s == k.as_str())
+                            .map(|i| (i, v))
+                    })
+                    .collect();
+                specs[id].2.push((&node.role, flags));
+            }
+            if let Some(id) = node.text.as_ref().and_then(|t| t.regex) {
+                specs[id].1 |= 1;
+            }
+            if let Some(id) = node
+                .props
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "url")
+                .and_then(|(_, t)| t.regex)
+            {
+                specs[id].1 |= 2;
+            }
+        }
+        serde_json::json!(specs)
     }
 
     fn text(&mut self, raw: String) -> Parsed<Text> {
@@ -65,25 +102,78 @@ impl Template {
         index
     }
 
+    #[cfg(test)]
     pub(crate) fn parse(source: &str) -> Parsed<Self> {
+        Self::prepare(source, None, None)
+    }
+
+    pub(crate) fn prepare(
+        source: &str,
+        deadline: Option<crate::OperationDeadline>,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Parsed<Self> {
+        let limits = super::Limits { deadline, cancel };
         let mut result = Self::default();
         result.nodes.push(Pattern {
             role: "fragment".into(),
             ..Pattern::default()
         });
+        // Use the wire's lossless encoding for literals, including a literal marker.
+        let escaped;
+        let source = if source.contains('\u{e000}') {
+            escaped = source.replace('\u{e000}', "\u{e000}e000");
+            &escaped
+        } else {
+            source
+        };
         let lines: Vec<_> = source.lines().collect();
+        let mut document = false;
+        let mut ended = false;
         let mut path: Vec<(usize, Option<usize>)> = Vec::new();
         let base = original_indent(&lines);
         let mut line = 0;
         while line < lines.len() {
+            limits.check().map_err(|e| e.to_string())?;
             let original = lines[line];
             let number = line + 1;
             line += 1;
             let item = original.trim_start();
-            if item.is_empty() || item.starts_with('#') || matches!(item, "---" | "...") {
+            if item.is_empty() || item.starts_with('#') {
                 continue;
             }
             let indent = original.len() - item.len();
+            if original[..indent].contains('\t') {
+                return Err(yaml_error(
+                    original,
+                    number,
+                    indent,
+                    "Tabs are not allowed as indentation",
+                ));
+            }
+            if ended || (item.trim_end() == "---" && document) {
+                return Err(yaml_error(
+                    original,
+                    number,
+                    indent,
+                    "Multiple YAML documents are not supported",
+                ));
+            }
+            document = true;
+            if item.trim_end() == "---" {
+                continue;
+            }
+            if item.trim_end() == "..." {
+                ended = true;
+                continue;
+            }
+            if item.starts_with(['[', '{']) {
+                return Err(yaml_error(
+                    original,
+                    number,
+                    indent,
+                    "Flow collections are not supported",
+                ));
+            }
             let Some(rest) = item
                 .strip_prefix('-')
                 .filter(|s| s.is_empty() || s.starts_with(whitespace))
@@ -92,8 +182,19 @@ impl Template {
                     "Aria snapshot must be a YAML sequence, elements starting with \" -\"".into(),
                 );
             };
+            let mut sibling = None;
             while path.last().is_some_and(|&(col, _)| col >= indent) {
-                path.pop();
+                sibling = path.pop();
+            }
+            if sibling.is_some_and(|(col, _)| col != indent)
+                || path.last().is_some_and(|(col, _)| indent < col + 2)
+            {
+                return Err(yaml_error(
+                    original,
+                    number,
+                    indent,
+                    "All sequence items must start at the same column",
+                ));
             }
             let parent = match path.last() {
                 Some(&(_, Some(id))) => id,
@@ -116,6 +217,50 @@ impl Template {
                 }
             };
             let rest = rest.trim_start();
+            let column = original.len() - rest.len();
+            let mut folded = rest.to_owned();
+            let first = split_mapping(rest);
+            let scalar_part = first.1.unwrap_or(rest).trim_start();
+            let min = if first.1.is_some() { column } else { indent };
+            if !scalar_part.is_empty() && !scalar_part.starts_with(['|', '>', '#']) {
+                let mut blanks = 0;
+                while let Some(&next) = lines.get(line) {
+                    limits.check().map_err(|e| e.to_string())?;
+                    let part = next.trim_start();
+                    if part.is_empty() {
+                        blanks += 1;
+                        line += 1;
+                        continue;
+                    }
+                    let width = next.len() - part.len();
+                    if width <= min
+                        || part.starts_with('#')
+                        || part == "-"
+                        || part.starts_with("- ")
+                    {
+                        break;
+                    }
+                    if next[..width].contains('\t') {
+                        return Err(yaml_error(
+                            next,
+                            line + 1,
+                            width,
+                            "Tabs are not allowed as indentation",
+                        ));
+                    }
+                    if scalar_part.starts_with('"') && folded.ends_with('\\') {
+                        folded.pop();
+                    } else if blanks == 0 {
+                        folded.push(' ');
+                    } else {
+                        folded.push_str(&"\n".repeat(blanks));
+                    }
+                    folded.push_str(part.trim_end());
+                    blanks = 0;
+                    line += 1;
+                }
+            }
+            let rest = folded.as_str();
             let (key, value) = split_mapping(rest);
             let mapped = value.is_some();
             let (key, scalar_key) = scalar(key, &lines, &mut line, indent)?;
@@ -130,18 +275,29 @@ impl Template {
             let mut branch = None;
             let value = if let Some(v) = value {
                 let v = v.trim_start();
+                if v.starts_with(['[', '{']) {
+                    return Err(yaml_error(
+                        original,
+                        number,
+                        column,
+                        "Flow collections are not supported",
+                    ));
+                }
                 if split_mapping(v).1.is_some() {
                     return Err(yaml_error(
                         original,
                         number,
-                        original.len() - v.len(),
+                        original.len().saturating_sub(v.len()),
                         "Nested mappings are not allowed in compact mappings",
                     ));
                 }
                 if v.is_empty() || v.starts_with('#') {
                     None
                 } else {
-                    Some(scalar(v, &lines, &mut line, indent)?)
+                    Some(scalar(v, &lines, &mut line, column).map_err(|message| {
+                        let pos = original.find('\\').unwrap_or(column);
+                        yaml_error(original, number, pos, &message)
+                    })?)
                 }
             } else {
                 None
@@ -227,7 +383,7 @@ fn original_indent(lines: &[&str]) -> usize {
 }
 
 fn yaml_error(line: &str, number: usize, offset: usize, message: &str) -> String {
-    let column = line[..offset].encode_utf16().count();
+    let column = line.get(..offset).unwrap_or(line).encode_utf16().count();
     format!(
         "{message} at line {number}, column {}:\n\n{line}\n{}^\n",
         column + 1,
@@ -270,7 +426,19 @@ fn split_mapping(input: &str) -> (&str, Option<&str>) {
 
 fn scalar(input: &str, lines: &[&str], at: &mut usize, indent: usize) -> Parsed<(String, bool)> {
     let s = split_mapping(input).0;
+    if s.starts_with(['[', '{']) {
+        return Err("Flow collections are not supported".into());
+    }
     if s.starts_with(['|', '>']) {
+        let mut number = false;
+        let mut chomp = false;
+        for c in s[1..].chars() {
+            match c {
+                '1'..='9' if !number => number = true,
+                '+' | '-' if !chomp => chomp = true,
+                _ => return Err("Invalid block scalar header".into()),
+            }
+        }
         let folded = s.starts_with('>');
         let mut text = String::new();
         let mut margin = s
@@ -322,7 +490,7 @@ fn scalar(input: &str, lines: &[&str], at: &mut usize, indent: usize) -> Parsed<
                 continue;
             }
             let escaped = chars.next().ok_or("Invalid escape sequence")?;
-            decoded.push(match escaped {
+            let value = match escaped {
                 '0' => '\0',
                 'a' => '\x07',
                 'b' => '\x08',
@@ -349,13 +517,29 @@ fn scalar(input: &str, lines: &[&str], at: &mut usize, indent: usize) -> Parsed<
                     if digits.len() != count {
                         return Err("Invalid Unicode escape".into());
                     }
-                    u32::from_str_radix(&digits, 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .ok_or("Invalid Unicode escape")?
+                    let mut code =
+                        u32::from_str_radix(&digits, 16).map_err(|_| "Invalid Unicode escape")?;
+                    if (0xd800..=0xdbff).contains(&code) {
+                        if let Some(low) = chars
+                            .as_str()
+                            .strip_prefix(r"\u")
+                            .and_then(|s| s.get(..4))
+                            .and_then(|s| u32::from_str_radix(s, 16).ok())
+                            .filter(|n| (0xdc00..=0xdfff).contains(n))
+                        {
+                            chars.nth(5);
+                            code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                        }
+                    }
+                    if code == 0xe000 || (0xd800..=0xdfff).contains(&code) {
+                        decoded.push_str(&format!("\u{e000}{code:04x}"));
+                        continue;
+                    }
+                    char::from_u32(code).ok_or("Invalid Unicode escape")?
                 }
                 _ => return Err(format!("Invalid escape sequence \\{escaped}")),
-            });
+            };
+            decoded.push(value);
         }
         return Ok((decoded, true));
     }
@@ -567,6 +751,28 @@ mod tests {
 
     #[test]
     fn strings_and_slash_patterns_keep_their_distinct_grammars() {
+        for invalid in [
+            "- group:\n\t- button",
+            "- group:\n - button",
+            "- button\n---\n- link",
+            "- text: []",
+            "- text: {a: b}",
+            "- text: |bogus\n    abc",
+        ] {
+            assert!(Template::parse(invalid).is_err(), "{invalid}");
+        }
+        for (source, expected) in [
+            ("- text: hello\n    world", "hello world"),
+            ("- text: \"hello\n    world\"", "hello world"),
+            ("- text: |2-\n    /^A/", "/^A/"),
+            ("- text: >1\n   my\n   text", "my text"),
+            (r#"- text: "\uD83D\uDE00""#, "😀"),
+            (r#"- text: "\uD800""#, "\u{e000}d800"),
+            ("- text: \u{e000}", "\u{e000}e000"),
+        ] {
+            let t = Template::parse(source).unwrap();
+            assert_eq!(t.nodes[t.root].text.as_ref().unwrap().normalized, expected);
+        }
         for (source, name) in [
             (r#"- 'button "Click: me"'"#, "Click: me"),
             (r#"- 'button "Click '' me"'"#, "Click ' me"),

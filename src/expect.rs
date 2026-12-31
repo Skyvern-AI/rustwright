@@ -214,6 +214,7 @@ struct Request<'a> {
     frame: Option<&'a str>,
     matcher: Value,
     aria: Option<aria::Template>,
+    cancel: Option<CancelToken>,
     strict: bool,
     negated: bool,
     accepts_missing: bool,
@@ -229,12 +230,14 @@ pub(super) async fn expect_locator(
     matcher: LocatorMatcher,
     negated: bool,
     ms: f64,
+    cancel: Option<CancelToken>,
 ) -> RwResult<ExpectResult> {
     let request = Request {
         selector: Some(selector::lowered(selector.wire(matcher.strict()))?),
         frame,
         matcher: serde_json::to_value(&matcher)?,
         aria: None,
+        cancel,
         strict: matcher.strict(),
         negated,
         accepts_missing: matcher.accepts_missing(negated),
@@ -256,12 +259,14 @@ pub(super) async fn expect_page(
     matcher: PageMatcher,
     negated: bool,
     ms: f64,
+    cancel: Option<CancelToken>,
 ) -> RwResult<ExpectResult> {
     let selector = matches!(matcher, PageMatcher::Aria { .. })
         .then(|| Arc::new(json!({"kind":"css","selector":"body"})));
     Request {
         selector,
         aria: None,
+        cancel,
         frame: None,
         matcher: serde_json::to_value(matcher)?,
         strict: true,
@@ -286,9 +291,13 @@ impl Request<'_> {
             ..Default::default()
         };
         if self.matcher["kind"] == "aria" {
-            match aria::Template::parse(self.matcher["expected"].as_str().unwrap_or_default()) {
+            match aria::Template::prepare(
+                self.matcher["expected"].as_str().unwrap_or_default(),
+                deadline,
+                self.cancel.as_ref(),
+            ) {
                 Ok(template) => {
-                    self.matcher = json!({"kind":"aria","sources":template.sources});
+                    self.matcher = json!({"kind":"aria","sources":template.probes()});
                     self.aria = Some(template);
                 }
                 Err(error) => {
@@ -403,6 +412,17 @@ impl Request<'_> {
         let mut route = page.resolve_frame(self.frame, deadline, false).await?;
         let mut spec = self.selector.clone();
         let mut visible = true;
+        if let Some(query) = spec.as_ref().filter(|q| aria::contains_ref(q)) {
+            route = aria::resolve_from(
+                page,
+                Arc::clone(query),
+                self.frame,
+                deadline,
+                self.visibility.then_some(&mut visible),
+            )
+            .await?;
+            spec = Some(selector::lowered(&route.locator_json)?);
+        }
         while let Some(owner) = spec.as_ref().filter(|s| s["kind"] == "frame") {
             let next = resolve_next_oopif_frame(
                 page.clone(),
@@ -493,13 +513,37 @@ impl Request<'_> {
             };
             let installed = world.state.lock().unwrap().confirmed_locator_kinds;
             let declaration = comparison_script(page_read, installed & guard.installed == 0);
-            let args = if let Some(spec) = &spec {
+            let with_probe;
+            let probe = 1 << (ARIA_LOCATOR_KIND + 3);
+            let declaration = if installed & probe == 0
+                && self.matcher["sources"].as_array().is_some_and(|a| !a.is_empty())
+            {
+                guard.installed |= probe;
+                with_probe = format!(
+                    "function(){{this.ariaProbe??=({});return ({declaration}).apply(this,arguments)}}",
+                    aria::PROBE
+                );
+                with_probe.as_str()
+            } else {
+                declaration
+            };
+            let mut args = if let Some(spec) = &spec {
                 json!([
                     {"value":spec.as_ref()}, {"value":self.matcher}, {"value":self.strict},
                     {"value":self.negated}, {"value":visible}, {"value":runtime.bit.trailing_zeros()}
                 ])
             } else {
                 json!([{"value": self.matcher}, {"value": self.negated}])
+            };
+            let mut temp = TemporaryObjects::new(client, session);
+            let mut bound;
+            let declaration = if self.property && aria::has_ref(&route.locator_json) {
+                bound = declaration.to_owned();
+                let values = args.as_array_mut().ok_or(RwError::EvaluationNotDispatched)?;
+                aria::bind(&mut temp, &world, &route, values, &mut bound, deadline).await?;
+                bound.as_str()
+            } else {
+                declaration
             };
             let pending = PendingRead(Arc::new(CdpWriteState::new()));
             let (mut reply, _) = send_serialized_evaluate(
@@ -537,7 +581,7 @@ impl Request<'_> {
         };
         if let Some(template) = self.aria.as_ref().filter(|_| value.get("wire").is_some()) {
             return Ok(template
-                .compare(value, self.negated, deadline)?
+                .compare(value, self.negated, deadline, self.cancel.as_ref())?
                 .map(|raw| Observation {
                     count: 1,
                     previews: vec![],
@@ -665,7 +709,7 @@ const COMPARE: &str = r#"function(spec, m, strict, negated, frameVisible, runtim
   };
   let actual;
   switch (kind) {
-    case 'aria': return ariaSnapshot(el, false, false, null, m.sources);
+    case 'aria': return ariaSnapshot(el, false, false, null, m.sources, undefined, this.ariaProbe);
     case 'count': return compare(count === expected, count);
     case 'attached': case 'detached': return state('attached');
     case 'visible': case 'hidden': {
@@ -829,16 +873,41 @@ pub(super) fn execute(
     let token = cancel.map(|c| c.token.clone());
     let page = Arc::clone(page);
     let browser = Arc::clone(&page.browser);
+    let cpu = aria.as_ref().map(|_| token.clone().unwrap_or_default());
+    let interrupt = cpu.clone();
     let operation = cancelable(token, async move {
         if let Some((selector, scope, frame)) = locator {
             let compiled = compile_selector(&selector, &scope)?;
             let matcher = serde_json::from_value(input)?;
-            expect_locator(&page, &compiled, frame.as_deref(), matcher, negated, ms).await
+            expect_locator(
+                &page,
+                &compiled,
+                frame.as_deref(),
+                matcher,
+                negated,
+                ms,
+                cpu,
+            )
+            .await
         } else {
-            expect_page(&page, serde_json::from_value(input)?, negated, ms).await
+            expect_page(&page, serde_json::from_value(input)?, negated, ms, cpu).await
         }
     });
-    if asynchronous {
+    if let Some(token) = interrupt.filter(|_| asynchronous) {
+        let (future, _) = python_future_on_with_delivery(
+            py,
+            browser.runtime.handle().clone(),
+            operation,
+            move |py, result| {
+                Ok(PythonFutureOutput {
+                    value: to_python(py, result, negated, ms, aria)?,
+                    on_delivered: None,
+                })
+            },
+            Some(Arc::new(move || token.cancel())),
+        )?;
+        Ok(future)
+    } else if asynchronous {
         python_future_on(
             py,
             browser.runtime.handle().clone(),

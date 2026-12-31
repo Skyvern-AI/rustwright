@@ -508,7 +508,10 @@ pub(crate) const NAMES: &str = r#"
     walk.seen.add(el);
     const role = locatorRoleOf(el), tag = roleTag(el), type = tag === 'INPUT' ? el.type : '';
     const child = ctx.self ? { descendant: true } : ctx;
-    const own = text => text || '';
+    const own = text => {
+      if (text && walk.elements) walk.elements.push(el);
+      return text || '';
+    };
     if ((ctx.label || ctx.by || ctx.descendant) && !refs.includes(el)) {
       if (role === 'textbox' || role === 'searchbox')
         return own(tag === 'INPUT' || tag === 'TEXTAREA' ? controlValue(el) : embeddedText(el));
@@ -571,7 +574,7 @@ pub(crate) const NAMES: &str = r#"
         (ctx.descendant && (!role || inContent.includes(role))) || (tag === 'SUMMARY' && !presentation(role))) {
       // Only cache as a future top-level name. Reference and embedded-control
       // contexts must still traverse descendants with their own visited set.
-      let plain = ctx.descendant && !ctx.native && !ctx.by && !ctx.label && !ctx.description &&
+      let plain = !walk.elements && ctx.descendant && !ctx.native && !ctx.by && !ctx.label && !ctx.description &&
         !snapshotOptions && !walk.includeHidden && tag === 'DIV' &&
         role === 'button' && !refs.length && !hasAttr(el, 'aria-owns') && !shadow(el);
       let text = cssContent(el, '::before') || '';
@@ -599,12 +602,15 @@ pub(crate) const NAMES: &str = r#"
     }
     return (!presentation(role) || tag === 'IFRAME' || tag === 'FRAME') && title.trim() ? own(title) : '';
   };
-  const nameInfo = (el, includeHidden = false, snapshot = false) => {
+  const nameInfo = (el, includeHidden = false, snapshot = false, collect = false) => {
     const entry = data(el), key = snapshot ? 'snapshotName' : includeHidden ? 'hiddenName' : 'name';
-    if (entry[key]) return entry[key];
+    if (entry[key] && !collect) return entry[key];
     const walk = { includeHidden, snapshot, seen: new WeakSet() };
+    if (collect) walk.elements = [];
     const raw = tables().prohibited.includes(locatorRoleOf(el)) ? '' : alternative(el, { self: true }, walk);
-    return entry[key] = {text:snapshot ? normalize(raw) : flat(raw)};
+    const text = snapshot ? normalize(raw) : flat(raw);
+    if (collect) return {text, elements:walk.elements};
+    return entry[key] = {text};
   };
   const accessibleName = (el, includeHidden) => nameInfo(el, includeHidden).text;
   const referencedText = (el, attr, includeHidden) => {
