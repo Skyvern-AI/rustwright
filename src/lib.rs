@@ -12855,6 +12855,13 @@ multiline-compatible = """4.5.6"""
             );
         }
 
+        fn attach_local_frame(&self, frame: &str, parent: &str) {
+            self.emit(
+                json!({"sessionId":"page-session","method":"Page.frameAttached",
+                "params":{"frameId":frame,"parentFrameId":parent}}),
+            );
+        }
+
         fn listen_for_frame_swaps(&self) {
             self.event_log
                 .lock()
@@ -19436,55 +19443,20 @@ return this.dataset.mainWorldOverride === "observed";
     #[tokio::test]
     async fn attached_page_session_initialization_enables_focus_emulation_best_effort_oopif() {
         let mut harness = navigation_harness_with_root(8, "root-frame");
-        let page = Arc::clone(&harness.page);
-        let locator_json = json!({
-            "kind": "frame", "frame_selector": "iframe",
-            "inner": { "kind": "css", "selector": "input" }
-        })
-        .to_string();
-        let mut resolution = tokio::spawn(async move {
-            resolve_locator_session(
-                page,
-                &locator_json,
-                OperationDeadline::new(Duration::from_secs(2)),
-            )
-            .await
-        });
-
-        for (method, result) in [
-            ("Page.getFrameTree", json!({})),
-            (
-                "Runtime.evaluate",
-                json!({ "result": { "type": "object", "objectId": "frame-owner" } }),
-            ),
-            (
-                "DOM.describeNode",
-                json!({ "node": { "frameId": "child-frame" } }),
-            ),
-            (
-                "Runtime.callFunctionOn",
-                json!({ "result": { "type": "boolean", "value": false } }),
-            ),
-            ("Runtime.releaseObjectGroup", json!({})),
-            (
-                "Target.getTargets",
-                json!({
-                    "targetInfos": [{
-                        "type": "iframe",
-                        "targetId": "child-frame",
-                        "parentFrameId": "root-frame",
-                        "attached": false,
-                    }],
-                }),
-            ),
-            (
-                "Target.attachToTarget",
-                json!({ "sessionId": "child-session" }),
-            ),
-            ("Target.setAutoAttach", json!({})),
-        ] {
-            harness.reply_next(method, result).await;
-        }
+        harness.listen_for_oopif_events();
+        harness.emit(json!({
+            "sessionId": "page-session",
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "child-session",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "child-frame",
+                    "parentFrameId": "root-frame",
+                },
+            },
+        }));
+        harness.reply_next("Target.setAutoAttach", json!({})).await;
 
         let mut domain_methods = Vec::new();
         for _ in 0..SESSION_SETUP_COMMANDS.len() {
@@ -19523,149 +19495,12 @@ return this.dataset.mainWorldOverride === "observed";
         assert_eq!(file_chooser["params"], json!({ "enabled": true }));
         harness.reply(&file_chooser, json!({}));
 
-        let resolved = loop {
-            tokio::select! {
-                result = &mut resolution => break result.unwrap().unwrap(),
-                command = harness.next_command_any() => harness.reply(&command, json!({})),
-            }
-        };
-        assert_eq!(resolved.session_id, "child-session");
         wait_for_iframe_setup_ready(&mut harness, "child-frame", "child-session").await;
         assert_eq!(
             frame_session_for_frame(&harness.page, "child-frame", None).unwrap(),
             Some("child-session".to_string())
         );
         harness.reply_error(&focus, "unsupported");
-    }
-
-    #[tokio::test]
-    async fn manual_oopif_resolution_does_not_wait_for_background_session_setup() {
-        let mut harness = navigation_harness_with_root(8, "root-frame");
-        let page = Arc::clone(&harness.page);
-        let locator_json = json!({
-            "kind": "frame", "frame_selector": "iframe",
-            "inner": { "kind": "css", "selector": "button" }
-        })
-        .to_string();
-        let resolution = tokio::spawn(async move {
-            resolve_locator_session(
-                page,
-                &locator_json,
-                OperationDeadline::new(Duration::from_secs(2)),
-            )
-            .await
-        });
-
-        for (method, result) in [
-            ("Page.getFrameTree", json!({})),
-            (
-                "Runtime.evaluate",
-                json!({ "result": { "type": "object", "objectId": "frame-owner" } }),
-            ),
-            (
-                "DOM.describeNode",
-                json!({ "node": { "frameId": "child-frame" } }),
-            ),
-            (
-                "Runtime.callFunctionOn",
-                json!({ "result": { "type": "boolean", "value": false } }),
-            ),
-            ("Runtime.releaseObjectGroup", json!({})),
-            (
-                "Target.getTargets",
-                json!({
-                    "targetInfos": [{
-                        "type": "iframe",
-                        "targetId": "child-frame",
-                        "parentFrameId": "root-frame",
-                        "attached": false,
-                    }],
-                }),
-            ),
-            (
-                "Target.attachToTarget",
-                json!({ "sessionId": "manual-child-session" }),
-            ),
-            ("Target.setAutoAttach", json!({})),
-        ] {
-            harness.reply_next(method, result).await;
-        }
-
-        for _ in 0..SESSION_SETUP_COMMANDS.len() {
-            let command = harness.next_command_any().await;
-            assert_eq!(command["sessionId"], "manual-child-session");
-            harness.reply(&command, json!({}));
-        }
-        harness
-            .reply_action_dispatch_binding("manual-child-session")
-            .await;
-        let focus = harness
-            .next_command("Emulation.setFocusEmulationEnabled")
-            .await;
-        let file_chooser = harness
-            .next_command("Page.setInterceptFileChooserDialog")
-            .await;
-
-        let resolved = tokio::time::timeout(Duration::from_millis(100), resolution)
-            .await
-            .expect("manual attachment must resolve after its routing handshake")
-            .unwrap()
-            .unwrap();
-        assert_eq!(resolved.session_id, "manual-child-session");
-        let state = harness.page.frame_state.lock().unwrap();
-        let pin = state
-            .session_pin_for_frame("child-frame")
-            .expect("manual attachment must retain a generation pin");
-        assert_eq!(pin.session_id, "manual-child-session");
-        assert!(state.page.started("manual-child-session"));
-        assert!(state.page.routable("manual-child-session"));
-        assert!(!state.page.ready("manual-child-session"));
-        drop(state);
-
-        harness.reply_error(&focus, "setup deliberately withheld");
-        harness.reply_error(&file_chooser, "setup deliberately withheld");
-    }
-
-    #[tokio::test]
-    async fn manual_oopif_attachment_does_not_repopulate_released_page() {
-        let mut harness = navigation_harness_with_root(8, "root-frame");
-        let page = Arc::clone(&harness.page);
-        let target_info = json!({
-            "type": "iframe",
-            "targetId": "released-child-frame",
-            "parentFrameId": "root-frame",
-        });
-        let resolver_page = Arc::clone(&page);
-        let resolver = tokio::spawn(async move {
-            attach_iframe_target_for_frame(
-                resolver_page,
-                "released-child-frame",
-                &target_info,
-                "page-session",
-                OperationDeadline::new(Duration::from_secs(2)),
-            )
-            .await
-        });
-
-        let attach = harness.next_command("Target.attachToTarget").await;
-        page.release_memory_buffers();
-        harness.reply(&attach, json!({ "sessionId": "released-child-session" }));
-
-        let detach = harness.next_command("Target.detachFromTarget").await;
-        assert_eq!(
-            detach["params"],
-            json!({ "sessionId": "released-child-session" })
-        );
-        let result = resolver.await.unwrap();
-        assert!(matches!(
-            result,
-            Err(RwError::TargetClosed(TargetClosedKind::Page))
-        ));
-        let state = harness.page.frame_state.lock().unwrap();
-        assert!(state.frames.is_empty());
-        assert!(state.frame_sessions.is_empty());
-        assert!(state.page.frames().next().is_none());
-        assert!(state.frame_session_waiters.is_empty());
     }
 
     #[test]
@@ -19747,9 +19582,183 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
+    async fn cross_origin_frame_resolution_follows_the_live_owner() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case {
+            LateAttachment,
+            ReturnToParent,
+            ReturnDuringSetup,
+            Local,
+            Removed,
+            Deadline,
+            SetupError,
+            Released,
+        }
+        use Case::*;
+        for case in [
+            LateAttachment,
+            ReturnToParent,
+            ReturnDuringSetup,
+            Local,
+            Removed,
+            Deadline,
+            SetupError,
+            Released,
+        ] {
+            let mut h = navigation_test_harness(32);
+            h.listen_for_oopif_events();
+            let page = h.page.clone();
+            let end_child = json!({"sessionId":"page-session","method":"Target.detachedFromTarget",
+                "params":{"sessionId":"remote"}});
+            let mut barrier = None;
+            let mut setup = None;
+            match case {
+                ReturnToParent | ReturnDuringSetup | SetupError | Released => {
+                    let pending =
+                        attach_iframe_with_pending_setup(&mut h, "child", "main", "remote").await;
+                    setup = Some(pending.withheld_domain_reply);
+                    if case == ReturnToParent {
+                        h.emit(end_child.clone());
+                        barrier = Some(h.parent_barrier().await);
+                    }
+                }
+                LateAttachment | Local => h.attach_local_frame("child", "main"),
+                Removed | Deadline => {
+                    h.attach_local_frame("child", "main");
+                    h.emit(
+                        json!({"sessionId":"page-session","method":"Page.frameDetached",
+                        "params":{"frameId":"child","reason":"swap"}}),
+                    );
+                }
+            }
+
+            let spec = json!({"kind":"frame","frame_selector":"iframe"});
+            let timeout = if case == Deadline { 100 } else { 2000 };
+            let resolve = resolve_next_oopif_frame(
+                page.clone(),
+                "page-session",
+                None,
+                &spec,
+                OperationDeadline::new(Duration::from_millis(timeout)),
+                true,
+            );
+            tokio::pin!(resolve);
+            tokio::select! {
+                _ = h.reply_frame_owner("child", false) => (),
+                result = &mut resolve => panic!("{case:?} finished during owner lookup: {result:?}"),
+            }
+            assert!(futures_util::poll!(&mut resolve).is_pending());
+            match case {
+                LateAttachment => {
+                    let tree = h.next_command("Page.getFrameTree").await;
+                    h.reply(&tree, json!({"frameTree":{"frame":{"id":"main"}}}));
+                    assert!(futures_util::poll!(&mut resolve).is_pending());
+                    h.attach_local_frame("sibling", "main");
+                    assert!(futures_util::poll!(&mut resolve).is_pending());
+                    assert!(h.try_next_command_any().is_none());
+                    attach_iframe_and_wait_for_ready(&mut h, "child", "main", "remote").await;
+                }
+                ReturnToParent | ReturnDuringSetup => {
+                    if case == ReturnDuringSetup {
+                        h.emit(end_child);
+                        barrier = Some(h.parent_barrier().await);
+                        assert!(futures_util::poll!(&mut resolve).is_pending());
+                    }
+                    assert!(h.try_next_command_any().is_none());
+                    h.attach_local_frame("child", "main");
+                    h.emit(json!({"sessionId":"page-session","method":"Page.frameNavigated",
+                        "params":{"frame":{"id":"child","parentId":"main","loaderId":"local","url":"about:blank"}}}));
+                    h.reply(&barrier.unwrap(), json!({}));
+                    h.reply_error(&setup.unwrap(), "No session with given id");
+                }
+                Local | Deadline => {}
+                Removed => h.emit(
+                    json!({"sessionId":"page-session","method":"Page.frameDetached",
+                    "params":{"frameId":"child","reason":"remove"}}),
+                ),
+                SetupError => h.reply_error(&setup.unwrap(), "rejected setup"),
+                Released => {
+                    page.release_memory_buffers();
+                    h.reply(&setup.unwrap(), json!({}));
+                }
+            }
+            if matches!(case, Local | ReturnToParent | ReturnDuringSetup) {
+                let tree = command_during_wait(&mut h, &mut resolve, "Page.getFrameTree").await;
+                assert_eq!(tree["sessionId"], "page-session");
+                h.reply(&tree, json!({"frameTree":{"frame":{"id":"main"},
+                    "childFrames":[{"frame":{"id":"child","parentId":"main","loaderId":"local"}}]}}));
+            }
+            let result = resolve.await;
+            match case {
+                Removed => assert!(
+                    matches!(result, Err(RwError::Message(ref m)) if m == "Frame was detached")
+                ),
+                Deadline => assert!(matches!(result, Err(RwError::Timeout(100)))),
+                SetupError => assert!(result.unwrap_err().to_string().contains("rejected setup")),
+                Released => {
+                    assert!(matches!(
+                        result,
+                        Err(RwError::TargetClosed(TargetClosedKind::Page))
+                    ));
+                    let state = page.frame_state.lock().unwrap();
+                    assert!(state.frames.is_empty());
+                    assert!(state.frame_sessions.is_empty());
+                    assert!(state.page.frames().next().is_none());
+                    assert!(state.frame_session_waiters.is_empty());
+                }
+                _ => {
+                    let (session, (frame, _)) = result.unwrap().unwrap();
+                    let expected = if case == LateAttachment {
+                        "remote"
+                    } else {
+                        "page-session"
+                    };
+                    assert_eq!(session, expected, "{case:?}");
+                    assert_eq!(frame.as_deref(), Some("child"));
+                }
+            }
+            if case == LateAttachment {
+                // A second read needs only the owner lookup.
+                let warm = resolve_next_oopif_frame(
+                    page.clone(),
+                    "page-session",
+                    None,
+                    &spec,
+                    OperationDeadline::new(Duration::from_secs(1)),
+                    true,
+                );
+                let (route, ()) = tokio::join!(warm, h.reply_frame_owner("child", false));
+                assert_eq!(route.unwrap().unwrap().0, "remote");
+            }
+            assert!(h.try_next_command_any().is_none(), "{case:?}");
+            let traffic = page.browser.client.traffic_log.lock().unwrap().snapshot();
+            assert!(!traffic.iter().any(|entry| matches!(
+                entry.method.as_str(),
+                "Target.getTargets" | "Target.attachToTarget"
+            )));
+            let probes = traffic
+                .iter()
+                .filter(|entry| {
+                    entry.method == "Page.getFrameTree"
+                        && entry.session_id.as_deref() == Some("page-session")
+                })
+                .count();
+            assert_eq!(
+                probes,
+                usize::from(matches!(
+                    case,
+                    LateAttachment | Local | ReturnToParent | ReturnDuringSetup
+                )),
+                "{case:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn auto_attached_oopif_resolution_returns_at_routable_before_setup_replies() {
         let mut harness = navigation_harness_with_root(16, "root-frame");
         harness.listen_for_oopif_events();
+        harness.attach_local_frame("auto-child-frame", "root-frame");
         let page = Arc::clone(&harness.page);
         let locator_json = json!({
             "kind": "frame", "frame_selector": "iframe",
@@ -19765,25 +19774,9 @@ return this.dataset.mainWorldOverride === "observed";
             .await
         });
 
-        for (method, result) in [
-            ("Page.getFrameTree", json!({})),
-            (
-                "Runtime.evaluate",
-                json!({ "result": { "type": "object", "objectId": "frame-owner" } }),
-            ),
-            (
-                "DOM.describeNode",
-                json!({ "node": { "frameId": "auto-child-frame" } }),
-            ),
-            (
-                "Runtime.callFunctionOn",
-                json!({ "result": { "type": "boolean", "value": false } }),
-            ),
-            ("Runtime.releaseObjectGroup", json!({})),
-        ] {
-            harness.reply_next(method, result).await;
-        }
-        let targets = harness.next_command("Target.getTargets").await;
+        harness.reply_next("Page.getFrameTree", json!({})).await;
+        harness.reply_frame_owner("auto-child-frame", false).await;
+        let tree = harness.next_command("Page.getFrameTree").await;
 
         harness.emit(json!({
             "sessionId": "page-session",
@@ -19812,16 +19805,11 @@ return this.dataset.mainWorldOverride === "observed";
         let file_chooser = harness
             .next_command("Page.setInterceptFileChooserDialog")
             .await;
+        // The new session is routable before the stale parent tree arrives.
         harness.reply(
-            &targets,
-            json!({
-                "targetInfos": [{
-                    "type": "iframe",
-                    "targetId": "auto-child-frame",
-                    "parentFrameId": "root-frame",
-                    "attached": true,
-                }],
-            }),
+            &tree,
+            json!({"frameTree": {"frame": {"id": "root-frame"},
+                "childFrames": [{"frame": {"id": "auto-child-frame"}}]}}),
         );
 
         let resolved = tokio::time::timeout(Duration::from_millis(100), resolution)
@@ -19840,153 +19828,22 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
-    async fn manual_race_resolution_ignores_delayed_failed_losing_session_detach() {
+    async fn repeated_auto_attachment_has_one_setup_task() {
         let mut harness = navigation_harness_with_root(32, "root-frame");
         harness.listen_for_oopif_events();
         let page = Arc::clone(&harness.page);
-        let locator_json = json!({
-            "kind": "frame", "frame_selector": "iframe",
-            "inner": { "kind": "css", "selector": "button" }
-        })
-        .to_string();
-        let resolution = tokio::spawn(async move {
-            resolve_locator_session(
-                page,
-                &locator_json,
-                OperationDeadline::new(Duration::from_secs(2)),
-            )
-            .await
-        });
-
-        for (method, result) in [
-            ("Page.getFrameTree", json!({})),
-            (
-                "Runtime.evaluate",
-                json!({ "result": { "type": "object", "objectId": "frame-owner" } }),
-            ),
-            (
-                "DOM.describeNode",
-                json!({ "node": { "frameId": "racing-child-frame" } }),
-            ),
-            (
-                "Runtime.callFunctionOn",
-                json!({ "result": { "type": "boolean", "value": false } }),
-            ),
-            ("Runtime.releaseObjectGroup", json!({})),
-            (
-                "Target.getTargets",
-                json!({
-                    "targetInfos": [{
-                        "type": "iframe",
-                        "targetId": "racing-child-frame",
-                        "parentFrameId": "root-frame",
-                        "attached": false,
-                    }],
-                }),
-            ),
-        ] {
-            harness.reply_next(method, result).await;
-        }
-        let manual_attach = harness.next_command("Target.attachToTarget").await;
-
         harness.emit(json!({
             "sessionId": "page-session",
             "method": "Target.attachedToTarget",
             "params": {
-                "sessionId": "auto-winner-session",
+                "sessionId": "same-generation-session",
                 "targetInfo": {
                     "type": "iframe",
-                    "targetId": "racing-child-frame",
+                    "targetId": "same-generation-frame",
                     "parentFrameId": "root-frame",
                 },
             },
         }));
-        let auto_attach = harness.next_command("Target.setAutoAttach").await;
-        assert_eq!(
-            harness
-                .page
-                .frame_state
-                .lock()
-                .unwrap()
-                .session_pin_for_frame("racing-child-frame")
-                .unwrap()
-                .session_id,
-            "auto-winner-session"
-        );
-
-        harness.reply(
-            &manual_attach,
-            json!({ "sessionId": "redundant-manual-session" }),
-        );
-        let detach = harness.next_command("Target.detachFromTarget").await;
-        assert_eq!(
-            detach["params"],
-            json!({ "sessionId": "redundant-manual-session" })
-        );
-        harness.reply(&auto_attach, json!({}));
-
-        for _ in 0..SESSION_SETUP_COMMANDS.len() {
-            let command = harness.next_command_any().await;
-            assert_eq!(command["sessionId"], "auto-winner-session");
-            harness.reply(&command, json!({}));
-        }
-        harness
-            .reply_action_dispatch_binding("auto-winner-session")
-            .await;
-        let focus = harness
-            .next_command("Emulation.setFocusEmulationEnabled")
-            .await;
-        let file_chooser = harness
-            .next_command("Page.setInterceptFileChooserDialog")
-            .await;
-        let resolved = tokio::time::timeout(Duration::from_millis(100), resolution)
-            .await
-            .expect("manual resolver must follow the winning auto-attach generation")
-            .unwrap()
-            .unwrap();
-        assert_eq!(resolved.session_id, "auto-winner-session");
-        harness.reply_error(&detach, "No session with given id");
-        let state = harness.page.frame_state.lock().unwrap();
-        assert!(state.page.root("redundant-manual-session").is_none());
-        assert_eq!(
-            state
-                .session_pin_for_frame("racing-child-frame")
-                .unwrap()
-                .session_id,
-            "auto-winner-session"
-        );
-        drop(state);
-        harness.reply_error(&focus, "focus reply deliberately withheld");
-        harness.reply_error(&file_chooser, "setup reply deliberately withheld");
-    }
-
-    #[tokio::test]
-    async fn response_first_manual_auto_same_generation_has_one_setup_task() {
-        let mut harness = navigation_harness_with_root(32, "root-frame");
-        harness.listen_for_oopif_events();
-        let page = Arc::clone(&harness.page);
-        let resolver_page = Arc::clone(&page);
-        let resolver = tokio::spawn(async move {
-            let target_info = json!({
-                "type": "iframe",
-                "targetId": "same-generation-frame",
-                "parentFrameId": "root-frame",
-            });
-            attach_iframe_target_for_frame(
-                resolver_page,
-                "same-generation-frame",
-                &target_info,
-                "page-session",
-                OperationDeadline::new(Duration::from_secs(2)),
-            )
-            .await
-        });
-
-        let manual_attach = harness.next_command("Target.attachToTarget").await;
-        harness.reply(
-            &manual_attach,
-            json!({ "sessionId": "same-generation-session" }),
-        );
         let withheld_auto_attach = harness.next_command("Target.setAutoAttach").await;
         assert_eq!(page.iframe_setup_tasks.handles.lock().unwrap().len(), 1);
 
@@ -20045,7 +19902,6 @@ return this.dataset.mainWorldOverride === "observed";
         .await
         .expect("page close must cancel every same-generation setup task");
         harness.reply_error(&withheld_auto_attach, "No session with given id");
-        resolver.abort();
     }
 
     #[tokio::test]
@@ -20236,8 +20092,6 @@ return this.dataset.mainWorldOverride === "observed";
                 .unwrap()
                 .routable = true;
             state.page.sessions.get_mut("stale-session").unwrap().phase = SessionPhase::Ready;
-            let lock = state.attachment_lock_for_frame("stale-frame");
-            drop(lock);
         }
         let client = Arc::clone(&harness.page.browser.client);
         let (mut receiver, mut event_cursor) = client.subscribe_with_cursor();
@@ -20285,7 +20139,6 @@ return this.dataset.mainWorldOverride === "observed";
         assert!(!state.frame_sessions.contains_key("stale-frame"));
         assert!(state.page.root("stale-session").is_none());
         assert!(!state.page.routable("stale-session"));
-        assert!(!state.frame_attachment_locks.contains_key("stale-frame"));
     }
 
     #[tokio::test]
@@ -20835,74 +20688,6 @@ return this.dataset.mainWorldOverride === "observed";
             .lock()
             .unwrap()
             .is_empty());
-    }
-
-    #[tokio::test]
-    async fn frame_attachment_lock_map_reclaims_entries_under_iframe_churn() {
-        let harness = navigation_test_harness(8);
-        for index in 0..1024 {
-            let frame_id = format!("churn-frame-{index}");
-            let mut state = harness.page.frame_state.lock().unwrap();
-            state.record_frame(
-                frame_id.clone(),
-                Some("root-frame".to_string()),
-                None,
-                None,
-                "page-session".to_string(),
-            );
-            let lock = state.attachment_lock_for_frame(&frame_id);
-            drop(lock);
-            state.remove_frame(&frame_id);
-            assert!(!state.frame_attachment_locks.contains_key(&frame_id));
-        }
-        assert!(harness
-            .page
-            .frame_state
-            .lock()
-            .unwrap()
-            .frame_attachment_locks
-            .is_empty());
-
-        let frame_id = "in-flight-frame";
-        let attachment_lock = {
-            let mut state = harness.page.frame_state.lock().unwrap();
-            state.record_frame(
-                frame_id.to_string(),
-                Some("root-frame".to_string()),
-                None,
-                None,
-                "page-session".to_string(),
-            );
-            state.attachment_lock_for_frame(frame_id)
-        };
-        let guard = attachment_lock.lock().await;
-        harness
-            .page
-            .frame_state
-            .lock()
-            .unwrap()
-            .remove_frame(frame_id);
-        assert!(harness
-            .page
-            .frame_state
-            .lock()
-            .unwrap()
-            .frame_attachment_locks
-            .contains_key(frame_id));
-        drop(guard);
-        harness
-            .page
-            .frame_state
-            .lock()
-            .unwrap()
-            .reclaim_attachment_lock(frame_id, &attachment_lock);
-        assert!(!harness
-            .page
-            .frame_state
-            .lock()
-            .unwrap()
-            .frame_attachment_locks
-            .contains_key(frame_id));
     }
 
     #[tokio::test]
@@ -23174,95 +22959,6 @@ return this.dataset.mainWorldOverride === "observed";
                 .is_err()
         );
         harness.reply_error(&focus, "unsupported");
-    }
-
-    #[tokio::test]
-    async fn oopif_resolution_returns_promptly_when_manual_attachment_detaches() {
-        let mut harness = navigation_harness_with_root(8, "root-frame");
-        harness.listen_for_oopif_events();
-        let page = Arc::clone(&harness.page);
-        let locator_json = json!({
-            "kind": "frame", "frame_selector": "iframe",
-            "inner": { "kind": "css", "selector": "input" }
-        })
-        .to_string();
-        let resolution = tokio::spawn(async move {
-            resolve_locator_session(
-                page,
-                &locator_json,
-                OperationDeadline::new(Duration::from_secs(2)),
-            )
-            .await
-        });
-
-        for (method, result) in [
-            ("Page.getFrameTree", json!({})),
-            (
-                "Runtime.evaluate",
-                json!({ "result": { "type": "object", "objectId": "frame-owner" } }),
-            ),
-            (
-                "DOM.describeNode",
-                json!({ "node": { "frameId": "child-frame" } }),
-            ),
-            (
-                "Runtime.callFunctionOn",
-                json!({ "result": { "type": "boolean", "value": false } }),
-            ),
-            ("Runtime.releaseObjectGroup", json!({})),
-            (
-                "Target.getTargets",
-                json!({
-                    "targetInfos": [{
-                        "type": "iframe",
-                        "targetId": "child-frame",
-                        "parentFrameId": "root-frame",
-                        "attached": false,
-                    }],
-                }),
-            ),
-            (
-                "Target.attachToTarget",
-                json!({ "sessionId": "child-session" }),
-            ),
-            ("Target.setAutoAttach", json!({})),
-        ] {
-            harness.reply_next(method, result).await;
-        }
-
-        let mut withheld_setup_reply = None;
-        for _ in SESSION_SETUP_COMMANDS
-            .into_iter()
-            .chain(["Runtime.addBinding"])
-        {
-            let command = harness.next_command_any().await;
-            if command["method"] == "Network.enable" {
-                withheld_setup_reply = Some(command);
-            } else {
-                harness.reply(&command, json!({}));
-            }
-        }
-        let withheld_setup_reply =
-            withheld_setup_reply.expect("real initialization must issue Network.enable");
-
-        harness.emit(json!({
-            "sessionId": "page-session",
-            "method": "Target.detachedFromTarget",
-            "params": { "sessionId": "child-session" },
-        }));
-        let result = tokio::time::timeout(Duration::from_millis(200), resolution)
-            .await
-            .expect("production OOPIF resolution must not wait for its operation deadline")
-            .unwrap();
-        let error = match result {
-            Ok(_) => panic!("detached OOPIF resolution unexpectedly succeeded"),
-            Err(error) => error,
-        };
-        assert_eq!(
-            error.to_string(),
-            "iframe session detached during attachment"
-        );
-        harness.reply_error(&withheld_setup_reply, "detached");
     }
 
     #[test]
@@ -35400,11 +35096,6 @@ struct FrameSessionPin {
     generation: u64,
 }
 
-enum FrameSessionOwnershipClaim {
-    Claimed(FrameSessionPin),
-    Existing(FrameSessionPin),
-}
-
 #[derive(Clone, Debug)]
 struct FrameSwapLink {
     losing_session_id: String,
@@ -35475,7 +35166,6 @@ struct PageFrameState {
     frame_attachment_generations: HashMap<String, u64>,
     frame_swaps: HashMap<String, FrameSwapState>,
     frame_session_waiters: HashMap<String, HashMap<u64, usize>>,
-    frame_attachment_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     next_attachment_generation: u64,
     page: PageState,
     frames: HashMap<String, PageFrameRecord>,
@@ -35519,7 +35209,6 @@ impl PageFrameState {
             frame_attachment_generations: HashMap::new(),
             frame_swaps: HashMap::new(),
             frame_session_waiters: HashMap::new(),
-            frame_attachment_locks: HashMap::new(),
             next_attachment_generation: 0,
             frames: HashMap::new(),
             child_order: HashMap::new(),
@@ -35548,7 +35237,6 @@ impl PageFrameState {
         self.frame_attachment_generations = HashMap::new();
         self.frame_swaps = HashMap::new();
         self.frame_session_waiters = HashMap::new();
-        self.frame_attachment_locks = HashMap::new();
         self.page.clear();
         self.frames = HashMap::new();
         self.child_order = HashMap::new();
@@ -35981,11 +35669,6 @@ impl PageFrameState {
             && self.frame_sessions.get(frame_id).map(String::as_str) == Some(session_id)
     }
 
-    fn session_owns_frame(&self, frame_id: &str, session_id: &str) -> bool {
-        self.owns_session(session_id)
-            && self.frame_sessions.get(frame_id).map(String::as_str) == Some(session_id)
-    }
-
     #[cfg(test)]
     fn cached_execution_context(&self, frame: &str, session: &str) -> Option<Value> {
         self.worlds
@@ -36070,30 +35753,6 @@ impl PageFrameState {
             && different_from_session_id != Some(pin.session_id.as_str())
             && self.session_pin_still_owns_frame(frame_id, &pin))
         .then_some(pin)
-    }
-
-    fn attachment_lock_for_frame(&mut self, frame_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        Arc::clone(
-            self.frame_attachment_locks
-                .entry(frame_id.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
-    }
-    fn reclaim_attachment_lock(
-        &mut self,
-        frame_id: &str,
-        attachment_lock: &Arc<tokio::sync::Mutex<()>>,
-    ) {
-        let reclaimable = !self.frames.contains_key(frame_id)
-            && self
-                .frame_attachment_locks
-                .get(frame_id)
-                .is_some_and(|stored| {
-                    Arc::ptr_eq(stored, attachment_lock) && Arc::strong_count(stored) == 2
-                });
-        if reclaimable {
-            self.frame_attachment_locks.remove(frame_id);
-        }
     }
 
     fn swap_replaces_pin(&self, frame_id: &str, pin: &FrameSessionPin) -> bool {
@@ -36958,13 +36617,6 @@ impl PageFrameState {
                 generations.push(generation);
                 advance_lifetime_counter(&mut self.next_attachment_generation);
             }
-            if self
-                .frame_attachment_locks
-                .get(id)
-                .is_some_and(|lock| Arc::strong_count(lock) == 1)
-            {
-                self.frame_attachment_locks.remove(id);
-            }
             if let Some(session) = self.frame_sessions.remove(id) {
                 self.worlds.lock().unwrap().remove_frame(&session, id);
                 advance_lifetime_counter(&mut self.frame_ownership_generation);
@@ -36996,7 +36648,6 @@ impl PageFrameState {
             .keys()
             .chain(self.frame_sessions.keys())
             .chain(self.frame_attachment_generations.keys())
-            .chain(self.frame_attachment_locks.keys())
             .filter(|id| !authoritative_frame_ids.contains(*id))
             .cloned()
             .collect();
@@ -39470,7 +39121,6 @@ fn is_transient_action_resolution_error(error: &RwError) -> bool {
     };
     [
         "cross-origin iframe did not expose a cdp frame id",
-        "iframe target attachment ended without a frame session",
         "cross-origin iframe did not acquire an execution session",
         "cdp did not return a main frame id",
     ]
@@ -43710,54 +43360,11 @@ async fn resolve_next_oopif_frame(
             continue;
         }
 
-        let target_info = iframe_target_info_for_frame(&page, &frame_id, deadline).await?;
-        if let Some(target_info) = target_info {
-            if !target_info
-                .get("attached")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                if let Some(attached_session_id) = attach_iframe_target_for_frame(
-                    Arc::clone(&page),
-                    &frame_id,
-                    &target_info,
-                    current_session_id,
-                    deadline,
-                )
-                .await?
-                {
-                    return Ok(Some((attached_session_id, (Some(frame_id), remaining))));
-                }
-            }
-            if let Some(attached_session_id) =
-                wait_for_frame_session(&page, &frame_id, Some(current_session_id), None, deadline)
-                    .await?
-            {
-                return Ok(Some((attached_session_id, (Some(frame_id), remaining))));
-            }
-            return Err(RwError::FrameNotReady(
-                "iframe target attachment ended without a frame session".to_string(),
-            ));
-        }
-
-        if session_owns_frame(
-            &page.browser.client,
-            current_session_id,
-            &frame_id,
-            deadline,
-        )
-        .await?
-        {
-            return Ok(Some((
-                current_session_id.to_string(),
-                (Some(frame_id), remaining),
-            )));
-        }
-        if let Some(attached_session_id) =
+        if let Some(session) =
             wait_for_frame_session(&page, &frame_id, Some(current_session_id), None, deadline)
                 .await?
         {
-            return Ok(Some((attached_session_id, (Some(frame_id), remaining))));
+            return Ok(Some((session, (Some(frame_id), remaining))));
         }
         return Err(RwError::FrameNotReady(
             "cross-origin iframe did not acquire an execution session".to_string(),
@@ -43765,164 +43372,6 @@ async fn resolve_next_oopif_frame(
     }
 
     Ok(None)
-}
-struct FrameAttachmentLockLease {
-    page: Weak<PageInner>,
-    frame_id: String,
-    attachment_lock: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl Drop for FrameAttachmentLockLease {
-    fn drop(&mut self) {
-        let Some(page) = self.page.upgrade() else {
-            return;
-        };
-        let _ = with_live_page_retention(&page, || {
-            page.frame_state
-                .lock()
-                .unwrap()
-                .reclaim_attachment_lock(&self.frame_id, &self.attachment_lock);
-        });
-    }
-}
-
-async fn attach_iframe_target_for_frame(
-    page: Arc<PageInner>,
-    frame_id: &str,
-    target_info: &Value,
-    current_session_id: &str,
-    deadline: OperationDeadline,
-) -> RwResult<Option<String>> {
-    let Some(target_id) = target_info
-        .get("targetId")
-        .and_then(Value::as_str)
-        .filter(|target_id| *target_id == frame_id)
-    else {
-        return Ok(None);
-    };
-    let attachment_lease = FrameAttachmentLockLease {
-        page: Arc::downgrade(&page),
-        frame_id: frame_id.to_string(),
-        attachment_lock: page
-            .frame_state
-            .lock()
-            .unwrap()
-            .attachment_lock_for_frame(frame_id),
-    };
-    let attachment_guard = attachment_lease.attachment_lock.lock().await;
-    let result = async {
-        if let Some(session_id) =
-            frame_session_for_frame(&page, frame_id, Some(current_session_id))?
-        {
-            return Ok(Some(session_id));
-        }
-
-        let parent_frame_id = target_info
-            .get("parentFrameId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let target_name = target_info
-            .get("name")
-            .or_else(|| target_info.get("title"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let target_url = target_info
-            .get("url")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let attached = page
-            .browser
-            .client
-            .send(
-                "Target.attachToTarget",
-                json!({ "targetId": target_id, "flatten": true }),
-                None,
-                deadline.remaining()?,
-            )
-            .await?;
-        let Some(session_id) = attached.get("sessionId").and_then(Value::as_str) else {
-            return Ok(None);
-        };
-        let remaining = deadline.remaining().inspect_err(|_| {
-            detach_session_best_effort(Arc::clone(&page.browser), session_id.to_string());
-        })?;
-        let Some(claim) = claim_manual_attached_iframe_session(
-            &page,
-            frame_id,
-            parent_frame_id,
-            session_id,
-            target_name,
-            target_url,
-        ) else {
-            detach_session_best_effort(Arc::clone(&page.browser), session_id.to_string());
-            return Err(RwError::TargetClosed(TargetClosedKind::Page));
-        };
-        let expected_session = match claim {
-            FrameSessionOwnershipClaim::Claimed(pin) => {
-                spawn_attached_iframe_session_initialization(
-                    &page,
-                    frame_id.to_string(),
-                    pin.clone(),
-                    remaining,
-                );
-                pin
-            }
-            FrameSessionOwnershipClaim::Existing(pin) => {
-                if pin.session_id != session_id {
-                    detach_session_best_effort(Arc::clone(&page.browser), session_id.to_string());
-                }
-                pin
-            }
-        };
-        wait_for_frame_session(
-            &page,
-            frame_id,
-            Some(current_session_id),
-            Some(expected_session),
-            deadline,
-        )
-        .await
-    }
-    .await;
-    drop(attachment_guard);
-    drop(attachment_lease);
-    result
-}
-
-fn detach_session_best_effort(browser: Arc<BrowserInner>, session_id: String) {
-    tokio::spawn(async move {
-        let _ = browser
-            .client
-            .send(
-                "Target.detachFromTarget",
-                json!({ "sessionId": session_id }),
-                None,
-                Duration::from_secs(1),
-            )
-            .await;
-    });
-}
-
-async fn iframe_target_info_for_frame(
-    page: &Arc<PageInner>,
-    frame_id: &str,
-    deadline: OperationDeadline,
-) -> RwResult<Option<Value>> {
-    let targets = page
-        .browser
-        .client
-        .send("Target.getTargets", json!({}), None, deadline.remaining()?)
-        .await?;
-    Ok(targets
-        .get("targetInfos")
-        .and_then(Value::as_array)
-        .and_then(|targets| {
-            targets.iter().find(|info| {
-                info.get("type").and_then(Value::as_str) == Some("iframe")
-                    && info.get("targetId").and_then(Value::as_str) == Some(frame_id)
-            })
-        })
-        .cloned())
 }
 
 fn leading_frame_chain(spec: &Value) -> Vec<Value> {
@@ -44092,21 +43541,37 @@ async fn frame_owner_same_origin(
 }
 
 async fn session_owns_frame(
-    client: &CdpClient,
+    page: &PageInner,
     session_id: &str,
     frame_id: &str,
     deadline: OperationDeadline,
 ) -> RwResult<bool> {
-    match utility_context(client, session_id, frame_id, deadline).await {
-        Ok(_) => Ok(true),
-        Err(RwError::Cdp { method, message })
-            if method == "Page.createIsolatedWorld"
-                && message.to_ascii_lowercase().contains("no frame") =>
-        {
-            Ok(false)
+    let reply = page
+        .browser
+        .client
+        .send(
+            "Page.getFrameTree",
+            json!({}),
+            Some(session_id),
+            deadline.remaining()?,
+        )
+        .await?;
+    let mut pending = vec![&reply["frameTree"]];
+    while let Some(node) = pending.pop() {
+        if node["frame"]["id"] == frame_id {
+            // A detach or a new owner can overtake the tree reply.
+            let mut log = page.browser.client.event_log.lock().unwrap();
+            return Ok(log
+                .documents
+                .page(&page.session_id)?
+                .local_frame_revision(frame_id, session_id)
+                .is_some());
         }
-        Err(error) => Err(error),
+        if let Some(children) = node["childFrames"].as_array() {
+            pending.extend(children);
+        }
     }
+    Ok(false)
 }
 
 fn frame_session_for_frame(
@@ -44126,37 +43591,40 @@ fn frame_session_for_frame(
 async fn wait_for_frame_session(
     page: &Arc<PageInner>,
     frame_id: &str,
-    different_from_session_id: Option<&str>,
+    parent_session_id: Option<&str>,
     expected_session: Option<FrameSessionPin>,
     deadline: OperationDeadline,
 ) -> RwResult<Option<String>> {
-    page.until_closed(wait_for_frame_session_update(
+    let wait = wait_for_frame_session_update(
         page,
         frame_id,
-        different_from_session_id,
+        parent_session_id,
         expected_session,
         deadline,
-    ))
-    .await
+    );
+    tokio::time::timeout_at(deadline.at, page.until_closed(wait))
+        .await
+        .map_err(|_| locator_wait_timeout(deadline.timeout))?
 }
 
 async fn wait_for_frame_session_update(
     page: &Arc<PageInner>,
     frame_id: &str,
-    different_from_session_id: Option<&str>,
+    parent_session_id: Option<&str>,
     expected_session: Option<FrameSessionPin>,
     deadline: OperationDeadline,
 ) -> RwResult<Option<String>> {
     let mut updates = page.frame_state.lock().unwrap().subscribe_session_updates();
     let mut expected_session = expected_session;
     let mut registration = None;
+    let mut checked_local = None;
     loop {
+        deadline.remaining()?;
         let Some(outcome) = with_live_page_retention(page, || {
             let mut state = page.frame_state.lock().unwrap();
-            if expected_session.is_none() {
-                expected_session = state
-                    .session_pin_for_frame(frame_id)
-                    .filter(|pin| different_from_session_id != Some(pin.session_id.as_str()));
+            // A selector can follow the frame back to its parent while the child sets up.
+            if expected_session.is_none() && parent_session_id.is_none() {
+                expected_session = state.session_pin_for_frame(frame_id);
             }
             if let Some(pin) = expected_session.as_ref().filter(|_| registration.is_none()) {
                 state.register_frame_session_waiter(frame_id, pin.generation);
@@ -44177,7 +43645,7 @@ async fn wait_for_frame_session_update(
                 Some(Err(RwError::Message(error.clone())))
             } else {
                 state
-                    .routable_session_pin_for_frame(frame_id, different_from_session_id)
+                    .routable_session_pin_for_frame(frame_id, parent_session_id)
                     .map(|pin| Ok(Some(pin.session_id)))
             }
         }) else {
@@ -44186,13 +43654,11 @@ async fn wait_for_frame_session_update(
         if let Some(outcome) = outcome {
             return outcome;
         }
-        let detached = async {
-            if expected_session.is_some() {
-                return std::future::pending().await;
-            }
-            let change = {
-                let mut log = page.browser.client.event_log.lock().unwrap();
-                let docs = log.documents.page(&page.session_id)?;
+        let (change, local) = {
+            let mut log = page.browser.client.event_log.lock().unwrap();
+            let docs = log.documents.page(&page.session_id)?;
+            let change = docs.changed.clone().notified_owned();
+            let local = if expected_session.is_none() {
                 if docs.detached(frame_id)
                     && !page
                         .frame_state
@@ -44203,15 +43669,25 @@ async fn wait_for_frame_session_update(
                 {
                     return Err(RwError::Message("Frame was detached".into()));
                 }
-                docs.changed.clone().notified_owned()
+                parent_session_id.and_then(|parent| {
+                    docs.local_frame_revision(frame_id, parent)
+                        .map(|revision| (parent, revision))
+                })
+            } else {
+                None
             };
-            change.await;
-            Ok(())
+            (change, local)
         };
+        // Both notifications cover the whole page. A sibling must not repeat a failed probe.
+        if let Some((parent, revision)) = local.filter(|(_, rev)| Some(*rev) != checked_local) {
+            checked_local = Some(revision);
+            if session_owns_frame(page, parent, frame_id, deadline).await? {
+                return Ok(Some(parent.to_owned()));
+            }
+        }
         tokio::select! {
-            result = detached => result?,
+            _ = change, if expected_session.is_none() => (),
             changed = updates.changed() => if changed.is_err() { return Ok(None) },
-            _ = tokio::time::sleep_until(deadline.at) => return Err(locator_wait_timeout(deadline.timeout)),
         }
     }
 }
@@ -56634,63 +56110,6 @@ fn record_attached_iframe_session(
             .abort_generations(previous_generation);
     }
     session_pin
-}
-
-fn claim_manual_attached_iframe_session(
-    page: &Arc<PageInner>,
-    frame_id: &str,
-    parent_frame_id: Option<String>,
-    child_session_id: &str,
-    target_name: Option<String>,
-    target_url: Option<String>,
-) -> Option<FrameSessionOwnershipClaim> {
-    with_live_page_retention(page, || {
-        let mut log = page.browser.client.event_log.lock().unwrap();
-        let mut state = page.frame_state.lock().unwrap();
-        if let Some(pin) = state
-            .session_pin_for_frame(frame_id)
-            .filter(|pin| state.session_pin_still_owns_frame(frame_id, pin))
-        {
-            return Some(FrameSessionOwnershipClaim::Existing(pin));
-        }
-        if !log.documents.attach(
-            &page.session_id,
-            child_session_id,
-            frame_id,
-            false,
-            parent_frame_id.as_deref(),
-        ) {
-            return None;
-        }
-        let cursor = log.cursor();
-        log.documents.attached(
-            child_session_id,
-            cursor,
-            target_url.as_deref().unwrap_or_default(),
-        );
-        let pin = state.record_session_for_frame(frame_id, child_session_id);
-        state.page.sessions.get_mut(child_session_id)?.kind = SessionKind::Manual;
-        state.record_frame(
-            frame_id.into(),
-            parent_frame_id,
-            None,
-            None,
-            child_session_id.into(),
-        );
-        state.seed_attached_frame_metadata(frame_id, &pin, target_name, target_url);
-        drop(state);
-        let retired = log.retire_requests(&page.session_id);
-        let wake = std::mem::take(&mut log.network.wake);
-        drop(log);
-        if retired {
-            let _ = page.browser.client.events.send(Value::Null);
-        }
-        for notify in wake {
-            notify.notify_waiters();
-        }
-        Some(FrameSessionOwnershipClaim::Claimed(pin))
-    })
-    .flatten()
 }
 
 #[cfg(test)]

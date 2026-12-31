@@ -10,13 +10,12 @@ pub(super) enum SessionKind {
     Existing,
     Popup,
     Frame,
-    Manual,
     Private,
 }
 
 impl SessionKind {
     pub(super) fn is_frame(self) -> bool {
-        matches!(self, Self::Frame | Self::Manual)
+        self == Self::Frame
     }
 }
 
@@ -633,7 +632,7 @@ fn plan(kind: SessionKind) -> &'static [&'static [Step]] {
             &[Children],
         ],
         // Arm nested frames first. A resolver may run after binding succeeds and focus is queued.
-        SessionKind::Frame | SessionKind::Manual => &[
+        SessionKind::Frame => &[
             &[ArmFrame],
             &[Domains, Binding],
             &[Controls, Settings, Scripts],
@@ -1075,7 +1074,7 @@ fn session_plans_preserve_scope_order_and_barriers() {
         user_agent_override: stealth_identity_override("HeadlessChrome/120.0"),
         ..Default::default()
     };
-    for kind in [Page, Existing, Popup, Frame, Manual, Private] {
+    for kind in [Page, Existing, Popup, Frame, Private] {
         let mut state = PageState::new("root");
         let initial = match kind {
             Existing | Popup => InitialPage::adopt(kind),
@@ -1167,7 +1166,7 @@ fn session_plans_preserve_scope_order_and_barriers() {
                 assert!(groups(Rule::Focus)[0] < groups(Rule::Identity)[0]);
                 assert!(groups(Rule::Identity)[0] < groups(Rule::Script)[0]);
             }
-            Frame | Manual => {
+            Frame => {
                 assert!(groups(Rule::AutoAttach)[0] < groups(Rule::Binding)[0]);
                 assert!(groups(Rule::Binding)[0] < groups(Rule::Focus)[0]);
             }
