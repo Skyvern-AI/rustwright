@@ -6,6 +6,12 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Added
 
+- Python page and locator assertions now match ARIA snapshot templates with
+  regular expressions, state filters and exact or partial child lists.
+  A failed match shows the expected template and the received snapshot.
+- Python pages and locators now return structured accessibility snapshots with
+  `aria_snapshot_json()`. Pass `boxes=True` to either snapshot method to include
+  each element's position and size.
 - Python API request contexts now support `cookies()`, `add_cookies()`, and
   `clear_cookies()`. Standalone contexts preserve imported origin data when
   you export storage state. Use `indexed_db=True` or `opfs=True` to include
@@ -32,6 +38,13 @@ All notable user-facing changes to Rustwright are documented in this file.
   default viewport from the start. `new_page()` and popups need fewer round trips.
 - Cross-site frames now receive the page's user agent, extra headers, offline
   mode and media settings.
+- Cancelling an async ARIA snapshot now stops its wait. Snapshots shorten
+  data URLs and report an error if the output exceeds 64 MiB.
+- Agent snapshots mask repeated password values and reserve references for
+  parent elements before their children.
+- ARIA snapshots now keep nested controls and visible text that differs from
+  the accessible name. They join inline text, quote YAML values such as
+  numbers, and support framesets and standalone SVG documents.
 - `expect(page).to_have_url()` now compares strings literally after resolving the
   base URL. Use a compiled regular expression for patterns. Page and locator
   assertions retry across navigation and can pass on the first check even
