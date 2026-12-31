@@ -31574,7 +31574,7 @@ def test_service_worker_automation_signals_are_suppressed(browser, http_server):
 
 
 def test_internal_shims_do_not_expose_rustwright_named_window_globals(page):
-    page.set_content("<main>Signals</main>")
+    page.set_content('<main>Signals</main><iframe srcdoc="<button>Save</button>"></iframe>')
     page.clock.install()
     page.expose_function("addValues", lambda left, right: left + right)
     page.expose_binding("handleTag", lambda source, handle: handle.evaluate("node => node.tagName"), handle=True)
@@ -31591,12 +31591,11 @@ def test_internal_shims_do_not_expose_rustwright_named_window_globals(page):
         )
         == "ready"
     )
-    assert (
-        page.evaluate(
-            "() => Object.getOwnPropertyNames(window).filter(name => name.toLowerCase().includes('rustwright')).sort()"
-        )
-        == []
-    )
+    assert "Signals" in page.aria_snapshot()
+    assert page.frame_locator("iframe").locator("button").aria_snapshot() == '- button "Save"'
+    names = "() => Object.getOwnPropertyNames(window).filter(name => name.toLowerCase().includes('rustwright')).sort()"
+    assert page.evaluate(names) == []
+    assert page.frames[1].evaluate(names) == []
     assert page.evaluate("() => !addValues.toString().toLowerCase().includes('rustwright')")
     assert page.evaluate("() => !handleTag.toString().toLowerCase().includes('rustwright')")
 
