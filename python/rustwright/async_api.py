@@ -93,6 +93,7 @@ from .sync_api import (
     Locator as SyncLocator,
     LocatorAssertionsImpl as SyncLocatorAssertionsImpl,
     _Expectation as SyncExpectation,
+    _call_assertion_impl_method,
     _MISSING,
     _Milliseconds,
     _UNSET,
@@ -149,6 +150,7 @@ from ._async_generated import (
     _AsyncAPIRequestContextGeneratedMixin,
     _AsyncAPIRequestGeneratedMixin,
     _AsyncAPIResponseGeneratedMixin,
+    _AsyncExpectationGeneratedMixin,
     _AsyncAccessibilityGeneratedMixin,
     _AsyncBrowserContextGeneratedMixin,
     _AsyncBrowserGeneratedMixin,
@@ -2015,6 +2017,7 @@ def _sync_assertion_target(actual: Any) -> Any:
 
 class _AsyncAssertionAdapter(SyncExpectation):
     async def _dispatch(self, api, matcher, want, ms, scope):
+        __tracebackhide__ = True
         steps = self._checks(api, matcher, want, ms, scope, asynchronous=True)
         try:
             future = next(steps)
@@ -2031,23 +2034,27 @@ class _AsyncAssertionAdapter(SyncExpectation):
             steps.close()
 
 
-class AsyncExpectation:
+class AsyncExpectation(_AsyncExpectationGeneratedMixin):
     def __init__(
         self,
         actual: Any,
         negate: bool = False,
         timeout: Optional[float] = None,
         message: Optional[str] = None,
+        is_soft: bool = False,
     ):
         self.actual = actual
         self._negate = negate
+        self._is_soft = is_soft
         self._timeout = timeout
         self._custom_message = message
-        self._sync = _AsyncAssertionAdapter(_sync_assertion_target(actual), negate=negate, timeout=timeout, message=message)
+        self._sync = _AsyncAssertionAdapter(
+            _sync_assertion_target(actual), negate=negate, timeout=timeout, message=message, is_soft=is_soft
+        )
 
     @property
     def not_to(self) -> "AsyncExpectation":
-        return AsyncExpectation(self.actual, not self._negate, self._timeout, self._custom_message)
+        return AsyncExpectation(self.actual, not self._negate, self._timeout, self._custom_message, self._is_soft)
 
     @property
     def not_(self) -> "AsyncExpectation":
@@ -2063,265 +2070,33 @@ class AsyncExpectation:
         self._sync.remove_listener(event, f)
 
     def _run_assertion(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        __tracebackhide__ = True
         method = getattr(self._sync, method_name)
-        if method_name == "to_be_ok" or not isinstance(self._sync, _AsyncAssertionAdapter):
+        if not isinstance(self._sync, _AsyncAssertionAdapter):
             return _run_cancellable_call(method, *args, **kwargs)
         return method(*args, **kwargs)
 
-    async def to_have_text(
-        self,
-        expected: Any,
-        *,
-        timeout: Optional[_Milliseconds] = None,
-        ignore_case: Optional[bool] = None,
-        use_inner_text: Optional[bool] = None,
-    ) -> None:
-        await self._run_assertion(
-            "to_have_text", expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
-        )
 
-    async def to_contain_text(
-        self,
-        expected: Any,
-        *,
-        timeout: Optional[_Milliseconds] = None,
-        ignore_case: Optional[bool] = None,
-        use_inner_text: Optional[bool] = None,
-    ) -> None:
-        await self._run_assertion(
-            "to_contain_text", expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
-        )
+def _async_negated(sync_alias):
+    async def alias(self, *args, **kwargs):
+        __tracebackhide__ = True
+        return await sync_alias(self, *args, **kwargs)
 
-    async def to_be_visible(self, *, visible: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_be_visible", visible=visible, timeout=timeout)
-
-    async def to_be_hidden(self, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_be_hidden", timeout=timeout)
-
-    async def to_be_enabled(self, *, enabled: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_be_enabled", enabled=enabled, timeout=timeout)
-
-    async def to_be_disabled(self, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_be_disabled", timeout=timeout)
-
-    async def to_be_editable(self, *, editable: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_be_editable", editable=editable, timeout=timeout)
-
-    async def to_be_checked(
-        self,
-        *,
-        checked: Optional[bool] = None,
-        indeterminate: Optional[bool] = None,
-        timeout: Optional[_Milliseconds] = None,
-    ) -> None:
-        await self._run_assertion("to_be_checked", checked=checked, indeterminate=indeterminate, timeout=timeout)
-
-    async def to_be_attached(self, *, attached: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_be_attached", attached=attached, timeout=timeout)
-
-    async def to_be_empty(self, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_be_empty", timeout=timeout)
-
-    async def to_be_focused(self, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_be_focused", timeout=timeout)
-
-    async def to_have_count(self, count: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_have_count", count, timeout=timeout)
-
-    async def to_have_value(self, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_have_value", value, timeout=timeout)
-
-    async def to_have_values(self, values: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_have_values", values, timeout=timeout)
-
-    async def to_have_attribute(
-        self,
-        name: str,
-        value: Any,
-        *,
-        ignore_case: Optional[bool] = None,
-        timeout: Optional[_Milliseconds] = None,
-    ) -> None:
-        await self._run_assertion("to_have_attribute", name, value, ignore_case=ignore_case, timeout=timeout)
-
-    async def to_have_id(self, id: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_have_id", id, timeout=timeout)
-
-    async def to_have_class(self, expected: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_have_class", expected, timeout=timeout)
-
-    async def to_contain_class(self, expected: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_contain_class", expected, timeout=timeout)
-
-    async def to_have_role(self, role: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_have_role", role, timeout=timeout)
-
-    async def to_have_accessible_name(
-        self,
-        name: Any,
-        *,
-        ignore_case: Optional[bool] = None,
-        timeout: Optional[_Milliseconds] = None,
-    ) -> None:
-        await self._run_assertion("to_have_accessible_name", name, ignore_case=ignore_case, timeout=timeout)
-
-    async def to_have_accessible_description(
-        self,
-        description: Any,
-        *,
-        ignore_case: Optional[bool] = None,
-        timeout: Optional[_Milliseconds] = None,
-    ) -> None:
-        await self._run_assertion(
-            "to_have_accessible_description", description, ignore_case=ignore_case, timeout=timeout
-        )
-
-    async def to_have_accessible_error_message(
-        self,
-        error_message: Any,
-        *,
-        ignore_case: Optional[bool] = None,
-        timeout: Optional[_Milliseconds] = None,
-    ) -> None:
-        await self._run_assertion(
-            "to_have_accessible_error_message", error_message, ignore_case=ignore_case, timeout=timeout
-        )
-
-    async def to_match_aria_snapshot(
-        self, expected: str, *, timeout: Optional[_Milliseconds] = None,
-    ) -> None:
-        await self._run_assertion("to_match_aria_snapshot", expected, timeout=timeout)
-
-    async def to_have_css(self, name: str, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_have_css", name, value, timeout=timeout)
-
-    async def to_have_js_property(self, name: str, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_have_js_property", name, value, timeout=timeout)
-
-    async def to_be_in_viewport(self, *, ratio: Optional[float] = None, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_be_in_viewport", ratio=ratio, timeout=timeout)
-
-    async def to_be_ok(self) -> None:
-        await self._run_assertion("to_be_ok")
-
-    async def to_have_title(self, title_or_reg_exp: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
-        await self._run_assertion("to_have_title", title_or_reg_exp, timeout=timeout)
-
-    async def to_have_url(
-        self,
-        url_or_reg_exp: Any,
-        *,
-        timeout: Optional[_Milliseconds] = None,
-        ignore_case: Optional[bool] = None,
-    ) -> None:
-        await self._run_assertion("to_have_url", url_or_reg_exp, timeout=timeout, ignore_case=ignore_case)
+    alias.__name__ = sync_alias.__name__
+    alias.__signature__ = inspect.signature(sync_alias)
+    return alias
 
 
-def _install_async_expectation_negated_aliases() -> None:
-    def make_alias(target_name: str) -> Callable[..., Any]:
-        if target_name == "to_be_checked":
-            async def alias(self: AsyncExpectation, *, timeout: Optional[_Milliseconds] = None) -> Any:
-                return await self.not_to.to_be_checked(timeout=timeout)
-
-            alias.__name__ = "not_to_be_checked"
-            return alias
-
-        async def alias(self: AsyncExpectation, *args: Any, **kwargs: Any) -> Any:
-            if target_name == "to_have_accessible_description" and "name" in kwargs and "description" not in kwargs:
-                kwargs = dict(kwargs)
-                kwargs["description"] = kwargs.pop("name")
-            return await getattr(self.not_to, target_name)(*args, **kwargs)
-
-        alias.__name__ = f"not_{target_name}"
-        signature = inspect.signature(getattr(AsyncExpectation, target_name))
-        if target_name == "to_have_accessible_description":
-            parameters = [
-                parameter.replace(name="name") if parameter.name == "description" else parameter
-                for parameter in signature.parameters.values()
-            ]
-            signature = signature.replace(parameters=parameters)
-        alias.__signature__ = signature  # type: ignore[attr-defined]
-        return alias
-
-    assertion_method_names = [
-        "to_be_attached",
-        "to_be_checked",
-        "to_be_disabled",
-        "to_be_editable",
-        "to_be_empty",
-        "to_be_enabled",
-        "to_be_focused",
-        "to_be_hidden",
-        "to_be_in_viewport",
-        "to_be_ok",
-        "to_be_visible",
-        "to_contain_class",
-        "to_contain_text",
-        "to_have_accessible_description",
-        "to_have_accessible_error_message",
-        "to_have_accessible_name",
-        "to_have_attribute",
-        "to_have_class",
-        "to_have_count",
-        "to_have_css",
-        "to_have_id",
-        "to_have_js_property",
-        "to_have_role",
-        "to_have_text",
-        "to_have_title",
-        "to_have_url",
-        "to_have_value",
-        "to_have_values",
-        "to_match_aria_snapshot",
-    ]
-    for target_name in assertion_method_names:
-        getattr(AsyncExpectation, target_name).__signature__ = inspect.signature(  # type: ignore[attr-defined]
-            getattr(SyncExpectation, target_name)
-        )
-        setattr(AsyncExpectation, f"not_{target_name}", make_alias(target_name))
-
-
-_install_async_expectation_negated_aliases()
-
-
-_ASYNC_ASSERTION_IMPL_REVERSE_PARAMETER_RENAMES = {
-    "errorMessage": "error_message",
-    "ignoreCase": "ignore_case",
-    "titleOrRegExp": "title_or_reg_exp",
-    "urlOrRegExp": "url_or_reg_exp",
-    "useInnerText": "use_inner_text",
-}
-
-
-async def _call_async_assertion_impl_method(
-    target: Any,
-    method_name: str,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> Any:
-    signature = inspect.signature(getattr(type(target), method_name))
-    public_parameters = list(signature.parameters.values())[1:]
-    if len(args) > len(public_parameters):
-        raise TypeError(f"{method_name}() takes {len(public_parameters) + 1} positional arguments but more were given")
-
-    translated = dict(kwargs)
-    for index, value in enumerate(args):
-        public_name = public_parameters[index].name
-        internal_name = _ASYNC_ASSERTION_IMPL_REVERSE_PARAMETER_RENAMES.get(public_name, public_name)
-        if public_name in translated or internal_name in translated:
-            raise TypeError(f"{method_name}() got multiple values for argument '{public_name}'")
-        translated[internal_name] = value
-    for public_name, internal_name in _ASYNC_ASSERTION_IMPL_REVERSE_PARAMETER_RENAMES.items():
-        if public_name in translated:
-            if internal_name in translated:
-                raise TypeError(f"{method_name}() got multiple values for argument '{public_name}'")
-            translated[internal_name] = translated.pop(public_name)
-    return await getattr(target._expectation, method_name)(**translated)
+for _method_name in dir(SyncExpectation):
+    if _method_name.startswith("not_to_"):
+        setattr(AsyncExpectation, _method_name, _async_negated(getattr(SyncExpectation, _method_name)))
+del _method_name
 
 
 def _make_async_assertion_impl_method(method_name: str, sync_impl_class: Any) -> Callable[..., Any]:
     async def method(self: Any, *args: Any, **kwargs: Any) -> Any:
-        return await _call_async_assertion_impl_method(self, method_name, args, kwargs)
+        __tracebackhide__ = True
+        return await _call_assertion_impl_method(self, method_name, args, kwargs)
 
     method.__name__ = method_name
     method.__signature__ = inspect.signature(getattr(sync_impl_class, method_name))  # type: ignore[attr-defined]
@@ -2336,8 +2111,9 @@ class _AsyncAssertionImplBase:
         negate: bool = False,
         timeout: Optional[float] = None,
         message: Optional[str] = None,
+        is_soft: bool = False,
     ):
-        self._expectation = AsyncExpectation(actual, negate=negate, timeout=timeout, message=message)
+        self._expectation = AsyncExpectation(actual, negate=negate, timeout=timeout, message=message, is_soft=is_soft)
 
 
 class _AsyncAPIResponseAssertionsImpl(_AsyncAssertionImplBase):
@@ -2383,6 +2159,7 @@ class _AsyncAssertionPublicMixin:
 
 def _make_async_assertion_public_method(method_name: str) -> Callable[..., Any]:
     async def method(self: Any, *args: Any, **kwargs: Any) -> Any:
+        __tracebackhide__ = True
         return await getattr(self._expectation, method_name)(*args, **kwargs)
 
     method.__name__ = method_name
@@ -2427,14 +2204,23 @@ class AsyncExpect:
         *,
         timeout: Optional[_Milliseconds] = None,
     ) -> AsyncAPIResponseAssertions | AsyncLocatorAssertions | AsyncPageAssertions:
+        __tracebackhide__ = True
+        return self._dispatch(actual, message, timeout, False)
+
+    def soft(self, actual: Any, message: Optional[str] = None) -> AsyncAPIResponseAssertions | AsyncLocatorAssertions | AsyncPageAssertions:
+        __tracebackhide__ = True
+        return self._dispatch(actual, message, None, True)
+
+    def _dispatch(self, actual, message, timeout, is_soft):
+        __tracebackhide__ = True
         if not isinstance(actual, (AsyncPage, AsyncLocator, AsyncAPIResponse)):
             raise ValueError(f"Unsupported type: {type(actual)}")
         effective_timeout = timeout if timeout is not None else self._timeout
         if isinstance(actual, AsyncPage):
-            return AsyncPageAssertions(actual, timeout=effective_timeout, message=message)
+            return AsyncPageAssertions(actual, timeout=effective_timeout, message=message, is_soft=is_soft)
         if isinstance(actual, AsyncLocator):
-            return AsyncLocatorAssertions(actual, timeout=effective_timeout, message=message)
-        return AsyncAPIResponseAssertions(actual, timeout=effective_timeout, message=message)
+            return AsyncLocatorAssertions(actual, timeout=effective_timeout, message=message, is_soft=is_soft)
+        return AsyncAPIResponseAssertions(actual, timeout=effective_timeout, message=message, is_soft=is_soft)
 
     def set_options(self, timeout: Any = _UNSET) -> None:
         if timeout is not _UNSET:

@@ -29,6 +29,7 @@ from urllib import parse as url_parse
 
 from . import _bind_exports, _rustwright
 from ._backend import BackendMarker, backend_marker
+from ._assertions import _record_soft_or_raise, assertion_error, response_error
 from ._delivery import hand_over
 from ._events import internal_context
 
@@ -5390,6 +5391,7 @@ class APIResponse(_EventEmitter):
     _body: Optional[bytes] = b""
     _headers_array_raw: Optional[list[dict[str, str]]] = field(default=None, repr=False)
     _headers_array_cache: list[dict[str, str]] = field(default_factory=list, repr=False)
+    _fetch_log: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def __repr__(self) -> str:
         return f"<APIResponse url={self.url!r} status={self.status!r} status_text={self.status_text!r}>"
@@ -5484,6 +5486,7 @@ class _RequestProgress:
         self.token = _rustwright._RustCancelToken() if context._browser_context is not None else None
         self.sock = self.wake = self.resolving = None
         self.address = ""
+        self.fetch_log: list[str] = []
 
     def closed_error(self) -> Error:
         return _api_error(self.method, self.context._closed_reason or "Request context disposed.", closed=True)
@@ -5781,6 +5784,8 @@ class APIRequestContext(_EventEmitter):
         connection = client.HTTPConnection(host, port, timeout=progress.remaining())
         connection._create_connection = progress.connect
         try:
+            progress.fetch_log.append(f"→ {method} {url}")
+            progress.fetch_log.extend(f"  {name}: {value}" for name, value in headers.items())
             if tls or proxy_tls:
                 context = _api.ssl._create_unverified_context() if ignore_https_errors else _api.ssl.create_default_context()
                 context.set_alpn_protocols(["http/1.1"])
@@ -5922,6 +5927,11 @@ class APIRequestContext(_EventEmitter):
                         outgoing["cookie"] = cookie
                 with self._send_one(progress, method, url, outgoing, body, ignore_https_errors) as (response, proxy_error):
                     progress.remaining()
+                    progress.fetch_log.append(f"← {response.status} {response.reason or ''}")
+                    raw = _headers_array_from_http_message(response.headers)
+                    for name in dict.fromkeys(header["name"].lower() for header in raw):
+                        separator = "," if name == "set-cookie" else "; " if name == "cookie" else ", "
+                        progress.fetch_log.append(f"  {name}: {separator.join(response.headers.get_all(name))}")
                     if not proxy_error and (cookies := response.headers.get_all("Set-Cookie")):
                         self._request_cookies(progress, url, cookies)
                     status = response.status
@@ -5959,7 +5969,8 @@ class APIRequestContext(_EventEmitter):
                             status=status,
                             status_text=response.reason or "",
                             _body=response_body,
-                            _headers_array_raw=_headers_array_from_http_message(response.headers),
+                            _headers_array_raw=raw,
+                            _fetch_log=tuple(progress.fetch_log),
                         )
 
                 if redirects >= max_redirects:
@@ -5994,6 +6005,7 @@ class APIRequestContext(_EventEmitter):
                     if api_method == "Route.fetch":
                         raise Error(f"route.fetch() failed: {message}") from None
                     raise _api_error(api_method, message) from exc
+                progress.fetch_log.append(f"  Received ECONNRESET, will retry after {int(delay * 1000)}ms.")
                 progress.stopped.wait(delay if remaining is None else min(delay, remaining))
                 delay *= 2
                 attempt += 1
@@ -24073,6 +24085,7 @@ class Worker(_EventEmitter):
 
 
 def _required_expectation_arg(value: Any, method: str, name: str) -> Any:
+    __tracebackhide__ = True
     if value is _MISSING:
         raise TypeError(f"{method}() missing 1 required argument: {name!r}")
     return value
@@ -24087,22 +24100,27 @@ def _is_regex_like(value: Any) -> bool:
 
 
 def _expect_text(value: Any) -> Any:
+    __tracebackhide__ = True
     if not isinstance(value, str) and not _is_regex_like(value):
         raise Error("value must be a string or regular expression")
     return _text_matcher(value)
 
 
 class _Expectation:
-    def __init__(self, actual: Any, negate: bool = False, timeout: Optional[float] = None, message: Optional[str] = None):
+    def __init__(
+        self, actual: Any, negate: bool = False, timeout: Optional[float] = None,
+        message: Optional[str] = None, is_soft: bool = False,
+    ):
         self.actual = actual
         self._negate = negate
+        self._is_soft = is_soft
         self._timeout = timeout
         self._custom_message = message
         self._event_handlers: dict[str, list[Callable[..., Any]]] = {}
 
     @property
     def not_to(self) -> "_Expectation":
-        return _Expectation(self.actual, not self._negate, self._timeout, self._custom_message)
+        return type(self)(self.actual, not self._negate, self._timeout, self._custom_message, self._is_soft)
 
     @property
     def not_(self) -> "_Expectation":
@@ -24120,16 +24138,8 @@ class _Expectation:
     def remove_listener(self, event: Any, f: Any) -> None:
         _remove_listener_from_handlers(self, str(event), f, self._event_handlers)
 
-    def _assert(self, condition: bool, message: str) -> None:
-        passed = not condition if self._negate else condition
-        if not passed:
-            prefix = "expected not: " if self._negate else "expected: "
-            detail = prefix + message
-            if self._custom_message:
-                raise AssertionError(f"{self._custom_message}\n{detail}")
-            raise AssertionError(detail)
-
     def _timeout_ms(self, timeout: Optional[_Milliseconds], api_method: str) -> float:
+        __tracebackhide__ = True
         value = timeout if timeout is not None else self._timeout or 5_000.0
         ms = _normalize_float_option(value, method=api_method, name="timeout")
         if not math.isfinite(ms):
@@ -24137,12 +24147,14 @@ class _Expectation:
         return ms
 
     def _expect(self, method: str, timeout: Optional[_Milliseconds], kind: str, want: Any = _MISSING, **matcher: Any) -> Any:
+        __tracebackhide__ = True
         locator = self.actual if isinstance(self.actual, Locator) else None
         api = ("LocatorAssertions." if locator is not None else "PageAssertions.") + method
         ms = self._timeout_ms(timeout, api)
         matcher["kind"] = kind
+        matcher["method"] = "to_have_property" if kind == "property" else method
         if kind == "aria":
-            matcher.update(expected=want, custom=self._custom_message)
+            matcher["expected"] = want or ""
         elif kind == "property":
             matcher["path"] = matcher.pop("name").split(".")
             if self._supports_property(want):
@@ -24151,7 +24163,9 @@ class _Expectation:
             else:
                 matcher.update(kind="read_property", attempt=0)
         elif kind == "count":
-            matcher["expected"] = want
+            matcher["expected"] = None if want is None else _normalize_float_option(
+                want, method=api, name="expected_number"
+            )
         elif kind == "values" or (kind in ("text", "class") and _is_text_expectation_sequence(want)):
             if not isinstance(want, (list, tuple)):
                 raise Error("Expected a list or tuple of strings or patterns")
@@ -24178,14 +24192,16 @@ class _Expectation:
                 else:
                     scope = locator._frame_args()
             except Error as exc:
-                raise AssertionError(str(exc)) from None
+                return self._fail(method, matcher, want, {"message": str(exc)}, locator._page, locator)
         return self._dispatch(api, matcher, want, ms, scope)
 
     def _dispatch(self, api, matcher, want, ms, scope):
         # Only the async adapter yields a future. Both paths resume the same comparison.
+        __tracebackhide__ = True
         next(self._checks(api, matcher, want, ms, scope, asynchronous=False), None)
 
     def _checks(self, api, matcher, want, ms, scope, *, asynchronous):
+        __tracebackhide__ = True
         locator = self.actual if isinstance(self.actual, Locator) else None
         page = locator._page if locator is not None else self.actual
         if locator is None:
@@ -24194,9 +24210,6 @@ class _Expectation:
         else:
             call = page._core.expect_locator_async if asynchronous else page._core.expect_locator
             args = (locator._selector,)
-        fallback = matcher["kind"] == "read_property"
-        deadline = time.monotonic() + ms / 1000 if fallback and ms else None
-        previous = None
         while True:
             try:
                 result = _call_with_method_prefix(
@@ -24210,121 +24223,29 @@ class _Expectation:
                 result = {"timed_out": True}
             except Error as exc:
                 if getattr(exc, _WIRE_ERROR_KIND_ATTRIBUTE, None) == "selector":
-                    raise AssertionError(str(exc)) from None
-                raise
+                    result = {"message": str(exc).removeprefix(f"{api}: ")}
+                else:
+                    raise
             if result is None:
                 return
-            if result.get("aria_error"):
-                raise AssertionError(result["aria_error"])
-            if not fallback:
+            if "resume" not in result:
                 break
-            # The driver handles missing targets and lost contexts. All other errors are terminal.
-            if result.get("value") is None or result.get("reason"):
-                if previous is not None and "count" not in result:
-                    result["value"] = previous
-                break
-            previous = result["value"]
-            if self._js_property_values_equal(want, _decode_evaluation(previous)) != self._negate:
+            if self._js_property_values_equal(want, _decode_evaluation(result["value"])) != self._negate:
                 return
-            if deadline is not None:
-                ms = (deadline - time.monotonic()) * 1000
-                if ms <= 0:
-                    break
+            matcher["resume"] = result["resume"]
             matcher["attempt"] += 1
 
-        self._fail(api.split(".")[-1], matcher, want, result, page, locator, ms)
+        self._fail(api.rsplit(".", 1)[-1], matcher, want, result, page, locator)
 
-    def _fail(self, method, matcher, want, result, page, locator, ms):
-        kind = matcher["kind"]
-        if result.get("selector_error"):
-            raise AssertionError(
-                f"Locator expected {method.replace('_', ' ')}\nActual value: None\nError: {result['message']} \n"
-                f'Call log:\n  - Expect "{method}" {locator._render()}'
-            ) from None
-        actual = _decode_evaluation(result["value"]) if result.get("value") is not None else None
-        if result.get("aria_snapshot"):
-            headline = self._custom_message or "Locator expected to be visible"
-            raise AssertionError(
-                f"{headline}\nActual value: {actual} \nCall log:\n"
-                f'  - Expect "{method}" with timeout {_format_timeout_value(ms)}ms\n'
-                f"  - waiting for {locator._render()}\n\nAria snapshot:\n{result['aria_snapshot']}"
-            )
-        message, detail, action = self._describe(method, matcher, want, actual)
-        reason = result.get("reason")
-        if result.get("closed"):
-            context = page.context
-            close_reason = page._closed_reason or getattr(context, "_closed_reason", None) or getattr(
-                getattr(context, "browser", None), "_closed_reason", None
-            )
-            if close_reason:
-                reason = f"{reason}: {close_reason}"
-        if result.get("strict") and not result.get("message"):
-            detail = (f"strict mode violation: {locator._render()} resolved to {result['count']} elements "
-                      f"while trying to {action}")
-        elif result.get("message"):
-            detail = result["message"]
-        elif reason and result.get("value") is None:
-            detail = ""
-        if reason:
-            detail = f"{detail}; {reason}" if detail else reason
-        if kind == "count" and result.get("timed_out"):
-            error = "Locator expected to have count"
-            if want is not None:
-                error += f" '{_format_timeout_value(want)}'"
-        else:
-            prefix = "expected not: " if self._negate else "expected: "
-            error = f"{prefix}{message}; {detail}"
-        if self._custom_message:
-            error = f"{self._custom_message}\n{error}"
-        raise AssertionError(error)
-
-    @staticmethod
-    def _describe(method: str, matcher: dict[str, Any], want: Any, actual: Any) -> tuple[str, str, str]:
-        kind = matcher["kind"]
-        if method in ("to_be_visible", "to_be_enabled", "to_be_editable", "to_be_attached"):
-            state = method[6:]
-            action = {"visible": "check visibility", "enabled": "check enabled state",
-                      "editable": "check editable state", "attached": "assert"}[state]
-            detail = f"{state} state is {actual == state!r}"
-            if state == "attached":
-                detail += f", count {int(actual == state)}"
-            return f"locator {state} state to be {kind == state!r}", detail, action
-        if kind == "hidden":
-            return "locator to be hidden", f"locator is {actual}", "check visibility"
-        if kind == "disabled":
-            detail = "locator is disabled" if actual == "disabled" else "locator is not disabled"
-            return "locator to be disabled", detail, "check enabled state"
-        if kind == "checked":
-            state = "indeterminate" if matcher["indeterminate"] else "unchecked" if matcher["checked"] is False else "checked"
-            return f"locator checked state to be {state}", f"checked state is {actual!r}", "check checked state"
-        if kind == "empty":
-            detail = "element is empty" if actual == "empty" else "element is not empty"
-            return "locator to be empty", detail, "assert empty"
-        if kind == "focused":
-            detail = "locator is focused" if actual == "focused" else "locator is not focused"
-            return "locator to be focused", detail, "assert focused"
-        if kind == "viewport":
-            return "locator to be in viewport", f"viewport ratio {actual!r} < {matcher['ratio']!r}", "assert viewport"
-        if kind in ("attribute", "id"):
-            label = f"attribute {matcher.get('name', 'id')!r}"
-            return label, f"{label} {want!r}, got {actual!r}", "get attribute"
-        label = kind
-        action = "assert " + label
-        if kind == "accessible":
-            label = method[8:].replace("_", " ")
-            action = "assert " + label
-        elif kind in ("css", "property", "read_property"):
-            name = matcher["name"] if kind == "css" else ".".join(matcher["path"])
-            label = ("css" if kind == "css" else "js property") + f" {name!r}"
-            action = "assert CSS" if kind == "css" else "assert JavaScript property"
-        elif kind == "value":
-            action = "read input value"
-        suffix = " containing" if matcher.get("contains") else ""
-        message = f"{label}{suffix} {want!r}"
-        if kind in ("text", "class") and isinstance(want, (tuple, list)):
-            label = "texts" if kind == "text" else "classes"
-            want = list(want)
-        return message, f"{label}{suffix} {want!r}, got {actual!r}", action
+    def _fail(self, method, matcher, want, result, page, locator):
+        __tracebackhide__ = True
+        value = result.get("value")
+        actual = value if value is None or matcher["kind"] == "aria" else _decode_evaluation(value)
+        error = assertion_error(
+            method, matcher, None if want is _MISSING else want, actual, result,
+            locator, page, self._custom_message, self._negate,
+        )
+        _record_soft_or_raise(error, self._is_soft)
 
     @classmethod
     def _supports_property(cls, value: Any) -> bool:
@@ -24362,6 +24283,7 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         use_inner_text: Optional[bool] = None,
     ) -> None:
+        __tracebackhide__ = True
         value = _required_expectation_arg(expected, "to_have_text", "expected")
         return self._expect("to_have_text", timeout, "text", value, contains=False,
                             ignore_case=ignore_case, inner=bool(use_inner_text))
@@ -24374,23 +24296,29 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         use_inner_text: Optional[bool] = None,
     ) -> None:
+        __tracebackhide__ = True
         value = _required_expectation_arg(expected, "to_contain_text", "expected")
         return self._expect("to_contain_text", timeout, "text", value, contains=True,
                             ignore_case=ignore_case, inner=bool(use_inner_text))
 
     def to_be_visible(self, *, visible: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_be_visible", timeout, "visible" if visible is None or visible else "hidden")
 
     def to_be_hidden(self, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_be_hidden", timeout, "hidden")
 
     def to_be_enabled(self, *, enabled: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_be_enabled", timeout, "enabled" if enabled is None or enabled else "disabled")
 
     def to_be_disabled(self, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_be_disabled", timeout, "disabled")
 
     def to_be_editable(self, *, editable: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_be_editable", timeout, "editable" if editable is None or editable else "readonly")
 
     def to_be_checked(
@@ -24400,28 +24328,33 @@ class _Expectation:
         indeterminate: Optional[bool] = None,
         timeout: Optional[_Milliseconds] = None,
     ) -> None:
+        __tracebackhide__ = True
         return self._expect("to_be_checked", timeout, "checked", checked=None if checked is None else checked is not False,
                             indeterminate=bool(indeterminate))
 
     def to_be_attached(self, *, attached: Optional[bool] = None, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_be_attached", timeout, "attached" if attached is None or attached else "detached")
 
     def to_be_empty(self, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_be_empty", timeout, "empty")
 
     def to_be_focused(self, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_be_focused", timeout, "focused")
 
     def to_have_count(self, count: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         value = _required_expectation_arg(count, "to_have_count", "count")
-        if value is not None:
-            value = _normalize_float_option(value, method="LocatorAssertions.to_have_count", name="expected_number")
         return self._expect("to_have_count", timeout, "count", value)
 
     def to_have_value(self, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_have_value", timeout, "value", _required_expectation_arg(value, "to_have_value", "value"))
 
     def to_have_values(self, values: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_have_values", timeout, "values", _required_expectation_arg(values, "to_have_values", "values"))
 
     def to_have_attribute(
@@ -24432,20 +24365,25 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[_Milliseconds] = None,
     ) -> None:
+        __tracebackhide__ = True
         return self._expect("to_have_attribute", timeout, "attribute", value, name=name, ignore_case=ignore_case)
 
     def to_have_id(self, id: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_have_id", timeout, "id", _required_expectation_arg(id, "to_have_id", "id"))
 
     def to_have_class(self, expected: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         value = _required_expectation_arg(expected, "to_have_class", "expected")
         return self._expect("to_have_class", timeout, "class", value, contains=False)
 
     def to_contain_class(self, expected: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         value = _required_expectation_arg(expected, "to_contain_class", "expected")
         return self._expect("to_contain_class", timeout, "class", value, contains=True)
 
     def to_have_role(self, role: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         value = _required_expectation_arg(role, "to_have_role", "role")
         if _is_regex_like(value):
             raise Error('"role" argument in to_have_role must be a string')
@@ -24458,6 +24396,7 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[_Milliseconds] = None,
     ) -> None:
+        __tracebackhide__ = True
         value = _required_expectation_arg(name, "to_have_accessible_name", "name")
         return self._expect("to_have_accessible_name", timeout, "accessible", value,
                             field="name", ignore_case=ignore_case)
@@ -24469,6 +24408,7 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[_Milliseconds] = None,
     ) -> None:
+        __tracebackhide__ = True
         value = _required_expectation_arg(description, "to_have_accessible_description", "description")
         return self._expect("to_have_accessible_description", timeout, "accessible", value,
                             field="description", ignore_case=ignore_case)
@@ -24480,34 +24420,43 @@ class _Expectation:
         ignore_case: Optional[bool] = None,
         timeout: Optional[_Milliseconds] = None,
     ) -> None:
+        __tracebackhide__ = True
         value = _required_expectation_arg(error_message, "to_have_accessible_error_message", "error_message")
         return self._expect("to_have_accessible_error_message", timeout, "accessible", value,
                             field="error", ignore_case=ignore_case)
 
     def to_match_aria_snapshot(self, expected: str, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         if not isinstance(expected, str) and expected not in (None, False, 0):
             subject = "Locator" if isinstance(self.actual, Locator) else "Page"
             raise Error(f"{subject}Assertions.to_match_aria_snapshot: source is not a string")
-        return self._expect("to_match_aria_snapshot", timeout, "aria", expected or "")
+        return self._expect("to_match_aria_snapshot", timeout, "aria", expected)
 
     def to_have_css(self, name: str, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_have_css", timeout, "css", value, name=name)
 
     def to_have_js_property(self, name: str, value: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         return self._expect("to_have_js_property", timeout, "property", value, name=name)
 
     def to_be_in_viewport(self, *, ratio: Optional[float] = None, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         value = 0.0 if ratio is None else _normalize_float_option(
             ratio, method="LocatorAssertions.to_be_in_viewport", name="expected_number"
         )
         return self._expect("to_be_in_viewport", timeout, "viewport", ratio=value)
 
     def to_be_ok(self) -> None:
-        if not isinstance(self.actual, (Response, APIResponse)):
-            raise AssertionError("to_be_ok expects a Response or APIResponse")
-        self._assert(self.actual.ok, f"response to be OK, got status {self.actual.status}")
+        __tracebackhide__ = True
+        if not isinstance(self.actual, APIResponse):
+            raise ValueError(f"Unsupported type: {type(self.actual)}")
+        if self.actual.ok == self._negate:
+            error = response_error(self.actual, self._custom_message, self._negate)
+            _record_soft_or_raise(error, self._is_soft)
 
     def to_have_title(self, title_or_reg_exp: Any, *, timeout: Optional[_Milliseconds] = None) -> None:
+        __tracebackhide__ = True
         value = _required_expectation_arg(title_or_reg_exp, "to_have_title", "title_or_reg_exp")
         return self._expect("to_have_title", timeout, "title", value)
 
@@ -24518,6 +24467,7 @@ class _Expectation:
         timeout: Optional[_Milliseconds] = None,
         ignore_case: Optional[bool] = None,
     ) -> None:
+        __tracebackhide__ = True
         value = _required_expectation_arg(url_or_reg_exp, "to_have_url", "url_or_reg_exp")
         if isinstance(value, str) and self.actual._base_url:
             value = url_parse.urljoin(self.actual._base_url, value)
@@ -24528,12 +24478,14 @@ def _install_expectation_negated_aliases() -> None:
     def make_alias(target_name: str) -> Callable[..., Any]:
         if target_name == "to_be_checked":
             def alias(self: _Expectation, *, timeout: Optional[_Milliseconds] = None) -> Any:
+                __tracebackhide__ = True
                 return self.not_to.to_be_checked(timeout=timeout)
 
             alias.__name__ = "not_to_be_checked"
             return alias
 
         def alias(self: _Expectation, *args: Any, **kwargs: Any) -> Any:
+            __tracebackhide__ = True
             if target_name == "to_have_accessible_description" and "name" in kwargs and "description" not in kwargs:
                 kwargs = dict(kwargs)
                 kwargs["description"] = kwargs.pop("name")
@@ -24541,46 +24493,10 @@ def _install_expectation_negated_aliases() -> None:
 
         alias.__name__ = f"not_{target_name}"
         signature = inspect.signature(getattr(_Expectation, target_name))
-        if target_name == "to_have_accessible_description":
-            parameters = [
-                parameter.replace(name="name") if parameter.name == "description" else parameter
-                for parameter in signature.parameters.values()
-            ]
-            signature = signature.replace(parameters=parameters)
         alias.__signature__ = signature  # type: ignore[attr-defined]
         return alias
 
-    for target_name in [
-        "to_be_attached",
-        "to_be_checked",
-        "to_be_disabled",
-        "to_be_editable",
-        "to_be_empty",
-        "to_be_enabled",
-        "to_be_focused",
-        "to_be_hidden",
-        "to_be_in_viewport",
-        "to_be_ok",
-        "to_be_visible",
-        "to_contain_class",
-        "to_contain_text",
-        "to_have_accessible_description",
-        "to_have_accessible_error_message",
-        "to_have_accessible_name",
-        "to_have_attribute",
-        "to_have_class",
-        "to_have_count",
-        "to_have_css",
-        "to_have_id",
-        "to_have_js_property",
-        "to_have_role",
-        "to_have_text",
-        "to_have_title",
-        "to_have_url",
-        "to_have_value",
-        "to_have_values",
-        "to_match_aria_snapshot",
-    ]:
+    for target_name in (name for name in dir(_Expectation) if name.startswith("to_")):
         setattr(_Expectation, f"not_{target_name}", make_alias(target_name))
 
 
@@ -24681,6 +24597,7 @@ def _assertion_impl_signature(method_name: str) -> inspect.Signature:
 
 
 def _call_assertion_impl_method(target: Any, method_name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    __tracebackhide__ = True
     signature = inspect.signature(getattr(type(target), method_name))
     public_parameters = list(signature.parameters.values())[1:]
     if len(args) > len(public_parameters):
@@ -24703,6 +24620,7 @@ def _call_assertion_impl_method(target: Any, method_name: str, args: tuple[Any, 
 
 def _make_assertion_impl_method(method_name: str) -> Callable[..., Any]:
     def method(self: Any, *args: Any, **kwargs: Any) -> Any:
+        __tracebackhide__ = True
         return _call_assertion_impl_method(self, method_name, args, kwargs)
 
     method.__name__ = method_name
@@ -24718,8 +24636,9 @@ class _AssertionImplBase:
         negate: bool = False,
         timeout: Optional[float] = None,
         message: Optional[str] = None,
+        is_soft: bool = False,
     ):
-        self._expectation = _Expectation(actual, negate=negate, timeout=timeout, message=message)
+        self._expectation = _Expectation(actual, negate=negate, timeout=timeout, message=message, is_soft=is_soft)
 
 
 class _APIResponseAssertionsImpl(_AssertionImplBase):
@@ -24768,6 +24687,7 @@ class _AssertionPublicMixin:
 
 def _make_assertion_public_method(method_name: str) -> Callable[..., Any]:
     def method(self: Any, *args: Any, **kwargs: Any) -> Any:
+        __tracebackhide__ = True
         return getattr(self._expectation, method_name)(*args, **kwargs)
 
     method.__name__ = method_name
@@ -24808,14 +24728,23 @@ class Expect:
         *,
         timeout: Optional[_Milliseconds] = None,
     ) -> APIResponseAssertions | LocatorAssertions | PageAssertions:
-        if not isinstance(actual, (Page, Locator, Response, APIResponse)):
+        __tracebackhide__ = True
+        return self._dispatch(actual, message, timeout, False)
+
+    def soft(self, actual: Any, message: Optional[str] = None) -> APIResponseAssertions | LocatorAssertions | PageAssertions:
+        __tracebackhide__ = True
+        return self._dispatch(actual, message, None, True)
+
+    def _dispatch(self, actual, message, timeout, is_soft):
+        __tracebackhide__ = True
+        if not isinstance(actual, (Page, Locator, APIResponse)):
             raise ValueError(f"Unsupported type: {type(actual)}")
         effective_timeout = timeout if timeout is not None else self._timeout
         if isinstance(actual, Page):
-            return PageAssertions(actual, timeout=effective_timeout, message=message)
+            return PageAssertions(actual, timeout=effective_timeout, message=message, is_soft=is_soft)
         if isinstance(actual, Locator):
-            return LocatorAssertions(actual, timeout=effective_timeout, message=message)
-        return APIResponseAssertions(actual, timeout=effective_timeout, message=message)
+            return LocatorAssertions(actual, timeout=effective_timeout, message=message, is_soft=is_soft)
+        return APIResponseAssertions(actual, timeout=effective_timeout, message=message, is_soft=is_soft)
 
     def set_options(self, timeout: Any = _UNSET) -> None:
         if timeout is not _UNSET:
