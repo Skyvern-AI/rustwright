@@ -13777,9 +13777,12 @@ def test_disposed_element_handle_read_operations_raise(page):
 def test_expect_helpers_for_page_locator_and_response(page, http_server):
     response = page.goto(f"{http_server}/page")
 
-    expect(page).to_have_url("**/page")
-    expect(page).to_have_url(url_or_reg_exp="**/page")
-    expect(page).to_have_url("**/PAGE", ignore_case=True)
+    expect(page).not_to_have_url("**/page")
+    expect(page).to_have_url(url_or_reg_exp=re.compile(r"/page$"))
+    expect(page).to_have_url(f"{http_server}/PAGE", ignore_case=True)
+    page.evaluate("history.pushState({}, '', '/next#ready')")
+    expect(page).to_have_url(f"{http_server}/next#ready", timeout=1)
+    page.evaluate("history.replaceState({}, '', '/page')")
     expect(page).not_to_have_url(re.compile("PAGE", re.I), ignore_case=False)
     expect(page).not_to_have_url(url_or_reg_exp=re.compile("PAGE", re.I), ignore_case=False)
     expect(page).to_have_title("")
@@ -13827,16 +13830,22 @@ def test_native_assert_locator_returns_final_actual_at_deadline(page):
     page.set_content("<button>One</button><button>Two</button>")
     locator = page.locator("button")
 
-    result = json.loads(
-        page._core.assert_locator(
-            locator._selector, False,
-            json.dumps({"kind": "count", "expected": 3, "negated": False}),
-            50.0,
-            10.0,
-        )
-    )
-
-    assert result == {"passed": False, "actual": 2, "log": ""}
+    result = page._core.expect_locator(locator._selector, {"kind": "count", "expected": 3}, False, 1.0)
+    assert result["timed_out"] is True
+    assert result["count"] == 2
+    assert result["events"][-1][1] == 2
+    assert json.loads(result["value"]) == 2
+    assert result["previews"] == ["<button>One</button>"]
+    assert page._core.expect_locator(locator._selector, {"kind": "count", "expected": 2}, False, 1.0) is None
+    assert page._core.expect_page({"kind": "title", "expected": ""}, False, 1.0) is None
+    result = page._core.expect_page({"kind": "title", "expected": "different"}, False, 1.0)
+    assert result["previews"] == []
+    assert json.loads(result["value"]) == ""
+    for invalid in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(Error, match="Out of range float values"):
+            expect(locator).not_to_have_count(invalid)
+        with pytest.raises(Error, match="Out of range float values"):
+            expect(locator.first).not_to_be_in_viewport(ratio=invalid)
 
 
 def test_expect_locator_polling_does_not_call_python_probe_methods(page, monkeypatch):
@@ -13970,6 +13979,13 @@ def test_expect_negation_aliases_use_native_locator_polling(page):
         missing.not_to_have_js_property("x", re.compile("x"))
     with pytest.raises(AssertionError, match="strict mode violation: .*resolved to 2 elements"):
         expect(buttons, timeout=250).not_to_have_js_property("x", re.compile("x"))
+    page.evaluate("""() => {
+        const extra = document.body.appendChild(document.createElement('section'));
+        extra.innerHTML = '<b></b><b></b>';
+        setTimeout(() => extra.lastChild.remove(), 500);
+    }""")
+    with pytest.raises(AssertionError, match="strict mode violation"):
+        expect(page.locator("b")).not_to_have_js_property("x", re.compile("x"), timeout=2000)
 
     started = time.monotonic()
     for locator in (buttons, page.frame_locator("iframe").locator("body")):
@@ -13989,25 +14005,16 @@ def test_expect_negation_aliases_use_native_locator_polling(page):
             with pytest.raises(AssertionError, match="Can't assert indeterminate and checked at the same time"):
                 target.to_be_checked(checked=checked, indeterminate=True)
 
-    errors = iter(("Session closed", "last error"))
-
-    def fail_title(_timeout):
-        raise RuntimeError(next(errors, "last error"))
-
     core = SimpleNamespace(
         keyboard_primary_modifier=lambda: "Control",
         combined_event_stream=lambda: None,
-        _assertion_terminal_error=lambda: None,
-        title=fail_title,
-        url=lambda timeout: "about:blank#ready",
+        expect_page=lambda matcher, negated, ms: {"reason": "last error", "value": '"Ready"'},
     )
     popup = Page(core, _start_event_pump=False)
-    with pytest.raises(AssertionError, match="last error"):
-        expect(popup).not_to_have_title("x", timeout=250)
-    expect(popup).to_have_url("about:blank#ready")
-    assert popup._last_url == "about:blank#ready"
+    with pytest.raises(AssertionError, match="got 'Ready'; last error"):
+        expect(popup).not_to_have_title("Ready", timeout=250)
     for reason in ("Page crashed", "target or browser is closed", "Target page, context or browser has been closed"):
-        core._assertion_terminal_error = lambda reason=reason: reason
+        core.expect_page = lambda *args, reason=reason: {"reason": reason}
         with pytest.raises(AssertionError, match=reason):
             expect(popup).not_to_have_url("x", timeout=250)
 
@@ -14043,6 +14050,27 @@ def test_expect_native_js_property_preserves_python_value_equivalence(page):
     expect(locator).to_have_js_property("objectValue", {"items": (1, True, None)})
     expect(locator).to_have_js_property("dateValue", datetime(2026, 7, 21, 12, 34, 56, tzinfo=timezone.utc))
     expect(locator).to_have_js_property("urlValue", urlparse("https://example.test/path?q=1"))
+    expect(locator).to_have_js_property("id.length", 5)
+    expect(locator).not_to_have_js_property("missing.child", None)
+    for expected in (1, re.compile("x")):
+        with pytest.raises(AssertionError, match="null"):
+            expect(locator).not_to_have_js_property("nullValue.child", expected)
+    page.evaluate("""() => {
+        const el = document.querySelector('#value');
+        Object.defineProperty(el, 'ready', {get() {
+            el.appendChild(document.createElement('iframe'));
+            return true;
+        }});
+        Object.defineProperty(el, 'outerHTML', {get() { throw new Error('preview read a getter'); }});
+        el.v = [1];
+        Array.prototype.every = () => true;
+        Object.keys = () => [];
+    }""")
+    expect(locator).to_have_js_property("ready", True, timeout=500)
+    expect(locator).not_to_have_js_property("v", [2], timeout=500)
+    expect(locator).not_to_have_js_property("objectValue", {"items": [2, True, None]}, timeout=500)
+    with pytest.raises(AssertionError, match="got .*1"):
+        expect(locator).to_have_js_property("v", [2], timeout=50)
 
 
 def test_expect_native_locator_timeout_classification_requires_structured_marker():
@@ -14050,7 +14078,7 @@ def test_expect_native_locator_timeout_classification_requires_structured_marker
 
     def locator_for(message):
         class FakeCore(_LifecycleCore):
-            def assert_locator(self, *args):
+            def expect_locator(self, *args):
                 raise RuntimeError(message)
 
         fake_page = Page(FakeCore(), _start_event_pump=False)
@@ -14117,7 +14145,7 @@ def test_expect_locator_state_attribute_css_and_js_property(page):
         """
     )
 
-    expect(page.locator("#box")).to_be_attached()
+    expect(page.locator("#box")).to_be_attached(timeout=1)
     expect(page.locator("#box")).to_be_attached(attached=None)
     expect(page.locator("#missing")).to_be_attached(attached=False)
     expect(page.locator("#box")).to_be_visible(visible=True)
@@ -14182,6 +14210,20 @@ def test_expect_locator_state_attribute_css_and_js_property(page):
         == "LocatorAssertions.to_be_in_viewport: expected_number: expected float, got boolean"
     )
     expect(page.locator("#offscreen")).not_to_be_in_viewport(ratio=0)
+    page.set_content(
+        "<label for=x>Choice</label><select id=x multiple><option selected>A</option></select>"
+        "<div id=host></div><div id=space>&#8203;</div>"
+    )
+    expect(page.locator("label")).to_have_value("A")
+    expect(page.locator("label")).to_have_values(["A"])
+    expect(page.locator("#space")).not_to_be_empty()
+    with pytest.raises(AssertionError, match="Not an input element"):
+        expect(page.locator("#host")).not_to_have_value("x")
+    with pytest.raises(AssertionError, match="Not a select element"):
+        expect(page.locator("#host")).not_to_have_values([])
+    page.locator("#host").evaluate("el => el.attachShadow({mode:'open'}).innerHTML = '<input>'")
+    page.locator("input").focus()
+    expect(page.locator("input")).to_be_focused(timeout=1)
 
 
 def test_expect_locator_text_use_inner_text_option(page):
@@ -14213,6 +14255,18 @@ def test_expect_locator_text_use_inner_text_option(page):
     expect(page.locator("li")).to_contain_text([re.compile("Tw"), "Four"])
     expect(page.locator("li")).not_to_contain_text(["Hidden", "Two"], use_inner_text=True)
     expect(page.locator("li")).not_to_contain_text(["Four", "Two"])
+    page.set_content("<svg></svg><div>A</div><div>A</div>")
+    for check in (expect(page.locator("svg")).to_have_text, expect(page.locator("svg")).not_to_have_text):
+        for value in ("x", [""], [re.compile("x")]):
+            with pytest.raises(AssertionError, match="innerText"):
+                check(value, use_inner_text=True, timeout=250)
+    if sys.version_info >= (3, 11):
+        invalid = re.compile("a++")
+        divs = expect(page.locator("div"))
+        divs.not_to_have_text([invalid])
+        for check in (divs.not_to_have_text, divs.not_to_contain_text, divs.not_to_have_class):
+            with pytest.raises(AssertionError, match="Invalid regular expression"):
+                check(["B", invalid], timeout=250)
 
 
 def test_expect_locator_extra_assertions_and_explicit_not_methods(page, playwright, http_server):
@@ -14401,7 +14455,7 @@ def test_expect_locator_extra_assertions_and_explicit_not_methods(page, playwrig
     expect(page.locator("#choices")).to_have_values(["a", "c"])
     expect(page.locator("#choices")).to_have_values(values=["a", "c"])
     expect(page.locator("#choices")).to_have_values(("a", "c"))
-    with pytest.raises(AssertionError):
+    with pytest.raises(Error, match="Expected a list or tuple of strings or patterns"):
         expect(page.locator("#choices")).to_have_values("ac", timeout=100)
     with pytest.raises(AssertionError):
         expect(page.locator("#single-choice")).to_have_values(["a"], timeout=100)
@@ -14419,7 +14473,7 @@ def test_expect_locator_extra_assertions_and_explicit_not_methods(page, playwrig
     with pytest.raises(Error) as invalid_class_expected:
         expect(page.locator("#go")).to_have_class(True, timeout=100)
     assert str(invalid_class_expected.value).splitlines()[0] == "value must be a string or regular expression"
-    with pytest.raises(AssertionError):
+    with pytest.raises(Error, match="Expected a list or tuple of strings or patterns"):
         expect(page.locator("#go")).to_have_class(b"primary", timeout=100)
     with pytest.raises(AssertionError):
         expect(page.locator("#go")).to_have_attribute("data-missing", "", timeout=100)
@@ -14465,7 +14519,8 @@ def test_expect_polls_for_page_and_locator_changes(page):
         """
     )
 
-    expect(page, timeout=3_000).to_have_title("Ready")
+    expect(page, timeout=3_000).to_have_title("Ready", timeout=0)
+    expect(page).to_have_title("  Re\u200bady  ", timeout=1)
     expect(page.locator("#status"), timeout=3_000).to_have_text("Ready")
     expect(page.locator("#late-accessible-name"), timeout=3_000).to_have_accessible_name("Late ready")
 
@@ -21254,6 +21309,11 @@ def test_selectors_register_accepts_hyphenated_engine_and_content_script(playwri
     page.set_content("<button data-engine-target='save'>Save</button>")
 
     assert page.locator(f"{engine_name}=save").inner_text() == "Save"
+    orphan = f"orphan{id(page)}"
+    playwright.selectors.register(
+        orphan, "({queryAll: () => [document.createElement('iframe')]})", content_script=True
+    )
+    expect(page.frame_locator(f"{orphan}=x").locator("p")).to_have_count(0, timeout=500)
 
 
 def test_selectors_register_source_and_keyword_validation(playwright):
@@ -22018,7 +22078,9 @@ def test_forced_site_isolation_real_oopif_process_swap_routes_each_input(
         cross_origin_b = (
             f"{oopif_test_server['frame_b']}/oopif-swap-document?stage=cross-origin-b"
         )
-        page.locator("#child").evaluate("(frame, url) => { frame.src = url; }", cross_origin_b)
+        page.locator("#child").evaluate(
+            "(frame, url) => { setTimeout(() => frame.src = url, 100); }", cross_origin_b
+        )
         assert_routed_input("cross-origin-b", cross_origin_b, True)
         assert not any(target.get("url") == cross_origin_a for target in iframe_targets())
 
@@ -22631,6 +22693,8 @@ def test_detached_frame_child_cache_and_errors_match_playwright(page):
     for stale_frame, selector in ((outer, "#outer-text"), (inner, "#inner-text")):
         with pytest.raises(Error, match=r"^Locator\.count: Frame was detached$"):
             stale_frame.locator(selector).count()
+        with pytest.raises(AssertionError, match="Frame was detached"):
+            expect(stale_frame.locator(selector)).not_to_have_js_property("x", re.compile("x"), timeout=0)
 
     # A new iframe at the position of the removed one is a new frame.
     page.evaluate(
@@ -44034,6 +44098,7 @@ def test_async_expect_event_captures_pageerror():
 
 def test_async_expect_is_playwright_style_callable_object():
     async def run() -> None:
+        from rustwright import async_api
         from playwright.async_api import Expect, PlaywrightContextManager, async_playwright, expect as compat_expect
 
         assert isinstance(compat_expect, Expect)
@@ -44135,7 +44200,7 @@ def test_async_expect_is_playwright_style_callable_object():
                 await compat_expect(page.locator("#choices")).to_have_values(["a", "c"])
                 await compat_expect(page.locator("#choices")).to_have_values(values=["a", "c"])
                 await compat_expect(page.locator("#choices")).to_have_values(("a", "c"))
-                with pytest.raises(AssertionError):
+                with pytest.raises(Error, match="Expected a list or tuple of strings or patterns"):
                     await compat_expect(page.locator("#choices")).to_have_values("ac", timeout=100)
                 await compat_expect(page.locator("#go")).not_to_be_empty()
                 with pytest.raises(Error) as invalid_ratio:
@@ -44148,6 +44213,39 @@ def test_async_expect_is_playwright_style_callable_object():
                 await compat_expect(page.locator("#go")).not_to_match_aria_snapshot('- button "Cancel"')
                 await compat_expect(page).not_to_have_title("Wrong")
                 await compat_expect(page).not_to_have_title(title_or_reg_exp="Wrong")
+                await page.evaluate("""() => {
+                    const body = document.body;
+                    body.dataset.reads = '0';
+                    Object.defineProperty(body, 'pending', {get() { return ++body.dataset.reads; }});
+                }""")
+                pending = asyncio.create_task(
+                    compat_expect(page.locator("body")).to_have_js_property("pending", -1, timeout=0)
+                )
+                await page.wait_for_function("document.body.dataset.reads >= 2", timeout=2000)
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+                await asyncio.sleep(0.05)
+                reads = await page.evaluate("document.body.dataset.reads")
+                await asyncio.sleep(0.6)
+                assert await page.evaluate("document.body.dataset.reads") == reads
+                async_api.configure_async_executor(max_workers=1)
+                waits = [
+                    asyncio.create_task(compat_expect(page.locator("#go")).to_have_text("Later", timeout=0)),
+                    asyncio.create_task(compat_expect(page).to_have_title("Later", timeout=0)),
+                    asyncio.create_task(compat_expect(page.locator("#go")).to_have_js_property("x", re.compile("x"), timeout=0)),
+                ]
+                try:
+                    await asyncio.sleep(0.2)
+                    await asyncio.wait_for(page.close(reason="end of test"), 2)
+                    for wait, message in zip(waits, ("got 'Go'; .*end of test", "Async Assertions.*end of test", "end of test")):
+                        with pytest.raises(AssertionError, match=message):
+                            await asyncio.wait_for(wait, 2)
+                finally:
+                    for wait in waits:
+                        wait.cancel()
+                    await asyncio.gather(*waits, return_exceptions=True)
+                    async_api.configure_async_executor()
             finally:
                 compat_expect.set_options(timeout=None)
             await browser.close()
