@@ -123,6 +123,10 @@ All notable user-facing changes to Rustwright are documented in this file.
   proxy raises an error before connecting.
 - Python API requests preserve leading double slashes in paths and accept
   cookie expiry dates without seconds or with a numeric time zone.
+- Python's `select_option()` now waits for a disabled option or its group to
+  become enabled. If the wait times out, the error explains why.
+  Python also accepts `timedelta` for timeouts and delays, and Chromium proxies
+  local requests unless the bypass list excludes them.
 - In Python, a routed request exposes its headers immediately and reports the
   browser's final headers once they arrive. Repeated `Cookie` fields now use
   a semicolon and a space between cookie pairs.
