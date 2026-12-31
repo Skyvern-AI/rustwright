@@ -131,6 +131,7 @@ HAND_ASYNC_HELPERS = (
     "_pointer_action",
     "_async_snapshot",
     "_async_snapshot.checkpoint",
+    "_wrap_async_locator_handler.call_handler",
     "_await_cleanup_completion",
     "_single_flight_close",
     "_single_flight_close.owned_cleanup",
