@@ -39650,14 +39650,26 @@ impl PhysicalPointerAction {
     }
 }
 
+// The order of the scroll positions, the choice of the point and the comparison of the box from one
+// frame to the next follow `_retryPointerAction`, `_clickablePoint` and `_checkElementIsStable` of
+// Playwright (Apache-2.0, Copyright (c) Microsoft Corporation, see LICENSE.playwright).
 fn actionability_probe_body(
     strict: bool,
     position_x: Option<f64>,
     position_y: Option<f64>,
+    covered_attempts: usize,
 ) -> String {
     let strict = if strict { "true" } else { "false" };
     let position_x = position_x.map_or_else(|| "null".to_owned(), |value| value.to_string());
     let position_y = position_y.map_or_else(|| "null".to_owned(), |value| value.to_string());
+    // An element that something covers in one place can be free in another. So each attempt
+    // after a covered one aligns it with the next edge of the viewport.
+    let scroll = match covered_attempts % 4 {
+        0 => "el.scrollIntoViewIfNeeded();",
+        1 => "el.scrollIntoView({ block: 'end', inline: 'end', behavior: 'instant' });",
+        2 => "el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });",
+        _ => "el.scrollIntoView({ block: 'start', inline: 'start', behavior: 'instant' });",
+    };
     format!(
         r#"
 const strict = {strict};
@@ -39693,21 +39705,34 @@ const targetContains = node => {{
   }}
   return false;
 }};
+const targetPoint = rect => {{
+  const viewportWidth = ownerWindow.innerWidth;
+  const viewportHeight = ownerWindow.innerHeight;
+  if (positionX !== null || positionY !== null) {{
+    const x = rect.left + (positionX ?? rect.width / 2);
+    const y = rect.top + (positionY ?? rect.height / 2);
+    return {{
+      x: Math.min(Math.max(x, 0), Math.max(viewportWidth - 1, 0)),
+      y: Math.min(Math.max(y, 0), Math.max(viewportHeight - 1, 0)),
+    }};
+  }}
+  // Inline text has a box for each line, and the middle of the box around them can miss them all.
+  for (const box of el.getClientRects()) {{
+    const left = Math.max(box.left, 0);
+    const right = Math.min(box.right, viewportWidth);
+    const top = Math.max(box.top, 0);
+    const bottom = Math.min(box.bottom, viewportHeight);
+    if (right > left && bottom > top && (right - left) * (bottom - top) > 0.99)
+      return {{ x: (left + right) / 2, y: (top + bottom) / 2 }};
+  }}
+  return null;
+}};
 const snapshot = () => {{
   const attached = !!el && el.isConnected;
   const rect = attached ? el.getBoundingClientRect() : null;
   const shown = visible(el, rect);
-  const enabled = attached && !disabledState(el);
-  const point = shown ? {{
-    x: Math.min(
-      Math.max(rect.left + (positionX === null ? rect.width / 2 : positionX), 0),
-      Math.max(ownerWindow.innerWidth - 1, 0)
-    ),
-    y: Math.min(
-      Math.max(rect.top + (positionY === null ? rect.height / 2 : positionY), 0),
-      Math.max(ownerWindow.innerHeight - 1, 0)
-    ),
-  }} : null;
+  const enabled = attached && !disabledState(controlOf(el));
+  const point = shown ? targetPoint(rect) : null;
   const hit = point ? deepElementFromPoint(point.x, point.y) : null;
   return {{
     count: matches.length,
@@ -39730,32 +39755,33 @@ const snapshot = () => {{
   }};
 }};
 if (el && el.isConnected) {{
-  el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+  {scroll}
 }}
-const first = snapshot();
-if (!first.attached) return first;
-return new Promise(resolve => {{
-  let settled = false;
-  const settle = () => {{
-    if (settled) return;
-    settled = true;
-    resetObservation();
-    const second = snapshot();
-    const left = first.rect;
-    const right = second.rect;
-    second.stable = !!left && !!right && ['x', 'y', 'width', 'height'].every(
-      key => Math.abs(Number(left[key] || 0) - Number(right[key] || 0)) <= 0.5
-    );
-    resolve(second);
-  }};
-  // Two animation frames detect motion between samples on a live page and win this race
-  // in ~one frame there. But Chromium pauses requestAnimationFrame on hidden/occluded
-  // pages, which would otherwise hang this probe until the operation deadline; a timer
-  // still fires there (throttled at worst), so it bounds the wait and lets a static
-  // element on a background page be judged stable instead of stalling actionability.
-  ownerWindow.requestAnimationFrame(() => ownerWindow.requestAnimationFrame(settle));
-  ownerWindow.setTimeout(settle, 300);
+const attachedState = snapshot();
+if (!attachedState.attached) return attachedState;
+// Resolves to whether a frame was drawn. Chromium pauses requestAnimationFrame on hidden/occluded
+// pages, which would otherwise hang this probe until the operation deadline; a timer still fires
+// there (throttled at worst), so it bounds the wait.
+const nextFrame = () => new Promise(resolve => {{
+  const timer = ownerWindow.setTimeout(() => resolve(false), 300);
+  ownerWindow.requestAnimationFrame(() => {{
+    ownerWindow.clearTimeout(timer);
+    resolve(true);
+  }});
 }});
+return (async () => {{
+  // An animation moves an element only from one frame to the next, so each sample needs a frame of
+  // its own. When only one of them got a frame, the page draws late because it is busy, and equal
+  // samples say nothing. When neither did, the page is hidden, and a static element is stable.
+  const firstDrawn = await nextFrame();
+  const first = el.getBoundingClientRect();
+  const secondDrawn = await nextFrame();
+  resetObservation();
+  const second = snapshot();
+  second.stable = firstDrawn === secondDrawn && !!second.rect &&
+    ['x', 'y', 'width', 'height'].every(key => first[key] === second.rect[key]);
+  return second;
+}})();
 "#
     )
 }
@@ -40146,6 +40172,7 @@ async fn evaluate_actionability_probe(
     position_x: Option<f64>,
     position_y: Option<f64>,
     strict: bool,
+    covered_attempts: usize,
     deadline: OperationDeadline,
 ) -> RwResult<ActionabilityState> {
     let resolution =
@@ -40153,7 +40180,7 @@ async fn evaluate_actionability_probe(
     let expression = cached_locator_script(
         &resolution.locator_json,
         index,
-        &actionability_probe_body(strict, position_x, position_y),
+        &actionability_probe_body(strict, position_x, position_y, covered_attempts),
     );
     let value = evaluate_locator_resolution(
         EvaluationKind::EngineRead,
@@ -40233,6 +40260,7 @@ async fn wait_for_actionable_locator_point(
     deadline: OperationDeadline,
 ) -> RwResult<ResolvedLocatorPoint> {
     let mut last_state = None;
+    let mut covered_attempts = 0;
     let requires_enabled = action.requires_enabled();
 
     loop {
@@ -40251,6 +40279,7 @@ async fn wait_for_actionable_locator_point(
             position_x,
             position_y,
             strict,
+            covered_attempts,
             deadline,
         )
         .await
@@ -40298,12 +40327,12 @@ async fn wait_for_actionable_locator_point(
             }
             _ => None,
         };
-        let actionable = state.attached
-            && state.visible
-            && (!requires_enabled || state.enabled)
-            && state.stable
-            && state.receives_events
-            && hit_tested.is_some();
+        let ready =
+            state.attached && state.visible && (!requires_enabled || state.enabled) && state.stable;
+        let actionable = ready && state.receives_events && hit_tested.is_some();
+        if ready && !actionable {
+            covered_attempts += 1;
+        }
         last_state = Some(state);
         if actionable {
             match resolve_locator_point(
@@ -70718,7 +70747,19 @@ const CSS_ROLE: &str = r#"
   const locatorRoleOf = el => el && typeOf(el) === 1 ? (data(el).role ??= computeLocatorRoleOf(el)) : '';
 "#;
 
+// `editsText`, `buttonAround` and `controlOf` follow `InjectedScript.retarget` of Playwright, with
+// the same selectors (Apache-2.0, Copyright (c) Microsoft Corporation, see LICENSE.playwright).
 const CSS_DISABLED: &str = r#"
+  const editsText = el => el.isContentEditable || nativeMatch.call(el, 'input, textarea, select');
+  const buttonAround = el => editsText(el) ? el :
+    el.closest('button, [role=button], [role=checkbox], [role=radio]') || el;
+  // The element whose state counts for `el`: the button around it, or the control of its label.
+  const controlOf = el => {
+    const target = buttonAround(el);
+    if (target.isContentEditable || nativeMatch.call(target,
+        'a, input, textarea, button, select, option, optgroup, [role=link], [role=button], [role=checkbox], [role=radio]')) return target;
+    return target.closest('label')?.control || target;
+  };
   const ariaDisabledRoles = new Set('application button checkbox columnheader combobox composite grid gridcell group input link listbox menu menubar menuitem menuitemcheckbox menuitemradio option radio radiogroup row rowheader scrollbar searchbox select separator slider spinbutton switch tab tablist textbox toolbar tree treegrid treeitem'.split(' '));
   const disabledState = el => {
     if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(el.tagName) &&
@@ -71656,7 +71697,10 @@ impl LocatorTemplate {
                 (CSS_ACCESSIBILITY, ",normalize,referencedText,typeOf"),
                 (CSS_ROLE_ATTRIBUTES, ",headingLevel,booleanAttribute"),
                 (CSS_ROLE, ",locatorRoleOf"),
-                (CSS_DISABLED, ",disabledState,lightParent,shadow,slotOf"),
+                (
+                    CSS_DISABLED,
+                    ",disabledState,editsText,buttonAround,controlOf,lightParent,shadow,slotOf",
+                ),
                 (CSS_VISIBLE_FOR_ROLE, ",visibleForRole"),
                 (FULL_LOCATOR_START, ",regexFor"),
                 (

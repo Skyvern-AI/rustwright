@@ -75,6 +75,7 @@ fn serve_fixture(stream: &mut TcpStream) {
     let body = match path.split('?').next().unwrap_or(path) {
         "/input" => input_fixture(),
         "/dialogs" => dialog_fixture(),
+        "/pointer" => pointer_fixture(),
         other => format!("<!doctype html><title>{other}</title><main>{other}</main>"),
     };
     let response = format!(
@@ -129,6 +130,45 @@ fn input_fixture() -> String {
     globalThis.hoverTrusted = event.isTrusted;
   });
   checkbox.addEventListener('click', event => globalThis.checkTrusted = event.isTrusted);
+</script>"#
+        .to_string()
+}
+
+fn pointer_fixture() -> String {
+    r#"<!doctype html>
+<style>
+  @keyframes slide { to { transform: translateX(10px); } }
+  body { margin: 0; font: 16px/20px monospace; }
+  button { display: block; height: 40px; }
+  #moving.slide { animation: slide 1s linear; }
+  #lines { width: 200px; margin: 0; }
+  #lines span { display: inline-block; width: 150px; }
+  #in-view { position: absolute; top: 500px; }
+  #below { position: absolute; top: 2000px; }
+  #cut { position: fixed; right: 0; bottom: -60px; width: 100px; height: 100px; }
+  #footer { position: fixed; left: 0; right: 100px; bottom: 0; height: 60px; }
+  #under-footer { position: absolute; bottom: 10px; }
+  #tall { height: 3000px; }
+</style>
+<button id="moving">Moving</button>
+<button id="disabled" disabled><span id="inside">Inside</span></button>
+<p id="lines"><span>Before</span><a id="wrapped" href="javascript:void 0">one two</a></p>
+<button id="in-view">In view</button>
+<button id="below">Below</button>
+<button id="under-footer">Under the footer</button>
+<div id="footer"></div>
+<div id="cut">Cut</div>
+<div id="tall"></div>
+<script>
+  globalThis.clicks = [];
+  const moving = document.getElementById('moving');
+  moving.addEventListener('animationend', () => moving.classList.remove('slide'));
+  document.addEventListener('click', event => clicks.push({
+    id: event.target.id,
+    fromBottom: innerHeight - event.clientY,
+    scrollY,
+    sliding: moving.classList.contains('slide'),
+  }));
 </script>"#
         .to_string()
 }
@@ -430,6 +470,54 @@ fn promoted_input_read_and_viewport_surface_uses_fixture_page() {
     );
 
     browser.close().expect("close input browser");
+}
+
+#[test]
+fn click_waits_for_its_target_and_takes_the_part_in_view() {
+    let Some(browser) = launch() else {
+        return;
+    };
+    let server = FixtureServer::start();
+    let page = browser.new_page().expect("create pointer page");
+    goto(&page, &server.url("/pointer"));
+    let click = |selector: &str| {
+        page.click(selector, ActionOptions::timeout(10_000.0))
+            .unwrap_or_else(|error| panic!("click {selector}: {error}"));
+        evaluate(&page, "clicks.pop()")
+    };
+
+    evaluate(&page, "moving.classList.add('slide')");
+    let moving = click("#moving");
+    assert_eq!(moving["id"], "moving");
+    assert_eq!(moving["sliding"], false, "clicked while it still moved");
+
+    assert!(
+        page.click("#inside", ActionOptions::timeout(500.0))
+            .is_err(),
+        "clicked inside a disabled button"
+    );
+    evaluate(
+        &page,
+        "document.getElementById('disabled').disabled = false",
+    );
+    assert_eq!(click("#inside")["id"], "inside");
+
+    // The middle of the box around both lines is beside the text of each.
+    assert_eq!(click("#wrapped")["id"], "wrapped");
+
+    let in_view = click("#in-view");
+    assert_eq!(in_view["id"], "in-view");
+    assert_eq!(in_view["scrollY"], 0, "scrolled to an element in view");
+
+    let cut = click("#cut");
+    assert_eq!(cut["id"], "cut");
+    assert_eq!(cut["fromBottom"], 20, "not the middle of the part in view");
+
+    // It is in view, but only another scroll position brings it out from under the footer.
+    assert_eq!(click("#under-footer")["id"], "under-footer");
+    assert_eq!(click("#below")["id"], "below");
+
+    browser.close().expect("close pointer browser");
 }
 
 #[test]

@@ -272,6 +272,10 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Python: `dispatch_event()` accepts handles such as `DataTransfer` and
   creates touch, pointer, focus, drag, wheel and device events. Its timeout
   covers both finding the element and dispatching the event.
+- Node, C and Rust: A click waits until its element stands still, also when it
+  moves slowly, and until the button around the element is enabled. It takes the
+  middle of the first part in view, so a link that wraps over lines is clicked
+  on its text. It no longer scrolls to an element that is already in view.
 
 ## [0.3.3] - 2026-12-20
 
